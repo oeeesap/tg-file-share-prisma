@@ -12,6 +12,7 @@ fi
 export PATH="$DATA_DIR/node/bin:$PATH"
 # 离线下载引擎后台安装，不挡面板启动：aria2(磁力/种子/直链) + njMule 静态包(电驴)
 (
+  sleep 180 # 等面板先起来，apt 和 npm 同时跑会 OOM（1GB 内存实测 kernel panic）
   if ! command -v aria2c >/dev/null 2>&1; then
     (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2) \
       || echo "警告: aria2 安装失败，磁力/种子/直链离线不可用，网页上传不受影响"
