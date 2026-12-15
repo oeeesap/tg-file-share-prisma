@@ -195,7 +195,7 @@ module.exports = function createOffline(deps) {
   }
   async function ensureAmule() {
     state.amule = !!njBin();
-    if (!state.amule) { state.error = '电驴引擎 njMule 没装上（实例重启时自动下载，失败看日志）'; return false; }
+    if (!state.amule) { installEngines().catch(() => {}); state.error = '电驴引擎正在后台安装，等 1-2 分钟再发一次地址'; return false; }
     if (amuleProc && !amuleProc.killed) return true;
     if (amuleStarting) return amuleStarting;
     amuleStarting = (async () => {
@@ -413,7 +413,39 @@ module.exports = function createOffline(deps) {
     finally { polling = false; }
   }
 
+  // 引擎延迟安装（面板先起来，避免 apt/npm 抢 1GB 内存 OOM；启动脚本后台进程在 Unikraft 不可靠）
+  let enginesInstalling = false;
+  async function installEngines() {
+    if (enginesInstalling) return;
+    enginesInstalling = true;
+    try {
+      if (!hasBin('aria2c')) {
+        console.log('安装 aria2…');
+        await new Promise(r => execFile('bash', ['-c',
+          'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2'],
+          { timeout: 600000 }, (e, so, se) => { if (e) console.error('aria2 安装失败:', String(se || e.message).slice(-300)); r(); }));
+      }
+      if (!njBin()) {
+        console.log('下载 njMule 电驴引擎…');
+        const dir = path.join(DATA_DIR, 'njmule');
+        fs.mkdirSync(dir, { recursive: true });
+        const tarPath = path.join(DIR, 'njmule.tar.xz');
+        fs.mkdirSync(DIR, { recursive: true });
+        if (await fetchToFile('https://github.com/njMule/njMule/releases/download/v0.9.0/njmule-0.9.0-linux-x64-static.tar.xz', tarPath)) {
+          await new Promise(r => execFile('python3', ['-c',
+            `import tarfile; tarfile.open(${JSON.stringify(tarPath)}).extractall(${JSON.stringify(dir)}, filter='data')`],
+            { timeout: 120000 }, (e, so, se) => { if (e) console.error('njMule 解压失败:', String(se || e.message).slice(-300)); r(); }));
+          const inner = path.join(dir, 'njmule-0.9.0-linux-x64-static', 'njmule');
+          if (fs.existsSync(inner)) { fs.copyFileSync(inner, path.join(dir, 'njmule')); fs.chmodSync(path.join(dir, 'njmule'), 0o755); }
+        } else console.error('njMule 下载失败');
+      }
+      console.log('离线引擎就绪: aria2=' + hasBin('aria2c') + ' njmule=' + !!njBin());
+    } catch (e) { console.error('引擎安装失败:', e.message); }
+    finally { enginesInstalling = false; }
+  }
+
   async function init() {
+    setTimeout(() => installEngines().catch(() => {}), 20000);
     state.amule = !!njBin();
     state.aria2 = hasBin('aria2c');
     fs.mkdirSync(INCOMING, { recursive: true });

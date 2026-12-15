@@ -10,23 +10,7 @@ if [ ! -x "$DATA_DIR/node/bin/node" ]; then
     && tar -xzf node.tar.gz && rm -rf "$DATA_DIR/node" && mv node-v20.19.5-linux-x64 "$DATA_DIR/node"
 fi
 export PATH="$DATA_DIR/node/bin:$PATH"
-# 离线下载引擎后台安装，不挡面板启动：aria2(磁力/种子/直链) + njMule 静态包(电驴)
-(
-  sleep 180 # 等面板先起来，apt 和 npm 同时跑会 OOM（1GB 内存实测 kernel panic）
-  if ! command -v aria2c >/dev/null 2>&1; then
-    (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2) \
-      || echo "警告: aria2 安装失败，磁力/种子/直链离线不可用，网页上传不受影响"
-  fi
-  if [ ! -x "$DATA_DIR/njmule/njmule" ]; then
-    mkdir -p "$DATA_DIR/njmule" && cd /tmp \
-      && curl -fsSL https://github.com/njMule/njMule/releases/download/v0.9.0/njmule-0.9.0-linux-x64-static.tar.xz -o njmule.tar.xz \
-      && python3 -c "import tarfile; tarfile.open('/tmp/njmule.tar.xz').extractall('$DATA_DIR/njmule', filter='data')" \
-      && mv "$DATA_DIR/njmule/njmule-0.9.0-linux-x64-static/njmule" "$DATA_DIR/njmule/njmule" \
-      && chmod +x "$DATA_DIR/njmule/njmule" \
-      || echo "警告: njMule 下载失败，电驴离线不可用，网页上传不受影响"
-  fi
-  echo "离线引擎安装完成: aria2=$(command -v aria2c || echo 无) njmule=$(ls $DATA_DIR/njmule/njmule 2>/dev/null || echo 无)"
-) &
+# 离线引擎由 node 进程延迟安装（src/offline.js），启动脚本不装，避免 apt/npm 抢内存 OOM
 cd /tmp && curl -fsSL https://codeload.github.com/oeeesap/tg-file-share-prisma/tar.gz/refs/heads/main -o app.tgz \
   && tar -xzf app.tgz && rm -rf /tmp/app && mv tg-file-share-prisma-main /tmp/app
 cd /tmp/app
