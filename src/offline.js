@@ -422,7 +422,7 @@ module.exports = function createOffline(deps) {
       if (!hasBin('aria2c')) {
         console.log('安装 aria2…');
         await new Promise(r => execFile('bash', ['-c',
-          'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2'],
+          'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2 xz-utils'],
           { timeout: 600000 }, (e, so, se) => { if (e) console.error('aria2 安装失败:', String(se || e.message).slice(-300)); r(); }));
       }
       if (!njBin()) {
@@ -432,8 +432,7 @@ module.exports = function createOffline(deps) {
         const tarPath = path.join(DIR, 'njmule.tar.xz');
         fs.mkdirSync(DIR, { recursive: true });
         if (await fetchToFile('https://github.com/njMule/njMule/releases/download/v0.9.0/njmule-0.9.0-linux-x64-static.tar.xz', tarPath)) {
-          await new Promise(r => execFile('python3', ['-c',
-            `import tarfile; tarfile.open(${JSON.stringify(tarPath)}).extractall(${JSON.stringify(dir)}, filter='data')`],
+          await new Promise(r => execFile('tar', ['-xJf', tarPath, '-C', dir],
             { timeout: 120000 }, (e, so, se) => { if (e) console.error('njMule 解压失败:', String(se || e.message).slice(-300)); r(); }));
           const inner = path.join(dir, 'njmule-0.9.0-linux-x64-static', 'njmule');
           if (fs.existsSync(inner)) { fs.copyFileSync(inner, path.join(dir, 'njmule')); fs.chmodSync(path.join(dir, 'njmule'), 0o755); }
