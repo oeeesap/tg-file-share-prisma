@@ -466,7 +466,7 @@ app.post('/webhook', async (req, res) => {
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
       return void tgSend(chatId, rows.length
-        ? rows.map(r => `${r.fileName}\n${shareUrl(r.shortCode, req)}`).join('\n\n')
+        ? rows.map(r => `${r.fileName}\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`).join('\n\n')
         : '你还没有分享过文件，发个文件给我试试。', msg.message_id);
     }
     if (text.startsWith('/delete')) {
@@ -486,7 +486,12 @@ app.post('/webhook', async (req, res) => {
     });
     const tooBig = row.sizeBytes != null && Number(row.sizeBytes) > 20 * 1024 * 1024;
     await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}${tooBig ? '\n⚠️ 超过 20MB：电报不让 bot 下载这么大的直发文件，下载地址可能打不开。大文件请用网页分片上传：' + baseUrl(req) : ''}`, msg.message_id);
-  } catch (e) { console.error('webhook error:', e); }
+  } catch (e) {
+    console.error('webhook error:', e);
+    // 出错也要回话，别让用户以为机器人没反应、没给下载地址
+    const chatId = (req.body?.message || req.body?.channel_post)?.chat?.id;
+    if (chatId) tgSend(chatId, `❌ 处理失败：${sanitizeDbError(e.message, process.env.DATABASE_URL)}\n${prisma ? '' : '提示：Prisma 数据库还没连上，请打开 ' + baseUrl(req) + '/setup 填直连串保存后再发一次。'}`).catch(() => {});
+  }
 });
 
 // 启动自动建表：不依赖启动脚本的 prisma db push，填 pooled 串也能用
