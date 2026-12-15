@@ -233,6 +233,52 @@ app.use(express.json({ limit: '2mb' }));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_MB * 1024 * 1024 } });
 const uploadChunk = multer({ storage: multer.memoryStorage(), limits: { fileSize: (CHUNK_MB + 1) * 1024 * 1024 } });
 
+// ---------- 页面密码：首页/上传/文件列表要登录，防止别人偷跑流量 ----------
+// 用现有管理密码登录（/setup 里设的那个），不用再记一个新密码；
+// 登录后 cookie 记住 30 天。分享页 /s 和下载 /d 链接本身带随机码，保持可分享。
+const AUTH_COOKIE = 'tgfs_auth';
+const AUTH_TTL_MS = 30 * 24 * 3600 * 1000;
+function authToken(exp) {
+  const sig = crypto.createHmac('sha256', ADMIN_PASSWORD).update('tgfs:' + exp).digest('hex');
+  return exp + '.' + sig;
+}
+function isAuthed(req) {
+  if (!ADMIN_PASSWORD) return false;
+  if (req.headers['x-admin-password'] === ADMIN_PASSWORD) return true; // API 客户端
+  const raw = String(req.headers.cookie || '').split(';').map(s => s.trim())
+    .find(s => s.startsWith(AUTH_COOKIE + '='));
+  if (!raw) return false;
+  const [exp, sig] = decodeURIComponent(raw.slice(AUTH_COOKIE.length + 1)).split('.');
+  if (!exp || !sig || Number(exp) < Date.now()) return false;
+  const expect = crypto.createHmac('sha256', ADMIN_PASSWORD).update('tgfs:' + exp).digest('hex');
+  const a = Buffer.from(sig), b = Buffer.from(expect);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function setAuthCookie(req, res) {
+  const exp = Date.now() + AUTH_TTL_MS;
+  const secure = req.headers['x-forwarded-proto'] === 'https' ||
+    (req.headers.host && !req.headers.host.includes('localhost'));
+  res.setHeader('Set-Cookie',
+    `${AUTH_COOKIE}=${encodeURIComponent(authToken(exp))}; Path=/; Max-Age=${AUTH_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
+}
+const safeNext = n => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/login')) ? n : '/';
+function requireAuthPage(req, res, next) {
+  if (!ADMIN_PASSWORD) return res.redirect('/setup'); // 还没设管理密码，先去配置页设
+  if (isAuthed(req)) return next();
+  return res.redirect('/login?next=' + encodeURIComponent(req.originalUrl || '/'));
+}
+function requireAuthApi(req, res, next) {
+  if (isAuthed(req)) return next();
+  return res.status(401).json({ error: '需要先登录：打开首页输入管理密码后再上传' });
+}
+const loginFails = new Map(); // ip -> {n, until} 简单防爆破
+function passwordOk(input) {
+  if (!ADMIN_PASSWORD || !input) return false;
+  const a = crypto.createHash('sha256').update(String(input)).digest();
+  const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
 <style>body{margin:0;font-family:system-ui,sans-serif;color:#eaf2ff;background:radial-gradient(1000px 600px at 80% -10%,#1d4e89,transparent),linear-gradient(160deg,#06121f,#0a1f38 60%,#071527);min-height:100vh}
@@ -242,13 +288,48 @@ input{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1p
 .row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid rgba(140,190,255,.15)}small{color:#9db8d6}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
-app.get('/', async (req, res) => {
+app.get('/login', (req, res) => {
+  if (!ADMIN_PASSWORD) return res.redirect('/setup');
+  if (isAuthed(req)) return res.redirect(safeNext(req.query.next));
+  res.send(page('登录', `<h1>🔒 文件分享</h1><div class="card">
+    <p><small>这个页面设了密码，防止别人偷跑流量。输入管理密码（/setup 里设的那个）进入，30 天内不用再输。</small></p>
+    <form id="f"><input type="password" name="password" placeholder="管理密码" required autocomplete="current-password" autofocus>
+    <button style="width:100%">进入</button></form><p id="out"></p></div>
+    <script>const next=${JSON.stringify(safeNext(req.query.next))};
+    f.onsubmit=async e=>{e.preventDefault();out.textContent='验证中…';
+    const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:f.password.value,next})});
+    const j=await r.json().catch(()=>({}));
+    if(j.ok)location.href=j.next||'/';else out.textContent='❌ '+(j.error||'登录失败');};</script>`));
+});
+app.post('/login', (req, res) => {
+  if (!ADMIN_PASSWORD) return res.status(400).json({ error: '还没设管理密码，先打开 /setup 设置' });
+  const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'unknown';
+  const rec = loginFails.get(ip);
+  if (rec && rec.until > Date.now())
+    return res.status(429).json({ error: '密码错太多次，10 分钟后再试' });
+  if (!passwordOk(req.body?.password)) {
+    const n = (rec?.n || 0) + 1;
+    loginFails.set(ip, { n, until: n >= 10 ? Date.now() + 10 * 60 * 1000 : 0 });
+    if (n >= 10) loginFails.set(ip, { n: 0, until: Date.now() + 10 * 60 * 1000 });
+    return res.status(401).json({ error: '密码不对' });
+  }
+  loginFails.delete(ip);
+  setAuthCookie(req, res);
+  res.json({ ok: true, next: safeNext(req.body?.next) });
+});
+app.get('/logout', (req, res) => {
+  res.setHeader('Set-Cookie', `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`);
+  res.redirect('/login');
+});
+
+app.get('/', requireAuthPage, async (req, res) => {
   const rows = await store.list(30).catch(() => []);
   const list = rows.map(r => `<div class="row"><div><a href="/s/${r.shortCode}">${esc(r.fileName)}</a><br><small>${fmtSize(r.sizeBytes)} · 下载 ${r.downloads} · ${new Date(r.createdAt).toLocaleString('zh-CN')}</small></div><a class="btn" href="/d/${r.shortCode}">下载</a></div>`).join('') || '<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
   const needSetup = !prisma || !BOT_TOKEN;
   const needStart = !needSetup && !STORAGE_CHAT_ID;
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
-  res.send(page('文件分享', `<h1>📁 文件分享</h1>
+  res.send(page('文件分享', `<h1>📁 文件分享 <small style="font-size:14px"><a href="/logout">退出登录</a></small></h1>
     ${needSetup ? '<div class="card" style="margin-bottom:16px">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card" style="margin-bottom:16px">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
     <div class="card">
@@ -289,7 +370,7 @@ function decodeName(raw, mime) {
 }
 
 // 分片上传：浏览器把大文件切成 4MB 一片（网关上限约 8MB，413 时前端自动对半切）逐片发，服务端立刻转存电报，不占内存
-app.post('/api/upload-chunk', uploadChunk.single('chunk'), async (req, res) => {
+app.post('/api/upload-chunk', requireAuthApi, uploadChunk.single('chunk'), async (req, res) => {
   try {
     if (!requireUploadReady(res)) return;
     if (!req.file) return res.status(400).json({ error: '没收到分片' });
@@ -298,7 +379,7 @@ app.post('/api/upload-chunk', uploadChunk.single('chunk'), async (req, res) => {
     res.json({ ok: true, chunk });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
-app.post('/api/upload-complete', async (req, res) => {
+app.post('/api/upload-complete', requireAuthApi, async (req, res) => {
   try {
     if (!requireUploadReady(res)) return;
     const b = req.body || {};
@@ -320,7 +401,7 @@ app.post('/api/upload-complete', async (req, res) => {
 });
 
 // 兼容旧接口：整文件上传，服务端自动分片转存电报
-app.post('/api/upload', upload.single('file'), async (req, res) => {
+app.post('/api/upload', requireAuthApi, upload.single('file'), async (req, res) => {
   try {
     if (!requireUploadReady(res)) return;
     if (!req.file) return res.status(400).json({ error: '没收到文件' });
@@ -378,13 +459,13 @@ app.get('/d/:code', async (req, res) => {
   } catch (e) { console.error('download error:', e.message); res.end(); }
 });
 
-app.get('/api/files', async (req, res) => {
+app.get('/api/files', requireAuthApi, async (req, res) => {
   const rows = await store.list(50).catch(() => []);
   res.json(rows.map(r => ({ code: r.shortCode, name: r.fileName, size: r.sizeBytes?.toString() ?? null, downloads: r.downloads, url: shareUrl(r.shortCode, req), createdAt: r.createdAt })));
 });
 
 app.delete('/api/files/:code', async (req, res) => {
-  if (!ADMIN_PASSWORD || req.headers['x-admin-password'] !== ADMIN_PASSWORD)
+  if (!isAuthed(req))
     return res.status(401).json({ error: '需要管理密码' });
   const row = await store.remove(req.params.code);
   res.json({ ok: !!row });
@@ -471,6 +552,7 @@ app.post('/setup', async (req, res) => {
       const j = await tg('setWebhook', { url: `https://${req.headers.host}/webhook`, secret_token: WEBHOOK_SECRET || undefined });
       hookMsg = j?.ok ? 'webhook 已绑定。' : 'webhook 绑定失败：' + (j?.description || '');
     }
+    setAuthCookie(req, res);
     res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${hookMsg}重启后刷新首页，配置状态应全绿。` });
     if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
   } catch (e) { res.status(500).json({ error: e.message }); }

@@ -1,6 +1,7 @@
 'use strict';
 // 本地冒烟测试：无 DATABASE_URL/BOT_TOKEN 时用内存存储验证页面与 webhook 逻辑
 process.env.PORT = '0';
+process.env.ADMIN_PASSWORD = 'test-pass'; // 页面密码=管理密码
 const { app, extractFile, shortCode } = require('../src/server');
 const assert = require('assert');
 
@@ -12,7 +13,20 @@ assert.strictEqual(extractFile({ message_id: 3, text: 'hi' }), null);
 const srv = app.listen(0, async () => {
   const base = `http://127.0.0.1:${srv.address().port}`;
   try {
-    const home = await (await fetch(base + '/')).text();
+    // 未登录：首页跳登录页，上传/列表接口 401
+    const unauth = await fetch(base + '/', { redirect: 'manual' });
+    assert.strictEqual(unauth.status, 302);
+    assert.ok((unauth.headers.get('location') || '').startsWith('/login'));
+    assert.strictEqual((await fetch(base + '/api/files')).status, 401);
+    assert.strictEqual((await fetch(base + '/api/upload-complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+    // 错密码 401，对密码拿到 cookie 后能进首页
+    const bad = await fetch(base + '/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'wrong' }) });
+    assert.strictEqual(bad.status, 401);
+    const login = await fetch(base + '/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'test-pass' }) });
+    assert.strictEqual(login.status, 200);
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookie.startsWith('tgfs_auth='));
+    const home = await (await fetch(base + '/', { headers: { cookie } })).text();
     assert.ok(home.includes('文件分享'));
     const health = await (await fetch(base + '/health')).json();
     assert.strictEqual(health.ok, true);
@@ -24,7 +38,7 @@ const srv = app.listen(0, async () => {
     });
     assert.strictEqual(wh.status, 200);
     await new Promise(r => setTimeout(r, 300));
-    const files = await (await fetch(base + '/api/files')).json();
+    const files = await (await fetch(base + '/api/files', { headers: { cookie } })).json();
     assert.strictEqual(files.length, 1);
     assert.strictEqual(files[0].name, '测试.txt');
     const share = await (await fetch(base + '/s/' + files[0].code)).text();
