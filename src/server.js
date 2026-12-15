@@ -115,6 +115,13 @@ async function tgSend(chatId, text, replyTo) {
   return tg('sendMessage', { chat_id: chatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(() => null);
 }
 
+/** 网页上传完成后，在机器人会话里显示下载地址（文件消息保留不删） */
+async function notifyStorageAddress(row, req) {
+  if (!STORAGE_CHAT_ID) return;
+  await tgSend(STORAGE_CHAT_ID,
+    `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`);
+}
+
 /** 文件名兜底：电报很多类型不带 file_name（图片/贴纸/动画/语音…），
  *  Prisma 的 fileName 是必填，绝不能传 null/空。 */
 function safeFileName(name, fallbackExt = 'bin') {
@@ -306,6 +313,7 @@ app.post('/api/upload-complete', async (req, res) => {
       chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'web', chunks,
     });
     // 不删电报里的文件消息：用户要在机器人会话里看到并保留 mp4/文件
+    notifyStorageAddress(row, req).catch(() => {}); // 机器人里显示下载地址
     res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req),
       downloadUrl: downloadUrl(row.shortCode, req), chunks: chunks.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -329,6 +337,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
       chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'web', chunks,
     });
     // 不删电报里的文件消息：用户要在机器人会话里看到并保留 mp4/文件
+    notifyStorageAddress(row, req).catch(() => {}); // 机器人里显示下载地址
     res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req),
       downloadUrl: downloadUrl(row.shortCode, req), chunks: chunks.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
