@@ -332,7 +332,32 @@ app.post('/webhook', async (req, res) => {
   } catch (e) { console.error('webhook error:', e); }
 });
 
+// 配置备份进 Prisma：实例没挂卷、config.json 丢了时，重填 DATABASE_URL 即可恢复机器人配置
+async function syncConfigWithDb() {
+  if (!prisma) return;
+  try {
+    await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
+    if (BOT_TOKEN) {
+      const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID,
+        webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: cfg.botUsername || '' });
+      await prisma.$executeRawUnsafe(
+        'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
+    } else {
+      const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
+      if (rows?.[0]?.value) {
+        const saved = JSON.parse(rows[0].value);
+        BOT_TOKEN = saved.botToken || ''; STORAGE_CHAT_ID = saved.storageChatId || STORAGE_CHAT_ID;
+        WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
+        ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
+        Object.assign(cfg, saved); try { saveCfg(); } catch {}
+        console.log('已从 Prisma 恢复机器人配置');
+      }
+    }
+  } catch (e) { console.error('配置同步 Prisma 失败:', e.message); }
+}
+
 if (require.main === module) {
-  app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} base=${BASE_URL}`));
+  syncConfigWithDb().finally(() =>
+    app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN}`)));
 }
 module.exports = { app, extractFile, shortCode, fmtSize };
