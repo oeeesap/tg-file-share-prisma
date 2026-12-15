@@ -114,6 +114,23 @@ async function tg(method, body) {
 async function tgSend(chatId, text, replyTo) {
   return tg('sendMessage', { chat_id: chatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(() => null);
 }
+// webhook 必须绑到当前实例域名：换实例/重启恢复配置后若不重绑，机器人消息还会发到旧实例
+// （2026-12-16 实测：新实例 setup 保存时 BOT_TOKEN 还没从 Prisma 恢复，webhook 没绑，机器人一直回旧实例的错）
+let webhookBoundHost = '';
+async function bindWebhook(host) {
+  if (!BOT_TOKEN || !host || host.includes('localhost')) return null;
+  const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined }).catch(() => null);
+  if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); }
+  else console.error('webhook 绑定失败:', j?.description || '无响应');
+  return j;
+}
+// 记住本机域名（存持久卷 cfg，不进 Prisma 备份，免得换实例恢复出旧域名）；域名变了就重绑
+function noteHost(req) {
+  const host = req?.headers?.host;
+  if (!host || host.includes('localhost')) return;
+  if (cfg.publicHost !== host) { cfg.publicHost = host; try { saveCfg(); } catch {} }
+  if (BOT_TOKEN && webhookBoundHost !== host) bindWebhook(host).catch(() => {});
+}
 
 /** 网页上传完成后，在机器人会话里显示下载地址（文件消息保留不删） */
 async function notifyStorageAddress(row, req) {
@@ -327,6 +344,7 @@ app.post('/login', (req, res) => {
   }
   loginFails.delete(ip);
   setAuthCookie(req, res);
+  noteHost(req); // 登录成功顺手确认 webhook 绑在本域名（换实例后不用再去 setup 保存）
   res.json({ ok: true, next: safeNext(req.body?.next) });
 });
 app.get('/logout', (req, res) => {
@@ -335,6 +353,7 @@ app.get('/logout', (req, res) => {
 });
 
 app.get('/', requireAuthPage, async (req, res) => {
+  noteHost(req); // 已登录访问首页也确认 webhook 绑在本域名
   const rows = await store.list(30).catch(() => []);
   const list = rows.map(r => `<div class="row"><div><a href="/s/${r.shortCode}">${esc(r.fileName)}</a><br><small>${fmtSize(r.sizeBytes)} · 下载 ${r.downloads} · ${new Date(r.createdAt).toLocaleString('zh-CN')}</small></div><a class="btn" href="/d/${r.shortCode}">下载</a></div>`).join('') || '<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
   const needSetup = !prisma || !BOT_TOKEN;
@@ -538,6 +557,7 @@ app.get('/health', (req, res) => res.json({
   configured: !!prisma && !!BOT_TOKEN,
   readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
   offline: offline.health(),
+  webhookHost: webhookBoundHost || cfg.publicHost || null,
   ...(prismaError ? { prismaError } : {}),
 }));
 
@@ -607,11 +627,13 @@ app.post('/setup', async (req, res) => {
     if (b.storageChatId) { cfg.storageChatId = String(b.storageChatId).trim(); STORAGE_CHAT_ID = cfg.storageChatId; }
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
     WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
+    // 本机域名先记住：这次 BOT_TOKEN 可能还没从 Prisma 恢复绑不了，重启恢复后靠它自动绑
+    if (req.headers.host && !req.headers.host.includes('localhost')) cfg.publicHost = req.headers.host;
     saveCfg();
     // 自动绑 webhook 到本域名
     let hookMsg = '';
-    if (BOT_TOKEN && req.headers.host && !req.headers.host.includes('localhost')) {
-      const j = await tg('setWebhook', { url: `https://${req.headers.host}/webhook`, secret_token: WEBHOOK_SECRET || undefined });
+    if (BOT_TOKEN && cfg.publicHost) {
+      const j = await bindWebhook(cfg.publicHost);
       hookMsg = j?.ok ? 'webhook 已绑定。' : 'webhook 绑定失败：' + (j?.description || '');
     }
     setAuthCookie(req, res);
@@ -745,6 +767,7 @@ async function syncConfigWithDb() {
       const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
       if (rows?.[0]?.value) {
         const saved = JSON.parse(rows[0].value);
+        delete saved.publicHost; delete saved.baseUrl; // 域名是实例自己的，恢复旧域名会把 webhook 绑回旧实例
         BOT_TOKEN = saved.botToken || ''; STORAGE_CHAT_ID = saved.storageChatId || STORAGE_CHAT_ID;
         BOT_USERNAME = saved.botUsername || BOT_USERNAME;
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
@@ -757,7 +780,9 @@ async function syncConfigWithDb() {
 }
 
 if (require.main === module) {
-  ensureTables().then(syncConfigWithDb).then(() => offline.init().catch(e => console.error('offline init:', e.message))).finally(() =>
+  ensureTables().then(syncConfigWithDb)
+    .then(() => bindWebhook(cfg.publicHost)) // 配置恢复后把 webhook 绑回本域名，旧实例不再收到机器人消息
+    .then(() => offline.init().catch(e => console.error('offline init:', e.message))).finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN}`)));
 }
 module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink };
