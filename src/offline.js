@@ -308,6 +308,12 @@ module.exports = function createOffline(deps) {
     if (task.kind === 'http') args.splice(args.length - 1, 0, '--out=' + task.name.replace(/[\\/]/g, '_'));
     const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     running.set(task.id, child);
+    console.log('离线任务启动 aria2', task.kind, task.hash || '', task.name);
+    child.on('error', e => { // spawn 失败没人接会把整个面板进程打崩（页面闪退）
+      running.delete(task.id);
+      console.error('aria2 启动失败', task.id, e.message);
+      failTask(task, 'aria2 引擎启动失败：' + e.message, chatId);
+    });
     let tail = '';
     let lastNote = 0;
     child.stdout.on('data', d => {
@@ -393,6 +399,7 @@ module.exports = function createOffline(deps) {
     const task = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
       name: cleanShareName(parsed.name), size: parsed.size, hash: parsed.hash || '', status: 'downloading' };
     await taskStore.create(task);
+    console.log('离线任务已建', task.kind, task.hash || '', task.name);
     startTask(task, req, chatId).catch(e => failTask(task, e.message, chatId));
     return { task };
   }

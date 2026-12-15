@@ -312,7 +312,7 @@ const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charse
 <style>body{margin:0;font-family:system-ui,sans-serif;color:#eaf2ff;background:radial-gradient(1000px 600px at 80% -10%,#1d4e89,transparent),linear-gradient(160deg,#06121f,#0a1f38 60%,#071527);min-height:100vh}
 .wrap{max-width:760px;margin:0 auto;padding:28px 16px}.card{background:rgba(255,255,255,.06);border:1px solid rgba(140,190,255,.25);border-radius:16px;padding:20px;backdrop-filter:blur(8px)}
 a{color:#7cc4ff}button,.btn{background:linear-gradient(90deg,#0ea5e9,#2563eb);color:#fff;border:0;border-radius:10px;padding:10px 18px;cursor:pointer;text-decoration:none;display:inline-block}
-input{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid rgba(140,190,255,.35);background:rgba(0,0,0,.25);color:#fff;margin:8px 0}
+input,textarea{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid rgba(140,190,255,.35);background:rgba(0,0,0,.25);color:#fff;margin:8px 0;font-size:16px;font-family:inherit}textarea{word-break:break-all;resize:vertical}
 .row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid rgba(140,190,255,.15)}small{color:#9db8d6}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
@@ -366,13 +366,16 @@ app.get('/', requireAuthPage, async (req, res) => {
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），上限 ${MAX_MB}MB，突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
     <div class="card" style="margin-top:16px"><h3>⚡ 离线下载</h3>
-    <form id="of"><input name="link" placeholder="粘贴地址：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required>
-    <button>开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
-    <form id="tf" style="margin-top:8px"><input type="file" name="torrent" accept=".torrent" required>
-    <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form>
-    <p id="oout"></p><div id="otasks"></div></div>
+    <form id="of"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required></textarea>
+    <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
+    <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
+    <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
+    <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
+    <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
     <div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
     <script>const CHUNK=${CHUNK_BYTES};
+    const $=id=>document.getElementById(id);
+    const f=$('f'),out=$('out'),of=$('of'),tf=$('tf'),oout=$('oout'),otasks=$('otasks'),otaskerr=$('otaskerr'),linkInput=$('linkInput');
     f.onsubmit=async e=>{e.preventDefault();const file=f.file.files[0];if(!file)return;
     const chunks=[];let done=0;
     const up=async(start,end,idx,total)=>{ // 遇 413 自动对半切小再传，网关上限再低也能过
@@ -394,25 +397,39 @@ app.get('/', requireAuthPage, async (req, res) => {
     }catch(err){out.textContent='❌ '+err.message}};
     const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
     const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败'};
-    async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json();
-      otasks.innerHTML=(j.tasks||[]).map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'+(stTxt[t.status]||t.status)+' '+Math.round(t.progress||0)+'%'
+    async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>({}));
+      if(!r.ok||!j.ok||!Array.isArray(j.tasks))throw new Error(j.error||('服务器返回 '+r.status));
+      otaskerr.textContent='';
+      otasks.innerHTML=j.tasks.map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'+(stTxt[t.status]||t.status)+' '+Math.round(t.progress||0)+'%'
       +(t.status==='downloading'&&!(t.progress>0)?' · 找源中，0% 是在等源':'')
       +(t.error?' · '+escH(t.error):'')+'</small></div>'
-      +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>':'<button onclick="cancelTask(\''+t.id+'\')">取消</button>')+'</div>').join('')
-      ||'<p><small>还没有离线任务。</small></p>';}catch(e){}}
+      +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>':'<button type="button" onclick="cancelTask(\''+t.id+'\')">取消</button>')+'</div>').join('')
+      ||'<p><small>还没有离线任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」。</small></p>';
+      }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
     window.cancelTask=async id=>{await fetch('/api/offline/'+id,{method:'DELETE'});loadTasks();};
-    of.onsubmit=async e=>{e.preventDefault();const btn=of.querySelector('button');btn.disabled=true;
-      oout.textContent='提交中…（磁力提交后先找源，任务列表里 0% 是在等源，不是没反应）';
-      try{const r=await fetch('/api/offline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link:of.link.value})});
+    of.addEventListener('submit',async e=>{e.preventDefault();
+      const link=linkInput.value.trim();
+      if(!link){oout.textContent='❌ 先把磁力/电驴地址粘贴到框里';linkInput.focus();return;}
+      const btn=$('offlineBtn');btn.disabled=true;btn.textContent='提交中…';
+      oout.textContent='⏳ 提交中…地址还在框里，不会消失。磁力提交后先找源，0% 是在等源。';
+      oout.scrollIntoView({block:'center',behavior:'smooth'});
+      try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),30000);
+      const r=await fetch('/api/offline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link}),signal:ctl.signal});
+      clearTimeout(timer);
       const j=await r.json().catch(()=>({}));
-      oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度'):('✅ 已开始离线下载：'+j.task.name+'，先找源（0% 正常），下好后机器人会回下载地址')):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));
-      if(j.ok)of.link.value='';}catch(err){oout.textContent='❌ 提交失败：'+err.message}
-      btn.disabled=false;loadTasks();};
-    tf.onsubmit=async e=>{e.preventDefault();oout.textContent='提交种子中…';
-      const r=await fetch('/api/offline/torrent',{method:'POST',body:new FormData(tf)});
+      // 不清空输入框：清掉看起来像“闪一下不见了”，留着方便核对/重试，重复提交服务端会提示已在下载
+      oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址'))
+        :('❌ 提交失败：'+(j.error||'服务器返回 '+r.status)+'。地址还留在框里，可以再点一次。');
+      }catch(err){oout.textContent='❌ 提交失败：'+(err.name==='AbortError'?'等太久没回应':err.message)+'。地址还留在框里，可以再点一次。';}
+      btn.disabled=false;btn.textContent='开始离线下载';
+      await loadTasks();oout.scrollIntoView({block:'center',behavior:'smooth'});});
+    tf.onsubmit=async e=>{e.preventDefault();oout.textContent='⏳ 提交种子中…';oout.scrollIntoView({block:'center',behavior:'smooth'});
+      try{const r=await fetch('/api/offline/torrent',{method:'POST',body:new FormData(tf)});
       const j=await r.json().catch(()=>({}));
-      oout.textContent=j.ok?('✅ 已开始离线下载种子：'+j.task.name):('❌ '+(j.error||'提交失败'));loadTasks();};
-    loadTasks();setInterval(loadTasks,10000);</script>`));
+      oout.textContent=j.ok?('✅ 已开始离线下载种子：'+j.task.name+'，看下面任务列表进度'):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));}
+      catch(err){oout.textContent='❌ 提交失败：'+err.message}
+      loadTasks();};
+    loadTasks();setInterval(loadTasks,5000);</script>`));
 });
 
 function requireUploadReady(res) {
@@ -551,15 +568,23 @@ app.delete('/api/files/:code', async (req, res) => {
   res.json({ ok: !!row });
 });
 
-app.get('/health', (req, res) => res.json({
-  ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
-  storageChat: !!STORAGE_CHAT_ID,
-  configured: !!prisma && !!BOT_TOKEN,
-  readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
-  offline: offline.health(),
-  webhookHost: webhookBoundHost || cfg.publicHost || null,
-  ...(prismaError ? { prismaError } : {}),
-}));
+app.get('/health', async (req, res) => {
+  // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
+  const tasks = await offline.listTasks().catch(() => []);
+  const byStatus = {};
+  for (const t of tasks) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
+  const last = tasks[0] ? { kind: tasks[0].kind, status: tasks[0].status,
+    progress: Math.round(tasks[0].progress || 0), createdAt: tasks[0].createdAt } : null;
+  res.json({
+    ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
+    storageChat: !!STORAGE_CHAT_ID,
+    configured: !!prisma && !!BOT_TOKEN,
+    readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
+    offline: { ...offline.health(), tasks: byStatus, lastTask: last },
+    webhookHost: webhookBoundHost || cfg.publicHost || null,
+    ...(prismaError ? { prismaError } : {}),
+  });
+});
 
 // ---------- 配置页：Prisma 连接串 / 机器人 token 在这里填，存持久卷，不回显 ----------
 app.get('/setup', (req, res) => {
