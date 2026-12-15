@@ -408,7 +408,14 @@ module.exports = function createOffline(deps) {
     } else if (task.kind === 'http' && /^https?:/i.test(task.link)) {
       runFetch(task, req, chatId);
     } else {
-      throw new Error('磁力/ftp 需要 aria2 引擎，实例重启时自动安装，装失败看日志');
+      // 重启恢复任务时 aria2 可能还没装好（延迟安装）：等引擎就绪再下，别直接判失败
+      await taskStore.update(task.id, { error: '离线引擎安装中，装好自动开始下载…' }).catch(() => {});
+      installEngines().catch(() => {});
+      for (let i = 0; i < 60 && !hasBin('aria2c'); i++)
+        await new Promise(r => setTimeout(r, 5000));
+      if (!hasBin('aria2c')) throw new Error('aria2 引擎安装超时，重启实例或稍后再发一次地址');
+      state.aria2 = true;
+      runAria2(task, req, chatId);
     }
   }
 
@@ -490,7 +497,9 @@ module.exports = function createOffline(deps) {
     fs.mkdirSync(INCOMING, { recursive: true });
     // 恢复未完成任务
     const tasks = await taskStore.list(50).catch(() => []);
-    for (const t of tasks.filter(t => ['downloading', 'queued'].includes(t.status))) {
+    for (const t of tasks.filter(t => ['downloading', 'queued'].includes(t.status)
+      || (t.status === 'failed' && /aria2|引擎/.test(t.error || '')))) {
+      if (t.status === 'failed') await taskStore.update(t.id, { status: 'downloading', error: '引擎就绪后自动重试…' }).catch(() => {});
       if (t.kind === 'ed2k') { if (await ensureAmule()) njCmd(['--remote', 'add', t.link]).catch(() => {}); }
       else startTask(t, null, null).catch(e => failTask(t, e.message));
     }
