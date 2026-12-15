@@ -121,6 +121,16 @@ function safeFileName(name, fallbackExt = 'bin') {
   const n = String(name ?? '').trim();
   return n || `file-${Date.now()}.${fallbackExt}`;
 }
+/** 分享/下载用的原文件名：去掉旧版分片后缀（xxx.mp4.part / xxx.mp4.part1 → xxx.mp4），
+ *  保证 mp4 等扩展名在最后，不多加尾巴。 */
+function cleanShareName(name, fallbackExt = 'bin') {
+  return safeFileName(String(name ?? '').trim().replace(/\.part\d*$/i, ''), fallbackExt);
+}
+/** 分片存电报时保持原文件名，一律不加后缀（不要 xxx.mp4.part1，也不要 xxx.part1.mp4），
+ *  电报里看到的就是原名；分片顺序靠 Prisma 里的 chunks 记录，不靠文件名。 */
+function chunkName(name) {
+  return cleanShareName(name);
+}
 const EXT_BY_MIME = {
   'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
   'video/mp4': 'mp4', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg', 'application/pdf': 'pdf',
@@ -156,7 +166,7 @@ async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks 
   for (let i = 0; i < 5; i++) {
     try {
       return await store.create({
-        shortCode: shortCode(), fileName: safeFileName(file.fileName, ext), mimeType: file.mimeType || null,
+        shortCode: shortCode(), fileName: cleanShareName(file.fileName, ext), mimeType: file.mimeType || null,
         sizeBytes: file.sizeBytes, telegramFileId: file.fileId,
         telegramFileUniqueId: file.fileUniqueId,
         chatId: chatId != null ? String(chatId) : null,
@@ -248,16 +258,17 @@ app.get('/', async (req, res) => {
     <script>const CHUNK=${CHUNK_BYTES};
     f.onsubmit=async e=>{e.preventDefault();const file=f.file.files[0];if(!file)return;
     const chunks=[];let done=0;
-    const up=async(start,end)=>{ // 遇 413 自动对半切小再传，网关上限再低也能过
-      const fd=new FormData();fd.append('chunk',file.slice(start,end),file.name+'.part');
+    const up=async(start,end,idx,total)=>{ // 遇 413 自动对半切小再传，网关上限再低也能过
+      const fd=new FormData();fd.append('chunk',file.slice(start,end),file.name); // 原文件名，不在 mp4 后面加 .part
+      fd.append('partIndex',idx);fd.append('partTotal',total);
       let lastErr='';for(let a=0;a<3;a++){try{const r=await fetch('/api/upload-chunk',{method:'POST',body:fd});
-        if(r.status===413&&end-start>262144){const mid=start+Math.floor((end-start)/2);await up(start,mid);await up(mid,end);return;}
+        if(r.status===413&&end-start>262144){const mid=start+Math.floor((end-start)/2);await up(start,mid,idx,total);await up(mid,end,idx,total);return;}
         const j=await r.json().catch(()=>null);if(j&&j.ok){chunks.push(j.chunk);done+=end-start;out.textContent='上传中… '+Math.round(done/file.size*100)+'%（'+chunks.length+' 片）';return;}
         lastErr=(j&&j.error)||('服务器返回 '+r.status);}catch(e){lastErr=e.message}
         out.textContent='重试 '+(a+1)+'/3…';await new Promise(r=>setTimeout(r,1500));}
       throw new Error('分片上传失败：'+lastErr+'（检查网络后重试）');};
     try{const total=Math.max(1,Math.ceil(file.size/CHUNK));
-      for(let i=0;i<total;i++)await up(i*CHUNK,Math.min(file.size,(i+1)*CHUNK));
+      for(let i=0;i<total;i++)await up(i*CHUNK,Math.min(file.size,(i+1)*CHUNK),i,total);
       out.textContent='合并记录中…';
       const r=await fetch('/api/upload-complete',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({fileName:file.name,mimeType:file.type||null,sizeBytes:file.size,chunks})});
@@ -283,7 +294,7 @@ app.post('/api/upload-chunk', uploadChunk.single('chunk'), async (req, res) => {
   try {
     if (!requireUploadReady(res)) return;
     if (!req.file) return res.status(400).json({ error: '没收到分片' });
-    const name = decodeName(req.file.originalname, req.file.mimetype);
+    const name = chunkName(decodeName(req.file.originalname, req.file.mimetype));
     const chunk = await sendChunkToTelegram(req.file.buffer, name, 'application/octet-stream');
     res.json({ ok: true, chunk });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -295,7 +306,7 @@ app.post('/api/upload-complete', async (req, res) => {
     const chunks = Array.isArray(b.chunks) ? b.chunks.filter(c => c && c.fileId) : [];
     if (!chunks.length) return res.status(400).json({ error: '没有分片记录' });
     if (chunks.length > MAX_MB * 4 + 16) return res.status(400).json({ error: '文件超过上限 ' + MAX_MB + 'MB' }); // 413 对半切后片数会变多，按最小片估
-    const fileName = safeFileName(b.fileName, EXT_BY_MIME[b.mimeType] || 'bin');
+    const fileName = cleanShareName(b.fileName, EXT_BY_MIME[b.mimeType] || 'bin');
     const size = b.sizeBytes != null ? BigInt(b.sizeBytes) : BigInt(chunks.reduce((a, c) => a + Number(c.size || 0), 0));
     const row = await saveShare({
       file: { fileId: chunks[0].fileId, fileUniqueId: chunks[0].fileUniqueId || null,
@@ -319,7 +330,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
     const chunks = [];
     for (let i = 0; i < total; i++)
       chunks.push(await sendChunkToTelegram(buf.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES),
-        total > 1 ? `${originalName}.part${i + 1}` : originalName, 'application/octet-stream'));
+        chunkName(originalName), 'application/octet-stream'));
     const row = await saveShare({
       file: { fileId: chunks[0].fileId, fileUniqueId: chunks[0].fileUniqueId,
         fileName: originalName, mimeType: req.file.mimetype || null, sizeBytes: BigInt(buf.length) },
@@ -352,7 +363,7 @@ app.get('/d/:code', async (req, res) => {
   if (!first) return res.status(502).send('文件取回失败（机器人直发超过 20MB 的文件电报不让 bot 下载，请改用网页分片上传；或原文件已删除）');
   await store.incDownloads(row.shortCode);
   res.setHeader('Content-Type', row.mimeType || 'application/octet-stream');
-  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(row.fileName)}`);
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(cleanShareName(row.fileName))}`);
   if (row.sizeBytes != null) res.setHeader('Content-Length', String(row.sizeBytes));
   try {
     for (let i = 0; i < chunks.length; i++) {
