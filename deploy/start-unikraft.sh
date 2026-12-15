@@ -1,0 +1,35 @@
+#!/bin/bash
+# tg-file-share-prisma Unikraft 启动脚本（官方 Ubuntu 镜像）
+# 配置不用填环境变量：部署后打开 https://<实例域名>/setup
+# 填 Prisma DATABASE_URL + 机器人 BOT_TOKEN，存持久卷 /data，自动建表+绑 webhook。
+set -x
+DATA_DIR="${DATA_DIR:-/data}"
+mkdir -p "$DATA_DIR" /tmp/app
+if [ ! -x "$DATA_DIR/node/bin/node" ]; then
+  cd /tmp && curl -fsSL https://nodejs.org/dist/v20.19.5/node-v20.19.5-linux-x64.tar.gz -o node.tar.gz \
+    && tar -xzf node.tar.gz && rm -rf "$DATA_DIR/node" && mv node-v20.19.5-linux-x64 "$DATA_DIR/node"
+fi
+export PATH="$DATA_DIR/node/bin:$PATH"
+cd /tmp && curl -fsSL https://codeload.github.com/oeeesap/tg-file-share-prisma/tar.gz/refs/heads/main -o app.tgz \
+  && tar -xzf app.tgz && rm -rf /tmp/app && mv tg-file-share-prisma-main /tmp/app
+cd /tmp/app
+npm install --omit=dev --ignore-scripts
+npm install prisma@^6 --no-save --ignore-scripts
+npx prisma generate
+export DATA_DIR PORT="${PORT:-3000}" RESTART_ON_SETUP=1
+while true; do
+  # 从 /setup 保存的配置里读 DATABASE_URL（环境变量优先）
+  if [ -z "$DATABASE_URL" ] && [ -f "$DATA_DIR/tg-file-share-config.json" ]; then
+    DATABASE_URL=$(node -e "try{console.log(require('$DATA_DIR/tg-file-share-config.json').databaseUrl||'')}catch{console.log('')}")
+    export DATABASE_URL
+  fi
+  if [ -n "$DATABASE_URL" ]; then
+    npx prisma db push --skip-generate || echo "警告: prisma db push 失败，检查 DATABASE_URL"
+  else
+    echo "未配置 DATABASE_URL：打开 /setup 填 Prisma 连接串"
+  fi
+  node src/server.js
+  code=$?
+  if [ "$code" = "42" ]; then echo "配置已更新，重启生效"; continue; fi
+  exit $code
+done

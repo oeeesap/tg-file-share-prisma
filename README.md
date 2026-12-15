@@ -27,3 +27,9 @@ curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 - Telegram bot 代理下载上限 20MB，超过的文件能存档、能生成链接，但下载会失败；`MAX_UPLOAD_MB` 默认 20。
 - 没配 `DATABASE_URL` 时用内存存储（重启就没），只适合本地演示；正式用必须配 Prisma。
 - 密码/token 只放环境变量，不要写进代码、仓库或聊天。
+
+## Unikraft 部署（免填环境变量）
+
+实例用官方 Ubuntu 镜像，启动命令拉 `deploy/start-unikraft.sh`，挂 1GB 卷到 `/data`，443→3000。
+部署后打开 `https://<实例域名>/setup`：设管理密码，填 Prisma `DATABASE_URL` 和机器人 `BOT_TOKEN`，
+保存后自动建表、自动绑 webhook。存档会话不填的话，给机器人发 `/start` 会自动记私聊。

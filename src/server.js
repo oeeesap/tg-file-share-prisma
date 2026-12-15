@@ -8,15 +8,27 @@
  * - 换 bot 后 file_id 失效时，用 chatId+messageId copyMessage 恢复（频道/群文件）
  */
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const multer = require('multer');
 
 const PORT = Number(process.env.PORT || 3000);
-const BOT_TOKEN = process.env.BOT_TOKEN || '';
-const STORAGE_CHAT_ID = process.env.TG_STORAGE_CHAT_ID || '';
-const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
-const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || '';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+// 配置：环境变量优先，其次 /setup 页面保存到持久卷的 config.json（不回显、不进仓库）
+const DATA_DIR = process.env.DATA_DIR || '/data';
+const CONFIG_PATH = path.join(DATA_DIR, 'tg-file-share-config.json');
+let cfg = {};
+try { cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch {}
+function saveCfg() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+}
+if (!process.env.DATABASE_URL && cfg.databaseUrl) process.env.DATABASE_URL = cfg.databaseUrl;
+let BOT_TOKEN = process.env.BOT_TOKEN || cfg.botToken || '';
+let STORAGE_CHAT_ID = process.env.TG_STORAGE_CHAT_ID || cfg.storageChatId || '';
+let BASE_URL = (process.env.BASE_URL || cfg.baseUrl || '').replace(/\/$/, '');
+let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
+let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 20);
 
 // ---------- 存储层：有 DATABASE_URL 用 Prisma，没有则内存（仅本地演示） ----------
@@ -63,7 +75,9 @@ const B62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const shortCode = (n = 8) => [...crypto.randomBytes(n)].map(b => B62[b % 62]).join('');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtSize = n => { if (n == null) return '-'; n = Number(n); return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(2) + ' MB'; };
-const shareUrl = code => `${BASE_URL}/s/${code}`;
+const baseUrl = req => (BASE_URL && !BASE_URL.includes('localhost')) ? BASE_URL
+  : req ? `https://${req.headers.host}` : `http://localhost:${PORT}`;
+const shareUrl = (code, req) => `${baseUrl(req)}/s/${code}`;
 
 async function tg(method, body) {
   const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
@@ -145,7 +159,10 @@ input{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1p
 app.get('/', async (req, res) => {
   const rows = await store.list(30).catch(() => []);
   const list = rows.map(r => `<div class="row"><div><a href="/s/${r.shortCode}">${esc(r.fileName)}</a><br><small>${fmtSize(r.sizeBytes)} · 下载 ${r.downloads} · ${new Date(r.createdAt).toLocaleString('zh-CN')}</small></div><a class="btn" href="/d/${r.shortCode}">下载</a></div>`).join('') || '<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
-  res.send(page('文件分享', `<h1>📁 文件分享</h1><div class="card">
+  const needSetup = !prisma || !BOT_TOKEN;
+  res.send(page('文件分享', `<h1>📁 文件分享</h1>
+    ${needSetup ? '<div class="card" style="margin-bottom:16px">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
+    <div class="card">
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>上限 ${MAX_MB}MB，文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div><div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
     <script>f.onsubmit=async e=>{e.preventDefault();out.textContent='上传中…';
@@ -165,7 +182,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
     if (!j?.ok) return res.status(502).json({ error: '发到电报失败：' + (j?.description || r.status) });
     const msg = j.result, file = extractFile(msg);
     const row = await saveShare({ file, chatId: msg.chat.id, messageId: msg.message_id, uploaderId: 'web' });
-    res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode) });
+    res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -177,7 +194,7 @@ app.get('/s/:code', async (req, res) => {
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}
     <a class="btn" href="/d/${row.shortCode}">⬇️ 下载文件</a>
-    <p><small>分享链接：${esc(shareUrl(row.shortCode))}</small></p></div>`));
+    <p><small>分享链接：${esc(shareUrl(row.shortCode, req))}</small></p></div>`));
 });
 
 app.get('/d/:code', async (req, res) => {
@@ -197,7 +214,7 @@ app.get('/d/:code', async (req, res) => {
 
 app.get('/api/files', async (req, res) => {
   const rows = await store.list(50).catch(() => []);
-  res.json(rows.map(r => ({ code: r.shortCode, name: r.fileName, size: r.sizeBytes?.toString() ?? null, downloads: r.downloads, url: shareUrl(r.shortCode), createdAt: r.createdAt })));
+  res.json(rows.map(r => ({ code: r.shortCode, name: r.fileName, size: r.sizeBytes?.toString() ?? null, downloads: r.downloads, url: shareUrl(r.shortCode, req), createdAt: r.createdAt })));
 });
 
 app.delete('/api/files/:code', async (req, res) => {
@@ -207,7 +224,72 @@ app.delete('/api/files/:code', async (req, res) => {
   res.json({ ok: !!row });
 });
 
-app.get('/health', (req, res) => res.json({ ok: true, prisma: !!prisma, bot: !!BOT_TOKEN }));
+app.get('/health', (req, res) => res.json({
+  ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, storageChat: !!STORAGE_CHAT_ID,
+  configured: !!prisma && !!BOT_TOKEN,
+}));
+
+// ---------- 配置页：Prisma 连接串 / 机器人 token 在这里填，存持久卷，不回显 ----------
+app.get('/setup', (req, res) => {
+  const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
+  res.send(page('配置', `<h1>⚙️ 配置</h1><div class="card">
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '存档会话（网页上传用）')}
+    <form id="f">
+      <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
+      <input type="password" name="adminPassword" required autocomplete="current-password">
+      <label><small>Prisma DATABASE_URL（console.prisma.io 复制的连接串，留空=不改）</small></label>
+      <input type="password" name="databaseUrl" placeholder="postgres://… 或 prisma+postgres://…" autocomplete="off">
+      <label><small>机器人 BOT_TOKEN（@BotFather 给的，留空=不改）</small></label>
+      <input type="password" name="botToken" placeholder="123456:ABC…" autocomplete="off">
+      <label><small>存档会话 chat id（频道/群负数 id，留空=不改；不填则给机器人发 /start 自动记私聊）</small></label>
+      <input name="storageChatId" placeholder="-1001234567890" autocomplete="off">
+      <button>保存并重启生效</button>
+    </form><p id="out"></p>
+    <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
+    <script>f.onsubmit=async e=>{e.preventDefault();out.textContent='保存中…';
+    const body=Object.fromEntries(new FormData(f));
+    const r=await fetch('/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json().catch(()=>({}));
+    out.textContent=j.ok?('✅ '+j.msg):('❌ '+(j.error||'保存失败'));}</script>`));
+});
+
+app.post('/setup', async (req, res) => {
+  try {
+    const b = req.body || {};
+    if (ADMIN_PASSWORD) {
+      if (b.adminPassword !== ADMIN_PASSWORD) return res.status(401).json({ error: '管理密码不对' });
+    } else {
+      if (!b.adminPassword || String(b.adminPassword).length < 4)
+        return res.status(400).json({ error: '先设置一个至少4位的管理密码' });
+      cfg.adminPassword = String(b.adminPassword); ADMIN_PASSWORD = cfg.adminPassword;
+    }
+    if (b.databaseUrl) {
+      const u = String(b.databaseUrl).trim();
+      if (!/^(postgres(ql)?|prisma\+postgres):\/\//.test(u))
+        return res.status(400).json({ error: 'DATABASE_URL 格式不对，应以 postgres:// 开头' });
+      cfg.databaseUrl = u;
+    }
+    if (b.botToken) {
+      const t = String(b.botToken).trim();
+      const me = await fetch(`https://api.telegram.org/bot${t}/getMe`).then(r => r.json()).catch(() => null);
+      if (!me?.ok) return res.status(400).json({ error: 'BOT_TOKEN 验证失败，检查是否复制完整' });
+      cfg.botToken = t; BOT_TOKEN = t;
+      cfg.botUsername = me.result.username;
+    }
+    if (b.storageChatId) { cfg.storageChatId = String(b.storageChatId).trim(); STORAGE_CHAT_ID = cfg.storageChatId; }
+    if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
+    WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
+    saveCfg();
+    // 自动绑 webhook 到本域名
+    let hookMsg = '';
+    if (BOT_TOKEN && req.headers.host && !req.headers.host.includes('localhost')) {
+      const j = await tg('setWebhook', { url: `https://${req.headers.host}/webhook`, secret_token: WEBHOOK_SECRET || undefined });
+      hookMsg = j?.ok ? 'webhook 已绑定。' : 'webhook 绑定失败：' + (j?.description || '');
+    }
+    res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${hookMsg}重启后刷新首页，配置状态应全绿。` });
+    if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 
 // ---------- Telegram webhook ----------
 app.post('/webhook', async (req, res) => {
@@ -218,13 +300,17 @@ app.post('/webhook', async (req, res) => {
     const msg = req.body?.message || req.body?.channel_post;
     if (!msg) return;
     const chatId = msg.chat.id, text = (msg.text || '').trim();
+    if (!STORAGE_CHAT_ID && msg.chat.type === 'private') {
+      STORAGE_CHAT_ID = String(chatId); cfg.storageChatId = STORAGE_CHAT_ID;
+      try { saveCfg(); } catch {}
+    }
     if (text.startsWith('/start') || text.startsWith('/help')) {
       return void tgSend(chatId, '📁 文件分享机器人\n直接把文件/图片/视频发给我，我回你分享链接。\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
     }
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
       return void tgSend(chatId, rows.length
-        ? rows.map(r => `${r.fileName}\n${shareUrl(r.shortCode)}`).join('\n\n')
+        ? rows.map(r => `${r.fileName}\n${shareUrl(r.shortCode, req)}`).join('\n\n')
         : '你还没有分享过文件，发个文件给我试试。', msg.message_id);
     }
     if (text.startsWith('/delete')) {
@@ -242,7 +328,7 @@ app.post('/webhook', async (req, res) => {
       file, chatId, messageId: msg.message_id,
       uploaderId: msg.from?.id ?? chatId, caption: msg.caption,
     });
-    await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n分享链接：${shareUrl(row.shortCode)}`, msg.message_id);
+    await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n分享链接：${shareUrl(row.shortCode, req)}`, msg.message_id);
   } catch (e) { console.error('webhook error:', e); }
 });
 
