@@ -31,7 +31,7 @@ let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
 let BOT_USERNAME = cfg.botUsername || '';
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
-const CHUNK_MB = 18; // 每片 18MB：电报 bot 下载上限 20MB，分片后下载逐片拼接，突破限制
+const CHUNK_MB = 8; // 每片 18MB：电报 bot 下载上限 20MB，分片后下载逐片拼接，突破限制
 const CHUNK_BYTES = CHUNK_MB * 1024 * 1024;
 
 // ---------- 存储层：有 DATABASE_URL 用 Prisma，没有则内存（仅本地演示） ----------
@@ -240,8 +240,8 @@ app.get('/', async (req, res) => {
     const total=Math.max(1,Math.ceil(file.size/CHUNK));const chunks=[];
     try{for(let i=0;i<total;i++){out.textContent='上传中… 第 '+(i+1)+'/'+total+' 片（'+Math.round(i/total*100)+'%）';
       const fd=new FormData();fd.append('chunk',file.slice(i*CHUNK,(i+1)*CHUNK),file.name+'.part'+(i+1));
-      const r=await fetch('/api/upload-chunk',{method:'POST',body:fd});const j=await r.json().catch(()=>({}));
-      if(!j.ok)throw new Error(j.error||'分片上传失败');chunks.push(j.chunk);}
+      let j=null,lastErr='';for(let a=0;a<3;a++){try{const r=await fetch('/api/upload-chunk',{method:'POST',body:fd});j=await r.json().catch(()=>null);if(j&&j.ok)break;lastErr=(j&&j.error)||('服务器返回 '+r.status);j=null;}catch(e){lastErr=e.message}out.textContent='第 '+(i+1)+' 片重试 '+(a+1)+'/3…';await new Promise(r=>setTimeout(r,1500));}
+      if(!j)throw new Error('分片上传失败：'+lastErr+'（检查网络后重试）');chunks.push(j.chunk);}
       out.textContent='合并记录中…';
       const r=await fetch('/api/upload-complete',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({fileName:file.name,mimeType:file.type||null,sizeBytes:file.size,chunks})});
@@ -251,6 +251,7 @@ app.get('/', async (req, res) => {
 });
 
 function requireUploadReady(res) {
+  if (!prisma) { res.status(500).json({ error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再上传' }); return false; }
   if (!BOT_TOKEN) { res.status(500).json({ error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }); return false; }
   if (!STORAGE_CHAT_ID) { res.status(400).json({ error: `还差一步：先给电报机器人${BOT_USERNAME ? ' @' + BOT_USERNAME : ''} 发一次 /start，它记下存档会话后回来刷新再上传；或直接把文件发给机器人。` }); return false; }
   return true;
@@ -261,7 +262,7 @@ function decodeName(raw, mime) {
   return safeFileName(name, EXT_BY_MIME[mime] || 'bin');
 }
 
-// 分片上传：浏览器把大文件切成 18MB 一片逐片发，服务端立刻转存电报，不占内存
+// 分片上传：浏览器把大文件切成 8MB 一片逐片发，服务端立刻转存电报，不占内存
 app.post('/api/upload-chunk', uploadChunk.single('chunk'), async (req, res) => {
   try {
     if (!requireUploadReady(res)) return;
