@@ -32,10 +32,32 @@ let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 20);
 
 // ---------- 存储层：有 DATABASE_URL 用 Prisma，没有则内存（仅本地演示） ----------
+// 注意：Prisma Console 默认展示的 prisma+postgres://accelerate… 是 Accelerate 连接串，
+// 普通 PrismaClient 用不了（初始化直接抛错），且不能建表。本项目必须用直连串：
+// postgres://用户:密码@db.prisma.io:5432/postgres?sslmode=require
+function normalizeDatabaseUrl(raw) {
+  let u = String(raw || '').trim();
+  u = u.replace(/^(DATABASE_URL|DIRECT_URL)\s*=\s*/i, '').trim();
+  if ((u.startsWith('"') && u.endsWith('"')) || (u.startsWith("'") && u.endsWith("'"))) u = u.slice(1, -1).trim();
+  return u;
+}
+const isAccelerateUrl = u => /^prisma(\+postgres)?:\/\//i.test(u || '');
+const sanitizeDbError = (msg, url) => String(msg || '')
+  .split(url || '\0').join('[连接串]')
+  .replace(/(postgres(ql)?|prisma(\+postgres)?):\/\/\S+/gi, '[连接串]')
+  .slice(0, 300);
 let prisma = null;
+let prismaError = '';
 if (process.env.DATABASE_URL) {
-  try { prisma = new (require('@prisma/client').PrismaClient)(); }
-  catch (e) { console.error('Prisma 初始化失败:', e.message); }
+  const url = normalizeDatabaseUrl(process.env.DATABASE_URL);
+  process.env.DATABASE_URL = url;
+  if (isAccelerateUrl(url)) {
+    prismaError = '填的是 prisma+postgres:// 开头的 Accelerate 连接串，本项目用不了。请在 Prisma Console 里复制 postgres://…@db.prisma.io:5432/…?sslmode=require 的直连串，重新填到 /setup。';
+    console.error('Prisma 连接串类型不对:', prismaError);
+  } else {
+    try { prisma = new (require('@prisma/client').PrismaClient)(); }
+    catch (e) { prismaError = sanitizeDbError(e.message, url); console.error('Prisma 初始化失败:', prismaError); }
+  }
 }
 const mem = new Map();
 const store = {
@@ -227,6 +249,7 @@ app.delete('/api/files/:code', async (req, res) => {
 app.get('/health', (req, res) => res.json({
   ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, storageChat: !!STORAGE_CHAT_ID,
   configured: !!prisma && !!BOT_TOKEN,
+  ...(prismaError ? { prismaError } : {}),
 }));
 
 // ---------- 配置页：Prisma 连接串 / 机器人 token 在这里填，存持久卷，不回显 ----------
@@ -234,11 +257,12 @@ app.get('/setup', (req, res) => {
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<h1>⚙️ 配置</h1><div class="card">
     ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '存档会话（网页上传用）')}
+    ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
       <input type="password" name="adminPassword" required autocomplete="current-password">
-      <label><small>Prisma DATABASE_URL（console.prisma.io 复制的连接串，留空=不改）</small></label>
-      <input type="password" name="databaseUrl" placeholder="postgres://… 或 prisma+postgres://…" autocomplete="off">
+      <label><small>Prisma 直连串（console.prisma.io → 数据库 → Connect，复制 postgres://…@db.prisma.io:5432/…?sslmode=require 那条；不要 prisma+postgres:// 开头那条。留空=不改）</small></label>
+      <input type="password" name="databaseUrl" placeholder="postgres://…@db.prisma.io:5432/postgres?sslmode=require" autocomplete="off">
       <label><small>机器人 BOT_TOKEN（@BotFather 给的，留空=不改）</small></label>
       <input type="password" name="botToken" placeholder="123456:ABC…" autocomplete="off">
       <label><small>存档会话 chat id（频道/群负数 id，留空=不改；不填则给机器人发 /start 自动记私聊）</small></label>
@@ -264,9 +288,24 @@ app.post('/setup', async (req, res) => {
       cfg.adminPassword = String(b.adminPassword); ADMIN_PASSWORD = cfg.adminPassword;
     }
     if (b.databaseUrl) {
-      const u = String(b.databaseUrl).trim();
-      if (!/^(postgres(ql)?|prisma\+postgres):\/\//.test(u))
-        return res.status(400).json({ error: 'DATABASE_URL 格式不对，应以 postgres:// 开头' });
+      const u = normalizeDatabaseUrl(b.databaseUrl);
+      if (isAccelerateUrl(u))
+        return res.status(400).json({ error: '这条是 prisma+postgres:// 开头的 Accelerate 连接串，本项目用不了。请回 Prisma Console → 数据库 → Connect / Connection Strings，复制 postgres://…@db.prisma.io:5432/…?sslmode=require 的直连串再填。' });
+      if (!/^postgres(ql)?:\/\//.test(u))
+        return res.status(400).json({ error: '连接串格式不对，应以 postgres:// 开头（直连串，含 @db.prisma.io:5432）' });
+      // 保存前先真连一次，连不上当场报错，不让用户保存完才发现没连上
+      try {
+        const { PrismaClient } = require('@prisma/client');
+        const test = new PrismaClient({ datasources: { db: { url: u } } });
+        try {
+          await Promise.race([
+            test.$queryRawUnsafe('SELECT 1'),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('连接超时（15秒）')), 15000)),
+          ]);
+        } finally { await test.$disconnect().catch(() => {}); }
+      } catch (e) {
+        return res.status(400).json({ error: 'Prisma 连不上：' + sanitizeDbError(e.message, u) + '。检查是否复制了直连串（postgres://…@db.prisma.io:5432/…?sslmode=require）、是否复制完整。' });
+      }
       cfg.databaseUrl = u;
     }
     if (b.botToken) {
@@ -332,6 +371,31 @@ app.post('/webhook', async (req, res) => {
   } catch (e) { console.error('webhook error:', e); }
 });
 
+// 启动自动建表：不依赖启动脚本的 prisma db push，填 pooled 串也能用
+async function ensureTables() {
+  if (!prisma) return;
+  try {
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "FileShare" (
+      "id" TEXT NOT NULL, "shortCode" TEXT NOT NULL, "fileName" TEXT NOT NULL,
+      "mimeType" TEXT, "sizeBytes" BIGINT, "telegramFileId" TEXT NOT NULL,
+      "telegramFileUniqueId" TEXT, "chatId" TEXT, "messageId" INTEGER,
+      "uploaderId" TEXT, "caption" TEXT, "downloads" INTEGER NOT NULL DEFAULT 0,
+      "isPublic" BOOLEAN NOT NULL DEFAULT true, "expiresAt" TIMESTAMP(3),
+      "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      CONSTRAINT "FileShare_pkey" PRIMARY KEY ("id"))`);
+    await prisma.$executeRawUnsafe('CREATE UNIQUE INDEX IF NOT EXISTS "FileShare_shortCode_key" ON "FileShare"("shortCode")');
+    await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "FileShare_createdAt_idx" ON "FileShare"("createdAt")');
+    await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "FileShare_uploaderId_idx" ON "FileShare"("uploaderId")');
+    await prisma.$queryRawUnsafe('SELECT 1 FROM "FileShare" LIMIT 1');
+    prismaError = '';
+    console.log('Prisma 已连上，表就绪');
+  } catch (e) {
+    prismaError = sanitizeDbError(e.message, process.env.DATABASE_URL);
+    console.error('Prisma 建表/连接失败:', prismaError);
+  }
+}
+
 // 配置备份进 Prisma：实例没挂卷、config.json 丢了时，重填 DATABASE_URL 即可恢复机器人配置
 async function syncConfigWithDb() {
   if (!prisma) return;
@@ -357,7 +421,7 @@ async function syncConfigWithDb() {
 }
 
 if (require.main === module) {
-  syncConfigWithDb().finally(() =>
+  ensureTables().then(syncConfigWithDb).finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN}`)));
 }
 module.exports = { app, extractFile, shortCode, fmtSize };

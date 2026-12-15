@@ -4,7 +4,7 @@
 
 ## 部署
 
-1. **建 Prisma 数据库**：打开 https://console.prisma.io ，新建项目/数据库，复制连接串 `DATABASE_URL`（不要发到聊天或仓库）。
+1. **建 Prisma 数据库**：打开 https://console.prisma.io ，新建项目/数据库，在 Connect / Connection Strings 里复制**直连串** `postgres://…@db.prisma.io:5432/postgres?sslmode=require` 作为 `DATABASE_URL`。不要用 `prisma+postgres://accelerate…` 开头那条（Accelerate 串，普通 PrismaClient 用不了、也不能建表）。连接串不要发到聊天或仓库。
 2. **建机器人**：@BotFather 新建 bot 拿 `BOT_TOKEN`；把 bot 拉进一个频道/群当管理员，拿到该会话 chat id 作为 `TG_STORAGE_CHAT_ID`（网页上传的文件存那里；重要文件建议发频道，换 bot 才能恢复）。
 3. **部署本项目**到任意能跑 Node 20 的平台（Unikraft / Render / Railway / 自己服务器），设置环境变量（见 `.env.example`）：`DATABASE_URL`、`BOT_TOKEN`、`TG_STORAGE_CHAT_ID`、`BASE_URL`（对外地址）、`WEBHOOK_SECRET`、`ADMIN_PASSWORD`。
 4. 首次启动前建表：`npm install && npx prisma db push`，然后 `npm start`（Dockerfile 已包含这两步）。
