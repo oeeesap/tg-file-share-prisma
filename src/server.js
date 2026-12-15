@@ -101,6 +101,7 @@ const fmtSize = n => { if (n == null) return '-'; n = Number(n); return n < 1024
 const baseUrl = req => (BASE_URL && !BASE_URL.includes('localhost')) ? BASE_URL
   : req ? `https://${req.headers.host}` : `http://localhost:${PORT}`;
 const shareUrl = (code, req) => `${baseUrl(req)}/s/${code}`;
+const downloadUrl = (code, req) => `${baseUrl(req)}/d/${code}`;
 
 async function tg(method, body) {
   const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
@@ -212,7 +213,7 @@ app.get('/', async (req, res) => {
     <p id="out"></p></div><div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
     <script>f.onsubmit=async e=>{e.preventDefault();out.textContent='上传中…';
     const r=await fetch('/api/upload',{method:'POST',body:new FormData(f)});const j=await r.json().catch(()=>({}));
-    out.innerHTML=j.url?('✅ 分享链接：<a href="'+j.url+'">'+j.url+'</a>'):('❌ '+(j.error||'上传失败'));if(j.url)setTimeout(()=>location.reload(),1500)};</script>`));
+    out.innerHTML=j.url?('✅ 下载地址：<a href="'+j.downloadUrl+'">'+j.downloadUrl+'</a><br>🔗 分享页：<a href="'+j.url+'">'+j.url+'</a>'):('❌ '+(j.error||'上传失败'))};</script>`));
 });
 
 app.post('/api/upload', upload.single('file'), async (req, res) => {
@@ -240,7 +241,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
     file.mimeType = file.mimeType || req.file.mimetype || null;
     if (file.sizeBytes == null && req.file.size != null) file.sizeBytes = BigInt(req.file.size);
     const row = await saveShare({ file, chatId: msg.chat.id, messageId: msg.message_id, uploaderId: 'web' });
-    res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req) });
+    res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req), downloadUrl: downloadUrl(row.shortCode, req) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -406,7 +407,7 @@ app.post('/webhook', async (req, res) => {
       file, chatId, messageId: msg.message_id,
       uploaderId: msg.from?.id ?? chatId, caption: msg.caption,
     });
-    await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n分享链接：${shareUrl(row.shortCode, req)}`, msg.message_id);
+    await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`, msg.message_id);
   } catch (e) { console.error('webhook error:', e); }
 });
 
