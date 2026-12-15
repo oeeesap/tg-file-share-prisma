@@ -112,25 +112,44 @@ async function tgSend(chatId, text, replyTo) {
   return tg('sendMessage', { chat_id: chatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(() => null);
 }
 
+/** 文件名兜底：电报很多类型不带 file_name（图片/贴纸/动画/语音…），
+ *  Prisma 的 fileName 是必填，绝不能传 null/空。 */
+function safeFileName(name, fallbackExt = 'bin') {
+  const n = String(name ?? '').trim();
+  return n || `file-${Date.now()}.${fallbackExt}`;
+}
+const EXT_BY_MIME = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+  'video/mp4': 'mp4', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg', 'application/pdf': 'pdf',
+};
+
 /** 从一条 Telegram 消息里提取文件信息 */
 function extractFile(msg) {
+  if (!msg) return null;
   const f = msg.document || msg.video || msg.audio || msg.voice || msg.animation ||
+    msg.sticker || msg.video_note ||
     (Array.isArray(msg.photo) && msg.photo.length ? msg.photo[msg.photo.length - 1] : null);
-  if (!f) return null;
-  const ext = msg.photo ? 'jpg' : msg.video ? 'mp4' : msg.audio ? 'mp3' : msg.voice ? 'ogg' : 'bin';
+  if (!f || !f.file_id) return null;
+  const mimeType = f.mime_type || (msg.photo ? 'image/jpeg' : msg.sticker ? 'image/webp' : null);
+  const ext = EXT_BY_MIME[mimeType] ||
+    (msg.photo ? 'jpg' : msg.video || msg.video_note || msg.animation ? 'mp4'
+      : msg.audio ? 'mp3' : msg.voice ? 'ogg' : msg.sticker ? 'webp' : 'bin');
+  const rawName = String(f.file_name ?? '').trim();
   return {
     fileId: f.file_id, fileUniqueId: f.file_unique_id || null,
-    fileName: f.file_name || `telegram-${msg.message_id}.${ext}`,
-    mimeType: f.mime_type || (msg.photo ? 'image/jpeg' : null),
+    fileName: rawName || `telegram-${msg.message_id ?? Date.now()}.${ext}`,
+    mimeType,
     sizeBytes: f.file_size != null ? BigInt(f.file_size) : null,
   };
 }
 
 async function saveShare({ file, chatId, messageId, uploaderId, caption }) {
+  if (!file?.fileId) throw new Error('没拿到电报文件 id，换个文件再试');
+  const ext = EXT_BY_MIME[file.mimeType] || 'bin';
   for (let i = 0; i < 5; i++) {
     try {
       return await store.create({
-        shortCode: shortCode(), fileName: file.fileName, mimeType: file.mimeType,
+        shortCode: shortCode(), fileName: safeFileName(file.fileName, ext), mimeType: file.mimeType || null,
         sizeBytes: file.sizeBytes, telegramFileId: file.fileId,
         telegramFileUniqueId: file.fileUniqueId,
         chatId: chatId != null ? String(chatId) : null,
@@ -201,13 +220,25 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
     if (!BOT_TOKEN) return res.status(500).json({ error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' });
     if (!STORAGE_CHAT_ID) return res.status(400).json({ error: `还差一步：先给电报机器人${BOT_USERNAME ? ' @' + BOT_USERNAME : ''} 发一次 /start，它记下存档会话后回来刷新再上传；或直接把文件发给机器人。` });
     if (!req.file) return res.status(400).json({ error: '没收到文件' });
+    // multer/busboy 会把中文文件名按 latin1 解，修回 utf8（图9.webp 不要变乱码）
+    let originalName = req.file.originalname || '';
+    try {
+      const decoded = Buffer.from(originalName, 'latin1').toString('utf8');
+      if (decoded && !decoded.includes('�')) originalName = decoded;
+    } catch {}
+    originalName = safeFileName(originalName, EXT_BY_MIME[req.file.mimetype] || 'bin');
     const fd = new FormData();
     fd.append('chat_id', STORAGE_CHAT_ID);
-    fd.append('document', new Blob([req.file.buffer], { type: req.file.mimetype }), req.file.originalname);
+    fd.append('document', new Blob([req.file.buffer], { type: req.file.mimetype }), originalName);
     const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, { method: 'POST', body: fd });
     const j = await r.json().catch(() => null);
     if (!j?.ok) return res.status(502).json({ error: '发到电报失败：' + (j?.description || r.status) });
-    const msg = j.result, file = extractFile(msg);
+    const msg = j.result;
+    const file = extractFile(msg) || {};
+    // 网页上传以用户原文件名为准；电报返回不带 file_name 时也不能是 null
+    file.fileName = originalName;
+    file.mimeType = file.mimeType || req.file.mimetype || null;
+    if (file.sizeBytes == null && req.file.size != null) file.sizeBytes = BigInt(req.file.size);
     const row = await saveShare({ file, chatId: msg.chat.id, messageId: msg.message_id, uploaderId: 'web' });
     res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req) });
   } catch (e) { res.status(500).json({ error: e.message }); }
