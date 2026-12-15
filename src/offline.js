@@ -455,5 +455,5 @@ module.exports = function createOffline(deps) {
   }
 
   return { parseLink, parseTorrent, createTask, createTorrentTask, listTasks: () => taskStore.list(30), cancelTask, init,
-    health: () => ({ ed2k: state.amule, ed2kRunning: state.amuleRunning, aria2: state.aria2, error: state.error || undefined }) };
+    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined }) };
 };
