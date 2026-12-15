@@ -29,6 +29,7 @@ let STORAGE_CHAT_ID = process.env.TG_STORAGE_CHAT_ID || cfg.storageChatId || '';
 let BASE_URL = (process.env.BASE_URL || cfg.baseUrl || '').replace(/\/$/, '');
 let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
+let BOT_USERNAME = cfg.botUsername || '';
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 20);
 
 // ---------- 存储层：有 DATABASE_URL 用 Prisma，没有则内存（仅本地演示） ----------
@@ -182,8 +183,11 @@ app.get('/', async (req, res) => {
   const rows = await store.list(30).catch(() => []);
   const list = rows.map(r => `<div class="row"><div><a href="/s/${r.shortCode}">${esc(r.fileName)}</a><br><small>${fmtSize(r.sizeBytes)} · 下载 ${r.downloads} · ${new Date(r.createdAt).toLocaleString('zh-CN')}</small></div><a class="btn" href="/d/${r.shortCode}">下载</a></div>`).join('') || '<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
   const needSetup = !prisma || !BOT_TOKEN;
+  const needStart = !needSetup && !STORAGE_CHAT_ID;
+  const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
   res.send(page('文件分享', `<h1>📁 文件分享</h1>
     ${needSetup ? '<div class="card" style="margin-bottom:16px">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
+    ${needStart ? `<div class="card" style="margin-bottom:16px">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
     <div class="card">
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>上限 ${MAX_MB}MB，文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div><div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
@@ -194,7 +198,8 @@ app.get('/', async (req, res) => {
 
 app.post('/api/upload', upload.single('file'), async (req, res) => {
   try {
-    if (!BOT_TOKEN || !STORAGE_CHAT_ID) return res.status(500).json({ error: '服务端未配置 BOT_TOKEN / TG_STORAGE_CHAT_ID' });
+    if (!BOT_TOKEN) return res.status(500).json({ error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' });
+    if (!STORAGE_CHAT_ID) return res.status(400).json({ error: `还差一步：先给电报机器人${BOT_USERNAME ? ' @' + BOT_USERNAME : ''} 发一次 /start，它记下存档会话后回来刷新再上传；或直接把文件发给机器人。` });
     if (!req.file) return res.status(400).json({ error: '没收到文件' });
     const fd = new FormData();
     fd.append('chat_id', STORAGE_CHAT_ID);
@@ -247,8 +252,10 @@ app.delete('/api/files/:code', async (req, res) => {
 });
 
 app.get('/health', (req, res) => res.json({
-  ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, storageChat: !!STORAGE_CHAT_ID,
+  ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
+  storageChat: !!STORAGE_CHAT_ID,
   configured: !!prisma && !!BOT_TOKEN,
+  readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
   ...(prismaError ? { prismaError } : {}),
 }));
 
@@ -313,7 +320,7 @@ app.post('/setup', async (req, res) => {
       const me = await fetch(`https://api.telegram.org/bot${t}/getMe`).then(r => r.json()).catch(() => null);
       if (!me?.ok) return res.status(400).json({ error: 'BOT_TOKEN 验证失败，检查是否复制完整' });
       cfg.botToken = t; BOT_TOKEN = t;
-      cfg.botUsername = me.result.username;
+      cfg.botUsername = me.result.username; BOT_USERNAME = me.result.username;
     }
     if (b.storageChatId) { cfg.storageChatId = String(b.storageChatId).trim(); STORAGE_CHAT_ID = cfg.storageChatId; }
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
@@ -342,9 +349,10 @@ app.post('/webhook', async (req, res) => {
     if (!STORAGE_CHAT_ID && msg.chat.type === 'private') {
       STORAGE_CHAT_ID = String(chatId); cfg.storageChatId = STORAGE_CHAT_ID;
       try { saveCfg(); } catch {}
+      backupConfigToDb().catch(() => {}); // 存档会话也备份进 Prisma，实例重建不用再发 /start
     }
     if (text.startsWith('/start') || text.startsWith('/help')) {
-      return void tgSend(chatId, '📁 文件分享机器人\n直接把文件/图片/视频发给我，我回你分享链接。\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
+      return void tgSend(chatId, '📁 文件分享机器人\n✅ 存档会话已记下，网页上传也开通了。\n直接把文件/图片/视频发给我，我回你分享链接。\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
     }
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
@@ -397,20 +405,26 @@ async function ensureTables() {
 }
 
 // 配置备份进 Prisma：实例没挂卷、config.json 丢了时，重填 DATABASE_URL 即可恢复机器人配置
+async function backupConfigToDb() {
+  if (!prisma || !BOT_TOKEN) return;
+  await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
+  const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID,
+    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '' });
+  await prisma.$executeRawUnsafe(
+    'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
+}
 async function syncConfigWithDb() {
   if (!prisma) return;
   try {
     await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
     if (BOT_TOKEN) {
-      const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID,
-        webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: cfg.botUsername || '' });
-      await prisma.$executeRawUnsafe(
-        'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
+      await backupConfigToDb();
     } else {
       const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
       if (rows?.[0]?.value) {
         const saved = JSON.parse(rows[0].value);
         BOT_TOKEN = saved.botToken || ''; STORAGE_CHAT_ID = saved.storageChatId || STORAGE_CHAT_ID;
+        BOT_USERNAME = saved.botUsername || BOT_USERNAME;
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
         ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
         Object.assign(cfg, saved); try { saveCfg(); } catch {}
