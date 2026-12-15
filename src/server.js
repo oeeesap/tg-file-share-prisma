@@ -219,14 +219,6 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
     chatId: String(msg.chat.id), messageId: msg.message_id, size: buffer.length };
 }
 
-/** 入库后清理分片消息防刷屏：只删私聊（正数 id），file_id 下载不受影响，私聊也无法靠原消息恢复；
- *  频道/群（负数 id）保留原消息，换 bot 时可 copyMessage 恢复 */
-async function cleanupChunkMessages(chunks) {
-  for (const c of chunks || []) {
-    if (Number(c.chatId) > 0 && c.messageId)
-      await tg('deleteMessage', { chat_id: c.chatId, message_id: c.messageId }).catch(() => {});
-  }
-}
 
 // ---------- Web ----------
 const app = express();
@@ -313,7 +305,7 @@ app.post('/api/upload-complete', async (req, res) => {
         fileName, mimeType: b.mimeType || null, sizeBytes: size },
       chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'web', chunks,
     });
-    cleanupChunkMessages(chunks).catch(() => {}); // 删私聊分片消息防刷屏，不阻塞返回
+    // 不删电报里的文件消息：用户要在机器人会话里看到并保留 mp4/文件
     res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req),
       downloadUrl: downloadUrl(row.shortCode, req), chunks: chunks.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -336,7 +328,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
         fileName: originalName, mimeType: req.file.mimetype || null, sizeBytes: BigInt(buf.length) },
       chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'web', chunks,
     });
-    cleanupChunkMessages(chunks).catch(() => {}); // 删私聊分片消息防刷屏，不阻塞返回
+    // 不删电报里的文件消息：用户要在机器人会话里看到并保留 mp4/文件
     res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req),
       downloadUrl: downloadUrl(row.shortCode, req), chunks: chunks.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
