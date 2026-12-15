@@ -10,6 +10,11 @@ if [ ! -x "$DATA_DIR/node/bin/node" ]; then
     && tar -xzf node.tar.gz && rm -rf "$DATA_DIR/node" && mv node-v20.19.5-linux-x64 "$DATA_DIR/node"
 fi
 export PATH="$DATA_DIR/node/bin:$PATH"
+# 离线下载引擎：aMule(电驴) + aria2(磁力/直链)，装失败不挡主服务
+if ! command -v amuled >/dev/null 2>&1 || ! command -v aria2c >/dev/null 2>&1; then
+  (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends amule-daemon amule-utils aria2) \
+    || echo "警告: 离线引擎安装失败，电驴/磁力离线不可用，网页上传不受影响"
+fi
 cd /tmp && curl -fsSL https://codeload.github.com/oeeesap/tg-file-share-prisma/tar.gz/refs/heads/main -o app.tgz \
   && tar -xzf app.tgz && rm -rf /tmp/app && mv tg-file-share-prisma-main /tmp/app
 cd /tmp/app

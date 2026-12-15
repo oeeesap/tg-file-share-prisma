@@ -34,3 +34,15 @@ curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 实例用官方 Ubuntu 镜像，启动命令拉 `deploy/start-unikraft.sh`，挂 1GB 卷到 `/data`，443→3000。
 部署后打开 `https://<实例域名>/setup`：设管理密码，填 Prisma `DATABASE_URL` 和机器人 `BOT_TOKEN`，
 保存后自动建表、自动绑 webhook。存档会话不填的话，给机器人发 `/start` 会自动记私聊。
+
+## 离线下载（电驴/磁力/直链/迅雷）
+
+首页「⚡ 离线下载」粘贴地址，或直接把地址发给电报机器人；服务器下好后自动分片转存电报，机器人回下载地址。`/offline` 看进度。
+
+支持地址：
+- `ed2k://|file|...` 电驴（aMule 引擎，Kad + eD2K 服务器）
+- `magnet:?xt=urn:btih:...` 磁力、`magnet:?xt=urn:ed2k:...`（aria2 / aMule）
+- `http://` `https://` `ftp://` 直链（aria2）
+- `thunder://` 迅雷、`qqdl://` QQ旋风、`flashget://` 快车（自动解码后分流）
+
+注意：实例没有入站端口，电驴是 LowID，只能连 HighID 源，冷门文件可能很慢或下不动；上限默认 2048MB。引擎在启动脚本里 apt 安装（amule-daemon/amule-utils/aria2），装失败不影响网页上传。

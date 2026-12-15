@@ -227,6 +227,17 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
 }
 
 
+// ---------- 离线下载（电驴/磁力/直链/迅雷等，见 src/offline.js） ----------
+const offline = require('./offline')({
+  DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare, sendChunkToTelegram,
+  notifyStorageAddress, tgSend, downloadUrl, shareUrl, cfg, saveCfg,
+  getPrisma: () => prisma,
+  ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
+    : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
+    : !STORAGE_CHAT_ID ? { ok: false, error: '先给电报机器人发一次 /start 记下存档会话，再来离线下载' }
+    : { ok: true },
+});
+
 // ---------- Web ----------
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -334,7 +345,12 @@ app.get('/', requireAuthPage, async (req, res) => {
     ${needStart ? `<div class="card" style="margin-bottom:16px">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
     <div class="card">
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），上限 ${MAX_MB}MB，突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
-    <p id="out"></p></div><div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
+    <p id="out"></p></div>
+    <div class="card" style="margin-top:16px"><h3>⚡ 离线下载</h3>
+    <form id="of"><input name="link" placeholder="粘贴地址：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required>
+    <button>开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
+    <p id="oout"></p><div id="otasks"></div></div>
+    <div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
     <script>const CHUNK=${CHUNK_BYTES};
     f.onsubmit=async e=>{e.preventDefault();const file=f.file.files[0];if(!file)return;
     const chunks=[];let done=0;
@@ -354,7 +370,20 @@ app.get('/', requireAuthPage, async (req, res) => {
         body:JSON.stringify({fileName:file.name,mimeType:file.type||null,sizeBytes:file.size,chunks})});
       const j=await r.json().catch(()=>({}));if(!j.url)throw new Error(j.error||'生成链接失败');
       out.innerHTML='✅ 下载地址：<a href="'+j.downloadUrl+'">'+j.downloadUrl+'</a><br>🔗 分享页：<a href="'+j.url+'">'+j.url+'</a>';
-    }catch(err){out.textContent='❌ '+err.message}};</script>`));
+    }catch(err){out.textContent='❌ '+err.message}};
+    const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败'};
+    async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json();
+      otasks.innerHTML=(j.tasks||[]).map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'+(stTxt[t.status]||t.status)+' '+Math.round(t.progress||0)+'%'+(t.error?' · '+escH(t.error):'')+'</small></div>'
+      +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>':'<button onclick="cancelTask(\''+t.id+'\')">取消</button>')+'</div>').join('')
+      ||'<p><small>还没有离线任务。</small></p>';}catch(e){}}
+    window.cancelTask=async id=>{await fetch('/api/offline/'+id,{method:'DELETE'});loadTasks();};
+    of.onsubmit=async e=>{e.preventDefault();oout.textContent='提交中…';
+      const r=await fetch('/api/offline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link:of.link.value})});
+      const j=await r.json().catch(()=>({}));
+      oout.textContent=j.ok?('✅ 已开始离线下载：'+j.task.name+'，下好后机器人会回下载地址'):('❌ '+(j.error||'提交失败'));
+      if(j.ok)of.link.value='';loadTasks();};
+    loadTasks();setInterval(loadTasks,10000);</script>`));
 });
 
 function requireUploadReady(res) {
@@ -424,6 +453,20 @@ app.post('/api/upload', requireAuthApi, upload.single('file'), async (req, res) 
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+app.post('/api/offline', requireAuthApi, async (req, res) => {
+  try {
+    const { task, duplicate } = await offline.createTask(req.body?.link, req, STORAGE_CHAT_ID || null);
+    res.json({ ok: true, duplicate: !!duplicate, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+app.get('/api/offline', requireAuthApi, async (req, res) => {
+  const tasks = await offline.listTasks().catch(() => []);
+  res.json({ ok: true, engine: offline.health(), tasks: tasks.map(t => ({ ...t, size: t.size != null ? String(t.size) : null })) });
+});
+app.delete('/api/offline/:id', requireAuthApi, async (req, res) => {
+  res.json({ ok: await offline.cancelTask(req.params.id) });
+});
+
 app.get('/s/:code', async (req, res) => {
   const row = await store.byCode(req.params.code).catch(() => null);
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date()))
@@ -476,6 +519,7 @@ app.get('/health', (req, res) => res.json({
   storageChat: !!STORAGE_CHAT_ID,
   configured: !!prisma && !!BOT_TOKEN,
   readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
+  offline: offline.health(),
   ...(prismaError ? { prismaError } : {}),
 }));
 
@@ -573,7 +617,7 @@ app.post('/webhook', async (req, res) => {
       backupConfigToDb().catch(() => {}); // 存档会话也备份进 Prisma，实例重建不用再发 /start
     }
     if (text.startsWith('/start') || text.startsWith('/help')) {
-      return void tgSend(chatId, '📁 文件分享机器人\n✅ 存档会话已记下，网页上传也开通了。\n直接把文件/图片/视频发给我，我回你分享链接。\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
+      return void tgSend(chatId, '📁 文件分享机器人\n✅ 存档会话已记下，网页上传也开通了。\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
     }
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
@@ -589,6 +633,23 @@ app.post('/webhook', async (req, res) => {
         return void tgSend(chatId, '只能删自己分享的。', msg.message_id);
       await store.remove(code);
       return void tgSend(chatId, `已删除 ${row.fileName}`, msg.message_id);
+    }
+    if (text.startsWith('/offline')) {
+      const tasks = await offline.listTasks().catch(() => []);
+      const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败' };
+      return void tgSend(chatId, tasks.length ? tasks.slice(0, 10).map(t =>
+        `${t.name}\n${st[t.status] || t.status} ${Math.round(t.progress || 0)}%${t.shareCode ? '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
+        : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
+    }
+    if (/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(text)) {
+      try {
+        const { task, duplicate } = await offline.createTask(text, req, chatId);
+        return void tgSend(chatId, duplicate
+          ? `⏳ 这个已经在离线下载了：${task.name}，下好我回你下载地址。`
+          : `⚡ 开始离线下载：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
+      } catch (e) {
+        return void tgSend(chatId, '❌ ' + e.message, msg.message_id);
+      }
     }
     const file = extractFile(msg);
     if (!file) return;
@@ -623,6 +684,12 @@ async function ensureTables() {
     await prisma.$executeRawUnsafe('CREATE UNIQUE INDEX IF NOT EXISTS "FileShare_shortCode_key" ON "FileShare"("shortCode")');
     await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "FileShare_createdAt_idx" ON "FileShare"("createdAt")');
     await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "FileShare_uploaderId_idx" ON "FileShare"("uploaderId")');
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS offline_tasks (
+      id TEXT PRIMARY KEY, link TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+      size BIGINT, hash TEXT, status TEXT NOT NULL DEFAULT 'downloading',
+      progress DOUBLE PRECISION NOT NULL DEFAULT 0, error TEXT DEFAULT '',
+      share_code TEXT DEFAULT '', created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
     await prisma.$queryRawUnsafe('SELECT 1 FROM "FileShare" LIMIT 1');
     prismaError = '';
     console.log('Prisma 已连上，表就绪');
@@ -663,7 +730,7 @@ async function syncConfigWithDb() {
 }
 
 if (require.main === module) {
-  ensureTables().then(syncConfigWithDb).finally(() =>
+  ensureTables().then(syncConfigWithDb).then(() => offline.init().catch(e => console.error('offline init:', e.message))).finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN}`)));
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink };
