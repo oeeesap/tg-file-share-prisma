@@ -22,6 +22,8 @@ model FileShare {
   messageId            Int?
   uploaderId           String?
   caption              String?
+  /// 分片记录 JSON：[{fileId,chatId,messageId,size}]，网页分片上传突破电报 20MB 下载限制
+  chunks               String?
   downloads            Int       @default(0)
   isPublic             Boolean   @default(true)
   expiresAt            DateTime?

@@ -24,7 +24,8 @@ curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 
 ## 注意
 
-- Telegram bot 代理下载上限 20MB，超过的文件能存档、能生成链接，但下载会失败；`MAX_UPLOAD_MB` 默认 20。
+- 网页上传自动分片（每片 18MB 逐片存电报，下载时逐片拼接），突破电报 bot 20MB 下载限制；上限 `MAX_UPLOAD_MB` 默认 2048（2GB）。
+- 直接发给机器人超过 20MB 的文件，电报不让 bot 下载，下载地址可能打不开；大文件请用网页分片上传。
 - 没配 `DATABASE_URL` 时用内存存储（重启就没），只适合本地演示；正式用必须配 Prisma。
 - 密码/token 只放环境变量，不要写进代码、仓库或聊天。
 
