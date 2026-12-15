@@ -31,7 +31,7 @@ let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
 let BOT_USERNAME = cfg.botUsername || '';
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
-const CHUNK_MB = 8; // 每片 18MB：电报 bot 下载上限 20MB，分片后下载逐片拼接，突破限制
+const CHUNK_MB = 4; // 每片 4MB：Unikraft 网关 openresty 请求体上限约 8MB，8MB 分片加 multipart 开销必 413（2026-12-16 实测 7.5MB 通、8MB 413）；4MB 手机也更稳，前端遇 413 还会自动对半切
 const CHUNK_BYTES = CHUNK_MB * 1024 * 1024;
 
 // ---------- 存储层：有 DATABASE_URL 用 Prisma，没有则内存（仅本地演示） ----------
@@ -197,6 +197,7 @@ const fetchTelegramFile = row => fetchTelegramChunk(row.telegramFileId, row.chat
 async function sendChunkToTelegram(buffer, name, mimeType) {
   const fd = new FormData();
   fd.append('chat_id', STORAGE_CHAT_ID);
+  fd.append('disable_notification', 'true'); // 分片静默发送，不刷屏提醒
   fd.append('document', new Blob([buffer], { type: mimeType || 'application/octet-stream' }), name);
   const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, { method: 'POST', body: fd });
   const j = await r.json().catch(() => null);
@@ -206,6 +207,15 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
   if (!f.fileId) throw new Error('电报没返回文件 id');
   return { fileId: f.fileId, fileUniqueId: f.fileUniqueId || null,
     chatId: String(msg.chat.id), messageId: msg.message_id, size: buffer.length };
+}
+
+/** 入库后清理分片消息防刷屏：只删私聊（正数 id），file_id 下载不受影响，私聊也无法靠原消息恢复；
+ *  频道/群（负数 id）保留原消息，换 bot 时可 copyMessage 恢复 */
+async function cleanupChunkMessages(chunks) {
+  for (const c of chunks || []) {
+    if (Number(c.chatId) > 0 && c.messageId)
+      await tg('deleteMessage', { chat_id: c.chatId, message_id: c.messageId }).catch(() => {});
+  }
 }
 
 // ---------- Web ----------
@@ -237,11 +247,17 @@ app.get('/', async (req, res) => {
     <p id="out"></p></div><div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
     <script>const CHUNK=${CHUNK_BYTES};
     f.onsubmit=async e=>{e.preventDefault();const file=f.file.files[0];if(!file)return;
-    const total=Math.max(1,Math.ceil(file.size/CHUNK));const chunks=[];
-    try{for(let i=0;i<total;i++){out.textContent='上传中… 第 '+(i+1)+'/'+total+' 片（'+Math.round(i/total*100)+'%）';
-      const fd=new FormData();fd.append('chunk',file.slice(i*CHUNK,(i+1)*CHUNK),file.name+'.part'+(i+1));
-      let j=null,lastErr='';for(let a=0;a<3;a++){try{const r=await fetch('/api/upload-chunk',{method:'POST',body:fd});j=await r.json().catch(()=>null);if(j&&j.ok)break;lastErr=(j&&j.error)||('服务器返回 '+r.status);j=null;}catch(e){lastErr=e.message}out.textContent='第 '+(i+1)+' 片重试 '+(a+1)+'/3…';await new Promise(r=>setTimeout(r,1500));}
-      if(!j)throw new Error('分片上传失败：'+lastErr+'（检查网络后重试）');chunks.push(j.chunk);}
+    const chunks=[];let done=0;
+    const up=async(start,end)=>{ // 遇 413 自动对半切小再传，网关上限再低也能过
+      const fd=new FormData();fd.append('chunk',file.slice(start,end),file.name+'.part');
+      let lastErr='';for(let a=0;a<3;a++){try{const r=await fetch('/api/upload-chunk',{method:'POST',body:fd});
+        if(r.status===413&&end-start>262144){const mid=start+Math.floor((end-start)/2);await up(start,mid);await up(mid,end);return;}
+        const j=await r.json().catch(()=>null);if(j&&j.ok){chunks.push(j.chunk);done+=end-start;out.textContent='上传中… '+Math.round(done/file.size*100)+'%（'+chunks.length+' 片）';return;}
+        lastErr=(j&&j.error)||('服务器返回 '+r.status);}catch(e){lastErr=e.message}
+        out.textContent='重试 '+(a+1)+'/3…';await new Promise(r=>setTimeout(r,1500));}
+      throw new Error('分片上传失败：'+lastErr+'（检查网络后重试）');};
+    try{const total=Math.max(1,Math.ceil(file.size/CHUNK));
+      for(let i=0;i<total;i++)await up(i*CHUNK,Math.min(file.size,(i+1)*CHUNK));
       out.textContent='合并记录中…';
       const r=await fetch('/api/upload-complete',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({fileName:file.name,mimeType:file.type||null,sizeBytes:file.size,chunks})});
@@ -262,7 +278,7 @@ function decodeName(raw, mime) {
   return safeFileName(name, EXT_BY_MIME[mime] || 'bin');
 }
 
-// 分片上传：浏览器把大文件切成 8MB 一片逐片发，服务端立刻转存电报，不占内存
+// 分片上传：浏览器把大文件切成 4MB 一片（网关上限约 8MB，413 时前端自动对半切）逐片发，服务端立刻转存电报，不占内存
 app.post('/api/upload-chunk', uploadChunk.single('chunk'), async (req, res) => {
   try {
     if (!requireUploadReady(res)) return;
@@ -278,7 +294,7 @@ app.post('/api/upload-complete', async (req, res) => {
     const b = req.body || {};
     const chunks = Array.isArray(b.chunks) ? b.chunks.filter(c => c && c.fileId) : [];
     if (!chunks.length) return res.status(400).json({ error: '没有分片记录' });
-    if (chunks.length > Math.ceil(MAX_MB / CHUNK_MB) + 1) return res.status(400).json({ error: '文件超过上限 ' + MAX_MB + 'MB' });
+    if (chunks.length > MAX_MB * 4 + 16) return res.status(400).json({ error: '文件超过上限 ' + MAX_MB + 'MB' }); // 413 对半切后片数会变多，按最小片估
     const fileName = safeFileName(b.fileName, EXT_BY_MIME[b.mimeType] || 'bin');
     const size = b.sizeBytes != null ? BigInt(b.sizeBytes) : BigInt(chunks.reduce((a, c) => a + Number(c.size || 0), 0));
     const row = await saveShare({
@@ -286,6 +302,7 @@ app.post('/api/upload-complete', async (req, res) => {
         fileName, mimeType: b.mimeType || null, sizeBytes: size },
       chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'web', chunks,
     });
+    cleanupChunkMessages(chunks).catch(() => {}); // 删私聊分片消息防刷屏，不阻塞返回
     res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req),
       downloadUrl: downloadUrl(row.shortCode, req), chunks: chunks.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -308,6 +325,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
         fileName: originalName, mimeType: req.file.mimetype || null, sizeBytes: BigInt(buf.length) },
       chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'web', chunks,
     });
+    cleanupChunkMessages(chunks).catch(() => {}); // 删私聊分片消息防刷屏，不阻塞返回
     res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode, req),
       downloadUrl: downloadUrl(row.shortCode, req), chunks: chunks.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
