@@ -349,6 +349,8 @@ app.get('/', requireAuthPage, async (req, res) => {
     <div class="card" style="margin-top:16px"><h3>⚡ 离线下载</h3>
     <form id="of"><input name="link" placeholder="粘贴地址：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required>
     <button>开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
+    <form id="tf" style="margin-top:8px"><input type="file" name="torrent" accept=".torrent" required>
+    <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form>
     <p id="oout"></p><div id="otasks"></div></div>
     <div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
     <script>const CHUNK=${CHUNK_BYTES};
@@ -383,6 +385,10 @@ app.get('/', requireAuthPage, async (req, res) => {
       const j=await r.json().catch(()=>({}));
       oout.textContent=j.ok?('✅ 已开始离线下载：'+j.task.name+'，下好后机器人会回下载地址'):('❌ '+(j.error||'提交失败'));
       if(j.ok)of.link.value='';loadTasks();};
+    tf.onsubmit=async e=>{e.preventDefault();oout.textContent='提交种子中…';
+      const r=await fetch('/api/offline/torrent',{method:'POST',body:new FormData(tf)});
+      const j=await r.json().catch(()=>({}));
+      oout.textContent=j.ok?('✅ 已开始离线下载种子：'+j.task.name):('❌ '+(j.error||'提交失败'));loadTasks();};
     loadTasks();setInterval(loadTasks,10000);</script>`));
 });
 
@@ -457,6 +463,14 @@ app.post('/api/offline', requireAuthApi, async (req, res) => {
   try {
     const { task, duplicate } = await offline.createTask(req.body?.link, req, STORAGE_CHAT_ID || null);
     res.json({ ok: true, duplicate: !!duplicate, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+const uploadTorrent = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: '没收到种子文件' });
+    const { task } = await offline.createTorrentTask(req.file.buffer, decodeName(req.file.originalname), req, STORAGE_CHAT_ID || null);
+    res.json({ ok: true, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.get('/api/offline', requireAuthApi, async (req, res) => {
@@ -652,6 +666,15 @@ app.post('/webhook', async (req, res) => {
       }
     }
     const file = extractFile(msg);
+    if (file && /\.torrent$/i.test(file.fileName)) {
+      try {
+        const up = await fetchTelegramFile({ telegramFileId: file.fileId, chatId, messageId: msg.message_id });
+        if (!up) throw new Error('种子文件取回失败');
+        const buf = Buffer.from(await up.arrayBuffer());
+        const { task } = await offline.createTorrentTask(buf, file.fileName, req, chatId);
+        return void tgSend(chatId, `⚡ 开始离线下载种子：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
+      } catch (e) { return void tgSend(chatId, '❌ ' + e.message, msg.message_id); }
+    }
     if (!file) return;
     const row = await saveShare({
       file, chatId, messageId: msg.message_id,

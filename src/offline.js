@@ -1,8 +1,8 @@
 'use strict';
 /**
  * 离线下载：兼容各种地址
- * - ed2k://|file|... 电驴 -> aMule (amuled) 下载
- * - magnet:?xt=urn:ed2k:... -> aMule；magnet:?xt=urn:btih:... 磁力 -> aria2
+ * - ed2k://|file|... 电驴 -> njMule headless 下载
+ * - magnet:?xt=urn:ed2k:... -> njMule；magnet:?xt=urn:btih:... 磁力 -> aria2
  * - http:// https:// ftp:// 直链 -> aria2（没有 aria2 时 fetch 兜底）
  * - thunder:// 迅雷、qqdl:// QQ旋风、flashget:// 快车 -> 解码后按上面分流（可嵌套）
  * 下载完成后自动分片转存电报、存 Prisma、机器人回下载地址。
@@ -84,6 +84,35 @@ function parseLink(raw, depth = 0) {
   throw new Error('不认识这个地址。支持：ed2k 电驴、magnet 磁力、http/https/ftp 直链、thunder 迅雷、qqdl、flashget 快车');
 }
 
+/** 解析 .torrent 种子文件（bencode），拿名字和总大小 */
+function parseTorrent(buf) {
+  let i = 0;
+  const dec = () => {
+    const c = String.fromCharCode(buf[i]);
+    if (c === 'i') { const e = buf.indexOf(0x65, i); const n = Number(buf.toString('ascii', i + 1, e)); i = e + 1; return n; }
+    if (c === 'l' || c === 'd') {
+      const isDict = c === 'd'; i++;
+      const out = isDict ? {} : [];
+      while (String.fromCharCode(buf[i]) !== 'e') {
+        if (isDict) { const k = dec().toString('utf8'); out[k] = dec(); } else out.push(dec());
+      }
+      i++; return out;
+    }
+    const colon = buf.indexOf(0x3a, i);
+    const len = Number(buf.toString('ascii', i, colon));
+    if (!Number.isFinite(len) || colon < 0) throw new Error('种子文件格式不对');
+    const start = colon + 1; i = start + len;
+    return buf.subarray(start, start + len);
+  };
+  const root = dec();
+  const info = root && root.info;
+  if (!info) throw new Error('种子文件里没有 info，不是有效的 .torrent');
+  const name = (info['name.utf-8'] || info.name || Buffer.from('torrent-download')).toString('utf8');
+  let size = Number(info.length) || 0;
+  if (Array.isArray(info.files)) size = info.files.reduce((a, f) => a + (Number(f.length) || 0), 0);
+  return { name, size: size || null };
+}
+
 module.exports = function createOffline(deps) {
   const { DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare,
     sendChunkToTelegram, notifyStorageAddress, tgSend, downloadUrl, shareUrl, cfg, saveCfg } = deps;
@@ -92,7 +121,9 @@ module.exports = function createOffline(deps) {
   const DIR = path.join(DATA_DIR, 'offline');
   const INCOMING = path.join(DIR, 'incoming');
   const TEMP = path.join(DIR, 'temp');
-  const AMULE_DIR = path.join(DIR, '.aMule');
+  const NJ_DIR = path.join(DIR, 'njmule-profile');
+  const NJ_INCOMING = path.join(NJ_DIR, 'incoming');
+  const njBin = () => [path.join(DATA_DIR,'njmule','njmule'),'/usr/bin/njmule','/usr/local/bin/njmule'].find(f=>fs.existsSync(f)) || null;
   const state = { amule: false, amuleRunning: false, aria2: false, error: '' };
   const memTasks = new Map();
   const running = new Map(); // id -> child process (aria2/fetch)
@@ -143,15 +174,15 @@ module.exports = function createOffline(deps) {
     },
   };
 
-  // ---------- aMule（电驴引擎） ----------
-  function amulePassword() {
+  // ---------- njMule（电驴引擎，headless 静态包） ----------
+  function njPassword() {
     if (!cfg.amulePassword) { cfg.amulePassword = crypto.randomBytes(12).toString('hex'); try { saveCfg(); } catch {} }
     return cfg.amulePassword;
   }
-  function amuleCmd(cmd, timeout = 30000) {
+  function njCmd(args, timeout = 30000) {
     return new Promise(resolve => {
-      execFile('amulecmd', ['-h', '127.0.0.1', '-p', '4712', '-P', amulePassword(), '-c', cmd],
-        { timeout }, (err, stdout, stderr) => resolve({ ok: !err, out: String(stdout || '') + String(stderr || '') }));
+      execFile(njBin(), ['--config-dir', NJ_DIR, ...args], { timeout },
+        (err, stdout, stderr) => resolve({ ok: !err, out: String(stdout || '') + String(stderr || '') }));
     });
   }
   async function fetchToFile(url, dest) {
@@ -163,59 +194,37 @@ module.exports = function createOffline(deps) {
     } catch { return false; }
   }
   async function ensureAmule() {
-    state.amule = hasBin('amuled') && hasBin('amulecmd');
-    if (!state.amule) { state.error = '电驴引擎 aMule 没装上（实例重启时自动安装，装失败看日志）'; return false; }
+    state.amule = !!njBin();
+    if (!state.amule) { state.error = '电驴引擎 njMule 没装上（实例重启时自动下载，失败看日志）'; return false; }
     if (amuleProc && !amuleProc.killed) return true;
     if (amuleStarting) return amuleStarting;
     amuleStarting = (async () => {
+      fs.mkdirSync(NJ_INCOMING, { recursive: true });
       fs.mkdirSync(INCOMING, { recursive: true });
-      fs.mkdirSync(TEMP, { recursive: true });
-      fs.mkdirSync(AMULE_DIR, { recursive: true });
-      const ecMd5 = crypto.createHash('md5').update(amulePassword()).digest('hex');
-      const conf = `[eMule]
-Nick=tg-file-share
-IncomingDir=${INCOMING}
-TempDir=${TEMP}
-Port=4662
-UDPPort=4672
-MaxUpload=100
-MaxDownload=0
-SlotAllocation=2
-CheckDiskspace=1
-MinFreeDiskSpace=100
-ConnectToKad=1
-ConnectToED2K=1
-AutoConnect=1
-Reconnect=1
-[ExternalConnect]
-AcceptExternalConnections=1
-ECPort=4712
-ECPassword=${ecMd5}
-[WebServer]
-Enabled=0
-`;
-      fs.writeFileSync(path.join(AMULE_DIR, 'amule.conf'), conf);
-      // 服务器列表 + Kad 节点，没有就下载（下不到也不挡启动）
-      if (!fs.existsSync(path.join(AMULE_DIR, 'server.met')))
-        await fetchToFile('https://upd.emule-security.org/server.met', path.join(AMULE_DIR, 'server.met'));
-      if (!fs.existsSync(path.join(AMULE_DIR, 'nodes.dat')))
-        await fetchToFile('https://upd.emule-security.org/nodes.dat', path.join(AMULE_DIR, 'nodes.dat'));
-      amuleProc = spawn('amuled', ['--config-dir=' + AMULE_DIR], { stdio: ['ignore', 'pipe', 'pipe'] });
-      amuleProc.stdout.on('data', d => process.stdout.write('[amuled] ' + d));
-      amuleProc.stderr.on('data', d => process.stderr.write('[amuled] ' + d));
-      amuleProc.on('exit', code => { console.error('amuled 退出', code); amuleProc = null; state.amuleRunning = false; });
-      // 等 EC 端口能连
+      const pwFile = path.join(DIR, 'njmule-webui-password');
+      fs.writeFileSync(pwFile, njPassword(), { mode: 0o600 });
+      // 首次设置 webui 密码 + 开 remote API（设置命令会退出）
+      await njCmd(['--webui-password-file', pwFile, '--webui-api'], 30000).catch(() => {});
+      const serverMet = path.join(DIR, 'server.met');
+      if (!fs.existsSync(serverMet))
+        await fetchToFile('https://upd.emule-security.org/server.met', serverMet);
+      const args = ['--config-dir', NJ_DIR];
+      if (fs.existsSync(serverMet)) args.push('--add-servers', serverMet);
+      amuleProc = spawn(njBin(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      amuleProc.stdout.on('data', d => process.stdout.write('[njmule] ' + d));
+      amuleProc.stderr.on('data', d => process.stderr.write('[njmule] ' + d));
+      amuleProc.on('exit', code => { console.error('njmule 退出', code); amuleProc = null; state.amuleRunning = false; });
       for (let i = 0; i < 30; i++) {
         await new Promise(r => setTimeout(r, 2000));
-        const s = await amuleCmd('status', 10000);
-        if (s.ok && !/failed|refused|error/i.test(s.out)) {
+        const st = await njCmd(['--remote', 'status'], 10000);
+        if (st.ok && !/failed|refused|error/i.test(st.out)) {
           state.amuleRunning = true; state.error = '';
-          amuleCmd('connect ed2k').catch(() => {});
-          amuleCmd('connect kad').catch(() => {});
+          njCmd(['--remote', 'connect']).catch(() => {});
+          njCmd(['--remote', 'kad', 'connect']).catch(() => {});
           return true;
         }
       }
-      state.error = 'aMule 启动了但连不上控制端口，等一会再试';
+      state.error = 'njMule 启动了但 remote API 连不上，等一会再试';
       return false;
     })().finally(() => { amuleStarting = null; });
     return amuleStarting;
@@ -265,9 +274,14 @@ Enabled=0
   function runAria2(task, req, chatId) {
     const dir = path.join(INCOMING, task.id);
     fs.mkdirSync(dir, { recursive: true });
+    let input = task.link;
+    if (task.kind === 'torrent') { // 种子文件存 base64 在 link 里，重启也能恢复
+      input = path.join(dir, 'task.torrent');
+      fs.writeFileSync(input, Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64'));
+    }
     const args = ['--dir=' + dir, '--seed-time=0', '--max-connection-per-server=8', '--split=8',
-      '--min-split-size=1M', '--continue=true', '--auto-file-renaming=false',
-      '--summary-interval=5', '--console-log-level=warn', '--bt-stop-timeout=3600', task.link];
+      '--min-split-size=1M', '--continue=true', '--auto-file-renaming=false', '--follow-torrent=true',
+      '--summary-interval=5', '--console-log-level=warn', '--bt-stop-timeout=3600', input];
     if (task.kind === 'http') args.splice(args.length - 1, 0, '--out=' + task.name.replace(/[\\/]/g, '_'));
     const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     running.set(task.id, child);
@@ -286,7 +300,7 @@ Enabled=0
         const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(e => {
           const p = path.join(d, e.name);
           if (e.isDirectory()) walk(p);
-          else if (!e.name.endsWith('.aria2') && fs.statSync(p).size > 0) files.push({ path: p, name: e.name });
+          else if (!e.name.endsWith('.aria2') && e.name !== 'task.torrent' && fs.statSync(p).size > 0) files.push({ path: p, name: e.name });
         });
         walk(dir);
         if (!files.length) throw new Error('下载完了但没找到文件');
@@ -345,8 +359,8 @@ Enabled=0
   async function startTask(task, req, chatId) {
     if (task.kind === 'ed2k') {
       if (!(await ensureAmule())) throw new Error(state.error || '电驴引擎没起来');
-      const res = await amuleCmd('add ' + task.link);
-      if (!res.ok) throw new Error('aMule 添加失败：' + res.out.slice(0, 200));
+      const res = await njCmd(['--remote', 'add', task.link]);
+      if (!res.ok) throw new Error('njMule 添加失败：' + res.out.slice(0, 200));
       await taskStore.update(task.id, { status: 'downloading', error: '' });
     } else if (hasBin('aria2c')) {
       state.aria2 = true;
@@ -367,21 +381,21 @@ Enabled=0
       const tasks = (await taskStore.list(50)).filter(t => t.kind === 'ed2k' && ['downloading', 'queued'].includes(t.status));
       if (!tasks.length) return;
       if (!(await ensureAmule())) return;
-      const show = await amuleCmd('show dl');
+      const show = await njCmd(['--remote', 'downloads']);
       for (const task of tasks) {
         // 完成：Incoming 里有同名文件且大小对得上
-        let dest = path.join(INCOMING, task.name);
+        let dest = path.join(NJ_INCOMING, task.name);
         if (!(fs.existsSync(dest) && (!task.size || fs.statSync(dest).size === task.size))) {
-          // aMule 可能改文件名（特殊字符），按大小在 Incoming 里找
-          const hit = task.size && fs.readdirSync(INCOMING)
-            .map(n => path.join(INCOMING, n))
+          // njMule 可能改文件名（特殊字符），按大小在 incoming 里找
+          const hit = task.size && fs.readdirSync(NJ_INCOMING)
+            .map(n => path.join(NJ_INCOMING, n))
             .find(f => { try { return fs.statSync(f).isFile() && fs.statSync(f).size === task.size; } catch { return false; } });
           if (hit) dest = hit;
         }
         if (fs.existsSync(dest) && (!task.size || fs.statSync(dest).size === task.size)) {
           try {
             const row = await finishTask(task, [{ path: dest, name: task.name }], null);
-            amuleCmd('cancel ' + task.hash).catch(() => {}); // 移除共享，省磁盘/流量
+            njCmd(['--remote', 'cancel', task.hash]).catch(() => {}); // 移除共享，省磁盘/流量
             console.log('离线完成', task.name, row.shortCode);
           } catch (e) { await failTask(task, '转存电报失败：' + e.message); }
           continue;
@@ -400,17 +414,32 @@ Enabled=0
   }
 
   async function init() {
-    state.amule = hasBin('amuled') && hasBin('amulecmd');
+    state.amule = !!njBin();
     state.aria2 = hasBin('aria2c');
     fs.mkdirSync(INCOMING, { recursive: true });
     // 恢复未完成任务
     const tasks = await taskStore.list(50).catch(() => []);
     for (const t of tasks.filter(t => ['downloading', 'queued'].includes(t.status))) {
-      if (t.kind === 'ed2k') { if (await ensureAmule()) amuleCmd('add ' + t.link).catch(() => {}); }
+      if (t.kind === 'ed2k') { if (await ensureAmule()) njCmd(['--remote', 'add', t.link]).catch(() => {}); }
       else startTask(t, null, null).catch(e => failTask(t, e.message));
     }
     setInterval(poll, 30000);
     poll().catch(() => {});
+  }
+
+  async function createTorrentTask(buffer, fileName, req, chatId) {
+    if (!buffer || buffer.length < 10) throw new Error('种子文件是空的');
+    if (buffer.length > 5 * 1024 * 1024) throw new Error('种子文件太大了（上限 5MB）');
+    const meta = parseTorrent(buffer);
+    if (meta.size && meta.size > MAX_MB * 1024 * 1024)
+      throw new Error(`种子内容 ${fmtSize(meta.size)} 超过上限 ${MAX_MB}MB`);
+    const r = ready();
+    if (!r.ok) throw new Error(r.error);
+    const task = { id: crypto.randomUUID(), link: 'torrent-file:' + buffer.toString('base64'),
+      kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading' };
+    await taskStore.create(task);
+    startTask(task, req, chatId).catch(e => failTask(task, e.message, chatId));
+    return { task };
   }
 
   async function cancelTask(id) {
@@ -419,12 +448,12 @@ Enabled=0
     if (!t) return false;
     const child = running.get(id);
     if (child) { child.kill(); running.delete(id); }
-    if (t.kind === 'ed2k' && t.hash && state.amuleRunning) await amuleCmd('cancel ' + t.hash).catch(() => {});
+    if (t.kind === 'ed2k' && t.hash && state.amuleRunning) await njCmd(['--remote', 'cancel', t.hash]).catch(() => {});
     await taskStore.remove(id);
     fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true });
     return true;
   }
 
-  return { parseLink, createTask, listTasks: () => taskStore.list(30), cancelTask, init,
-    health: () => ({ amule: state.amule, amuleRunning: state.amuleRunning, aria2: state.aria2, error: state.error || undefined }) };
+  return { parseLink, parseTorrent, createTask, createTorrentTask, listTasks: () => taskStore.list(30), cancelTask, init,
+    health: () => ({ ed2k: state.amule, ed2kRunning: state.amuleRunning, aria2: state.aria2, error: state.error || undefined }) };
 };

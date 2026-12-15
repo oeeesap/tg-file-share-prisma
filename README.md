@@ -40,9 +40,10 @@ curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 首页「⚡ 离线下载」粘贴地址，或直接把地址发给电报机器人；服务器下好后自动分片转存电报，机器人回下载地址。`/offline` 看进度。
 
 支持地址：
-- `ed2k://|file|...` 电驴（aMule 引擎，Kad + eD2K 服务器）
-- `magnet:?xt=urn:btih:...` 磁力、`magnet:?xt=urn:ed2k:...`（aria2 / aMule）
+- `ed2k://|file|...` 电驴（njMule 引擎，Kad + eD2K 服务器）
+- `magnet:?xt=urn:btih:...` 磁力、`magnet:?xt=urn:ed2k:...`（aria2 / njMule）
 - `http://` `https://` `ftp://` 直链（aria2）
 - `thunder://` 迅雷、`qqdl://` QQ旋风、`flashget://` 快车（自动解码后分流）
 
-注意：实例没有入站端口，电驴是 LowID，只能连 HighID 源，冷门文件可能很慢或下不动；上限默认 2048MB。引擎在启动脚本里 apt 安装（amule-daemon/amule-utils/aria2），装失败不影响网页上传。
+注意：实例没有入站端口，电驴是 LowID，只能连 HighID 源，冷门文件可能很慢或下不动；上限默认 2048MB。引擎在启动脚本里 apt 安装 aria2 + 下载 njMule 静态包，装失败不影响网页上传。
+- `.torrent` 种子文件：首页上传，或直接发给机器人（aria2）
