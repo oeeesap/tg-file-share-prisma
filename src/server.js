@@ -1,0 +1,252 @@
+'use strict';
+/**
+ * TG 文件分享 + Prisma
+ * - 文件本体存 Telegram（频道/群/私聊），Prisma Postgres 只存分享记录
+ * - 网页上传 -> sendDocument 到 TG_STORAGE_CHAT_ID -> 存 Prisma -> 返回分享链接
+ * - 给机器人发文件 -> webhook 存 Prisma -> 回复分享链接
+ * - /s/:code 分享页，/d/:code 代理下载（不暴露 bot token）
+ * - 换 bot 后 file_id 失效时，用 chatId+messageId copyMessage 恢复（频道/群文件）
+ */
+const crypto = require('crypto');
+const express = require('express');
+const multer = require('multer');
+
+const PORT = Number(process.env.PORT || 3000);
+const BOT_TOKEN = process.env.BOT_TOKEN || '';
+const STORAGE_CHAT_ID = process.env.TG_STORAGE_CHAT_ID || '';
+const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || '';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 20);
+
+// ---------- 存储层：有 DATABASE_URL 用 Prisma，没有则内存（仅本地演示） ----------
+let prisma = null;
+if (process.env.DATABASE_URL) {
+  try { prisma = new (require('@prisma/client').PrismaClient)(); }
+  catch (e) { console.error('Prisma 初始化失败:', e.message); }
+}
+const mem = new Map();
+const store = {
+  async create(data) {
+    if (prisma) return prisma.fileShare.create({ data });
+    const row = { id: crypto.randomUUID(), downloads: 0, isPublic: true, createdAt: new Date(), ...data };
+    mem.set(row.shortCode, row); return row;
+  },
+  async byCode(code) {
+    if (prisma) return prisma.fileShare.findUnique({ where: { shortCode: code } });
+    return mem.get(code) || null;
+  },
+  async list(limit = 50) {
+    if (prisma) return prisma.fileShare.findMany({ orderBy: { createdAt: 'desc' }, take: limit });
+    return [...mem.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+  },
+  async listByUploader(uid, limit = 20) {
+    if (prisma) return prisma.fileShare.findMany({ where: { uploaderId: String(uid) }, orderBy: { createdAt: 'desc' }, take: limit });
+    return [...mem.values()].filter(r => r.uploaderId === String(uid)).slice(0, limit);
+  },
+  async incDownloads(code) {
+    if (prisma) return prisma.fileShare.update({ where: { shortCode: code }, data: { downloads: { increment: 1 } } }).catch(() => null);
+    const r = mem.get(code); if (r) r.downloads++; return r;
+  },
+  async updateFileId(code, fileId) {
+    if (prisma) return prisma.fileShare.update({ where: { shortCode: code }, data: { telegramFileId: fileId } }).catch(() => null);
+    const r = mem.get(code); if (r) r.telegramFileId = fileId; return r;
+  },
+  async remove(code) {
+    if (prisma) return prisma.fileShare.delete({ where: { shortCode: code } }).catch(() => null);
+    const r = mem.get(code); mem.delete(code); return r;
+  },
+};
+
+// ---------- 工具 ----------
+const B62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const shortCode = (n = 8) => [...crypto.randomBytes(n)].map(b => B62[b % 62]).join('');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtSize = n => { if (n == null) return '-'; n = Number(n); return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(2) + ' MB'; };
+const shareUrl = code => `${BASE_URL}/s/${code}`;
+
+async function tg(method, body) {
+  const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  return r.json().catch(() => null);
+}
+async function tgSend(chatId, text, replyTo) {
+  return tg('sendMessage', { chat_id: chatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(() => null);
+}
+
+/** 从一条 Telegram 消息里提取文件信息 */
+function extractFile(msg) {
+  const f = msg.document || msg.video || msg.audio || msg.voice || msg.animation ||
+    (Array.isArray(msg.photo) && msg.photo.length ? msg.photo[msg.photo.length - 1] : null);
+  if (!f) return null;
+  const ext = msg.photo ? 'jpg' : msg.video ? 'mp4' : msg.audio ? 'mp3' : msg.voice ? 'ogg' : 'bin';
+  return {
+    fileId: f.file_id, fileUniqueId: f.file_unique_id || null,
+    fileName: f.file_name || `telegram-${msg.message_id}.${ext}`,
+    mimeType: f.mime_type || (msg.photo ? 'image/jpeg' : null),
+    sizeBytes: f.file_size != null ? BigInt(f.file_size) : null,
+  };
+}
+
+async function saveShare({ file, chatId, messageId, uploaderId, caption }) {
+  for (let i = 0; i < 5; i++) {
+    try {
+      return await store.create({
+        shortCode: shortCode(), fileName: file.fileName, mimeType: file.mimeType,
+        sizeBytes: file.sizeBytes, telegramFileId: file.fileId,
+        telegramFileUniqueId: file.fileUniqueId,
+        chatId: chatId != null ? String(chatId) : null,
+        messageId: messageId ?? null,
+        uploaderId: uploaderId != null ? String(uploaderId) : null,
+        caption: caption || null,
+      });
+    } catch (e) { if (i === 4) throw e; } // shortCode 撞了重试
+  }
+}
+
+/** 取文件流；file_id 失效（换 bot）时用频道原消息 copyMessage 恢复 */
+async function fetchTelegramFile(row) {
+  const tryGet = async fileId => {
+    const j = await tg('getFile', { file_id: fileId });
+    if (!j?.ok) return null;
+    const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${j.result.file_path}`);
+    return r.ok ? r : null;
+  };
+  let r = await tryGet(row.telegramFileId);
+  if (r) return r;
+  const chatId = Number(row.chatId);
+  if (chatId < 0 && row.messageId) {
+    const copy = await tg('copyMessage', { chat_id: chatId, from_chat_id: chatId, message_id: row.messageId });
+    const m = copy?.result;
+    if (m) {
+      const f = extractFile(m);
+      if (f) { r = await tryGet(f.fileId); if (r) await store.updateFileId(row.shortCode, f.fileId); }
+      await tg('deleteMessage', { chat_id: chatId, message_id: m.message_id }).catch(() => {});
+    }
+  }
+  return r;
+}
+
+// ---------- Web ----------
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_MB * 1024 * 1024 } });
+
+const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
+<style>body{margin:0;font-family:system-ui,sans-serif;color:#eaf2ff;background:radial-gradient(1000px 600px at 80% -10%,#1d4e89,transparent),linear-gradient(160deg,#06121f,#0a1f38 60%,#071527);min-height:100vh}
+.wrap{max-width:760px;margin:0 auto;padding:28px 16px}.card{background:rgba(255,255,255,.06);border:1px solid rgba(140,190,255,.25);border-radius:16px;padding:20px;backdrop-filter:blur(8px)}
+a{color:#7cc4ff}button,.btn{background:linear-gradient(90deg,#0ea5e9,#2563eb);color:#fff;border:0;border-radius:10px;padding:10px 18px;cursor:pointer;text-decoration:none;display:inline-block}
+input{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid rgba(140,190,255,.35);background:rgba(0,0,0,.25);color:#fff;margin:8px 0}
+.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid rgba(140,190,255,.15)}small{color:#9db8d6}</style></head>
+<body><div class="wrap">${body}</div></body></html>`;
+
+app.get('/', async (req, res) => {
+  const rows = await store.list(30).catch(() => []);
+  const list = rows.map(r => `<div class="row"><div><a href="/s/${r.shortCode}">${esc(r.fileName)}</a><br><small>${fmtSize(r.sizeBytes)} · 下载 ${r.downloads} · ${new Date(r.createdAt).toLocaleString('zh-CN')}</small></div><a class="btn" href="/d/${r.shortCode}">下载</a></div>`).join('') || '<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
+  res.send(page('文件分享', `<h1>📁 文件分享</h1><div class="card">
+    <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>上限 ${MAX_MB}MB，文件存电报，记录存 Prisma</small></form>
+    <p id="out"></p></div><div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
+    <script>f.onsubmit=async e=>{e.preventDefault();out.textContent='上传中…';
+    const r=await fetch('/api/upload',{method:'POST',body:new FormData(f)});const j=await r.json().catch(()=>({}));
+    out.innerHTML=j.url?('✅ 分享链接：<a href="'+j.url+'">'+j.url+'</a>'):('❌ '+(j.error||'上传失败'));if(j.url)setTimeout(()=>location.reload(),1500)};</script>`));
+});
+
+app.post('/api/upload', upload.single('file'), async (req, res) => {
+  try {
+    if (!BOT_TOKEN || !STORAGE_CHAT_ID) return res.status(500).json({ error: '服务端未配置 BOT_TOKEN / TG_STORAGE_CHAT_ID' });
+    if (!req.file) return res.status(400).json({ error: '没收到文件' });
+    const fd = new FormData();
+    fd.append('chat_id', STORAGE_CHAT_ID);
+    fd.append('document', new Blob([req.file.buffer], { type: req.file.mimetype }), req.file.originalname);
+    const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, { method: 'POST', body: fd });
+    const j = await r.json().catch(() => null);
+    if (!j?.ok) return res.status(502).json({ error: '发到电报失败：' + (j?.description || r.status) });
+    const msg = j.result, file = extractFile(msg);
+    const row = await saveShare({ file, chatId: msg.chat.id, messageId: msg.message_id, uploaderId: 'web' });
+    res.json({ ok: true, code: row.shortCode, url: shareUrl(row.shortCode) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/s/:code', async (req, res) => {
+  const row = await store.byCode(req.params.code).catch(() => null);
+  if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date()))
+    return res.status(404).send(page('不存在', '<div class="card">链接不存在或已过期。<br><a href="/">回首页</a></div>'));
+  res.send(page(row.fileName, `<div class="card"><h2>📄 ${esc(row.fileName)}</h2>
+    <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
+    ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}
+    <a class="btn" href="/d/${row.shortCode}">⬇️ 下载文件</a>
+    <p><small>分享链接：${esc(shareUrl(row.shortCode))}</small></p></div>`));
+});
+
+app.get('/d/:code', async (req, res) => {
+  const row = await store.byCode(req.params.code).catch(() => null);
+  if (!row) return res.status(404).send('not found');
+  if (!BOT_TOKEN) return res.status(500).send('BOT_TOKEN not configured');
+  const upstream = await fetchTelegramFile(row).catch(() => null);
+  if (!upstream) return res.status(502).send('文件取回失败（可能超过电报 bot 20MB 下载上限，或原文件已删除）');
+  await store.incDownloads(row.shortCode);
+  res.setHeader('Content-Type', row.mimeType || upstream.headers.get('Content-Type') || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(row.fileName)}`);
+  const len = upstream.headers.get('Content-Length'); if (len) res.setHeader('Content-Length', len);
+  const reader = upstream.body.getReader();
+  (async () => { for (;;) { const { done, value } = await reader.read(); if (done) break; res.write(Buffer.from(value)); } res.end(); })()
+    .catch(() => res.end());
+});
+
+app.get('/api/files', async (req, res) => {
+  const rows = await store.list(50).catch(() => []);
+  res.json(rows.map(r => ({ code: r.shortCode, name: r.fileName, size: r.sizeBytes?.toString() ?? null, downloads: r.downloads, url: shareUrl(r.shortCode), createdAt: r.createdAt })));
+});
+
+app.delete('/api/files/:code', async (req, res) => {
+  if (!ADMIN_PASSWORD || req.headers['x-admin-password'] !== ADMIN_PASSWORD)
+    return res.status(401).json({ error: '需要管理密码' });
+  const row = await store.remove(req.params.code);
+  res.json({ ok: !!row });
+});
+
+app.get('/health', (req, res) => res.json({ ok: true, prisma: !!prisma, bot: !!BOT_TOKEN }));
+
+// ---------- Telegram webhook ----------
+app.post('/webhook', async (req, res) => {
+  if (WEBHOOK_SECRET && req.headers['x-telegram-bot-api-secret-token'] !== WEBHOOK_SECRET)
+    return res.status(401).send('unauthorized');
+  res.send('ok'); // 先回 200，避免电报重试
+  try {
+    const msg = req.body?.message || req.body?.channel_post;
+    if (!msg) return;
+    const chatId = msg.chat.id, text = (msg.text || '').trim();
+    if (text.startsWith('/start') || text.startsWith('/help')) {
+      return void tgSend(chatId, '📁 文件分享机器人\n直接把文件/图片/视频发给我，我回你分享链接。\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
+    }
+    if (text.startsWith('/list')) {
+      const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
+      return void tgSend(chatId, rows.length
+        ? rows.map(r => `${r.fileName}\n${shareUrl(r.shortCode)}`).join('\n\n')
+        : '你还没有分享过文件，发个文件给我试试。', msg.message_id);
+    }
+    if (text.startsWith('/delete')) {
+      const code = text.split(/\s+/)[1];
+      const row = code && await store.byCode(code);
+      if (!row) return void tgSend(chatId, '没找到这条分享。', msg.message_id);
+      if (String(row.uploaderId) !== String(msg.from?.id ?? chatId))
+        return void tgSend(chatId, '只能删自己分享的。', msg.message_id);
+      await store.remove(code);
+      return void tgSend(chatId, `已删除 ${row.fileName}`, msg.message_id);
+    }
+    const file = extractFile(msg);
+    if (!file) return;
+    const row = await saveShare({
+      file, chatId, messageId: msg.message_id,
+      uploaderId: msg.from?.id ?? chatId, caption: msg.caption,
+    });
+    await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n分享链接：${shareUrl(row.shortCode)}`, msg.message_id);
+  } catch (e) { console.error('webhook error:', e); }
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} base=${BASE_URL}`));
+}
+module.exports = { app, extractFile, shortCode, fmtSize };

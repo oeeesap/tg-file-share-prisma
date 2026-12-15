@@ -1,0 +1,33 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// 一条文件分享记录。文件本体存在 Telegram，Prisma 只存元数据，
+/// 这样不占数据库空间，下载时由服务端代理从 Telegram 拉取（不暴露 bot token）。
+model FileShare {
+  id                   String    @id @default(cuid())
+  shortCode            String    @unique
+  fileName             String
+  mimeType             String?
+  sizeBytes            BigInt?
+  telegramFileId       String
+  telegramFileUniqueId String?
+  /// 文件所在会话（频道/群/私聊）。换 bot 后可用 chatId+messageId 复制原消息恢复 file_id。
+  chatId               String?
+  messageId            Int?
+  uploaderId           String?
+  caption              String?
+  downloads            Int       @default(0)
+  isPublic             Boolean   @default(true)
+  expiresAt            DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@index([createdAt])
+  @@index([uploaderId])
+}
