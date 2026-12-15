@@ -376,15 +376,19 @@ app.get('/', requireAuthPage, async (req, res) => {
     const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
     const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败'};
     async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json();
-      otasks.innerHTML=(j.tasks||[]).map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'+(stTxt[t.status]||t.status)+' '+Math.round(t.progress||0)+'%'+(t.error?' · '+escH(t.error):'')+'</small></div>'
+      otasks.innerHTML=(j.tasks||[]).map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'+(stTxt[t.status]||t.status)+' '+Math.round(t.progress||0)+'%'
+      +(t.status==='downloading'&&!(t.progress>0)?' · 找源中，0% 是在等源':'')
+      +(t.error?' · '+escH(t.error):'')+'</small></div>'
       +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>':'<button onclick="cancelTask(\''+t.id+'\')">取消</button>')+'</div>').join('')
       ||'<p><small>还没有离线任务。</small></p>';}catch(e){}}
     window.cancelTask=async id=>{await fetch('/api/offline/'+id,{method:'DELETE'});loadTasks();};
-    of.onsubmit=async e=>{e.preventDefault();oout.textContent='提交中…';
-      const r=await fetch('/api/offline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link:of.link.value})});
+    of.onsubmit=async e=>{e.preventDefault();const btn=of.querySelector('button');btn.disabled=true;
+      oout.textContent='提交中…（磁力提交后先找源，任务列表里 0% 是在等源，不是没反应）';
+      try{const r=await fetch('/api/offline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link:of.link.value})});
       const j=await r.json().catch(()=>({}));
-      oout.textContent=j.ok?('✅ 已开始离线下载：'+j.task.name+'，下好后机器人会回下载地址'):('❌ '+(j.error||'提交失败'));
-      if(j.ok)of.link.value='';loadTasks();};
+      oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度'):('✅ 已开始离线下载：'+j.task.name+'，先找源（0% 正常），下好后机器人会回下载地址')):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));
+      if(j.ok)of.link.value='';}catch(err){oout.textContent='❌ 提交失败：'+err.message}
+      btn.disabled=false;loadTasks();};
     tf.onsubmit=async e=>{e.preventDefault();oout.textContent='提交种子中…';
       const r=await fetch('/api/offline/torrent',{method:'POST',body:new FormData(tf)});
       const j=await r.json().catch(()=>({}));

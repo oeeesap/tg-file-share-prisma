@@ -281,15 +281,55 @@ module.exports = function createOffline(deps) {
     }
     const args = ['--dir=' + dir, '--seed-time=0', '--max-connection-per-server=8', '--split=8',
       '--min-split-size=1M', '--continue=true', '--auto-file-renaming=false', '--follow-torrent=true',
-      '--summary-interval=5', '--console-log-level=warn', '--bt-stop-timeout=3600', input];
+      '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=3600'];
+    if (task.kind === 'magnet-bt' || task.kind === 'torrent') {
+      // 裸磁力（只有 xt、没 tr/dn）只能靠 DHT 找源，无入站端口时很慢：
+      // 补公共 tracker + DHT 入口 + 持久化 DHT 路由表，提高找到源的概率
+      const trackers = [
+        'udp://tracker.opentrackr.org:1337/announce',
+        'udp://open.stealth.si:80/announce',
+        'udp://tracker.torrent.eu.org:451/announce',
+        'udp://exodus.desync.com:6969/announce',
+        'udp://tracker.dler.org:6969/announce',
+        'udp://tracker.moeking.me:6969/announce',
+        'udp://tracker.openbittorrent.com:6969/announce',
+        'https://tracker.tamersunion.org:443/announce',
+        'http://tracker.dler.org:6969/announce',
+      ].join(',');
+      fs.mkdirSync(DIR, { recursive: true });
+      args.push('--bt-tracker=' + trackers,
+        '--enable-dht=true', '--enable-peer-exchange=true', '--bt-enable-lpd=true',
+        '--dht-entry-point=router.bittorrent.com:6881',
+        '--dht-file-path=' + path.join(DIR, 'dht.dat'),
+        '--bt-max-peers=100', '--bt-request-peer-speed-limit=0');
+      taskStore.update(task.id, { error: '找源中：磁力先找源/获取文件信息，0% 是在等源，热门文件几分钟内有进度' }).catch(() => {});
+    }
+    args.push(input);
     if (task.kind === 'http') args.splice(args.length - 1, 0, '--out=' + task.name.replace(/[\\/]/g, '_'));
     const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     running.set(task.id, child);
     let tail = '';
+    let lastNote = 0;
     child.stdout.on('data', d => {
       tail = (tail + d).slice(-4000);
       const m = tail.match(/\((\d+(?:\.\d+)?)%\)/g);
-      if (m) taskStore.update(task.id, { progress: Math.min(99, Number(m[m.length - 1].match(/[\d.]+/)[0])) }).catch(() => {});
+      const pct = m ? Math.min(99, Number(m[m.length - 1].match(/[\d.]+/)[0])) : null;
+      if (pct != null && pct > 0) taskStore.update(task.id, { progress: pct }).catch(() => {});
+      // 找源阶段也要有动静：每 15 秒把连接数/速度写进任务备注，别让用户以为没反应
+      if (Date.now() - lastNote > 15000) {
+        const cn = tail.match(/CN:(\d+)/g);
+        const dl = tail.match(/DL:([\d.]+[KMG]?i?B)/g);
+        const meta = /metadata/i.test(tail);
+        if (cn || meta) {
+          lastNote = Date.now();
+          const peers = cn ? cn[cn.length - 1].slice(3) : '0';
+          const speed = dl ? dl[dl.length - 1].slice(3) : '0B';
+          const note = pct > 0
+            ? `下载中：连接 ${peers} 个源，速度 ${speed}/s`
+            : `找源中：已连接 ${peers} 个源${meta ? '，正在获取文件信息' : ''}，0% 是在等源（无入站端口，冷门文件可能很久）`;
+          taskStore.update(task.id, { error: note }).catch(() => {});
+        }
+      }
     });
     child.stderr.on('data', d => { tail = (tail + d).slice(-4000); });
     child.on('exit', async code => {
