@@ -497,7 +497,7 @@ module.exports = function createTv(deps) {
 
   function mount(app) {
     app.get('/tv', requireAuthPage, (req, res) => {
-      res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
+      res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span><span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span></div>
       <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
       <div class="card">
         <div class="vwrap"><video id="player" controls playsinline style="max-height:60vh;margin-top:0"></video></div>
@@ -623,6 +623,15 @@ module.exports = function createTv(deps) {
       });
       $('player').addEventListener('click',()=>{const v=$('player');
         if(v.muted){v.muted=false;$('perr').textContent='';}});
+      // 四色圆点正在播放指示（与分享页同款：红橙绿紫，文字后面闪耀）
+      (function(){const v=$('player'),np=$('nowplay'),npt=$('nowplaytxt');
+        if(!v||!np)return;
+        const npState=()=>{const playing=!v.paused&&!v.ended;
+          np.classList.toggle('show',playing||!!current);
+          np.classList.toggle('paused',!playing);
+          if(npt)npt.textContent=playing?'正在播放':(v.ended?'播放结束':'已暂停');};
+        ['play','playing','pause','ended','waiting'].forEach(ev=>v.addEventListener(ev,npState));
+      })();
       ['q','grp','favOnly'].forEach(id=>$(id).addEventListener('input',render));
       $('useProxy').addEventListener('change',()=>{if(current)play(current);});
       $('addF').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);
