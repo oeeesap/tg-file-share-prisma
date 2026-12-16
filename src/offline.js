@@ -745,11 +745,35 @@ module.exports = function createOffline(deps) {
         error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
       // 找源/下载状态常显：源数、已下、已转存每 15 秒写备注，别让用户只看到“链接中”。
       // 之前只在没拿到元数据时写备注，带 .torrent 元数据重启的任务永远不更新源数（2026-12-16 实测）。
-      let lastProgressAt = Date.now(); let lastDownloaded = 0;
+      let lastProgressAt = Date.now(); let lastDownloaded = 0; let noteTick = 0;
       const noteTimer = setInterval(() => {
         if (handle.cancelled) return;
         const dl = torrent.downloaded || 0;
         if (dl > lastDownloaded) { lastDownloaded = dl; lastProgressAt = Date.now(); }
+        // 独立内存刹车（每 5 秒）：读片可能堵在分片转存电报上，刹车不能只靠读片循环。
+        // store 超上限就淘汰读指针窗口外的片并清 bitfield（以后重下），撤选+限速停新请求。
+        const st = EvictStore.last;
+        if (st && st.bytes > STREAM_STORE_CAP && torrent.metadata && handle.readPiece != null) {
+          const evicted = st.evictOutside(handle.readPiece,
+            Math.min(handle.endPiece ?? handle.readPiece, handle.readPiece + (handle.windowPieces || 8) - 1));
+          if (evicted.length) {
+            try {
+              const Piece = require('torrent-piece');
+              for (const i of evicted) {
+                torrent.bitfield.set(i, false);
+                torrent.pieces[i] = new Piece(i === torrent.pieces.length - 1 ? torrent.lastPieceLength : torrent.pieceLength);
+                torrent._reservations[i] = [];
+              }
+              console.log('流式刹车淘汰窗口外分片', evicted.length, '片，storeMB=', Math.round(st.bytes / 1048576));
+            } catch (e) { console.error('刹车淘汰失败:', e.message); }
+          }
+          if (Array.isArray(torrent._selections)) torrent._selections = [];
+          handle.selReset = true;
+          try { client.throttleDownload(1024); } catch {}
+        } else if (st && st.bytes < STREAM_STORE_LOW) {
+          try { client.throttleDownload(-1); } catch {}
+        }
+        if (++noteTick % 3) return; // 备注 15 秒写一次，刹车 5 秒一次
         const peers = torrent.numPeers || 0;
         state.streamPeers = peers; state.streamDownloadedMB = Math.round(dl / 1048576);
         state.streamSpeedKBs = Math.round((torrent.downloadSpeed || 0) / 1024);
@@ -758,7 +782,7 @@ module.exports = function createOffline(deps) {
           ? `找源/获取文件信息中：已连接 ${peers} 个源，还没拿到文件信息（无入站端口，冷门文件可能很久）`
           : `边下边转存中：已连接 ${peers} 个源，速度 ${speed}，已下 ${fmtMB(dl)}${task.size ? ' / 共 ' + fmtMB(task.size) : ''}，已转存 ${fmtMB(task.uploadedBytes || 0)}（${task.chunkCount || 0} 片）`;
         taskStore.update(task.id, { error: note }).catch(() => {});
-      }, 15000);
+      }, 5000);
       handle.noteTimer = noteTimer;
       try {
         await new Promise((resolve, reject) => {
@@ -854,9 +878,12 @@ module.exports = function createOffline(deps) {
           selFrom = from; selTo = to;
         };
         let pos = uploader.uploaded; // 文件内偏移
+        handle.endPiece = endPiece; handle.windowPieces = windowPieces;
         while (pos < file.length) {
           if (handle.cancelled) return;
           const piece = Math.floor((file.offset + pos) / pieceLen);
+          handle.readPiece = piece;
+          if (handle.selReset) { handle.selReset = false; selFrom = -1; selTo = -1; }
           // 硬刹车：内存分片超上限就撤掉窗口选择，不再请求新片，等转存排空再选回来。
           // pause/throttle 实测都挡不住已有 peer 继续下（store 涨到 70MB+），撤选才停新请求。
           if (store && store.bytes > STREAM_STORE_CAP && !(torrent.bitfield && torrent.bitfield.get(piece))) {

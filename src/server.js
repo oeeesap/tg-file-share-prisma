@@ -241,7 +241,9 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
   fd.append('chat_id', STORAGE_CHAT_ID);
   fd.append('disable_notification', 'true'); // 分片静默发送，不刷屏提醒
   fd.append('document', new Blob([buffer], { type: mimeType || 'application/octet-stream' }), name);
-  const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, { method: 'POST', body: fd });
+  // 必须有超时：上传挂住会堵死流式读片，下载还在囤内存分片直到 OOM（2026-12-16 实测）
+  const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
+    { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) });
   const j = await r.json().catch(() => null);
   if (!j?.ok) throw new Error('发到电报失败：' + (j?.description || r.status));
   const msg = j.result;
