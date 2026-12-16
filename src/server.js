@@ -841,7 +841,7 @@ app.get('/s/:code', async (req, res) => {
     </div>` : '';
   const playLines = (kind === 'video' || kind === 'audio') ? await playLinesWithIp() : [];
   const lineBar = playLines.length ? `<div class="btnrow region-panel" id="linebar">
-    <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${playLines[0].country} · ${playLines[0].name}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span><span class="eq"><i></i><i></i><i></i><i></i></span>
+    <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${playLines[0].country} · ${playLines[0].name}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
     ${playLines.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${l.country}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
     </div>` : '';
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">

@@ -519,7 +519,7 @@ module.exports = function createTv(deps) {
     app.get('/tv', requireAuthPage, async (req, res) => {
       const lines = playLinesWithIp ? await playLinesWithIp().catch(() => []) : [];
       const lineBar = lines.length ? `<div class="btnrow region-panel" id="tvlinebar">
-        <span class="qnow" id="tvlinenow">当前线路：${flagImg(lines[0].cc)}${lines[0].country} · ${lines[0].name}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}</span><span class="eq"><i></i><i></i><i></i><i></i></span>
+        <span class="qnow" id="tvlinenow">当前线路：${flagImg(lines[0].cc)}${lines[0].country} · ${lines[0].name}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}</span>
         ${lines.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${l.country}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
         </div>` : '';
       res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span><span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span></div>
