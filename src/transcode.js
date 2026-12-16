@@ -144,7 +144,7 @@ module.exports = function createTranscode(deps) {
     });
   }
 
-  async function enqueueShare(row, { force = false } = {}) {
+  async function enqueueShare(row, { force = false, priority = false } = {}) {
     if (!row || mediaKind(row.fileName, row.mimeType) !== 'video') return [];
     const out = [];
     for (const q of QUALITIES) {
@@ -155,7 +155,9 @@ module.exports = function createTranscode(deps) {
       v.status = 'queued'; v.error = ''; v.progress = exist?.progress || 0;
       await vstore.upsert(v).catch(() => {});
       if (!queuedKeys.has(keyOf(row.shortCode, q)) && !(running && running.code === row.shortCode && running.quality === q)) {
-        queue.push({ code: row.shortCode, quality: q, row });
+        // 用户打开分享页的档位插队到前面，别让后台补生成的旧文件挡住正在看的
+        if (priority) queue.unshift({ code: row.shortCode, quality: q, row });
+        else queue.push({ code: row.shortCode, quality: q, row });
         queuedKeys.add(keyOf(row.shortCode, q));
       }
       out.push(v);
@@ -186,10 +188,15 @@ module.exports = function createTranscode(deps) {
   async function runJob({ code, quality, row }) {
     const exist = await vstore.get(code, quality).catch(() => null);
     const attempts = (exist?.attempts || 0) + 1;
-    const bin = await ensureFfmpeg();
+    let bin = await ensureFfmpeg();
+    if (!bin) { await new Promise(r => setTimeout(r, 15000)); bin = await ensureFfmpeg(); }
     if (!bin) {
-      await vstore.upsert({ shareCode: code, quality, status: 'failed', progress: 0,
-        error: 'ffmpeg 没装上（磁盘/网络），稍后打开分享页会自动重试', attempts }).catch(() => {});
+      await vstore.upsert({ shareCode: code, quality, status: 'queued', progress: 0,
+        error: 'ffmpeg 正在安装，装好自动开始', attempts: attempts - 1 }).catch(() => {});
+      if (!queuedKeys.has(keyOf(code, quality))) {
+        queue.push({ code, quality, row }); queuedKeys.add(keyOf(code, quality));
+      }
+      schedulePump(60000);
       return;
     }
     const inputUrl = inputUrlFor(row);
@@ -297,7 +304,7 @@ module.exports = function createTranscode(deps) {
       try {
         const rows = await listShares(20).catch(() => []);
         for (const row of rows.filter(r => mediaKind(r.fileName, r.mimeType) === 'video'
-          && Number(r.sizeBytes || 0) >= 5 * 1048576).slice(0, 10))
+          && Number(r.sizeBytes || 0) >= 5 * 1048576).slice(0, 3))
           await enqueueShare(row).catch(() => {});
       } catch (e) { console.error('transcode init scan:', e.message); }
     }, 45000).unref?.();

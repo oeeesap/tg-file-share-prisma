@@ -635,7 +635,7 @@ app.get('/s/:code', async (req, res) => {
   const kind = mediaKind(row.fileName, row.mimeType);
   const pUrl = playUrl(row.shortCode, req);
   // 打开分享页也触发补生成（已有文件/失败重试），后台排队不挡页面
-  if (kind === 'video') transcode.enqueueShare(row).catch(() => {});
+  if (kind === 'video') transcode.enqueueShare(row, { priority: true }).catch(() => {});
   const variants = kind === 'video' ? await transcode.variantsFor(row).catch(() => []) : [];
   const vLabel = v => v.status === 'done' ? `${v.quality}p`
     : v.status === 'skipped' ? `${v.quality}p（原画更低）`
