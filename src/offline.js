@@ -596,6 +596,41 @@ module.exports = function createOffline(deps) {
         if (this.chunks[i].size !== CHUNK_BYTES) throw new Error(`第 ${i + 1} 片大小不对`);
       return this.chunks;
     }
+    // 缺口补片：上传缺失段并插入正确位置（不是追加到末尾）
+    async insertChunkAt(index, buf) {
+      const rec = await uploadChunkRetry(buf, this.fileName);
+      rec.size = buf.length;
+      rec.sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      this.chunks.splice(index, 0, rec);
+      this.uploaded += buf.length;
+      this.received = this.uploaded;
+      this.gapUnknown = false;
+      await this.persist(`已补上缺失的第 ${index + 1} 片（${fmtMB(buf.length)}），分片记录已对齐`);
+    }
+  }
+  // 定位丢失的整片：记录里每片有 sha256，二分比对文件段哈希，
+  // 只下载约 log2(片数) 个 4MB 段找缺口，不重下整文件、不重传已转存分片。
+  // readSegment(i) 返回文件第 i 段（4MB）内容。找到后只补那一片。
+  async function repairGap(uploader, readSegment) {
+    const chunks = uploader.chunks;
+    const full = chunks.length - (chunks.length && chunks[chunks.length - 1].size < CHUNK_BYTES ? 1 : 0);
+    if (!full || chunks.slice(0, full).some(c => !c.sha256))
+      throw new Error('分片记录缺 sha256，定位不了缺口位置，已中止避免生成损坏文件');
+    const cache = new Map();
+    const seg = async i => {
+      if (!cache.has(i)) cache.set(i, await readSegment(i));
+      return cache.get(i);
+    };
+    let lo = 0, hi = full; // 缺口在 [lo,hi]：lo 之前记录与文件段对齐
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const buf = await seg(mid);
+      const hash = crypto.createHash('sha256').update(buf).digest('hex');
+      if (hash === chunks[mid].sha256) lo = mid + 1; else hi = mid;
+    }
+    const buf = await seg(lo);
+    console.log('流式缺口定位: 缺第', lo + 1, '片, 补', buf.length, '字节');
+    await uploader.insertChunkAt(lo, buf);
   }
   async function finishStreamFile(task, uploader, fileName, fileSize, req) {
     const chunks = await uploader.finish();
@@ -661,6 +696,19 @@ module.exports = function createOffline(deps) {
       await taskStore.update(task.id, { mode: 'stream', name: fileName, size: total,
         error: `边下边转存中：直链流式下载，满 4MB 转存电报${uploaded ? '，从已转存 ' + fmtMB(uploaded) + ' 续传' : ''}` });
       let uploader = new ChunkUploader(task, fileName, total, { chunks, uploaded });
+      if (uploader.gapUnknown) {
+        await taskStore.update(task.id, { error: '发现一整片分片记录丢失，正在定位缺口只补那一片（已转存分片不重传）…' });
+        await repairGap(uploader, async i => {
+          const start = i * CHUNK_BYTES;
+          const r = await fetch(task.link, { redirect: 'follow',
+            headers: { Range: `bytes=${start}-${start + CHUNK_BYTES - 1}` },
+            signal: AbortSignal.timeout(120000) });
+          if (r.status !== 206) throw new Error('服务器不支持 Range，定位不了缺口，已中止避免生成损坏文件');
+          const buf = Buffer.from(await r.arrayBuffer());
+          if (buf.length !== CHUNK_BYTES) throw new Error('补片段大小不对，已中止');
+          return buf;
+        });
+      }
       let attempts = 0;
       for (;;) {
         if (handle.cancelled) return; // cancelTask 已处理状态
@@ -890,6 +938,42 @@ module.exports = function createOffline(deps) {
             `边下边转存中：${fileName} 已转存 ${fmtMB(up.uploaded)}（${up.chunks.length} 片）/ 共 ${fmtMB(file.length)}，已连接 ${torrent.numPeers || 0} 个源，速度 ${fmtMB(torrent.downloadSpeed || 0)}/s` }).catch(() => {});
         };
         await saveStreamState(task, st);
+        if (uploader.gapUnknown) {
+          await taskStore.update(task.id, { error: '发现一整片分片记录丢失，正在定位缺口只补那一片（已转存分片不重传）…' });
+          await repairGap(uploader, async i => {
+            // 只选这一段的 piece 下载比对哈希，读完淘汰，不囤内存
+            const start = i * CHUNK_BYTES;
+            const end = Math.min(start + CHUNK_BYTES, file.length);
+            const fromP = Math.floor((file.offset + start) / torrent.pieceLength);
+            const toP = Math.floor((file.offset + end - 1) / torrent.pieceLength);
+            handle.readPiece = fromP; handle.endPiece = toP; handle.windowPieces = toP - fromP + 1;
+            try { torrent.select(fromP, toP, true); torrent.critical(fromP, Math.min(toP, fromP + 2)); } catch {}
+            const parts = [];
+            let waitStart = Date.now();
+            for (let piece = fromP; piece <= toP; piece++) {
+              while (!torrent.bitfield || !torrent.bitfield.get(piece)) {
+                if (handle.cancelled) throw new Error('已取消');
+                if (Date.now() - waitStart > 10 * 60 * 1000)
+                  throw new Error('补片找源超时：缺失段 10 分钟没下到，可以点重试再试');
+                if (store && store.bytes > STREAM_STORE_CAP)
+                  store.evictOutside(fromP, toP);
+                await new Promise(r => setTimeout(r, 1000));
+              }
+              waitStart = Date.now();
+              const buf = await new Promise((resolve, reject) =>
+                torrent.store.get(piece, {}, (err, b) => err ? reject(err) : resolve(b)));
+              const pieceStartInFile = piece * torrent.pieceLength - file.offset;
+              const from = Math.max(0, start - pieceStartInFile);
+              const to = Math.min(buf.length, end - pieceStartInFile);
+              parts.push(buf.subarray(from, to));
+            }
+            try { torrent.deselect(fromP, toP, true); } catch {}
+            if (store) store.evictBefore(toP + 1);
+            const out = Buffer.concat(parts);
+            if (out.length !== end - start) throw new Error('补片段大小不对，已中止');
+            return out;
+          });
+        }
         // 窗口选片顺序读：只选读指针前方约 12MB 的 piece。
         // file.createReadStream 会整文件高优先全选，冷门种子前面片没源、后面片先下完，
         // 全囤在内存分片存储里，RSS 约每分钟涨 30MB、半小时 OOM 重启、找源从头来（2026-12-16 实测）。
@@ -1468,7 +1552,11 @@ module.exports = function createOffline(deps) {
     // 只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
     const tasks = await taskStore.list(50).catch(() => []);
     for (const t of tasks.filter(t => ['downloading', 'queued', 'uploading'].includes(t.status)
-      || (t.status === 'failed' && /引擎安装|引擎启动|安装超时/.test(t.error || '')))) {
+      || (t.status === 'failed' && /引擎安装|引擎启动|安装超时/.test(t.error || ''))
+      // 分片校验失败可自动修复（对账补尾片/定位缺口补整片），重启后自动排队重试，
+      // 已转存分片不重传；修复再失败就停在 failed 等用户，不循环
+      || (t.status === 'failed' && t.mode === 'stream'
+        && /分片数对不上|位置不明|转存大小对不上|合并分片/.test(t.error || '')))) {
       await taskStore.update(t.id, { status: 'queued',
         error: `排队中：重启后恢复，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
     }
@@ -1566,6 +1654,6 @@ module.exports = function createOffline(deps) {
       streamTasks: state.taskDiag || [],
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
-      shouldStream, ChunkUploader, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
+      shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT } };
 };
