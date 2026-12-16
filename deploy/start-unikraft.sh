@@ -5,11 +5,24 @@
 set -x
 DATA_DIR="${DATA_DIR:-/data}"
 mkdir -p "$DATA_DIR" /tmp/app
-if [ ! -x "$DATA_DIR/node/bin/node" ]; then
+# 先清持久卷上的引擎缓存残留（下载目录也在卷上，1GB 要留给离线文件）
+rm -f "$DATA_DIR/offline/njmule.tar.xz"
+rm -rf "$DATA_DIR"/njmule/njmule-*-static
+# Node 运行时装到 /tmp，不占持久卷（之前占卷约 120MB，离线下载因此磁盘不足退出码 9）
+if [ ! -x /tmp/node/bin/node ]; then
   cd /tmp && curl -fsSL https://nodejs.org/dist/v20.19.5/node-v20.19.5-linux-x64.tar.gz -o node.tar.gz \
-    && tar -xzf node.tar.gz && rm -rf "$DATA_DIR/node" && mv node-v20.19.5-linux-x64 "$DATA_DIR/node"
+    && tar -xzf node.tar.gz && rm -rf /tmp/node && mv node-v20.19.5-linux-x64 /tmp/node && rm -f node.tar.gz
 fi
-export PATH="$DATA_DIR/node/bin:$PATH"
+if [ -x /tmp/node/bin/node ] && /tmp/node/bin/node -v >/dev/null 2>&1; then
+  export PATH="/tmp/node/bin:$PATH"
+  rm -rf "$DATA_DIR/node" # /tmp 的能用就删卷上的旧副本，把空间还给离线下载
+elif [ -x "$DATA_DIR/node/bin/node" ]; then
+  export PATH="$DATA_DIR/node/bin:$PATH" # /tmp 装失败时兜底用卷上的旧副本
+else
+  cd /tmp && curl -fsSL https://nodejs.org/dist/v20.19.5/node-v20.19.5-linux-x64.tar.gz -o node.tar.gz \
+    && tar -xzf node.tar.gz && rm -rf "$DATA_DIR/node" && mv node-v20.19.5-linux-x64 "$DATA_DIR/node" && rm -f node.tar.gz
+  export PATH="$DATA_DIR/node/bin:$PATH"
+fi
 # 离线引擎由 node 进程延迟安装（src/offline.js），启动脚本不装，避免 apt/npm 抢内存 OOM
 cd /tmp && curl -fsSL https://codeload.github.com/oeeesap/tg-file-share-prisma/tar.gz/refs/heads/main -o app.tgz \
   && tar -xzf app.tgz && rm -rf /tmp/app && mv tg-file-share-prisma-main /tmp/app

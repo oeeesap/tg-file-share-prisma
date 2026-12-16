@@ -380,6 +380,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
+    <p><small id="odisk"></small></p>
     <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
@@ -411,13 +412,25 @@ app.get('/', requireAuthPage, async (req, res) => {
     async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>({}));
       if(!r.ok||!j.ok||!Array.isArray(j.tasks))throw new Error(j.error||('服务器返回 '+r.status));
       otaskerr.textContent='';
+      if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间约 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB），文件比可用空间大下不下。';
       otasks.innerHTML=j.tasks.map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'+(stTxt[t.status]||t.status)+' '+Math.round(t.progress||0)+'%'
+      +(t.size?' · '+(Number(t.size)/1048576).toFixed(1)+'MB':'')
       +(t.status==='downloading'&&!(t.progress>0)?' · 找源中，0% 是在等源':'')
       +(t.error?' · '+escH(t.error):'')+'</small></div>'
-      +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>':'<button type="button" data-cancel="'+escH(t.id)+'">取消</button>')+'</div>').join('')
+      +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>'
+        :'<span>'+(t.status==='failed'?'<button type="button" data-retry="'+escH(t.id)+'">重试</button> ':'')
+        +'<button type="button" data-cancel="'+escH(t.id)+'">取消</button></span>')+'</div>').join('')
       ||'<p><small>还没有离线任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」。</small></p>';
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
-    otasks.addEventListener('click',async e=>{const b=e.target.closest('[data-cancel]');if(!b)return;
+    otasks.addEventListener('click',async e=>{
+      const rb=e.target.closest('[data-retry]');
+      if(rb){rb.disabled=true;oout.textContent='⏳ 重试中…已下部分会续传。';
+        try{const r=await fetch('/api/offline/'+encodeURIComponent(rb.dataset.retry)+'/retry',{method:'POST'});
+        const j=await r.json().catch(()=>({}));
+        oout.textContent=j.ok?'✅ 已重新开始下载，看下面任务列表进度':'❌ '+(j.error||'重试失败，服务器返回 '+r.status);
+        }catch(err){oout.textContent='❌ 重试失败：'+err.message}
+        loadTasks();return;}
+      const b=e.target.closest('[data-cancel]');if(!b)return;
       await fetch('/api/offline/'+encodeURIComponent(b.dataset.cancel),{method:'DELETE'});loadTasks();});
     async function submitOffline(link){
       if(!link){oout.textContent='❌ 先把磁力/电驴地址粘贴到框里';linkInput.focus();return;}
@@ -429,7 +442,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       clearTimeout(timer);
       const j=await r.json().catch(()=>({}));
       // 不清空输入框：清掉看起来像“闪一下不见了”，留着方便核对/重试，重复提交服务端会提示已在下载
-      oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址'))
+      oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):j.retried?('✅ 之前失败的任务已重新开始：'+j.task.name+'，已下部分续传，看下面任务列表进度'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址'))
         :('❌ 提交失败：'+(j.error||'服务器返回 '+r.status)+'。地址还留在框里，可以再点一次。');
       }catch(err){oout.textContent='❌ 提交失败：'+(err.name==='AbortError'?'等太久没回应':err.message)+'。地址还留在框里，可以再点一次。';}
       btn.disabled=false;btn.textContent='开始离线下载';
@@ -517,8 +530,8 @@ app.post('/api/upload', requireAuthApi, upload.single('file'), async (req, res) 
 
 app.post('/api/offline', requireAuthApi, async (req, res) => {
   try {
-    const { task, duplicate } = await offline.createTask(req.body?.link, req, STORAGE_CHAT_ID || null);
-    res.json({ ok: true, duplicate: !!duplicate, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
+    const { task, duplicate, retried } = await offline.createTask(req.body?.link, req, STORAGE_CHAT_ID || null);
+    res.json({ ok: true, duplicate: !!duplicate, retried: !!retried, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 const uploadTorrent = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
@@ -535,6 +548,10 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
 });
 app.delete('/api/offline/:id', requireAuthApi, async (req, res) => {
   res.json({ ok: await offline.cancelTask(req.params.id) });
+});
+app.post('/api/offline/:id/retry', requireAuthApi, async (req, res) => {
+  const r = await offline.retryTask(req.params.id, req, STORAGE_CHAT_ID || null);
+  res.status(r.ok ? 200 : 400).json(r.ok ? { ok: true, task: { id: r.task.id, name: r.task.name } } : { ok: false, error: r.error });
 });
 
 app.get('/s/:code', async (req, res) => {
@@ -590,7 +607,8 @@ app.get('/health', async (req, res) => {
   const byStatus = {};
   for (const t of tasks) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
   const last = tasks[0] ? { kind: tasks[0].kind, status: tasks[0].status,
-    progress: Math.round(tasks[0].progress || 0), createdAt: tasks[0].createdAt } : null;
+    progress: Math.round(tasks[0].progress || 0), size: tasks[0].size || null,
+    createdAt: tasks[0].createdAt } : null;
   res.json({
     ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
     storageChat: !!STORAGE_CHAT_ID,
@@ -724,10 +742,12 @@ app.post('/webhook', async (req, res) => {
     }
     if (/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(text)) {
       try {
-        const { task, duplicate } = await offline.createTask(text, req, chatId);
+        const { task, duplicate, retried } = await offline.createTask(text, req, chatId);
         return void tgSend(chatId, duplicate
           ? `⏳ 这个已经在离线下载了：${task.name}，下好我回你下载地址。`
-          : `⚡ 开始离线下载：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
+          : retried
+            ? `⚡ 之前失败的任务已重新开始：${task.name}，已下部分续传。/offline 看进度。`
+            : `⚡ 开始离线下载：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
       } catch (e) {
         return void tgSend(chatId, '❌ ' + e.message, msg.message_id);
       }

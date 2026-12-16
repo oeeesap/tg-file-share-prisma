@@ -132,6 +132,97 @@ module.exports = function createOffline(deps) {
 
   const hasBin = name => ['/usr/bin/', '/usr/local/bin/', '/bin/'].some(p => fs.existsSync(p + name));
 
+  // ---------- 磁盘空间：下载目录在 1GB 持久卷上，Node/引擎/残留都会挤占 ----------
+  const RESERVE_BYTES = 32 * 1024 * 1024; // 留给配置/日志/控制文件的余量
+  function diskInfo(dir) {
+    try {
+      const s = fs.statfsSync(dir);
+      return { totalMB: Math.round(s.blocks * s.bsize / 1048576),
+        freeMB: Math.round(s.bavail * s.bsize / 1048576), freeBytes: s.bavail * s.bsize };
+    } catch { return null; }
+  }
+  // 目录实际占用（按磁盘块算，稀疏文件不虚报）
+  function dirDiskBytes(dir) {
+    let total = 0;
+    try {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, e.name);
+        try {
+          if (e.isDirectory()) total += dirDiskBytes(p);
+          else { const st = fs.statSync(p); total += (st.blocks || 0) * 512 || st.size; }
+        } catch {}
+      }
+    } catch {}
+    return total;
+  }
+  // 清理可安全清理的缓存/残留：引擎压缩包、解压副本、已完成/未知任务的下载目录。
+  // 失败任务的目录保留（重试时 aria2 --continue 续传已下部分），用户文件和配置不动。
+  async function cleanupStale() {
+    try { if (njBin()) fs.rmSync(path.join(DIR, 'njmule.tar.xz'), { force: true }); } catch {}
+    try {
+      const njDir = path.join(DATA_DIR, 'njmule');
+      if (fs.existsSync(path.join(njDir, 'njmule')))
+        for (const n of fs.readdirSync(njDir))
+          if (/^njmule-.*-static$/.test(n)) fs.rmSync(path.join(njDir, n), { recursive: true, force: true });
+    } catch {}
+    try {
+      const tasks = await taskStore.list(100).catch(() => []);
+      const keep = new Set(tasks.filter(t => ['downloading', 'queued', 'uploading', 'failed'].includes(t.status)).map(t => t.id));
+      if (fs.existsSync(INCOMING))
+        for (const n of fs.readdirSync(INCOMING))
+          if (!keep.has(n)) fs.rmSync(path.join(INCOMING, n), { recursive: true, force: true });
+    } catch (e) { console.error('offline cleanup:', e.message); }
+  }
+  // 空间预检：文件比可用空间大就提前说人话，别下到一半 aria2 退出码 9
+  function spaceError(sizeBytes, alreadyBytes = 0) {
+    const d = diskInfo(DATA_DIR);
+    if (!d || !sizeBytes) return null;
+    const avail = d.freeBytes + alreadyBytes - RESERVE_BYTES;
+    if (sizeBytes <= avail) return null;
+    return `文件 ${fmtSize(sizeBytes)}，服务器可用空间只有 ${fmtSize(Math.max(0, avail))}，下不下（持久卷总共 ${d.totalMB}MB，还要放配置和引擎）。换个小一点的文件，或等扩容后再试`;
+  }
+  // aria2 退出码翻译成人话，保留退出码供排查，不把英文原文甩给用户
+  const ARIA2_ERR_ZH = {
+    1: '未知错误', 2: '下载超时，源太慢或没源', 3: '找不到这个资源', 5: '下载速度太慢被中止',
+    6: '网络出问题，连接不上源', 7: '下载没完成就中断了', 8: '服务器不支持断点续传',
+    9: '服务器磁盘空间不足', 10: '文件分片大小对不上，种子可能有问题',
+    11: '同一个文件已经在下载了', 12: '同一个磁力已经在下载了', 13: '文件已经存在',
+    14: '文件改名失败', 15: '打不开下载文件', 16: '创建不了下载文件', 17: '读写文件出错',
+    18: '创建不了下载目录', 19: '域名解析失败，地址可能不对', 20: '解析不了种子/磁力信息',
+    21: 'FTP 服务器拒绝了命令', 22: '服务器返回了异常响应', 23: '跳转次数太多',
+    24: '服务器要登录授权，这个地址下不了', 25: '种子信息损坏', 26: '种子文件损坏或缺信息',
+    27: '磁力地址格式不对', 28: '下载参数不对', 29: '源服务器太忙，稍后再试',
+    32: '文件校验没通过，下载内容损坏',
+  };
+  function aria2ErrorZh(code, task, dir) {
+    let msg = `下载失败：${ARIA2_ERR_ZH[code] || 'aria2 出错'}（退出码 ${code}）`;
+    if (code === 9) {
+      const d = diskInfo(DATA_DIR);
+      const already = dir ? dirDiskBytes(dir) : 0;
+      if (task.size) msg += `。文件 ${fmtSize(task.size)}，服务器可用空间约 ${fmtSize(Math.max(0, (d ? d.freeBytes : 0) + already - RESERVE_BYTES))}，下不下`;
+      else if (d) msg += `。服务器只剩 ${d.freeMB}MB 可用空间`;
+      msg += '。可以点重试（已下部分会续传），或换小一点的文件';
+    } else if ([2, 6, 29].includes(code)) msg += '。可以点重试再试一次';
+    return msg;
+  }
+  // 磁力拿到种子信息后 aria2 会在下载目录存 <hash>.torrent，读出真实文件名/大小回写任务
+  function readMetadata(task, dir) {
+    try {
+      const f = fs.readdirSync(dir).find(n => n.endsWith('.torrent') && n !== 'task.torrent');
+      if (!f) return null;
+      const meta = parseTorrent(fs.readFileSync(path.join(dir, f)));
+      if (meta.name && task.name === 'magnet-download') {
+        task.name = cleanShareName(meta.name);
+        taskStore.update(task.id, { name: task.name }).catch(() => {});
+      }
+      if (meta.size && task.size !== meta.size) {
+        task.size = meta.size;
+        taskStore.update(task.id, { size: meta.size }).catch(() => {});
+      }
+      return meta;
+    } catch { return null; }
+  }
+
   // ---------- 任务存储：Prisma offline_tasks 表，没有库时内存 ----------
   const taskStore = {
     async create(t) {
@@ -159,11 +250,12 @@ module.exports = function createOffline(deps) {
     async update(id, patch) {
       const prisma = getPrisma();
       if (prisma) {
-        const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name' };
+        const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name', size: 'size' };
         for (const [k, v] of Object.entries(patch)) {
           if (!cols[k]) continue;
           await prisma.$executeRawUnsafe(
-            `UPDATE offline_tasks SET ${cols[k]}=$1, updated_at=NOW() WHERE id=$2`, v, id).catch(() => {});
+            `UPDATE offline_tasks SET ${cols[k]}=$1, updated_at=NOW() WHERE id=$2`,
+            k === 'size' && v != null ? BigInt(v) : v, id).catch(() => {});
         }
       } else { const t = memTasks.get(id); if (t) Object.assign(t, patch); }
     },
@@ -281,6 +373,8 @@ module.exports = function createOffline(deps) {
     }
     const args = ['--dir=' + dir, '--seed-time=0', '--max-connection-per-server=8', '--split=8',
       '--min-split-size=1M', '--continue=true', '--auto-file-renaming=false', '--follow-torrent=true',
+      // 不预分配：aria2 默认 prealloc 会先把整个文件占满 1GB 持久卷，文件稍大就退出码 9 磁盘不足
+      '--file-allocation=none', '--disk-cache=16M', '--bt-save-metadata=true',
       '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=3600'];
     if (task.kind === 'magnet-bt' || task.kind === 'torrent') {
       // 裸磁力（只有 xt、没 tr/dn）只能靠 DHT 找源，无入站端口时很慢：
@@ -308,8 +402,18 @@ module.exports = function createOffline(deps) {
     if (task.kind === 'http') args.splice(args.length - 1, 0, '--out=' + task.name.replace(/[\\/]/g, '_'));
     const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     running.set(task.id, child);
+    // 拿到种子信息就回写真实文件名/大小；文件比可用空间大就提前停，别下满磁盘才失败
+    let spaceFailMsg = '';
+    const metaTimer = setInterval(() => {
+      const meta = readMetadata(task, dir);
+      if (meta && meta.size) {
+        const err = spaceError(meta.size, dirDiskBytes(dir));
+        if (err) { spaceFailMsg = err; clearInterval(metaTimer); try { child.kill(); } catch {} }
+      }
+    }, 5000);
     console.log('离线任务启动 aria2', task.kind, task.hash || '', task.name);
     child.on('error', e => { // spawn 失败没人接会把整个面板进程打崩（页面闪退）
+      clearInterval(metaTimer);
       running.delete(task.id);
       console.error('aria2 启动失败', task.id, e.message);
       failTask(task, 'aria2 引擎启动失败：' + e.message, chatId);
@@ -339,9 +443,15 @@ module.exports = function createOffline(deps) {
     });
     child.stderr.on('data', d => { tail = (tail + d).slice(-4000); });
     child.on('exit', async code => {
+      clearInterval(metaTimer);
       running.delete(task.id);
+      readMetadata(task, dir); // 失败也要把真实文件名/大小记下来，任务列表才看得懂
       try {
-        if (code !== 0) throw new Error('aria2 下载失败（退出码 ' + code + '）' + tail.slice(-200));
+        if (spaceFailMsg) throw new Error(spaceFailMsg);
+        if (code !== 0) {
+          console.error('aria2 退出', code, task.kind, tail.slice(-300));
+          throw new Error(aria2ErrorZh(code, task, dir));
+        }
         const files = [];
         const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(e => {
           const p = path.join(d, e.name);
@@ -368,6 +478,8 @@ module.exports = function createOffline(deps) {
       if (!r.ok) throw new Error('直链返回 ' + r.status);
       const total = Number(r.headers.get('content-length')) || task.size || 0;
       if (total > MAX_MB * 1024 * 1024) throw new Error('文件超过上限 ' + MAX_MB + 'MB');
+      const sErr = spaceError(total);
+      if (sErr) throw new Error(sErr);
       const ws = fs.createWriteStream(dest);
       let got = 0;
       const reader = r.body.getReader();
@@ -393,9 +505,24 @@ module.exports = function createOffline(deps) {
       throw new Error(`文件 ${fmtSize(parsed.size)} 超过上限 ${MAX_MB}MB`);
     const r = ready();
     if (!r.ok) throw new Error(r.error);
-    const existing = (await taskStore.list(50)).find(t =>
+    await cleanupStale();
+    const tasks = await taskStore.list(50);
+    const existing = tasks.find(t =>
       t.hash && parsed.hash && t.hash === parsed.hash && ['downloading', 'uploading', 'queued'].includes(t.status));
     if (existing) return { task: existing, duplicate: true };
+    // 同一磁力之前失败过：复活原任务续传已下部分，不新建、不被重复 hash 挡住
+    const failed = tasks.find(t => t.hash && parsed.hash && t.hash === parsed.hash && t.status === 'failed');
+    if (failed) {
+      const already = dirDiskBytes(path.join(INCOMING, failed.id));
+      const err = spaceError(failed.size || parsed.size, already);
+      if (err) { await taskStore.update(failed.id, { error: err }); throw new Error(err); }
+      failed.status = 'downloading';
+      await taskStore.update(failed.id, { status: 'downloading', error: '重试中：续传已下部分…' });
+      startTask(failed, req, chatId).catch(e => failTask(failed, e.message, chatId));
+      return { task: failed, retried: true };
+    }
+    const err = spaceError(parsed.size);
+    if (err) throw new Error(err);
     const task = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
       name: cleanShareName(parsed.name), size: parsed.size, hash: parsed.hash || '', status: 'downloading' };
     await taskStore.create(task);
@@ -476,7 +603,7 @@ module.exports = function createOffline(deps) {
       if (!hasBin('aria2c')) {
         console.log('安装 aria2…');
         await new Promise(r => execFile('bash', ['-c',
-          'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2 xz-utils'],
+          'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2 xz-utils && apt-get clean && rm -rf /var/lib/apt/lists/*'],
           { timeout: 600000 }, (e, so, se) => { if (e) console.error('aria2 安装失败:', String(se || e.message).slice(-300)); r(); }));
       }
       if (!njBin()) {
@@ -490,6 +617,9 @@ module.exports = function createOffline(deps) {
             { timeout: 120000 }, (e, so, se) => { if (e) console.error('njMule 解压失败:', String(se || e.message).slice(-300)); r(); }));
           const inner = path.join(dir, 'njmule-0.9.0-linux-x64-static', 'njmule');
           if (fs.existsSync(inner)) { fs.copyFileSync(inner, path.join(dir, 'njmule')); fs.chmodSync(path.join(dir, 'njmule'), 0o755); }
+          // 压缩包和解压副本都删掉，别占持久卷（下载目录也在卷上）
+          fs.rmSync(tarPath, { force: true });
+          fs.rmSync(path.join(dir, 'njmule-0.9.0-linux-x64-static'), { recursive: true, force: true });
         } else console.error('njMule 下载失败');
       }
       console.log('离线引擎就绪: aria2=' + hasBin('aria2c') + ' njmule=' + !!njBin());
@@ -502,10 +632,11 @@ module.exports = function createOffline(deps) {
     state.amule = !!njBin();
     state.aria2 = hasBin('aria2c');
     fs.mkdirSync(INCOMING, { recursive: true });
-    // 恢复未完成任务
+    await cleanupStale();
+    // 恢复未完成任务；只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
     const tasks = await taskStore.list(50).catch(() => []);
     for (const t of tasks.filter(t => ['downloading', 'queued'].includes(t.status)
-      || (t.status === 'failed' && /aria2|引擎/.test(t.error || '')))) {
+      || (t.status === 'failed' && /引擎安装|引擎启动|安装超时/.test(t.error || '')))) {
       if (t.status === 'failed') await taskStore.update(t.id, { status: 'downloading', error: '引擎就绪后自动重试…' }).catch(() => {});
       if (t.kind === 'ed2k') { if (await ensureAmule()) njCmd(['--remote', 'add', t.link]).catch(() => {}); }
       else startTask(t, null, null).catch(e => failTask(t, e.message));
@@ -522,11 +653,31 @@ module.exports = function createOffline(deps) {
       throw new Error(`种子内容 ${fmtSize(meta.size)} 超过上限 ${MAX_MB}MB`);
     const r = ready();
     if (!r.ok) throw new Error(r.error);
+    await cleanupStale();
+    const err = spaceError(meta.size);
+    if (err) throw new Error(err);
     const task = { id: crypto.randomUUID(), link: 'torrent-file:' + buffer.toString('base64'),
       kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading' };
     await taskStore.create(task);
     startTask(task, req, chatId).catch(e => failTask(task, e.message, chatId));
     return { task };
+  }
+
+  async function retryTask(id, req, chatId) {
+    const tasks = await taskStore.list(50);
+    const t = tasks.find(x => x.id === id);
+    if (!t) return { ok: false, error: '任务不存在' };
+    if (running.has(id) || ['downloading', 'uploading', 'queued'].includes(t.status))
+      return { ok: false, error: '这个任务已经在下载了' };
+    if (t.status === 'done') return { ok: false, error: '这个任务已经完成了' };
+    await cleanupStale();
+    const already = dirDiskBytes(path.join(INCOMING, t.id));
+    const err = spaceError(t.size, already);
+    if (err) { await taskStore.update(t.id, { error: err }); return { ok: false, error: err }; }
+    t.status = 'downloading';
+    await taskStore.update(t.id, { status: 'downloading', error: '重试中：续传已下部分…' });
+    startTask(t, req, chatId).catch(e => failTask(t, e.message, chatId));
+    return { ok: true, task: t };
   }
 
   async function cancelTask(id) {
@@ -541,6 +692,7 @@ module.exports = function createOffline(deps) {
     return true;
   }
 
-  return { parseLink, parseTorrent, createTask, createTorrentTask, listTasks: () => taskStore.list(30), cancelTask, init,
-    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined }) };
+  return { parseLink, parseTorrent, createTask, createTorrentTask, listTasks: () => taskStore.list(30), cancelTask, retryTask, init,
+    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined,
+      disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }) };
 };
