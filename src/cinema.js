@@ -5,7 +5,7 @@ const cinemaBarHtml = `<div class="btnrow" id="cinemabar">
   <button type="button" class="qbtn" id="cinemabtn" aria-pressed="false">🎬 家庭影院模式：关</button>
   <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span></div>
   <div class="btnrow" id="volbar"><span class="qnow" id="volnow">🔊 音量：100%</span>
-  <input type="range" class="vol" id="volslider" min="0" max="200" step="10" value="100" aria-label="音量增益"></div>`;
+  <input type="range" class="vol" id="volslider" min="0" max="160" step="10" value="100" aria-label="音量增益"></div>`;
 const cinemaScript = `
     // 音量增益：WebAudio GainNode 放大到 200%（+压缩防爆音），默认 100%，记住设置。
     // 懒初始化：没动过滑杆且记住的是 100% 时不接管音频，零影响；动了/记住非 100% 才接管。
@@ -14,7 +14,7 @@ const cinemaScript = `
       const slider=document.getElementById('volslider'),volnow=document.getElementById('volnow');
       const el=document.getElementById('player');
       if(!el)return;
-      let vol=Math.max(0,Math.min(200,parseInt(localStorage.getItem('volgain')||'100',10)||100));
+      let vol=Math.max(0,Math.min(160,parseInt(localStorage.getItem('volgain')||'100',10)||100));
       // 家庭影院模式（模拟环绕，非真杜比）：立体声展宽+适度混响+低音/人声 EQ，记住设置
       let cinema=localStorage.getItem('cinema-mode')==='1';
       const cinemaBtn=document.getElementById('cinemabtn'),cinemaNow=document.getElementById('cinemanow');
@@ -47,7 +47,11 @@ const cinemaScript = `
           // 温和压缩防抽吸：原 -12dB/12:1 快攻慢放，5.1 源片对白小、音效大时音量忽大忽小
           comp.threshold.value=-16;comp.ratio.value=4;comp.knee.value=20;
           comp.attack.value=0.01;comp.release.value=0.4;
-          comp.connect(actx.destination);
+          // 真 limiter 收尾防削波破音：增益160%+EQ叠加峰值必超0dB，普通压缩挡不住
+          const limiter=actx.createDynamicsCompressor();
+          limiter.threshold.value=-3;limiter.ratio.value=20;limiter.knee.value=0;
+          limiter.attack.value=0.001;limiter.release.value=0.12;
+          comp.connect(limiter);limiter.connect(actx.destination);
           // 直通路（影院关时）与影院路并行，靠增益切换，无爆音
           bypassGain=actx.createGain();gainNode.connect(bypassGain);bypassGain.connect(comp);
           cinemaIn=actx.createGain();gainNode.connect(cinemaIn);
@@ -62,15 +66,15 @@ const cinemaScript = `
           treble.connect(split);
           split.connect(gLL,0);split.connect(gRL,0);split.connect(gLR,1);split.connect(gRR,1);
           gLL.connect(merge,0,0);gLR.connect(merge,0,0);gRL.connect(merge,0,1);gRR.connect(merge,0,1);
-          const cinemaOut=actx.createGain();cinemaOut.gain.value=0.92;
+          const cinemaOut=actx.createGain();cinemaOut.gain.value=0.85;
           merge.connect(cinemaOut);cinemaOut.connect(comp);
           // 适度混响：生成 1.2s 衰减脉冲，湿声 8%，营造空间感不糊
           try{
-            const len=Math.floor(actx.sampleRate*1.2),imp=actx.createBuffer(2,len,actx.sampleRate);
+            const len=Math.floor(actx.sampleRate*0.8),imp=actx.createBuffer(2,len,actx.sampleRate);
             for(let ch=0;ch<2;ch++){const d=imp.getChannelData(ch);
               for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,2.6);}
             const verb=actx.createConvolver();verb.buffer=imp;
-            const wet=actx.createGain();wet.gain.value=0.05;
+            const wet=actx.createGain();wet.gain.value=0.04;
             treble.connect(verb);verb.connect(wet);wet.connect(cinemaOut);
           }catch{}
           routeCinema();
