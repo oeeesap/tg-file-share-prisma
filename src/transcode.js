@@ -1,0 +1,319 @@
+'use strict';
+/** 在线播放分辨率档位：原画不转码，后台排队生成 720p/480p。
+ *  输入走本机 /p/:code 播放直链（支持 Range，ffmpeg 能定位 moov，不用把源文件下到卷上；
+ *  卷只有 1GB，730MB 源文件落盘必爆）。输出 fragmented MP4 管道流，满 4MB 一片
+ *  直接转存电报频道，不落盘。empty_moov 在文件头，相当于 faststart，首帧快；
+ *  关键帧间隔固定 60 帧 + frag 4 秒，拖进度定位准、不卡帧。 */
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn, execFile } = require('child_process');
+
+const QUALITIES = [720, 480];
+// 码率上限按档位封顶：720p 2.5Mbps / 480p 1.2Mbps，手机流量和弱网都流畅，
+// CRF 保画质、maxrate 防码率尖峰把播放缓冲冲卡。
+const PRESETS = {
+  720: { crf: 23, maxrate: '2500k', bufsize: '5000k', audio: '128k' },
+  480: { crf: 24, maxrate: '1200k', bufsize: '2400k', audio: '96k' },
+};
+const FFMPEG_URL = 'https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz';
+
+function parseProbe(text) {
+  const s = String(text || '');
+  const dur = s.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
+  const vid = s.match(/Video:[^\n]*?(\d{2,5})x(\d{2,5})/);
+  return {
+    durationS: dur ? Number(dur[1]) * 3600 + Number(dur[2]) * 60 + Number(dur[3]) : 0,
+    width: vid ? Number(vid[1]) : 0,
+    height: vid ? Number(vid[2]) : 0,
+  };
+}
+function parseProgressTime(text) {
+  const all = [...String(text || '').matchAll(/time=(\d+):(\d+):([\d.]+)/g)];
+  if (!all.length) return 0;
+  const m = all[all.length - 1];
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+}
+function ffmpegArgs(inputUrl, quality) {
+  const p = PRESETS[quality];
+  return ['-hide_banner', '-loglevel', 'info', '-nostdin',
+    '-i', inputUrl,
+    '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
+    '-vf', `scale=w=-2:h='min(${quality},ih)'`,
+    '-c:v', 'libx264', '-preset', 'superfast', '-profile:v', 'high', '-level', '4.1',
+    '-pix_fmt', 'yuv420p', '-crf', String(p.crf),
+    '-maxrate', p.maxrate, '-bufsize', p.bufsize,
+    '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', // 固定关键帧：拖进度/切档位定位准
+    '-threads', '1', // 1GB/1vCPU 实例：单线程+nice，不和下载抢爆
+    '-c:a', 'aac', '-b:a', p.audio, '-ac', '2',
+    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+    '-frag_duration', '4000000', '-min_frag_duration', '2000000',
+    '-f', 'mp4', 'pipe:1'];
+}
+
+module.exports = function createTranscode(deps) {
+  const { DATA_DIR, CHUNK_BYTES, sendChunkToTelegram, getPrisma, listShares, mediaKind } = deps;
+  const inputUrlFor = deps.inputUrlFor; // row -> 本机播放直链
+  const isDownloadBusy = deps.isDownloadBusy || (() => 0); // () -> 正在下载的任务数
+  const BIN_DIR = path.join(DATA_DIR, 'ffmpeg');
+  const BIN = path.join(BIN_DIR, 'ffmpeg');
+  const memVariants = new Map(); // 无 Prisma 时的兜底（本地测试）
+  const queue = []; // {code, quality}
+  const queuedKeys = new Set();
+  let running = null; // {code, quality, progress, startedAt}
+  let installing = null;
+  let pumpTimer = null;
+
+  const hasBin = name => ['/usr/bin/', '/usr/local/bin/', '/bin/'].some(p => fs.existsSync(p + name));
+  const ffmpegBin = () => fs.existsSync(BIN) ? BIN : hasBin('ffmpeg') ? 'ffmpeg' : null;
+  const keyOf = (code, q) => code + ':' + q;
+
+  // ---------- 存储：Prisma file_variants 表，重启不丢 ----------
+  const vstore = {
+    async get(code, quality) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          'SELECT * FROM file_variants WHERE share_code=$1 AND quality=$2', code, quality).catch(() => []);
+        return rows[0] ? mapRow(rows[0]) : null;
+      }
+      return memVariants.get(keyOf(code, quality)) || null;
+    },
+    async list(code) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          'SELECT * FROM file_variants WHERE share_code=$1 ORDER BY quality DESC', code).catch(() => []);
+        return rows.map(mapRow);
+      }
+      return [...memVariants.values()].filter(v => v.shareCode === code);
+    },
+    async upsert(v) {
+      const prisma = getPrisma();
+      if (prisma) {
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO file_variants (id,share_code,quality,status,progress,size,chunks_json,error,attempts,created_at,updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),NOW())
+           ON CONFLICT (share_code,quality) DO UPDATE SET status=$4,progress=$5,size=$6,chunks_json=$7,error=$8,attempts=$9,updated_at=NOW()`,
+          v.id || crypto.randomUUID(), v.shareCode, v.quality, v.status, v.progress || 0,
+          v.size != null ? BigInt(Math.round(v.size)) : null, v.chunksJson || '', v.error || '', v.attempts || 0);
+      } else memVariants.set(keyOf(v.shareCode, v.quality), { ...v });
+      return v;
+    },
+  };
+  function mapRow(r) {
+    return { id: r.id, shareCode: r.share_code, quality: Number(r.quality), status: r.status,
+      progress: Number(r.progress || 0), size: r.size != null ? Number(r.size) : null,
+      chunksJson: r.chunks_json || '', error: r.error || '', attempts: Number(r.attempts || 0) };
+  }
+
+  // ---------- ffmpeg 静态包：存持久卷（约 80MB），不走 apt 一堆依赖挤内存 ----------
+  async function ensureFfmpeg() {
+    if (ffmpegBin()) return ffmpegBin();
+    if (installing) return installing;
+    installing = (async () => {
+      try {
+        const st = fs.statfsSync(DATA_DIR);
+        const freeMB = st.bavail * st.bsize / 1048576;
+        if (freeMB < 220) throw new Error(`持久卷只剩 ${Math.round(freeMB)}MB，装不下 ffmpeg，转码跳过`);
+        fs.mkdirSync(BIN_DIR, { recursive: true });
+        const tarPath = path.join(BIN_DIR, 'ffmpeg.tar.xz');
+        console.log('下载 ffmpeg 静态包…');
+        const r = await fetch(FFMPEG_URL, { signal: AbortSignal.timeout(300000) });
+        if (!r.ok) throw new Error('ffmpeg 下载失败 HTTP ' + r.status);
+        fs.writeFileSync(tarPath, Buffer.from(await r.arrayBuffer()));
+        await new Promise((resolve, reject) => execFile('tar',
+          ['-xJf', tarPath, '-C', BIN_DIR, '--strip-components=1', '--wildcards', '*/ffmpeg'],
+          { timeout: 180000 }, e => e ? reject(e) : resolve()));
+        fs.rmSync(tarPath, { force: true });
+        if (fs.existsSync(BIN)) fs.chmodSync(BIN, 0o755);
+        console.log('ffmpeg 就绪:', ffmpegBin());
+        return ffmpegBin();
+      } catch (e) {
+        console.error('ffmpeg 安装失败:', e.message);
+        return null;
+      } finally { installing = null; }
+    })();
+    return installing;
+  }
+
+  function probe(bin, inputUrl) {
+    return new Promise(resolve => {
+      execFile(bin, ['-hide_banner', '-i', inputUrl], { timeout: 120000 },
+        (e, stdout, stderr) => resolve(parseProbe(String(stderr || '') + String(stdout || ''))));
+    });
+  }
+
+  async function enqueueShare(row, { force = false } = {}) {
+    if (!row || mediaKind(row.fileName, row.mimeType) !== 'video') return [];
+    const out = [];
+    for (const q of QUALITIES) {
+      const exist = await vstore.get(row.shortCode, q).catch(() => null);
+      if (exist && ['done', 'skipped'].includes(exist.status)) { out.push(exist); continue; }
+      if (exist && exist.status === 'failed' && (exist.attempts || 0) >= 3 && !force) { out.push(exist); continue; }
+      const v = exist || { shareCode: row.shortCode, quality: q, attempts: 0 };
+      v.status = 'queued'; v.error = ''; v.progress = exist?.progress || 0;
+      await vstore.upsert(v).catch(() => {});
+      if (!queuedKeys.has(keyOf(row.shortCode, q)) && !(running && running.code === row.shortCode && running.quality === q)) {
+        queue.push({ code: row.shortCode, quality: q, row });
+        queuedKeys.add(keyOf(row.shortCode, q));
+      }
+      out.push(v);
+    }
+    schedulePump(1000);
+    return out;
+  }
+
+  function schedulePump(delay = 5000) {
+    if (pumpTimer) return;
+    pumpTimer = setTimeout(() => { pumpTimer = null; pump().catch(e => console.error('transcode pump:', e.message)); }, delay);
+    if (pumpTimer.unref) pumpTimer.unref();
+  }
+
+  async function pump() {
+    if (running || !queue.length) return;
+    // 下载占满 2 个名额时先不转码，等下载空一点；1 个下载时单线程 nice 转码可共存
+    if (isDownloadBusy() >= 2) { schedulePump(30000); return; }
+    if (process.memoryUsage().rss > 620 * 1048576) { schedulePump(30000); return; }
+    const job = queue.shift();
+    queuedKeys.delete(keyOf(job.code, job.quality));
+    running = { code: job.code, quality: job.quality, progress: 0, startedAt: Date.now() };
+    try { await runJob(job); }
+    catch (e) { console.error('transcode job:', e.message); }
+    finally { running = null; schedulePump(2000); }
+  }
+
+  async function runJob({ code, quality, row }) {
+    const exist = await vstore.get(code, quality).catch(() => null);
+    const attempts = (exist?.attempts || 0) + 1;
+    const bin = await ensureFfmpeg();
+    if (!bin) {
+      await vstore.upsert({ shareCode: code, quality, status: 'failed', progress: 0,
+        error: 'ffmpeg 没装上（磁盘/网络），稍后打开分享页会自动重试', attempts }).catch(() => {});
+      return;
+    }
+    const inputUrl = inputUrlFor(row);
+    const info = await probe(bin, inputUrl);
+    if (info.height && info.height <= quality) {
+      await vstore.upsert({ shareCode: code, quality, status: 'skipped', progress: 100,
+        error: `原画只有 ${info.height}p，不用生成 ${quality}p`, attempts: 0 }).catch(() => {});
+      return;
+    }
+    await vstore.upsert({ shareCode: code, quality, status: 'running', progress: 0, error: '', attempts }).catch(() => {});
+    console.log(`转码开始 ${code} ${quality}p 原画 ${info.width}x${info.height} 时长 ${Math.round(info.durationS)}s`);
+    const base = String(row.fileName || 'video').replace(/\.[a-z0-9]+$/i, '');
+    const outName = `${base}_${quality}p.mp4`;
+    const chunks = [];
+    let totalOut = 0;
+    const child = spawn(hasBin('nice') ? 'nice' : bin,
+      hasBin('nice') ? ['-n', '19', bin, ...ffmpegArgs(inputUrl, quality)] : ffmpegArgs(inputUrl, quality),
+      { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderrTail = '';
+    let lastProgressAt = 0;
+    child.stderr.on('data', d => {
+      stderrTail = (stderrTail + d.toString()).slice(-4000);
+      const t = parseProgressTime(stderrTail);
+      if (info.durationS > 0 && t > 0) {
+        running.progress = Math.min(99, Math.round(t / info.durationS * 100));
+        if (Date.now() - lastProgressAt > 30000) {
+          lastProgressAt = Date.now();
+          vstore.upsert({ shareCode: code, quality, status: 'running', progress: running.progress, attempts }).catch(() => {});
+        }
+      }
+    });
+    // 输出满 4MB 一片就转存频道，上传时暂停读管道背压，内存里最多囤一片多
+    let pending = [];
+    let pendingBytes = 0;
+    let uploadError = null;
+    const flush = async (force) => {
+      while (pendingBytes >= CHUNK_BYTES || (force && pendingBytes > 0)) {
+        const take = Math.min(CHUNK_BYTES, pendingBytes);
+        const parts = [];
+        let need = take;
+        while (need > 0) {
+          const head = pending[0];
+          if (head.length <= need) { parts.push(head); pending.shift(); need -= head.length; }
+          else { parts.push(head.subarray(0, need)); pending[0] = head.subarray(need); need = 0; }
+        }
+        pendingBytes -= take;
+        const buf = Buffer.concat(parts, take);
+        let lastErr = null;
+        for (let a = 0; a < 4; a++) {
+          try { chunks.push(await sendChunkToTelegram(buf, outName, 'video/mp4')); lastErr = null; break; }
+          catch (e) { lastErr = e; await new Promise(r => setTimeout(r, 3000 * (a + 1))); }
+        }
+        if (lastErr) throw lastErr;
+        totalOut += take;
+      }
+    };
+    const exitCode = await new Promise(resolve => {
+      let flushing = Promise.resolve();
+      child.stdout.on('data', d => {
+        pending.push(Buffer.from(d)); pendingBytes += d.length;
+        if (pendingBytes >= CHUNK_BYTES && !uploadError) {
+          child.stdout.pause();
+          flushing = flushing.then(() => flush(false))
+            .catch(e => { uploadError = e; child.kill('SIGKILL'); })
+            .finally(() => { if (!child.killed) child.stdout.resume(); });
+        }
+      });
+      child.on('error', e => { uploadError = uploadError || e; resolve(-1); });
+      child.on('close', async code2 => {
+        await flushing.catch(() => {});
+        if (!uploadError && code2 === 0) {
+          try { await flush(true); } catch (e) { uploadError = e; }
+        }
+        resolve(code2);
+      });
+    });
+    if (uploadError || exitCode !== 0 || !chunks.length || totalOut < 1024) {
+      const msg = uploadError ? '转存电报失败：' + uploadError.message
+        : `转码失败（ffmpeg 退出码 ${exitCode}）` + (stderrTail ? '：' + stderrTail.slice(-200).replace(/\s+/g, ' ') : '');
+      console.error(`转码失败 ${code} ${quality}p:`, msg);
+      await vstore.upsert({ shareCode: code, quality, status: 'failed', progress: running?.progress || 0,
+        error: msg.slice(0, 300), attempts }).catch(() => {});
+      return;
+    }
+    await vstore.upsert({ shareCode: code, quality, status: 'done', progress: 100,
+      size: totalOut, chunksJson: JSON.stringify(chunks), error: '', attempts }).catch(() => {});
+    console.log(`转码完成 ${code} ${quality}p ${Math.round(totalOut / 1048576)}MB ${chunks.length} 片`);
+  }
+
+  async function variantsFor(row) {
+    const list = await vstore.list(row.shortCode).catch(() => []);
+    const byQ = new Map(list.map(v => [v.quality, v]));
+    return QUALITIES.map(q => byQ.get(q) || { shareCode: row.shortCode, quality: q, status: 'none', progress: 0 });
+  }
+
+  async function init() {
+    // 重启恢复：running 的档位重新排队（半成品分片在频道里成孤儿，不影响原画）
+    const prisma = getPrisma();
+    if (prisma) {
+      await prisma.$executeRawUnsafe(
+        "UPDATE file_variants SET status='queued', progress=0 WHERE status='running'").catch(() => {});
+    }
+    // 补生成已有视频（含 730MB 那集）：最近的视频分享入队，逐个慢慢转
+    setTimeout(async () => {
+      try {
+        const rows = await listShares(20).catch(() => []);
+        for (const row of rows.filter(r => mediaKind(r.fileName, r.mimeType) === 'video'
+          && Number(r.sizeBytes || 0) >= 5 * 1048576).slice(0, 10))
+          await enqueueShare(row).catch(() => {});
+      } catch (e) { console.error('transcode init scan:', e.message); }
+    }, 45000).unref?.();
+    schedulePump(60000); // 面板和下载先稳定，再开始吃 CPU
+  }
+
+  return {
+    QUALITIES, enqueueShare, variantsFor, init,
+    getVariant: (code, q) => vstore.get(code, q),
+    health: () => ({ ffmpeg: !!ffmpegBin(), queued: queue.length,
+      running: running ? { code: running.code, quality: running.quality, progress: running.progress,
+        runningS: Math.round((Date.now() - running.startedAt) / 1000) } : null }),
+    _test: { parseProbe, parseProgressTime, ffmpegArgs, vstore, queue },
+  };
+};
+module.exports.QUALITIES = QUALITIES;
+module.exports.parseProbe = parseProbe;
+module.exports.parseProgressTime = parseProgressTime;
+module.exports.ffmpegArgs = ffmpegArgs;

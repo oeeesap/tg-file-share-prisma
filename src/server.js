@@ -212,12 +212,13 @@ function parseChunks(row) {
   try { const c = JSON.parse(row?.chunks || 'null'); return Array.isArray(c) && c.length ? c : null; }
   catch { return null; }
 }
+let onShareSaved = null; // 转码模块挂钩：视频下好/上传后后台排队生成 720/480
 async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks }) {
   if (!file?.fileId) throw new Error('没拿到电报文件 id，换个文件再试');
   const ext = EXT_BY_MIME[file.mimeType] || 'bin';
   for (let i = 0; i < 5; i++) {
     try {
-      return await store.create({
+      const row = await store.create({
         shortCode: shortCode(), fileName: cleanShareName(file.fileName, ext), mimeType: file.mimeType || null,
         sizeBytes: file.sizeBytes, telegramFileId: file.fileId,
         telegramFileUniqueId: file.fileUniqueId,
@@ -227,15 +228,28 @@ async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks 
         caption: caption || null,
         chunks: chunks?.length ? JSON.stringify(chunks) : null,
       });
+      if (onShareSaved) onShareSaved(row).catch(() => {});
+      return row;
     } catch (e) { if (i === 4) throw e; } // shortCode 撞了重试
   }
 }
 
-/** 取一片文件流；file_id 失效（换 bot）时用频道原消息 copyMessage 恢复 */
+/** 取一片文件流；file_id 失效（换 bot）时用频道原消息 copyMessage 恢复。
+ *  getFile 下载地址短时缓存 45 分钟：播放器每次 Range/拖进度都来取片，
+ *  不缓存的话每片都要多一趟 getFile 往返，首帧和拖动都慢半拍。 */
+const filePathCache = new Map(); // fileId -> {path, exp}
 async function fetchTelegramChunk(fileId, chatIdRaw, messageId) {
   const tryGet = async id => {
+    const cached = filePathCache.get(id);
+    if (cached && cached.exp > Date.now()) {
+      const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${cached.path}`).catch(() => null);
+      if (r?.ok) return r;
+      filePathCache.delete(id); // 地址过期/失效，清掉走正常 getFile
+    }
     const j = await tg('getFile', { file_id: id });
     if (!j?.ok) return null;
+    filePathCache.set(id, { path: j.result.file_path, exp: Date.now() + 45 * 60 * 1000 });
+    if (filePathCache.size > 2000) filePathCache.clear();
     const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${j.result.file_path}`);
     return r.ok ? r : null;
   };
@@ -284,6 +298,16 @@ const offline = require('./offline')({
     : !STORAGE_CHAT_ID ? { ok: false, error: '先给电报机器人发一次 /start 记下存档会话，再来离线下载' }
     : { ok: true },
 });
+
+// ---------- 分辨率档位转码：原画 + 720 + 480，后台排队生成 ----------
+const transcode = require('./transcode')({
+  DATA_DIR, CHUNK_BYTES, sendChunkToTelegram, mediaKind,
+  getPrisma: () => prisma,
+  listShares: limit => store.list(limit),
+  inputUrlFor: row => `http://127.0.0.1:${PORT}/p/${row.shortCode}`,
+  isDownloadBusy: () => offline.health().active || 0,
+});
+onShareSaved = row => transcode.enqueueShare(row);
 
 // ---------- Web ----------
 const app = express();
@@ -610,8 +634,20 @@ app.get('/s/:code', async (req, res) => {
     return res.status(404).send(page('不存在', '<div class="card">链接不存在或已过期。<br><a href="/">回首页</a></div>'));
   const kind = mediaKind(row.fileName, row.mimeType);
   const pUrl = playUrl(row.shortCode, req);
+  // 打开分享页也触发补生成（已有文件/失败重试），后台排队不挡页面
+  if (kind === 'video') transcode.enqueueShare(row).catch(() => {});
+  const variants = kind === 'video' ? await transcode.variantsFor(row).catch(() => []) : [];
+  const vLabel = v => v.status === 'done' ? `${v.quality}p`
+    : v.status === 'skipped' ? `${v.quality}p（原画更低）`
+    : v.status === 'running' ? `${v.quality}p 生成中 ${v.progress || 0}%`
+    : v.status === 'failed' ? `${v.quality}p 生成失败`
+    : `${v.quality}p 排队中`;
+  const qualityBar = kind === 'video' ? `<div class="btnrow" id="qbar">
+    <button type="button" data-q="" class="qbtn">原画</button>
+    ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
+    </div>` : '';
   const player = kind === 'video'
-    ? `<video controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>`
+    ? `<video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>${qualityBar}`
     : kind === 'audio'
     ? `<audio controls preload="metadata" src="/p/${row.shortCode}"></audio>`
     : kind === 'image'
@@ -633,21 +669,83 @@ app.get('/s/:code', async (req, res) => {
     <script>document.getElementById('copyPlay').onclick=async e=>{
       const url=${JSON.stringify(pUrl)};
       try{await navigator.clipboard.writeText(url);e.target.textContent='✅ 已复制播放地址';}
-      catch{prompt('复制播放地址：',url);}};</script>`));
+      catch{prompt('复制播放地址：',url);}};
+    // 分辨率切换：保持播放进度和播放状态；未生成好的档位轮询状态，好了自动可点
+    const player=document.getElementById('player'),qbar=document.getElementById('qbar');
+    if(player&&qbar){
+      const code=${JSON.stringify(row.shortCode)};
+      const mark=q=>qbar.querySelectorAll('.qbtn').forEach(b=>{
+        b.style.outline=(b.dataset.q===q)?'2px solid #7cc4ff':'';});
+      mark('');
+      qbar.addEventListener('click',e=>{
+        const b=e.target.closest('.qbtn');if(!b||b.disabled)return;
+        const q=b.dataset.q,t=player.currentTime||0,wasPlaying=!player.paused;
+        player.src='/p/'+code+(q?'?q='+q:'');mark(q);
+        player.addEventListener('loadedmetadata',function h(){
+          player.removeEventListener('loadedmetadata',h);
+          try{player.currentTime=t;}catch{}
+          if(wasPlaying)player.play().catch(()=>{});
+        });
+        player.load();
+      });
+      const label=v=>v.status==='done'?v.quality+'p'
+        :v.status==='skipped'?v.quality+'p（原画更低）'
+        :v.status==='running'?v.quality+'p 生成中 '+(v.progress||0)+'%'
+        :v.status==='failed'?v.quality+'p 生成失败':v.quality+'p 排队中';
+      const poll=async()=>{
+        try{
+          const r=await fetch('/api/variants/'+code);const j=await r.json();
+          if(!j.ok)return;
+          let pending=false;
+          for(const v of j.variants){
+            const b=qbar.querySelector('[data-q="'+v.quality+'"]');if(!b)continue;
+            b.textContent=label(v);b.disabled=v.status!=='done';
+            if(['queued','running','none'].includes(v.status))pending=true;
+          }
+          if(pending)setTimeout(poll,10000);
+        }catch{setTimeout(poll,15000);}
+      };
+      if(qbar.querySelector('.qbtn[disabled]'))setTimeout(poll,8000);
+    }</script>`));
 });
+
+app.get('/api/variants/:code', async (req, res) => {
+  const row = await store.byCode(req.params.code).catch(() => null);
+  if (!row) return res.status(404).json({ ok: false, error: 'not found' });
+  const variants = await transcode.variantsFor(row).catch(() => []);
+  res.json({ ok: true, variants: variants.map(v => ({ quality: v.quality, status: v.status,
+    progress: v.progress || 0, size: v.size != null ? String(v.size) : null, error: v.error || '' })) });
+});
+/** ?q=720/480 时换成该档位的分片/大小；没生成好返回 {error}。原画返回 null 用原记录。 */
+async function variantSource(row, req) {
+  const q = Number(req.query.q || 0);
+  if (!q) return null;
+  if (!transcode.QUALITIES.includes(q)) return { error: '不支持的分辨率档位' };
+  const v = await transcode.getVariant(row.shortCode, q).catch(() => null);
+  if (!v || v.status !== 'done')
+    return { error: v?.status === 'skipped' ? `原画分辨率更低，没有 ${q}p 档` : `${q}p 还在生成中，稍后再试` };
+  let chunks = null;
+  try { chunks = JSON.parse(v.chunksJson || 'null'); } catch {}
+  if (!Array.isArray(chunks) || !chunks.length) return { error: `${q}p 记录不完整` };
+  return { chunks, size: v.size, quality: q,
+    fileName: String(row.fileName || 'video').replace(/\.[a-z0-9]+$/i, '') + `_${q}p.mp4` };
+}
 
 app.get('/d/:code', async (req, res) => {
   const row = await store.byCode(req.params.code).catch(() => null);
   if (!row) return res.status(404).send('not found');
   if (!BOT_TOKEN) return res.status(500).send('BOT_TOKEN not configured');
-  const chunks = parseChunks(row) || [{ fileId: row.telegramFileId, chatId: row.chatId, messageId: row.messageId }];
+  const vs = await variantSource(row, req);
+  if (vs?.error) return res.status(404).send(vs.error);
+  const chunks = vs?.chunks || parseChunks(row) || [{ fileId: row.telegramFileId, chatId: row.chatId, messageId: row.messageId }];
   // 先取第一片确认能下，再发响应头
   const first = await fetchTelegramChunk(chunks[0].fileId, chunks[0].chatId ?? row.chatId, chunks[0].messageId ?? row.messageId).catch(() => null);
   if (!first) return res.status(502).send('文件取回失败（机器人直发超过 20MB 的文件电报不让 bot 下载，请改用网页分片上传；或原文件已删除）');
   await store.incDownloads(row.shortCode);
-  res.setHeader('Content-Type', row.mimeType || 'application/octet-stream');
-  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(cleanShareName(row.fileName))}`);
-  if (row.sizeBytes != null) res.setHeader('Content-Length', String(row.sizeBytes));
+  res.setHeader('Content-Type', vs ? 'video/mp4' : row.mimeType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(cleanShareName(vs?.fileName || row.fileName))}`);
+  const dlSize = vs?.size ?? row.sizeBytes;
+  if (dlSize != null) res.setHeader('Content-Length', String(dlSize));
   try {
     for (let i = 0; i < chunks.length; i++) {
       const up = i === 0 ? first
@@ -667,12 +765,18 @@ app.all('/p/:code', async (req, res) => {
   const row = await store.byCode(req.params.code).catch(() => null);
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date())) return res.status(404).send('not found');
   if (!BOT_TOKEN) return res.status(500).send('BOT_TOKEN not configured');
-  const chunks = parseChunks(row) || [{ fileId: row.telegramFileId, chatId: row.chatId, messageId: row.messageId }];
-  const sizes = chunkSizes(chunks, row.sizeBytes != null ? Number(row.sizeBytes) : 0, CHUNK_BYTES);
-  const total = row.sizeBytes != null ? Number(row.sizeBytes) : sizes.reduce((a, s) => a + s, 0);
-  res.setHeader('Content-Type', contentTypeFor(row.fileName, row.mimeType));
-  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(cleanShareName(row.fileName))}`);
+  const vs = await variantSource(row, req);
+  if (vs?.error) return res.status(404).send(vs.error);
+  const chunks = vs?.chunks || parseChunks(row) || [{ fileId: row.telegramFileId, chatId: row.chatId, messageId: row.messageId }];
+  const srcSize = vs?.size ?? (row.sizeBytes != null ? Number(row.sizeBytes) : null);
+  const sizes = chunkSizes(chunks, srcSize || 0, CHUNK_BYTES);
+  const total = srcSize != null ? srcSize : sizes.reduce((a, s) => a + s, 0);
+  res.setHeader('Content-Type', vs ? 'video/mp4' : contentTypeFor(row.fileName, row.mimeType));
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(cleanShareName(vs?.fileName || row.fileName))}`);
   res.setHeader('Accept-Ranges', 'bytes');
+  // 内容不变（分片不可变）：允许浏览器/播放器缓存，拖回已播位置不用重新取片
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.setHeader('ETag', `"${row.shortCode}-${vs?.quality || 'orig'}-${total}"`);
   if (!total) { // 大小未知：整文件流式（无 Range），和 /d/ 一样逐片拼
     if (req.method === 'HEAD') return res.end();
     try {
@@ -699,10 +803,18 @@ app.all('/p/:code', async (req, res) => {
   res.setHeader('Content-Length', String(end - start + 1));
   if (req.method === 'HEAD') return res.end();
   try {
-    for (const part of planChunks(sizes, start, end)) {
-      if (res.destroyed) return;
+    const plan = planChunks(sizes, start, end);
+    // 预取下一片：播当前片时就把下一片的 getFile/连接建好，片间不停顿、不卡帧
+    const fetchPart = part => {
       const c = chunks[part.index];
-      const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId ?? row.messageId).catch(() => null);
+      return fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId ?? row.messageId).catch(() => null);
+    };
+    let nextFetch = plan.length ? fetchPart(plan[0]) : null;
+    for (let pi = 0; pi < plan.length; pi++) {
+      const part = plan[pi];
+      if (res.destroyed) return;
+      const up = await nextFetch;
+      nextFetch = pi + 1 < plan.length ? fetchPart(plan[pi + 1]) : null;
       if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
       const reader = up.body.getReader();
       let skip = part.offset, remain = part.length;
@@ -750,6 +862,7 @@ app.get('/health', async (req, res) => {
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
+    transcode: transcode.health(),
     webhookHost: webhookBoundHost || cfg.publicHost || null,
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
@@ -981,6 +1094,15 @@ async function ensureTables() {
     for (const col of ['mode TEXT DEFAULT \'\'', 'uploaded_bytes BIGINT DEFAULT 0',
       'chunk_count INTEGER DEFAULT 0', 'chunks_json TEXT DEFAULT \'\'', 'stream_state TEXT DEFAULT \'\''])
       await prisma.$executeRawUnsafe(`ALTER TABLE offline_tasks ADD COLUMN IF NOT EXISTS ${col}`);
+    // 分辨率档位（720/480 转码结果分片记录），重启不丢、生成中状态可恢复排队
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS file_variants (
+      id TEXT PRIMARY KEY, share_code TEXT NOT NULL, quality INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued', progress DOUBLE PRECISION NOT NULL DEFAULT 0,
+      size BIGINT, chunks_json TEXT DEFAULT '', error TEXT DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (share_code, quality))`);
     await prisma.$queryRawUnsafe('SELECT 1 FROM "FileShare" LIMIT 1');
     prismaError = '';
     console.log('Prisma 已连上，表就绪');
@@ -1033,7 +1155,10 @@ if (require.main === module) {
       .then(() => bindWebhook(cfg.publicHost)); // 配置恢复后把 webhook 绑回本域名，旧实例不再收到机器人消息
   boot.then(() => (REDIRECT_ONLY || !hasConfig)
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
-      : offline.init().catch(e => console.error('offline init:', e.message)))
+      : Promise.all([
+          offline.init().catch(e => console.error('offline init:', e.message)),
+          transcode.init().catch(e => console.error('transcode init:', e.message)),
+        ]))
     .finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
 }
