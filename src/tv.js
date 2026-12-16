@@ -520,7 +520,7 @@ module.exports = function createTv(deps) {
       const lines = playLinesWithIp ? await playLinesWithIp().catch(() => []) : [];
       const lineBar = lines.length ? `<div class="btnrow region-panel" id="tvlinebar">
         <span class="qnow" id="tvlinenow">当前线路：${flagImg(lines[0].cc)}${lines[0].country} · ${lines[0].name}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}</span>
-        ${lines.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${l.country}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
+        ${lines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
         </div>` : '';
       res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span><span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span></div>
       <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
@@ -680,19 +680,18 @@ module.exports = function createTv(deps) {
       // 切线路时正在播的频道自动用新线路重播；直连频道不受影响。
       (function(){
         const bar=$('tvlinebar');if(!bar)return;
-        const names={was:'华盛顿',sfo:'旧金山',sin:'新加坡',dal:'达拉斯',fra:'法兰克福'};
-        const flag=cc=>'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">';
+        const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
         const apply=(id,replay)=>{
           const b=bar.querySelector('[data-line="'+id+'"]');
           if(!b||b.disabled)return false;
           lineBase=b.dataset.host?'https://'+b.dataset.host:'';
           window.__lineBase=lineBase;
-          lineName=names[id]||id;
+          lineName=b.dataset.name||id;
           bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
             x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
-            x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+names[x.dataset.line]+(x.disabled?'（待开通）':'');});
+            x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
           const ln=$('tvlinenow');
-          if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+b.dataset.country+' · '+lineName+(b.dataset.ip?' · '+b.dataset.ip:'');
+          if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+escH(b.dataset.country)+' · '+escH(lineName)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
           localStorage.setItem('play-line',id);
           if(replay&&current&&$('useProxy').checked&&!preferDirect(current))play(current,'proxy');
           return true;

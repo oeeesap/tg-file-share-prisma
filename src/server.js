@@ -62,19 +62,47 @@ const REDIRECT_ONLY = process.env.REDIRECT_ONLY === '1' || cfg.publicHost === OL
 // 区域域名可由环境变量 LINE_SFO/LINE_SIN/LINE_DAL/LINE_FRA 或 cfg.lineHosts 填，
 // 没开通的区域域名为空，页面按钮显示待开通不可点，不留假线路。
 const lineHost = (env, key, def) => String(process.env[env] || cfg.lineHosts?.[key] || def || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
-const PLAY_LINES = [
+const BUILTIN_LINES = [
   { id: 'was', name: '华盛顿', cc: 'us', country: '美国', host: '' }, // 空=当前域名（yss/源站）
   { id: 'sfo', name: '旧金山', cc: 'us', country: '美国', host: lineHost('LINE_SFO', 'sfo', OLD_HOST) },
   { id: 'sin', name: '新加坡', cc: 'sg', country: '新加坡', host: lineHost('LINE_SIN', 'sin', 'cold-pond-77afu4zj.sin.unikraft.app') },
   { id: 'dal', name: '达拉斯', cc: 'us', country: '美国', host: lineHost('LINE_DAL', 'dal', 'patient-sea-mgufqx5p.dal.unikraft.app') },
   { id: 'fra', name: '法兰克福', cc: 'de', country: '德国', host: lineHost('LINE_FRA', 'fra', 'wandering-fog-6zg414bm.fra.unikraft.app') },
 ];
-// 国旗用图片（emoji 国旗用户手机不显示）；线路 IP 服务端解析区域域名自动识别，缓存 10 分钟
-const flagImg = cc => `<img src="https://flagcdn.com/w40/${cc}.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">`;
+// 自定义外部线路：面板 /setup 填名称+反代域名，存 cfg.customLines（持久卷+Prisma 备份）。
+// 外部节点须是 HTTP 反代（VPN 本身不行，要在节点上跑反代转发到源站，保留 Range）。
+function normalizeCustomLine(name, rawHost) {
+  const n = String(name || '').trim().slice(0, 20);
+  if (!n) throw new Error('线路名称要填');
+  let h = String(rawHost || '').trim();
+  if (!h) throw new Error('反代域名要填，如 line.example.com');
+  if (!/^https?:\/\//i.test(h)) h = 'https://' + h;
+  let u; try { u = new URL(h); } catch { throw new Error('反代域名格式不对，如 line.example.com 或 https://line.example.com'); }
+  if (u.protocol !== 'https:') throw new Error('外部线路要用 https 域名（播放器在 https 页面里，http 会被浏览器拦）');
+  if (u.username || u.password) throw new Error('域名里不要带账号密码');
+  if (u.search || u.hash) throw new Error('域名后面不要带 ?参数 或 #');
+  const host = u.hostname.toLowerCase();
+  if (!host.includes('.') && host !== 'localhost') throw new Error('反代域名格式不对，如 line.example.com');
+  if (host === 'localhost' || /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || host === '::1')
+    throw new Error('不能填内网/localhost 地址，要填外网能打开的反代域名');
+  const pathPart = u.pathname.replace(/\/+$/, '');
+  const full = host + (u.port ? ':' + u.port : '') + pathPart;
+  return { name: n, host: full };
+}
+function customLines() {
+  const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+  return list.filter(l => l && l.id && l.name && l.host)
+    .map(l => ({ id: String(l.id), name: String(l.name), cc: '', country: '外部线路', host: String(l.host), custom: true }));
+}
+const playLines = () => [...BUILTIN_LINES, ...customLines()];
+// 国旗用图片（emoji 国旗用户手机不显示）；自定义线路国家未知，用 🌐 占位不编造
+const flagImg = cc => cc
+  ? `<img src="https://flagcdn.com/w40/${cc}.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">`
+  : '<span style="margin-right:4px">🌐</span>';
 const dns = require('dns').promises;
 const lineIpCache = new Map();
 async function lineIp(host) {
-  const h = host || NEW_HOST;
+  const h = (host || NEW_HOST).split('/')[0].split(':')[0];
   const c = lineIpCache.get(h);
   if (c && Date.now() - c.at < 600000) return c.ip;
   const ip = await dns.lookup(h).then(r => r.address).catch(() => '');
@@ -82,7 +110,7 @@ async function lineIp(host) {
   return ip;
 }
 async function playLinesWithIp() {
-  return Promise.all(PLAY_LINES.map(async l => ({ ...l, ip: (l.id === 'was' || l.host) ? await lineIp(l.host) : '' })));
+  return Promise.all(playLines().map(async l => ({ ...l, ip: (l.id === 'was' || l.host) ? await lineIp(l.host) : '' })));
 }
 const PROXY_TO = String(process.env.PROXY_TO || '').replace(/\/$/, '');
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
@@ -568,7 +596,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
   const homeLines = await playLinesWithIp();
   const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
-  const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${curLine.country} · ${curLine.name}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join(' ')}</small></div></div></div>`;
+  const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${curLine.country} · ${curLine.name}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join(' ')}</small></div></div></div>`;
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a><a href="/logout">退出</a></nav></div>
     ${lineCard}
@@ -842,7 +870,7 @@ app.get('/s/:code', async (req, res) => {
   const playLines = (kind === 'video' || kind === 'audio') ? await playLinesWithIp() : [];
   const lineBar = playLines.length ? `<div class="btnrow region-panel" id="linebar">
     <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${playLines[0].country} · ${playLines[0].name}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
-    ${playLines.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${l.country}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
+    ${playLines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
     </div>` : '';
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
     <span class="qnow" id="syncnow">音画同步：0.0s</span>
@@ -950,17 +978,17 @@ app.get('/s/:code', async (req, res) => {
       window.__lineBase='';window.__curQ='';
       if(!bar||!el)return;
       const code=${JSON.stringify(row.shortCode)};
-      const names={was:'华盛顿',sfo:'旧金山',sin:'新加坡',dal:'达拉斯',fra:'法兰克福'};
+      const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
       const apply=(id,reload)=>{
         const b=bar.querySelector('[data-line="'+id+'"]');
         if(!b||b.disabled)return false;
         window.__lineBase=b.dataset.host?'https://'+b.dataset.host:'';
-        const flag=cc=>'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">';
+        const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
         bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
           x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
-          x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+names[x.dataset.line]+(x.disabled?'（待开通）':'');});
+          x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
         const ln=document.getElementById('linenow');
-        if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+b.dataset.country+' · '+names[id]+(b.dataset.ip?' · '+b.dataset.ip:'');
+        if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+escH(b.dataset.country)+' · '+escH(b.dataset.name||id)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
         localStorage.setItem('play-line',id);
         if(reload){
           const t=el.currentTime||0,wasPlaying=!el.paused;
@@ -1286,12 +1314,55 @@ app.get('/health', async (req, res) => {
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     transcode: transcode.health(),
-    webhookHost: webhookBoundHost || cfg.publicHost || null,
+    webhookHost: webhookBoundHost || cfg.publicHost || null, customLines: customLines().length,
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
     uptimeS: Math.round(process.uptime()),
     ...(prismaError ? { prismaError } : {}),
   });
+});
+
+// ---------- 自定义外部线路：/setup 填名称+反代域名，分享页/电视台可切换 ----------
+const lineAdminOk = req => isAuthed(req) || passwordOk(req.body?.adminPassword);
+app.get('/api/lines', (req, res) => {
+  if (!lineAdminOk(req)) return res.status(401).json({ error: '需要先登录或填管理密码' });
+  res.json({ ok: true, lines: customLines() });
+});
+app.post('/api/lines', async (req, res) => {
+  try {
+    if (!lineAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再添加）' });
+    const { name, host } = normalizeCustomLine(req.body?.name, req.body?.host);
+    const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+    if (list.length >= 10) return res.status(400).json({ error: '自定义线路最多 10 条，先删一条再加' });
+    if (list.some(l => String(l.host).toLowerCase() === host.toLowerCase()))
+      return res.status(400).json({ error: '这个域名已经加过了' });
+    if (playLines().some(l => l.host && l.host.toLowerCase() === host.toLowerCase()))
+      return res.status(400).json({ error: '这个域名是已有线路，不用重复加' });
+    const line = { id: 'custom-' + crypto.randomBytes(4).toString('hex'), name, host };
+    cfg.customLines = [...list, line];
+    saveCfg(); backupConfigToDb().catch(() => {});
+    // 保存后真测一次外部反代 /ping：连不通也保存并如实报告，修好反代不用重加
+    let test = { ok: false, error: '没连通' };
+    const t0 = Date.now();
+    try {
+      const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 8000);
+      const r = await fetch(`https://${host}/ping?r=${Date.now()}`, { signal: ctl.signal, redirect: 'follow' });
+      clearTimeout(timer);
+      const j = await r.json().catch(() => null);
+      test = (r.ok && j?.ok) ? { ok: true, ms: Date.now() - t0 }
+        : { ok: false, error: `外部域名返回 HTTP ${r.status}，反代可能没转发到源站` };
+    } catch (e) { test = { ok: false, error: e.name === 'AbortError' ? '连接超时（8秒）' : e.message }; }
+    res.json({ ok: true, line: { ...line, country: '外部线路' }, test });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+app.delete('/api/lines/:id', (req, res) => {
+  if (!lineAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再删除）' });
+  const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+  const next = list.filter(l => String(l.id) !== req.params.id);
+  if (next.length === list.length) return res.status(404).json({ error: '这条线路不存在' });
+  cfg.customLines = next;
+  saveCfg(); backupConfigToDb().catch(() => {});
+  res.json({ ok: true });
 });
 
 // ---------- 配置页：Prisma 连接串 / 机器人 token 在这里填，存持久卷，不回显 ----------
@@ -1312,7 +1383,35 @@ app.get('/setup', (req, res) => {
       <button>保存并重启生效</button>
     </form><p id="out"></p>
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
-    <script>f.onsubmit=async e=>{e.preventDefault();out.textContent='保存中…';
+    <div class="card"><div class="sec"><span class="chip">🌐</span>自定义外部线路</div>
+    <p><small>把外部节点（比如 VPN 服务器上跑的反代）的域名加进来，保存后分享页和电视台的线路列表里就能切换，延迟真实实测。外部节点要先做好 HTTP 反代转发到源站 https://${LINK_HOST}（保留 Range 和路径，/ping、/p/、/tv/proxy 都要能通）；只有 VPN 没有反代是接不进来的。</small></p>
+    <div id="clines">${customLines().map(l => `<div class="row"><div>🌐 <b>${esc(l.name)}</b><br><small>https://${esc(l.host)}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
+    <form id="lf">
+      <label><small>线路名称（如：香港VPN、日本节点）</small></label>
+      <input name="lineName" placeholder="香港VPN" maxlength="20" required>
+      <label><small>反代域名（如 line.example.com，要 https 能打开）</small></label>
+      <input name="lineHost" placeholder="line.example.com" required autocomplete="off">
+      <label><small>管理密码（已登录可留空）</small></label>
+      <input type="password" name="linePassword" autocomplete="current-password">
+      <button>添加线路</button>
+    </form><p id="lout"></p></div>
+    <script>
+    lf.onsubmit=async e=>{e.preventDefault();lout.textContent='添加并测试中…';
+      const fd=new FormData(lf);
+      const r=await fetch('/api/lines',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({name:fd.get('lineName'),host:fd.get('lineHost'),adminPassword:fd.get('linePassword')})});
+      const j=await r.json().catch(()=>({}));
+      if(j.ok){lout.textContent='✅ 已添加线路「'+j.line.name+'」'+(j.test&&j.test.ok?('，测试连通（'+j.test.ms+'ms），去分享页/电视台就能切换'):'，但测试没连通：'+((j.test&&j.test.error)||'检查外部反代是否已转发到源站')+'。线路已保存，修好反代后不用重加');setTimeout(()=>location.reload(),1800);}
+      else lout.textContent='❌ '+(j.error||'添加失败');};
+    document.getElementById('clines').addEventListener('click',async e=>{
+      const b=e.target.closest('[data-delline]');if(!b)return;
+      if(!confirm('确定删除线路「'+b.dataset.linename+'」吗？'))return;
+      const pw=document.querySelector('[name=linePassword]').value;
+      const r=await fetch('/api/lines/'+encodeURIComponent(b.dataset.delline),{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:pw})});
+      const j=await r.json().catch(()=>({}));
+      lout.textContent=j.ok?'✅ 线路已删除':'❌ '+(j.error||'删除失败，在下面填管理密码再删');
+      if(j.ok)setTimeout(()=>location.reload(),800);});
+    f.onsubmit=async e=>{e.preventDefault();out.textContent='保存中…';
     const body=Object.fromEntries(new FormData(f));
     const r=await fetch('/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
@@ -1540,7 +1639,7 @@ async function backupConfigToDb() {
   if (!prisma || !BOT_TOKEN) return;
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
   const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
-    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '' });
+    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '', customLines: cfg.customLines || [] });
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
 }
@@ -1549,6 +1648,14 @@ async function syncConfigWithDb() {
   try {
     await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
     if (BOT_TOKEN) {
+      // 卷丢了但 token 在环境变量时，先把 Prisma 备份里的自定义线路捞回来再备份，别覆盖没了
+      if (!Array.isArray(cfg.customLines) || !cfg.customLines.length) {
+        const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'").catch(() => []);
+        const saved = rows?.[0]?.value ? JSON.parse(rows[0].value) : null;
+        if (Array.isArray(saved?.customLines) && saved.customLines.length) {
+          cfg.customLines = saved.customLines; try { saveCfg(); } catch {}
+        }
+      }
       await backupConfigToDb();
     } else {
       const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
@@ -1585,4 +1692,4 @@ if (require.main === module) {
     .finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines };

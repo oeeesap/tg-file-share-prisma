@@ -155,7 +155,7 @@ const cinemaScript = `
           pinging=false;
           if(best===null){if(pingTxt)pingTxt.textContent='测不到';
             if(pingDot){pingDot.style.background='#94a3b8';pingDot.style.boxShadow='0 0 8px #94a3b8';}return;}
-          if(pingTxt)pingTxt.textContent=(lineNames[id]||'')+' '+best+' ms';
+          const lb=document.querySelector('[data-line="'+id+'"]');if(pingTxt)pingTxt.textContent=((lb&&lb.dataset.name)||lineNames[id]||'')+' '+best+' ms';
           const c=best<=400?'#22c55e':best<=1000?'#f97316':'#ef4444';
           if(pingDot){pingDot.style.background=c;pingDot.style.boxShadow='0 0 10px '+c+',0 0 4px '+c;}
           pingEl.style.color=c;
