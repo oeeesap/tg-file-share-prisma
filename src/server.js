@@ -8,6 +8,7 @@
  * - 换 bot 后 file_id 失效时，用 chatId+messageId copyMessage 恢复（频道/群文件）
  */
 const crypto = require('crypto');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
@@ -57,6 +58,18 @@ const NEW_HOST = 'restless-snowflake-j97asogl.was.unikraft.app';
 const LINK_HOST = String(process.env.LINK_HOST || cfg.linkHost || 'yss.xccde.nyc.mn').replace(/^https?:\/\//,'').replace(/\/$/,'');
 const hostOf = req => String(req?.headers?.host || '').split(':')[0].toLowerCase();
 const REDIRECT_ONLY = process.env.REDIRECT_ONLY === '1' || cfg.publicHost === OLD_HOST;
+// 多区域播放线路：was 为源站，其余区域小实例只做反代（PROXY_TO 指回源站）。
+// 区域域名可由环境变量 LINE_SFO/LINE_SIN/LINE_DAL/LINE_FRA 或 cfg.lineHosts 填，
+// 没开通的区域域名为空，页面按钮显示待开通不可点，不留假线路。
+const lineHost = (env, key, def) => String(process.env[env] || cfg.lineHosts?.[key] || def || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
+const PLAY_LINES = [
+  { id: 'was', name: '华盛顿', host: '' }, // 空=当前域名（yss/源站）
+  { id: 'sfo', name: '旧金山', host: lineHost('LINE_SFO', 'sfo', OLD_HOST) },
+  { id: 'sin', name: '新加坡', host: lineHost('LINE_SIN', 'sin') },
+  { id: 'dal', name: '达拉斯', host: lineHost('LINE_DAL', 'dal') },
+  { id: 'fra', name: '法兰克福', host: lineHost('LINE_FRA', 'fra') },
+];
+const PROXY_TO = String(process.env.PROXY_TO || '').replace(/\/$/, '');
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
 const CHUNK_MB = 4; // 每片 4MB：Unikraft 网关 openresty 请求体上限约 8MB，8MB 分片加 multipart 开销必 413（2026-12-16 实测 7.5MB 通、8MB 413）；4MB 手机也更稳，前端遇 413 还会自动对半切
 const CHUNK_BYTES = CHUNK_MB * 1024 * 1024;
@@ -323,10 +336,23 @@ onShareSaved = row => transcode.enqueueShare(row);
 
 // ---------- Web ----------
 const app = express();
-// 旧域名所有请求最先 302 跳新域名（保留 path+query），在任何业务/登录/webhook 处理之前
+// 区域线路实例（旧金山旧实例 / PROXY_TO 实例）只做反代到华盛顿源站：
+// 保留 path+query+Range，播放拖进度走本区域取片；不绑 webhook、不装引擎、不抢机器人。
+// 旧分享链接经旧金山域名打开也直接可用，不再 302。
 app.use((req, res, next) => {
-  if (hostOf(req) === OLD_HOST) return res.redirect(302, `https://${NEW_HOST}${req.originalUrl || '/'}`);
-  next();
+  const target = PROXY_TO || (hostOf(req) === OLD_HOST ? `https://${NEW_HOST}` : '');
+  if (!target) return next();
+  const u = new URL(target + (req.originalUrl || '/'));
+  const headers = { ...req.headers, host: u.host };
+  delete headers['content-length'];
+  const up = https.request(u, { method: req.method, headers }, r => {
+    const h = { ...r.headers };
+    if (h.location) h.location = h.location.replace(`https://${NEW_HOST}`, `https://${hostOf(req)}`);
+    res.writeHead(r.statusCode, h);
+    r.pipe(res);
+  });
+  up.on('error', e => { if (!res.headersSent) res.status(502).send('线路暂时连不上源站，请换一条线路'); else res.end(); });
+  req.pipe(up);
 });
 app.use(express.json({ limit: '2mb' }));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_MB * 1024 * 1024 } });
@@ -771,6 +797,10 @@ app.get('/s/:code', async (req, res) => {
     <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
     ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" aria-pressed="false" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
     </div>` : '';
+  const lineBar = (kind === 'video' || kind === 'audio') ? `<div class="btnrow" id="linebar">
+    <span class="qnow" id="linenow">线路：华盛顿</span>
+    ${PLAY_LINES.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
+    </div>` : '';
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
     <span class="qnow" id="syncnow">音画同步：0.0s</span>
     <button type="button" class="qbtn" data-sync="-0.1">声音提前 0.1s</button>
@@ -794,7 +824,7 @@ app.get('/s/:code', async (req, res) => {
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}</div>
     ${player}
-    <div class="playui" id="playui">${(kind === 'video' || kind === 'audio') ? controlsFold(kind === 'video' ? qualityBar + cinemaBarHtml + syncBar : cinemaBarHtml) : ''}
+    <div class="playui" id="playui">${(kind === 'video' || kind === 'audio') ? controlsFold(kind === 'video' ? lineBar + qualityBar + cinemaBarHtml + syncBar : lineBar + cinemaBarHtml) : ''}
     <div class="btnrow">
     <a class="btn" href="/d/${row.shortCode}">⬇️ 下载文件</a>
     <button type="button" id="copyPlay">📋 复制播放地址</button>${thirdParty}
@@ -863,6 +893,37 @@ app.get('/s/:code', async (req, res) => {
       head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();set(!body.classList.contains('open'));}});
     })();
     ${cinemaScript}
+    // 播放线路选择：五区域按钮，记住选择；切线路保持进度，播放地址切到对应区域域名
+    (function(){
+      const bar=document.getElementById('linebar'),el=document.getElementById('player');
+      window.__lineBase='';window.__curQ='';
+      if(!bar||!el)return;
+      const code=${JSON.stringify(row.shortCode)};
+      const names={was:'华盛顿',sfo:'旧金山',sin:'新加坡',dal:'达拉斯',fra:'法兰克福'};
+      const apply=(id,reload)=>{
+        const b=bar.querySelector('[data-line="'+id+'"]');
+        if(!b||b.disabled)return false;
+        window.__lineBase=b.dataset.host?'https://'+b.dataset.host:'';
+        bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
+          x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
+          x.textContent=(on?'✓ ':'')+names[x.dataset.line]+(x.disabled?'（待开通）':'');});
+        const ln=document.getElementById('linenow');
+        if(ln)ln.textContent='线路：'+names[id];
+        localStorage.setItem('play-line',id);
+        if(reload){
+          const t=el.currentTime||0,wasPlaying=!el.paused;
+          el.src=window.__lineBase+'/p/'+code+(window.__curQ?'?q='+window.__curQ:'');
+          el.addEventListener('loadedmetadata',function h(){el.removeEventListener('loadedmetadata',h);
+            try{el.currentTime=t;}catch{} if(wasPlaying)el.play().catch(()=>{});});
+          el.load();
+        }
+        return true;
+      };
+      const saved=localStorage.getItem('play-line');
+      if(saved&&saved!=='was')apply(saved,true);
+      bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');
+        if(b&&!b.disabled)apply(b.dataset.line,true);});
+    })();
     // 分辨率切换：保持播放进度和播放状态；未生成好的档位轮询状态，好了自动可点
     const player=document.getElementById('player'),qbar=document.getElementById('qbar');
     if(player&&qbar){
@@ -883,7 +944,8 @@ app.get('/s/:code', async (req, res) => {
       qbar.addEventListener('click',e=>{
         const b=e.target.closest('.qbtn');if(!b||b.disabled)return;
         const q=b.dataset.q,t=player.currentTime||0,wasPlaying=!player.paused;
-        player.src='/p/'+code+(q?'?q='+q:'');mark(q);
+        window.__curQ=q;
+        player.src=(window.__lineBase||'')+'/p/'+code+(q?'?q='+q:'');mark(q);
         player.addEventListener('loadedmetadata',function h(){
           player.removeEventListener('loadedmetadata',h);
           try{player.currentTime=t;}catch{}
