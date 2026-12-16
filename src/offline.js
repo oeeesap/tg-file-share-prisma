@@ -113,6 +113,44 @@ function parseTorrent(buf) {
   return { name, size: size || null };
 }
 
+/** 边下边转存的内存分片存储（WebTorrent 自定义 chunk store）：
+ *  piece 只留在内存里，读过（已转存电报）的立刻淘汰，下载跑太远就限速，
+ *  磁盘/内存占用有上限，1.58GB 这类大于卷的文件也能下。本地实测（64MB 合成种子、
+ *  慢速消费模拟电报转存）：存储峰值压在限速阈值附近，哈希校验通过。 */
+class EvictStore {
+  constructor(pieceLength) {
+    this.pieceLength = pieceLength;
+    this.map = new Map();
+    this.bytes = 0;
+    this.maxBytes = 0;
+    this.onBytes = null; // (bytes) => {} 上层据此限速/放开
+    EvictStore.last = this;
+  }
+  put(index, buf, cb) {
+    const b = Buffer.from(buf);
+    const old = this.map.get(index);
+    if (old) this.bytes -= old.length;
+    this.map.set(index, b);
+    this.bytes += b.length;
+    if (this.bytes > this.maxBytes) this.maxBytes = this.bytes;
+    if (this.onBytes) { try { this.onBytes(this.bytes); } catch {} }
+    if (cb) cb(null);
+  }
+  get(index, opts, cb) {
+    if (typeof opts === 'function') { cb = opts; opts = null; }
+    const b = this.map.get(index);
+    if (!b) return cb(new Error('piece already evicted'));
+    const off = (opts && opts.offset) || 0;
+    const len = (opts && opts.length) || (b.length - off);
+    cb(null, b.subarray(off, off + len));
+  }
+  evictBefore(n) {
+    for (const [i, b] of this.map) if (i < n) { this.bytes -= b.length; this.map.delete(i); }
+  }
+  close(cb) { if (cb) cb(null); }
+  destroy(cb) { this.map.clear(); this.bytes = 0; if (cb) cb(null); }
+}
+
 module.exports = function createOffline(deps) {
   const { DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare,
     sendChunkToTelegram, notifyStorageAddress, tgSend, downloadUrl, shareUrl, cfg, saveCfg } = deps;
@@ -136,6 +174,10 @@ module.exports = function createOffline(deps) {
 
   // ---------- 磁盘空间：下载目录在 1GB 持久卷上，Node/引擎/残留都会挤占 ----------
   const RESERVE_BYTES = 16 * 1024 * 1024; // 留给配置/日志/控制文件的余量
+  // 边下边转存阈值：文件大于它（或大于当时可用空间）就走流式，不再被卷大小卡死
+  const STREAM_THRESHOLD = Number(process.env.STREAM_THRESHOLD_MB || 700) * 1024 * 1024;
+  const STREAM_STORE_CAP = 64 * 1024 * 1024; // 内存分片存储上限，超过就限速下载
+  const STREAM_STORE_LOW = 24 * 1024 * 1024; // 降到这里以下放开限速
   const fmtMB = n => (Math.max(0, Number(n) || 0) / 1048576).toFixed(1) + 'MB';
   function diskInfo(dir) {
     try {
@@ -173,7 +215,7 @@ module.exports = function createOffline(deps) {
     } catch {}
     try {
       const tasks = await taskStore.list(100).catch(() => []);
-      const keep = new Set(tasks.filter(t => ['downloading', 'queued', 'uploading', 'failed'].includes(t.status)).map(t => t.id));
+      const keep = new Set(tasks.filter(t => ['downloading', 'queued', 'uploading', 'failed', 'cancelled'].includes(t.status)).map(t => t.id));
       if (fs.existsSync(INCOMING))
         for (const n of fs.readdirSync(INCOMING))
           if (!keep.has(n)) fs.rmSync(path.join(INCOMING, n), { recursive: true, force: true });
@@ -187,8 +229,16 @@ module.exports = function createOffline(deps) {
     const already = Math.min(Math.max(0, alreadyBytes || 0), sizeBytes);
     const avail = d.freeBytes + already - RESERVE_BYTES;
     if (sizeBytes <= avail) return null;
-    return `文件 ${fmtMB(sizeBytes)}，服务器可用空间约 ${fmtMB(avail)}（当前空闲 ${fmtMB(d.freeBytes)}，已留 ${fmtMB(RESERVE_BYTES)} 给配置/引擎，持久卷共 ${d.totalMB}MB），下不下。换个小一点的文件，或等扩容/边下边转存做好后再试`;
+    return `文件 ${fmtMB(sizeBytes)}，服务器可用空间约 ${fmtMB(avail)}（当前空闲 ${fmtMB(d.freeBytes)}，已留 ${fmtMB(RESERVE_BYTES)} 给配置/引擎，持久卷共 ${d.totalMB}MB），下不下。换个小一点的文件，或改用磁力/直链地址走边下边转存`;
   }
+  // 是否走边下边转存：文件比阈值大、或比当时可用空间大（小文件保留 aria2 路径不回归）
+  function shouldStream(sizeBytes) {
+    if (!sizeBytes) return false;
+    if (sizeBytes > STREAM_THRESHOLD) return true;
+    const d = diskInfo(DATA_DIR);
+    return !!(d && sizeBytes > d.freeBytes - RESERVE_BYTES);
+  }
+  const streamable = kind => ['http', 'magnet-bt', 'torrent'].includes(kind);
   // 文件比整个卷还大时永远下不下：清掉这条任务的残留部分文件，把空间还给其他下载
   // （只动本任务 incoming 目录，保留 .torrent 元数据；任务记录和文件名/大小在库里不丢）
   function cleanupImpossiblePartial(task, dir) {
@@ -285,10 +335,11 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         await prisma.$executeRawUnsafe(
-          `INSERT INTO offline_tasks (id,link,kind,name,size,hash,status,progress,error,share_code,created_at,updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','',NOW(),NOW())`,
-          t.id, t.link, t.kind, t.name, t.size != null ? BigInt(t.size) : null, t.hash || '', t.status);
-      } else memTasks.set(t.id, { ...t, progress: 0, error: '', shareCode: '', createdAt: new Date() });
+          `INSERT INTO offline_tasks (id,link,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,chunks_json,stream_state,created_at,updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','',$8,0,0,'','',NOW(),NOW())`,
+          t.id, t.link, t.kind, t.name, t.size != null ? BigInt(t.size) : null, t.hash || '', t.status, t.mode || '');
+      } else memTasks.set(t.id, { ...t, progress: 0, error: '', shareCode: '', mode: t.mode || '',
+        uploadedBytes: 0, chunkCount: 0, chunksJson: '', streamState: '', createdAt: new Date() });
       return t;
     },
     async list(limit = 30) {
@@ -299,19 +350,22 @@ module.exports = function createOffline(deps) {
         return rows.map(r => ({ id: r.id, link: r.link, kind: r.kind, name: r.name,
           size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
           progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
-          createdAt: r.created_at }));
+          mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
+          chunkCount: Number(r.chunk_count || 0), chunksJson: r.chunks_json || '',
+          streamState: r.stream_state || '', createdAt: r.created_at }));
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
     },
     async update(id, patch) {
       const prisma = getPrisma();
       if (prisma) {
-        const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name', size: 'size' };
+        const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name', size: 'size',
+          mode: 'mode', uploadedBytes: 'uploaded_bytes', chunkCount: 'chunk_count', chunksJson: 'chunks_json', streamState: 'stream_state' };
         for (const [k, v] of Object.entries(patch)) {
           if (!cols[k]) continue;
           await prisma.$executeRawUnsafe(
             `UPDATE offline_tasks SET ${cols[k]}=$1, updated_at=NOW() WHERE id=$2`,
-            k === 'size' && v != null ? BigInt(v) : v, id).catch(() => {});
+            (k === 'size' || k === 'uploadedBytes') && v != null ? BigInt(Math.round(v)) : v, id).catch(() => {});
         }
       } else { const t = memTasks.get(id); if (t) Object.assign(t, patch); }
     },
@@ -420,10 +474,363 @@ module.exports = function createOffline(deps) {
     if (chatId) tgSend(chatId, `❌ 离线下载失败：${task.name}\n${String(msg).slice(0, 200)}`).catch(() => {});
   }
 
+  // ---------- 边下边转存：顺序下载 + 4MB 分片转存电报 + 删已转存部分 ----------
+  // 大文件（>700MB 或 >可用空间）走这里，磁盘只留少量缓冲，内存分片存储有上限。
+  // 已转存分片记录落 Prisma（chunks_json/uploaded_bytes/stream_state），重启/重试按已转存偏移续传，
+  // 不重复上传已转存分片。取消时已转存分片保留在电报会话（不删用户文件），任务标记 cancelled 可重试续传。
+  const parseJsonSafe = (s, dflt) => { try { return JSON.parse(s || '') ?? dflt; } catch { return dflt; } };
+  async function uploadChunkRetry(buf, name) {
+    let lastErr;
+    for (let a = 0; a < 4; a++) {
+      try { return await sendChunkToTelegram(buf, cleanShareName(name), 'application/octet-stream'); }
+      catch (e) {
+        lastErr = e;
+        const m = String(e.message || '').match(/retry after (\d+)/i);
+        const wait = m ? Math.min(120, Number(m[1])) * 1000 : 2000 * (a + 1);
+        console.error('分片转存电报失败重试', a + 1, e.message);
+        await new Promise(r => setTimeout(r, wait));
+      }
+    }
+    throw new Error('分片转存电报失败（重试4次）：' + lastErr.message);
+  }
+  // 分片上传器：攒满 4MB 就上传并落库，内存里只留不到一片的尾巴
+  class ChunkUploader {
+    constructor(task, fileName, fileSize, resume) {
+      this.task = task; this.fileName = fileName; this.fileSize = fileSize || null;
+      this.chunks = resume?.chunks || [];
+      this.uploaded = resume?.uploaded || 0; // 已转存字节（续传偏移）
+      this.received = this.uploaded; // 已接收字节（含未攒满一片的）
+      this.parts = []; this.partsLen = 0;
+      this.onProgress = null; // (uploader) => {} 外层写任务备注
+    }
+    async persist(note) {
+      const pct = this.fileSize ? Math.min(99, Math.round(this.uploaded / this.fileSize * 100)) : 0;
+      await taskStore.update(this.task.id, {
+        mode: 'stream', uploadedBytes: this.uploaded, chunkCount: this.chunks.length,
+        chunksJson: JSON.stringify(this.chunks), progress: pct,
+        ...(note ? { error: note } : {}),
+      }).catch(() => {});
+      if (this.onProgress) { try { this.onProgress(this); } catch {} }
+    }
+    async uploadOne(buf) {
+      const rec = await uploadChunkRetry(buf, this.fileName);
+      rec.size = buf.length;
+      rec.sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      this.chunks.push(rec);
+      this.uploaded += buf.length;
+      await this.persist(`边下边转存中：已转存 ${fmtMB(this.uploaded)}（${this.chunks.length} 片）${this.fileSize ? ' / 共 ' + fmtMB(this.fileSize) : ''}`);
+    }
+    async write(data) {
+      if (!data || !data.length) return;
+      this.received += data.length;
+      this.parts.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
+      this.partsLen += data.length;
+      while (this.partsLen >= CHUNK_BYTES) {
+        const all = this.parts.length === 1 ? this.parts[0] : Buffer.concat(this.parts, this.partsLen);
+        const one = all.subarray(0, CHUNK_BYTES);
+        const rest = all.subarray(CHUNK_BYTES);
+        this.parts = rest.length ? [Buffer.from(rest)] : [];
+        this.partsLen = rest.length;
+        await this.uploadOne(Buffer.from(one));
+      }
+    }
+    async finish() {
+      if (this.partsLen > 0 || this.chunks.length === 0) {
+        const tail = this.parts.length === 1 ? this.parts[0] : Buffer.concat(this.parts, this.partsLen);
+        this.parts = []; this.partsLen = 0;
+        await this.uploadOne(Buffer.from(tail));
+      }
+      // 完整性校验：总大小 + 分片数 + 每片大小（除最后一片都应是 4MB）
+      if (this.fileSize != null && this.uploaded !== this.fileSize)
+        throw new Error(`转存大小对不上：已转存 ${this.uploaded} 字节，文件应是 ${this.fileSize} 字节`);
+      const expectChunks = this.fileSize != null
+        ? Math.max(1, Math.ceil(this.fileSize / CHUNK_BYTES)) : this.chunks.length;
+      if (this.chunks.length !== expectChunks)
+        throw new Error(`分片数对不上：${this.chunks.length} 片，应是 ${expectChunks} 片`);
+      for (let i = 0; i < this.chunks.length - 1; i++)
+        if (this.chunks[i].size !== CHUNK_BYTES) throw new Error(`第 ${i + 1} 片大小不对`);
+      return this.chunks;
+    }
+  }
+  async function finishStreamFile(task, uploader, fileName, fileSize, req) {
+    const chunks = await uploader.finish();
+    const row = await saveShare({
+      file: { fileId: chunks[0].fileId, fileUniqueId: chunks[0].fileUniqueId,
+        fileName: cleanShareName(fileName), mimeType: mimeOf(fileName),
+        sizeBytes: BigInt(fileSize != null ? fileSize : uploader.uploaded) },
+      chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'offline', chunks,
+    });
+    notifyStorageAddress(row, req).catch(() => {});
+    return row;
+  }
+  async function doneStreamTask(task, rows, req, chatId) {
+    await taskStore.update(task.id, { status: 'done', progress: 100,
+      shareCode: rows[0].shortCode, error: '' });
+    if (chatId) {
+      const lines = rows.map(r =>
+        `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`);
+      tgSend(chatId, lines.join('\n\n')).catch(() => {});
+    }
+    fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
+  }
+  function streamResume(task) {
+    const st = parseJsonSafe(task.streamState, {});
+    return { state: st, chunks: parseJsonSafe(task.chunksJson, []),
+      uploaded: Number(task.uploadedBytes || 0) };
+  }
+  async function saveStreamState(task, st) {
+    task.streamState = JSON.stringify(st);
+    await taskStore.update(task.id, { streamState: task.streamState, mode: 'stream' }).catch(() => {});
+  }
+
+  // HTTP/FTP 直链流式：满 4MB 转存，断线按已转存偏移 Range 续传
+  async function runHttpStream(task, req, chatId) {
+    const handle = { stream: true, cancelled: false, destroy() { this.cancelled = true; if (this.abort) this.abort.abort(); if (this.child) this.child.kill(); } };
+    running.set(task.id, handle);
+    try {
+      const resume = streamResume(task);
+      let { chunks, uploaded } = resume;
+      // 先探大小/文件名（HEAD 不行就靠 GET 响应头）
+      let total = task.size || null;
+      let fileName = task.name;
+      if (/^https?:/i.test(task.link)) {
+        try {
+          const h = await fetch(task.link, { method: 'HEAD', redirect: 'follow', signal: AbortSignal.timeout(20000) });
+          const len = Number(h.headers.get('content-length')) || null;
+          if (len) total = len;
+          const cd = h.headers.get('content-disposition') || '';
+          const m = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)/i);
+          if (m) fileName = cleanShareName(safeDecode(m[1].trim()));
+        } catch {}
+      }
+      if (total && total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
+      if (total && uploaded === 0 && !shouldStream(total) && hasBin('aria2c')) {
+        // 探明是小文件：走原 aria2 路径，不回归
+        running.delete(task.id);
+        task.size = total; task.name = fileName;
+        await taskStore.update(task.id, { size: total, name: fileName, mode: '' });
+        return runAria2(task, req, chatId);
+      }
+      task.name = fileName; if (total) task.size = total;
+      await taskStore.update(task.id, { mode: 'stream', name: fileName, size: total,
+        error: `边下边转存中：直链流式下载，满 4MB 转存电报${uploaded ? '，从已转存 ' + fmtMB(uploaded) + ' 续传' : ''}` });
+      let uploader = new ChunkUploader(task, fileName, total, { chunks, uploaded });
+      let attempts = 0;
+      for (;;) {
+        if (handle.cancelled) return; // cancelTask 已处理状态
+        try {
+          if (/^ftp:/i.test(task.link)) {
+            await curlStream(task, uploader, handle);
+          } else {
+            const ac = new AbortController(); handle.abort = ac;
+            const headers = uploader.uploaded > 0 ? { Range: `bytes=${uploader.uploaded}-` } : {};
+            const r = await fetch(task.link, { redirect: 'follow', headers, signal: ac.signal });
+            if (r.status === 416 && total && uploader.uploaded >= total) break; // 已下完
+            if (!r.ok) throw new Error('直链返回 ' + r.status + (r.status === 403 || r.status === 401 ? '（服务器要登录授权，这个地址下不了）' : ''));
+            if (uploader.uploaded > 0 && r.status === 200) {
+              // 服务器不支持 Range：已转存分片没法续，只能从头重下（旧分片留在电报会话不删）
+              await taskStore.update(task.id, { error: '服务器不支持断点续传，从头重新边下边转存（之前转存的分片保留在电报会话）' });
+              uploader = new ChunkUploader(task, fileName, total, null);
+              await uploader.persist();
+            }
+            if (!total) {
+              const len = Number(r.headers.get('content-length')) || null;
+              if (len) { total = uploader.uploaded + (r.status === 206 ? len : len); if (r.status !== 206) total = len;
+                uploader.fileSize = total; task.size = total;
+                await taskStore.update(task.id, { size: total }); }
+            }
+            if (total && total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
+            const reader = r.body.getReader();
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (handle.cancelled) { try { await reader.cancel(); } catch {} return; }
+              await uploader.write(Buffer.from(value));
+              if (uploader.received > MAX_MB * 1024 * 1024) throw new Error(`文件超过上限 ${MAX_MB}MB`);
+            }
+          }
+          break; // 流读完
+        } catch (e) {
+          if (handle.cancelled) return;
+          attempts++;
+          if (attempts > 5 || /超过上限|要登录授权/.test(e.message)) throw e;
+          console.error('直链流式断线重试', attempts, e.message);
+          await taskStore.update(task.id, { error: `直链断线，第 ${attempts} 次从已转存 ${fmtMB(uploader.uploaded)} 处续传…` }).catch(() => {});
+          // 未攒满一片的部分丢弃，按已转存偏移重下这一片
+          uploader.parts = []; uploader.partsLen = 0; uploader.received = uploader.uploaded;
+          await new Promise(r => setTimeout(r, 3000 * attempts));
+        }
+      }
+      if (handle.cancelled) return;
+      if (total == null) total = uploader.received;
+      uploader.fileSize = total;
+      const row = await finishStreamFile(task, uploader, fileName, total, req);
+      await doneStreamTask(task, [row], req, chatId);
+    } catch (e) {
+      if (!handle.cancelled) failTask(task, e.message, chatId);
+    } finally { if (running.get(task.id) === handle) running.delete(task.id); }
+  }
+  // FTP 直链流式：curl 输出管道，-r 按已转存偏移续传
+  function curlStream(task, uploader, handle) {
+    return new Promise((resolve, reject) => {
+      const args = ['-L', '--fail', '--silent', '--show-error', '--connect-timeout', '30'];
+      if (uploader.uploaded > 0) args.push('-r', `${uploader.uploaded}-`);
+      args.push(task.link);
+      const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      handle.child = child;
+      let errTail = '';
+      let chain = Promise.resolve();
+      child.stdout.on('data', d => { chain = chain.then(() => uploader.write(d)); });
+      child.stderr.on('data', d => { errTail = (errTail + d).slice(-500); });
+      child.on('error', reject);
+      child.on('exit', async code => {
+        try { await chain; } catch (e) { return reject(e); }
+        if (code === 0 || handle.cancelled) resolve();
+        else reject(new Error('FTP 下载失败（curl 退出码 ' + code + '）：' + errTail.trim().slice(0, 150)));
+      });
+    });
+  }
+
+  // 磁力/种子流式：WebTorrent 顺序下载 + 内存分片存储淘汰 + 限速，逐文件转存
+  async function runBtStream(task, req, chatId) {
+    const handle = { stream: true, cancelled: false,
+      destroy() { this.cancelled = true; if (this.client) this.client.destroy(() => {}); } };
+    running.set(task.id, handle);
+    let client = null;
+    try {
+      let WebTorrent;
+      try { WebTorrent = require('webtorrent'); }
+      catch (e) { throw new Error('边下边转存引擎（webtorrent）没装上：' + e.message); }
+      const resume = streamResume(task);
+      const st = resume.state || {};
+      st.fileIndex = st.fileIndex || 0;
+      st.doneCodes = st.doneCodes || [];
+      const trackers = [
+        'udp://tracker.opentrackr.org:1337/announce', 'udp://open.stealth.si:80/announce',
+        'udp://tracker.torrent.eu.org:451/announce', 'udp://exodus.desync.com:6969/announce',
+        'udp://tracker.dler.org:6969/announce', 'udp://tracker.moeking.me:6969/announce',
+        'udp://tracker.openbittorrent.com:6969/announce', 'https://tracker.tamersunion.org:443/announce',
+        'http://tracker.dler.org:6969/announce',
+      ];
+      client = new WebTorrent({ maxConns: 60, uploadLimit: 256 * 1024 });
+      handle.client = client;
+      client.on('error', e => console.error('webtorrent client error:', e.message));
+      let input = task.link;
+      if (task.kind === 'torrent')
+        input = Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64');
+      const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore });
+      await taskStore.update(task.id, { mode: 'stream',
+        error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
+      // 找源状态 + 无进度超时（30 分钟没任何下载进展才判失败）
+      let lastProgressAt = Date.now(); let lastDownloaded = 0;
+      const noteTimer = setInterval(() => {
+        if (handle.cancelled) return;
+        const dl = torrent.downloaded || 0;
+        if (dl > lastDownloaded) { lastDownloaded = dl; lastProgressAt = Date.now(); }
+        if (!torrent.metadata) {
+          taskStore.update(task.id, { error: `找源/获取文件信息中：已连接 ${torrent.numPeers || 0} 个源，还没拿到文件信息（无入站端口，冷门文件可能很久）` }).catch(() => {});
+        }
+      }, 15000);
+      try {
+        await new Promise((resolve, reject) => {
+          const stall = setInterval(() => {
+            if (handle.cancelled) { clearInterval(stall); reject(new Error('已取消')); }
+            else if (Date.now() - lastProgressAt > 30 * 60 * 1000) {
+              clearInterval(stall);
+              reject(new Error('找源超时：30 分钟没找到可用源（已连接 ' + (torrent.numPeers || 0) + ' 个源）。冷门文件可能没源了，可以点重试再试'));
+            }
+          }, 30000);
+          torrent.on('metadata', () => { clearInterval(stall); resolve(); });
+          torrent.on('error', e => { clearInterval(stall); reject(new Error('磁力下载出错：' + e.message)); });
+        });
+      } finally { clearInterval(noteTimer); }
+      if (handle.cancelled) return;
+      const store = EvictStore.last;
+      let throttled = false;
+      if (store) store.onBytes = bytes => {
+        if (bytes > STREAM_STORE_CAP && !throttled) { throttled = true; client.throttleDownload(128 * 1024); }
+        else if (bytes < STREAM_STORE_LOW && throttled) { throttled = false; client.throttleDownload(-1); }
+      };
+      const total = torrent.length;
+      if (total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
+      task.size = total;
+      if (task.name === 'magnet-download' && torrent.name) task.name = cleanShareName(torrent.name);
+      await taskStore.update(task.id, { size: total, name: task.name });
+      if (!shouldStream(total) && st.fileIndex === 0 && !resume.uploaded && hasBin('aria2c')) {
+        // 探明是小文件：切回原 aria2 路径，不回归
+        task.mode = '';
+        await taskStore.update(task.id, { mode: '', error: '' });
+        if (client) client.destroy(() => {});
+        client = null;
+        if (running.get(task.id) === handle) running.delete(task.id);
+        return runAria2(task, req, chatId);
+      }
+      const files = torrent.files.filter(f => f.length > 0);
+      if (!files.length) throw new Error('种子里没有可下载的文件');
+      const skipped = torrent.files.length - files.length;
+      if (files.length > 1)
+        await taskStore.update(task.id, { error: `多文件种子共 ${files.length} 个文件，逐个边下边转存${skipped ? `（跳过 ${skipped} 个空文件）` : ''}` });
+      const rows = [];
+      for (let fi = st.fileIndex; fi < files.length; fi++) {
+        if (handle.cancelled) return;
+        const file = files[fi];
+        const fileName = cleanShareName(path.basename(file.path || file.name));
+        const isResumeFile = fi === st.fileIndex && resume.uploaded > 0;
+        const uploader = new ChunkUploader(task, fileName, file.length,
+          isResumeFile ? { chunks: resume.chunks, uploaded: resume.uploaded } : null);
+        if (!isResumeFile) {
+          await taskStore.update(task.id, { uploadedBytes: 0, chunkCount: 0, chunksJson: '[]' });
+        }
+        let lastNote = 0;
+        uploader.onProgress = up => {
+          if (Date.now() - lastNote < 10000) return;
+          lastNote = Date.now();
+          taskStore.update(task.id, { error:
+            `边下边转存中：${fileName} 已转存 ${fmtMB(up.uploaded)}（${up.chunks.length} 片）/ 共 ${fmtMB(file.length)}，已连接 ${torrent.numPeers || 0} 个源，速度 ${fmtMB(torrent.downloadSpeed || 0)}/s` }).catch(() => {});
+        };
+        await saveStreamState(task, st);
+        const rs = file.createReadStream({ start: uploader.uploaded });
+        for await (const data of rs) {
+          if (handle.cancelled) { rs.destroy(); return; }
+          await uploader.write(data);
+          if (store) store.evictBefore(Math.floor((file.offset + uploader.received) / torrent.pieceLength) - 2);
+        }
+        if (handle.cancelled) return;
+        const row = await finishStreamFile(task, uploader, fileName, file.length, req);
+        rows.push(row);
+        st.doneCodes.push(row.shortCode);
+        st.fileIndex = fi + 1;
+        resume.uploaded = 0; resume.chunks = [];
+        await saveStreamState(task, st);
+        await taskStore.update(task.id, { uploadedBytes: 0, chunkCount: 0, chunksJson: '[]',
+          shareCode: st.doneCodes[0] });
+      }
+      // 全部文件完成（重启续传时 rows 可能为空，分享码在 st.doneCodes 里）
+      if (!rows.length && st.doneCodes.length) {
+        await taskStore.update(task.id, { status: 'done', progress: 100, shareCode: st.doneCodes[0], error: '' });
+        fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
+      } else {
+        await doneStreamTask(task, rows, req, chatId);
+      }
+    } catch (e) {
+      if (!handle.cancelled) failTask(task, e.message, chatId);
+    } finally {
+      if (client) client.destroy(() => {});
+      if (running.get(task.id) === handle) running.delete(task.id);
+    }
+  }
+  function startStream(task, req, chatId) {
+    task.mode = 'stream';
+    const p = task.kind === 'http' ? runHttpStream(task, req, chatId) : runBtStream(task, req, chatId);
+    p.catch(e => failTask(task, e.message, chatId));
+  }
+
   // ---------- aria2 / fetch（磁力、直链） ----------
   function runAria2(task, req, chatId) {
     const dir = path.join(INCOMING, task.id);
     fs.mkdirSync(dir, { recursive: true });
+    // 已知是大文件：直接边下边转存，不占卷
+    if (streamable(task.kind) && shouldStream(task.size)) return startStream(task, req, chatId);
     // 已知大小（种子/重试/直链 xl）先预检，空间不够直接失败，不启动 aria2 白下
     if (task.size) {
       const preErr = spaceError(task.size, dirDiskBytes(dir));
@@ -473,11 +880,22 @@ module.exports = function createOffline(deps) {
     // 拿到种子信息就回写真实文件名/大小；文件比可用空间大立刻停，别下满磁盘才失败。
     // 检查要密（1 秒 + 每批输出）：aria2 拿到元数据后几秒内就能把盘写满/退出
     let spaceFailMsg = '';
+    let switchingToStream = false;
     let tail = '';
     const checkSpace = () => {
-      if (spaceFailMsg) return true;
+      if (spaceFailMsg || switchingToStream) return true;
       const meta = readMetadata(task, dir);
       const size = (meta && meta.size) || task.size;
+      if (size && streamable(task.kind) && shouldStream(size)) {
+        // 拿到元数据发现是大文件：停 aria2，改边下边转存（已下部分丢弃，流式从头顺序下）
+        switchingToStream = true;
+        task.size = size;
+        clearInterval(metaTimer);
+        taskStore.update(task.id, { size, mode: 'stream',
+          error: `文件 ${fmtMB(size)} 比较大，改边下边转存：顺序下载、满 4MB 转存电报，不占满服务器空间` }).catch(() => {});
+        try { child.kill('SIGTERM'); } catch {}
+        return true;
+      }
       if (size) {
         const err = spaceError(size, dirDiskBytes(dir));
         if (err) {
@@ -507,8 +925,19 @@ module.exports = function createOffline(deps) {
       // 只有文件阶段的百分比才是文件进度；元数据阶段进度保持 0 并标注阶段
       if (filePhase && sum.pct != null)
         taskStore.update(task.id, { progress: Math.min(99, sum.pct) }).catch(() => {});
-      // 直链总量从汇总行得知时也查空间（提交时不知道大小）
-      if (!task.size && sum.totalBytes) {
+      // 直链总量从汇总行得知时也查空间（提交时不知道大小）；大文件切边下边转存
+      if (!task.size && sum.totalBytes && isFilePhase(task, sum)) {
+        if (streamable(task.kind) && shouldStream(sum.totalBytes)) {
+          if (!switchingToStream) {
+            switchingToStream = true;
+            task.size = sum.totalBytes;
+            clearInterval(metaTimer);
+            taskStore.update(task.id, { size: task.size, mode: 'stream',
+              error: `文件 ${fmtMB(task.size)} 比较大，改边下边转存：顺序下载、满 4MB 转存电报，不占满服务器空间` }).catch(() => {});
+            try { child.kill('SIGTERM'); } catch {}
+          }
+          return;
+        }
         const err = spaceError(sum.totalBytes, dirDiskBytes(dir));
         if (err && !spaceFailMsg) {
           spaceFailMsg = '下载失败：服务器磁盘空间不足。' + err;
@@ -533,6 +962,11 @@ module.exports = function createOffline(deps) {
       clearInterval(metaTimer);
       running.delete(task.id);
       readMetadata(task, dir); // 失败也要把真实文件名/大小记下来，任务列表才看得懂
+      if (switchingToStream) {
+        // 清掉 aria2 已下的部分文件（流式从头顺序下），保留任务记录和已转存状态
+        fs.rmSync(dir, { recursive: true, force: true });
+        return startStream(task, req, chatId);
+      }
       try {
         if (spaceFailMsg) throw new Error(spaceFailMsg);
         if (code !== 0) {
@@ -606,29 +1040,43 @@ module.exports = function createOffline(deps) {
     const r = ready();
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
+    // 电驴做不了边下边转存：大文件明确提示，不假装支持
+    if (parsed.kind === 'ed2k' && parsed.size && shouldStream(parsed.size)) {
+      const d = diskInfo(DATA_DIR);
+      throw new Error(`电驴大文件暂不支持边下边转存：文件 ${fmtMB(parsed.size)}，服务器可用空间约 ${d ? fmtMB(d.freeBytes - RESERVE_BYTES) : '未知'}，下不下。换磁力/直链地址可以边下边转存，或下小一点的电驴文件`);
+    }
     const tasks = await taskStore.list(50);
     const existing = tasks.find(t =>
       t.hash && parsed.hash && t.hash === parsed.hash && ['downloading', 'uploading', 'queued'].includes(t.status));
     if (existing) return { task: existing, duplicate: true };
-    // 同一磁力之前失败过：复活原任务续传已下部分，不新建、不被重复 hash 挡住
-    const failed = tasks.find(t => t.hash && parsed.hash && t.hash === parsed.hash && t.status === 'failed');
+    // 同一磁力之前失败/取消过：复活原任务续传（流式按已转存偏移，aria2 续传已下部分），不新建
+    const failed = tasks.find(t => t.hash && parsed.hash && t.hash === parsed.hash && ['failed', 'cancelled'].includes(t.status));
     if (failed) {
       const dir = path.join(INCOMING, failed.id);
-      const err = spaceError(failed.size || parsed.size, dirDiskBytes(dir));
-      if (err) {
-        const msg = '下载失败：服务器磁盘空间不足。' + err;
-        cleanupImpossiblePartial({ ...failed, size: failed.size || parsed.size }, dir);
-        await taskStore.update(failed.id, { error: msg, progress: 0 });
-        throw new Error(msg);
+      const size = failed.size || parsed.size;
+      if (!streamable(failed.kind) || !shouldStream(size)) {
+        const err = spaceError(size, dirDiskBytes(dir));
+        if (err) {
+          const msg = '下载失败：服务器磁盘空间不足。' + err;
+          cleanupImpossiblePartial({ ...failed, size }, dir);
+          await taskStore.update(failed.id, { error: msg, progress: 0 });
+          throw new Error(msg);
+        }
       }
       failed.status = 'downloading';
-      const pct = failed.size ? Math.min(99, Math.round(dirDiskBytes(dir) / failed.size * 100)) : 0;
-      await taskStore.update(failed.id, { status: 'downloading', progress: pct, error: '重试中：续传已下部分…' });
+      if (size) failed.size = size;
+      const pct = failed.mode === 'stream' && size
+        ? Math.min(99, Math.round((failed.uploadedBytes || 0) / size * 100))
+        : size ? Math.min(99, Math.round(dirDiskBytes(dir) / size * 100)) : 0;
+      await taskStore.update(failed.id, { status: 'downloading', progress: pct,
+        error: failed.mode === 'stream' ? '重试中：从已转存处续传…' : '重试中：续传已下部分…' });
       startTask(failed, req, chatId).catch(e => failTask(failed, e.message, chatId));
       return { task: failed, retried: true };
     }
-    const err = spaceError(parsed.size);
-    if (err) throw new Error(err);
+    if (!streamable(parsed.kind)) {
+      const err = spaceError(parsed.size);
+      if (err) throw new Error(err);
+    }
     const task = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
       name: cleanShareName(parsed.name), size: parsed.size, hash: parsed.hash || '', status: 'downloading' };
     await taskStore.create(task);
@@ -638,10 +1086,18 @@ module.exports = function createOffline(deps) {
   }
   async function startTask(task, req, chatId) {
     if (task.kind === 'ed2k') {
+      if (task.size && shouldStream(task.size))
+        throw new Error(`电驴大文件暂不支持边下边转存：文件 ${fmtMB(task.size)} 超过服务器可用空间，下不下。换磁力/直链地址可以边下边转存`);
       if (!(await ensureAmule())) throw new Error(state.error || '电驴引擎没起来');
       const res = await njCmd(['--remote', 'add', task.link]);
       if (!res.ok) throw new Error('njMule 添加失败：' + res.out.slice(0, 200));
       await taskStore.update(task.id, { status: 'downloading', error: '' });
+    } else if (streamable(task.kind) && (task.mode === 'stream' || shouldStream(task.size)
+      || (task.kind === 'http' && /^https?:/i.test(task.link) && !task.size)
+      || ((task.kind === 'magnet-bt' || task.kind === 'torrent') && !hasBin('aria2c')))) {
+      // 大文件边下边转存；http 未知大小先流式探大小，探明小文件会切回 aria2；
+      // 磁力未知大小且 aria2 还没装好时先用 WebTorrent 拿元数据，小文件再切回 aria2
+      startStream(task, req, chatId);
     } else if (hasBin('aria2c')) {
       state.aria2 = true;
       runAria2(task, req, chatId);
@@ -740,14 +1196,17 @@ module.exports = function createOffline(deps) {
     fs.mkdirSync(INCOMING, { recursive: true });
     await cleanupStale();
     // 修正旧版误报的空间失败：进度停在元数据阶段 99%、错误是“未知错误（退出码1）”的，
-    // 改成明确的空间提示并清掉永远下不下的残留，用户不用再点重试才看懂
+    // 改成明确提示并清掉残留；磁力/直链大文件现在能边下边转存，提示点重试即可
     for (const t of (await taskStore.list(50).catch(() => []))
       .filter(t => t.status === 'failed' && t.size)) {
       const dir = path.join(INCOMING, t.id);
       const err = spaceError(t.size, dirDiskBytes(dir));
       if (err && /未知错误|退出码|磁盘|空间|下不下/.test(t.error || '')) {
         cleanupImpossiblePartial(t, dir);
-        await taskStore.update(t.id, { progress: 0, error: '下载失败：服务器磁盘空间不足。' + err }).catch(() => {});
+        const msg = streamable(t.kind) && shouldStream(t.size)
+          ? `文件 ${fmtMB(t.size)} 比较大，之前因服务器空间不足失败。现在支持边下边转存，点重试即可顺序下载、满 4MB 转存电报`
+          : '下载失败：服务器磁盘空间不足。' + err;
+        await taskStore.update(t.id, { progress: 0, error: msg }).catch(() => {});
       }
     }
     // 恢复未完成任务；只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
@@ -771,8 +1230,7 @@ module.exports = function createOffline(deps) {
     const r = ready();
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
-    const err = spaceError(meta.size);
-    if (err) throw new Error(err);
+    // 大种子走边下边转存，不再被卷大小拦
     const task = { id: crypto.randomUUID(), link: 'torrent-file:' + buffer.toString('base64'),
       kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading' };
     await taskStore.create(task);
@@ -789,16 +1247,21 @@ module.exports = function createOffline(deps) {
     if (t.status === 'done') return { ok: false, error: '这个任务已经完成了' };
     await cleanupStale();
     const dir = path.join(INCOMING, t.id);
-    const err = spaceError(t.size, dirDiskBytes(dir));
-    if (err) {
-      const msg = '下载失败：服务器磁盘空间不足。' + err;
-      cleanupImpossiblePartial(t, dir);
-      await taskStore.update(t.id, { error: msg, progress: 0 });
-      return { ok: false, error: msg };
+    if (!streamable(t.kind) || !shouldStream(t.size)) {
+      const err = spaceError(t.size, dirDiskBytes(dir));
+      if (err) {
+        const msg = '下载失败：服务器磁盘空间不足。' + err;
+        cleanupImpossiblePartial(t, dir);
+        await taskStore.update(t.id, { error: msg, progress: 0 });
+        return { ok: false, error: msg };
+      }
     }
     t.status = 'downloading';
-    const pct = t.size ? Math.min(99, Math.round(dirDiskBytes(dir) / t.size * 100)) : 0;
-    await taskStore.update(t.id, { status: 'downloading', progress: pct, error: '重试中：续传已下部分…' });
+    const pct = t.mode === 'stream' && t.size
+      ? Math.min(99, Math.round((t.uploadedBytes || 0) / t.size * 100))
+      : t.size ? Math.min(99, Math.round(dirDiskBytes(dir) / t.size * 100)) : 0;
+    await taskStore.update(t.id, { status: 'downloading', progress: pct,
+      error: t.mode === 'stream' ? '重试中：从已转存处续传…' : '重试中：续传已下部分…' });
     startTask(t, req, chatId).catch(e => failTask(t, e.message, chatId));
     return { ok: true, task: t };
   }
@@ -808,15 +1271,27 @@ module.exports = function createOffline(deps) {
     const t = tasks.find(x => x.id === id);
     if (!t) return false;
     const child = running.get(id);
-    if (child) { child.kill(); running.delete(id); }
+    if (child) {
+      // aria2 是子进程，流式是带 destroy 的 handle
+      if (child.stream) child.destroy(); else child.kill();
+      running.delete(id);
+    }
     if (t.kind === 'ed2k' && t.hash && state.amuleRunning) await njCmd(['--remote', 'cancel', t.hash]).catch(() => {});
-    await taskStore.remove(id);
     fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true });
+    if (t.mode === 'stream' && (t.uploadedBytes > 0 || t.chunkCount > 0)) {
+      // 已转存分片保留在电报会话（不删用户文件），记录留着点重试可续传，未生成分享链接
+      await taskStore.update(id, { status: 'cancelled',
+        error: `已取消。已转存 ${fmtMB(t.uploadedBytes)}（${t.chunkCount} 片）保留在电报会话，未生成分享链接；点重试可从已转存处续传` });
+    } else {
+      await taskStore.remove(id);
+    }
     return true;
   }
 
   return { parseLink, parseTorrent, createTask, createTorrentTask, listTasks: () => taskStore.list(30), cancelTask, retryTask, init,
     health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined,
+      streaming: [...running.values()].filter(h => h && h.stream).length,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
-    _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh } };
+    _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
+      shouldStream, ChunkUploader, EvictStore, taskStore, runHttpStream, runBtStream, startStream } };
 };

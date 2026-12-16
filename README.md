@@ -40,10 +40,15 @@ curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 首页「⚡ 离线下载」粘贴地址，或直接把地址发给电报机器人；服务器下好后自动分片转存电报，机器人回下载地址。`/offline` 看进度。
 
 支持地址：
-- `ed2k://|file|...` 电驴（njMule 引擎，Kad + eD2K 服务器）
-- `magnet:?xt=urn:btih:...` 磁力、`magnet:?xt=urn:ed2k:...`（aria2 / njMule）
-- `http://` `https://` `ftp://` 直链（aria2）
+- `ed2k://|file|...` 电驴（njMule 引擎，Kad + eD2K 服务器；大文件暂不支持边下边转存）
+- `magnet:?xt=urn:btih:...` 磁力、`magnet:?xt=urn:ed2k:...`（小文件 aria2，大文件 WebTorrent 顺序下载边下边转存）
+- `http://` `https://` `ftp://` 直链（小文件 aria2，大文件流式边下边转存，断线按已转存偏移 Range 续传）
 - `thunder://` 迅雷、`qqdl://` QQ旋风、`flashget://` 快车（自动解码后分流）
+- `.torrent` 种子文件：首页上传，或直接发给机器人
 
-注意：实例没有入站端口，电驴是 LowID，只能连 HighID 源，冷门文件可能很慢或下不动；上限默认 2048MB。引擎在启动脚本里 apt 安装 aria2 + 下载 njMule 静态包，装失败不影响网页上传。
-- `.torrent` 种子文件：首页上传，或直接发给机器人（aria2）
+边下边转存：文件大于 700MB（或大于服务器可用空间）时自动启用，顺序下载、满 4MB 转存电报并释放空间，
+磁盘/内存占用有上限，大于服务器卷的文件也能下（上限仍默认 2048MB）。已转存分片记录存 Prisma，
+重启/重试按已转存偏移续传；取消任务已转存分片保留在电报会话，可重试续传。多文件种子逐个转存。
+
+注意：实例没有入站端口，电驴是 LowID、磁力靠 DHT/tracker 出站找源，冷门文件可能很慢或下不动。
+aria2/njMule 引擎由 node 进程延迟安装，装失败不影响网页上传和边下边转存。

@@ -384,7 +384,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
-    <div class="card" style="margin-top:16px"><h3>最近分享</h3>${list}</div>
+    <div class="card" style="margin-top:16px"><h3>最近分享</h3><div id="recentList">${list}</div></div>
     <script>const CHUNK=${CHUNK_BYTES};
     const $=id=>document.getElementById(id);
     const f=$('f'),out=$('out'),of=$('of'),tf=$('tf'),oout=$('oout'),otasks=$('otasks'),otaskerr=$('otaskerr'),linkInput=$('linkInput');
@@ -408,18 +408,26 @@ app.get('/', requireAuthPage, async (req, res) => {
       out.innerHTML='✅ 下载地址：<a href="'+j.downloadUrl+'">'+j.downloadUrl+'</a><br>🔗 分享页：<a href="'+j.url+'">'+j.url+'</a>';
     }catch(err){out.textContent='❌ '+err.message}};
     const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-    const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败'};
+    const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败',cancelled:'🚫 已取消'};
+    async function loadRecent(){try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
+      if(!Array.isArray(rows))return;
+      $('recentList').innerHTML=rows.slice(0,30).map(x=>'<div class="row"><div><a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
+        +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads+' · '+new Date(x.createdAt).toLocaleString('zh-CN')
+        +'</small></div><a class="btn" href="/d/'+x.code+'">下载</a></div>').join('')
+        ||'<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';}catch{}}
     async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>({}));
       if(!r.ok||!j.ok||!Array.isArray(j.tasks))throw new Error(j.error||('服务器返回 '+r.status));
       otaskerr.textContent='';
-      if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间约 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB），文件比可用空间大下不下。';
+      if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间约 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
       otasks.innerHTML=j.tasks.map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'
       +(t.status==='downloading'&&!(t.progress>0)?'🔎 找源/获取文件信息中（还没开始下文件）'
         :(stTxt[t.status]||t.status)+(t.progress>0?' · 已下 '+Math.round(t.progress)+'%':''))
-      +(t.size?' · '+(Number(t.size)/1048576).toFixed(1)+'MB':'')
+      +(t.mode==='stream'?' · 边下边转存':'')
+      +(t.uploadedBytes>0?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
+      +(t.size?' · 共 '+(Number(t.size)/1048576).toFixed(1)+'MB':'')
       +(t.error?' · '+escH(t.error):'')+'</small></div>'
       +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>'
-        :'<span>'+(t.status==='failed'?'<button type="button" data-retry="'+escH(t.id)+'">重试</button> ':'')
+        :'<span>'+(['failed','cancelled'].includes(t.status)?'<button type="button" data-retry="'+escH(t.id)+'">重试</button> ':'')
         +'<button type="button" data-cancel="'+escH(t.id)+'">取消</button></span>')+'</div>').join('')
       ||'<p><small>还没有离线任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」。</small></p>';
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
@@ -456,6 +464,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       catch(err){oout.textContent='❌ 提交失败：'+err.message}
       loadTasks();};
     loadTasks();setInterval(loadTasks,5000);
+    loadRecent();setInterval(loadRecent,10000); // 离线完成的文件不用刷新页面就出现在最近分享
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
     const qLink=new URLSearchParams(location.search).get('link');
     if(qLink){history.replaceState(null,'',location.pathname);
@@ -609,6 +618,8 @@ app.get('/health', async (req, res) => {
   for (const t of tasks) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
   const last = tasks[0] ? { kind: tasks[0].kind, status: tasks[0].status,
     progress: Math.round(tasks[0].progress || 0), size: tasks[0].size || null,
+    mode: tasks[0].mode || null, uploadedBytes: tasks[0].uploadedBytes || 0,
+    chunkCount: tasks[0].chunkCount || 0,
     createdAt: tasks[0].createdAt } : null;
   res.json({
     ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
@@ -736,9 +747,9 @@ app.post('/webhook', async (req, res) => {
     }
     if (text.startsWith('/offline')) {
       const tasks = await offline.listTasks().catch(() => []);
-      const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败' };
+      const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消' };
       return void tgSend(chatId, tasks.length ? tasks.slice(0, 10).map(t =>
-        `${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.shareCode ? '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
+        `${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
     if (/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(text)) {
@@ -801,6 +812,10 @@ async function ensureTables() {
       progress DOUBLE PRECISION NOT NULL DEFAULT 0, error TEXT DEFAULT '',
       share_code TEXT DEFAULT '', created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
+    // 边下边转存状态：模式/已转存字节/片数/分片记录/多文件进度，重启按已转存偏移续传
+    for (const col of ['mode TEXT DEFAULT \'\'', 'uploaded_bytes BIGINT DEFAULT 0',
+      'chunk_count INTEGER DEFAULT 0', 'chunks_json TEXT DEFAULT \'\'', 'stream_state TEXT DEFAULT \'\''])
+      await prisma.$executeRawUnsafe(`ALTER TABLE offline_tasks ADD COLUMN IF NOT EXISTS ${col}`);
     await prisma.$queryRawUnsafe('SELECT 1 FROM "FileShare" LIMIT 1');
     prismaError = '';
     console.log('Prisma 已连上，表就绪');
