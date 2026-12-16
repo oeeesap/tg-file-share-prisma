@@ -497,6 +497,10 @@ body.ui-hidden .topbar.playhead{padding-top:0;padding-bottom:0;margin-bottom:0;b
 .region-panel .eq i{width:7px;height:7px}
 #linebar .qbtn{padding:6px 10px;min-height:34px;font-size:13px}
 #linebar .qnow{padding:5px 10px;font-size:13px}
+.region-oneline .region-line,#linebar.region-panel{white-space:nowrap;overflow-x:auto;scrollbar-width:none}
+.region-oneline .region-line::-webkit-scrollbar,#linebar.region-panel::-webkit-scrollbar{display:none}
+#linebar.region-panel{flex-wrap:nowrap}
+#linebar .qbtn,#linebar .qnow{flex:0 0 auto}
 /* 家庭影院模式：影院黑氛围+氛围光晕+画面增强（适度，不糊不假） */
 body.cinema{background:radial-gradient(120% 90% at 50% 0%,#0a1e3d 0%,#02060f 55%,#000 100%)}
 body.cinema .card{box-shadow:0 0 0 1px rgba(56,189,248,.18),0 24px 70px rgba(0,0,0,.75),0 0 90px rgba(14,116,233,.22)}
@@ -563,7 +567,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
   const homeLines = await playLinesWithIp();
   const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
-  const lineCard = `<div class="card region-panel"><div class="storage"><span class="dot"></span><div>当前线路：<b>${flagImg(curLine.cc)}${curLine.country} · ${curLine.name}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><br><small>播放线路：${homeLines.map(l => `${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join('　')}（分享页播放设置里切换）</small></div></div></div>`;
+  const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${curLine.country} · ${curLine.name}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join(' ')}</small></div></div></div>`;
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a><a href="/logout">退出</a></nav></div>
     ${lineCard}
