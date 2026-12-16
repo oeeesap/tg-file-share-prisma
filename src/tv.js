@@ -69,6 +69,37 @@ const PRESET_CHANNELS_V3 = [
   },
 ];
 
+// 央视+湖南卫视预置（2026-12-16 实测）：央视官方 CDN（阿里/腾讯云）清单+分片 200、
+// H.264 可播，优选 HD：CCTV-1 主清单最高 1080p，CCTV-6/8 最高 720p；
+// 湖南卫视芒果TV 官方 CDN 清单+分片 200（4K HEVC，部分手机浏览器可能解不了）。
+// 央视网/央视频主站流从海外服务器 403 地区限制，不放。
+const PRESET_CHANNELS_V4 = [
+  {
+    name: 'CCTV-1 综合高清',
+    url: 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1/index.m3u8',
+    group: '央视',
+    logo: '',
+  },
+  {
+    name: 'CCTV-6 电影高清',
+    url: 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1/index.m3u8',
+    group: '央视',
+    logo: '',
+  },
+  {
+    name: 'CCTV-8 电视剧高清',
+    url: 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1/index.m3u8',
+    group: '央视',
+    logo: '',
+  },
+  {
+    name: '湖南卫视高清',
+    url: 'https://hlsal-ldvt.qing.mgtv.com/nn_live/nn_x64/dWlwPTEyNy4wLjAuMSZ1aWQ9cWluZy1jbXMmbm5fdGltZXpvbmU9OCZjZG5leF9pZD1hbF9obHNfbGR2dCZ1dWlkPTliODY4NmU5ZTM2YzYwMmMmZT02OTE0NjA0JnY9MSZpZD1ITldTWkdTVCZzPTcwN2RiYTc2YzJjNmJmMTQ4MmUyZGYzOWU2NWM3YWFi/HNWSZGST.m3u8',
+    group: '卫视',
+    logo: '',
+  },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -222,7 +253,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -278,6 +309,18 @@ module.exports = function createTv(deps) {
           }
         } else if (!mem.some(c => c.group === '台湾影视')) {
           await addChannels(PRESET_CHANNELS_V3);
+        }
+        // 央视/卫视预置只补一次，规则同上
+        if (prisma) {
+          const doneCctv = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v4_cctv'");
+          if (!doneCctv.length) {
+            await addChannels(PRESET_CHANNELS_V4);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v4_cctv','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '央视')) {
+          await addChannels(PRESET_CHANNELS_V4);
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
