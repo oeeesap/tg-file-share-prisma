@@ -638,6 +638,9 @@ app.get('/health', async (req, res) => {
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     webhookHost: webhookBoundHost || cfg.publicHost || null,
+    memMB: Math.round(process.memoryUsage().rss / 1048576),
+    heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
+    uptimeS: Math.round(process.uptime()),
     ...(prismaError ? { prismaError } : {}),
   });
 });

@@ -181,8 +181,8 @@ module.exports = function createOffline(deps) {
   const RESERVE_BYTES = 16 * 1024 * 1024; // 留给配置/日志/控制文件的余量
   // 边下边转存阈值：文件大于它（或大于当时可用空间）就走流式，不再被卷大小卡死
   const STREAM_THRESHOLD = Number(process.env.STREAM_THRESHOLD_MB || 700) * 1024 * 1024;
-  const STREAM_STORE_CAP = 64 * 1024 * 1024; // 内存分片存储上限，超过就限速下载
-  const STREAM_STORE_LOW = 24 * 1024 * 1024; // 降到这里以下放开限速
+  const STREAM_STORE_CAP = 32 * 1024 * 1024; // 内存分片存储上限，超过就限速下载
+  const STREAM_STORE_LOW = 12 * 1024 * 1024; // 降到这里以下放开限速
   const fmtMB = n => (Math.max(0, Number(n) || 0) / 1048576).toFixed(1) + 'MB';
   function diskInfo(dir) {
     try {
@@ -720,7 +720,7 @@ module.exports = function createOffline(deps) {
         'udp://tracker.openbittorrent.com:6969/announce', 'https://tracker.tamersunion.org:443/announce',
         'http://tracker.dler.org:6969/announce',
       ];
-      client = new WebTorrent({ maxConns: 30, uploadLimit: 256 * 1024 });
+      client = new WebTorrent({ maxConns: 20, uploadLimit: 256 * 1024 });
       handle.client = client;
       client.on('error', e => console.error('webtorrent client error:', e.message));
       let input = task.link;
