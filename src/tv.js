@@ -30,6 +30,25 @@ const PRESET_CHANNELS = [
   },
 ];
 
+// 香港影视相关预置（2026-12-16 实测）：RTHK 31/32、HOY TV、凤凰卫视官方流
+// 从服务器（华盛顿）取分片均被地区限制拦截（403/404），放进去也播不了，故不放；
+// 改放同为香港地面波转播的 CGTN 纪录（港台电视34转播）与 CGTN（港台电视35转播）
+// 官方公开流，curl 实测清单 200、分片 206 可取。
+const PRESET_CHANNELS_V2 = [
+  {
+    name: 'CGTN纪录（港台电视34转播）',
+    url: 'https://amg00405-rakutentv-cgtndocumentary-rakuten-0ql8j.amagi.tv/master.m3u8',
+    group: '香港影视',
+    logo: '',
+  },
+  {
+    name: 'CGTN（港台电视35转播）',
+    url: 'https://amg00405-rakutentv-cgtn-rakuten-i9tar.amagi.tv/master1080p.m3u8',
+    group: '香港影视',
+    logo: '',
+  },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -183,7 +202,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set(PRESET_CHANNELS.map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -213,6 +232,21 @@ module.exports = function createTv(deps) {
         const rows = await listChannels();
         if (!rows.length) await addChannels(PRESET_CHANNELS);
         else if (rows.length === 1 && rows[0].group === '测试') await addChannels(PRESET_CHANNELS.slice(0, 2));
+        // 香港影视预置只补一次（tv_meta 标记），用户删掉后不反复补回；去重靠 addChannels
+        const prisma = getPrisma();
+        if (prisma) {
+          await prisma.$executeRawUnsafe(
+            'CREATE TABLE IF NOT EXISTS tv_meta (key TEXT PRIMARY KEY, value TEXT)');
+          const done = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v2_hk'");
+          if (!done.length) {
+            await addChannels(PRESET_CHANNELS_V2);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v2_hk','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '香港影视')) {
+          await addChannels(PRESET_CHANNELS_V2);
+        }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
     return seeding;
