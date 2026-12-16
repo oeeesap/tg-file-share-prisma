@@ -366,13 +366,14 @@ function passwordOk(input) {
   return crypto.timingSafeEqual(a, b);
 }
 
+const LOGO = require('./logo');
 const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title === '极速影音中心' ? title : title + ' · 极速影音中心')}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title === '极速影音中心' ? title : title + ' · 极速影音中心')}</title>
 <style>*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;line-height:1.55;min-height:100vh;background:radial-gradient(900px 520px at 85% -10%,rgba(29,78,137,.85),transparent 60%),radial-gradient(700px 480px at -10% 30%,rgba(14,116,144,.35),transparent 55%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
 .wrap{max-width:820px;margin:0 auto;padding:18px 14px 48px}
 .topbar{position:sticky;top:10px;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:16px;border-radius:16px;background:rgba(8,25,47,.72);border:1px solid rgba(140,190,255,.28);backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
-.brand{font-size:19px;font-weight:800;letter-spacing:.02em;white-space:nowrap}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
+.brand{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:800;letter-spacing:.02em;white-space:nowrap}.brand .logo{width:38px;height:38px;border-radius:10px;flex:0 0 38px;box-shadow:0 4px 14px rgba(2,132,199,.45)}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
 .nav{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .nav a{color:#cfe6ff;text-decoration:none;font-size:13px;padding:7px 12px;border-radius:999px;border:1px solid rgba(140,190,255,.3);background:rgba(255,255,255,.05)}
 .nav a:active,.nav a:hover{background:rgba(56,189,248,.22);color:#fff}
@@ -418,7 +419,7 @@ tv.mount(app);
 app.get('/login', (req, res) => {
   if (!ADMIN_PASSWORD) return res.redirect('/setup');
   if (isAuthed(req)) return res.redirect(safeNext(req.query.next));
-  res.send(page('登录', `<div class="topbar"><div class="brand">⚡ 极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></div></div><div class="card">
+  res.send(page('登录', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div></div><div class="card">
     <p><small>这个页面设了密码，防止别人偷跑流量。输入管理密码（/setup 里设的那个）进入，30 天内不用再输。</small></p>
     <form id="f"><input type="password" name="password" placeholder="管理密码" required autocomplete="current-password" autofocus>
     <button style="width:100%">进入</button></form><p id="out"></p></div>
@@ -458,7 +459,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const needSetup = !prisma || !BOT_TOKEN;
   const needStart = !needSetup && !STORAGE_CHAT_ID;
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
-  res.send(page('极速影音中心', `<div class="topbar"><div class="brand">⚡ 极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></div>
+  res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a><a href="/logout">退出</a></nav></div>
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
@@ -693,7 +694,7 @@ app.get('/s/:code', async (req, res) => {
     <a class="btn" href="vlc://${esc(pUrl)}">VLC 打开</a>
     <a class="btn" href="iina://weblink?url=${encodeURIComponent(pUrl)}">IINA 打开</a>
     <a class="btn" href="potplayer://${esc(pUrl)}">PotPlayer 打开</a>` : '';
-  res.send(page(row.fileName, `<div class="topbar"><div class="brand">⚡ 极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></div></div><div class="card"><h2>📄 ${esc(row.fileName)}</h2>
+  res.send(page(row.fileName, `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div></div><div class="card"><h2>📄 ${esc(row.fileName)}</h2>
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}
     ${player}
@@ -920,7 +921,7 @@ app.get('/health', async (req, res) => {
 // ---------- 配置页：Prisma 连接串 / 机器人 token 在这里填，存持久卷，不回显 ----------
 app.get('/setup', (req, res) => {
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
-  res.send(page('配置', `<div class="topbar"><div class="brand">⚡ 极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
+  res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
     ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
