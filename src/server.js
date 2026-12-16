@@ -753,7 +753,7 @@ app.get('/s/:code', async (req, res) => {
     <a class="btn" href="vlc://${esc(pUrl)}">VLC 打开</a>
     <a class="btn" href="iina://weblink?url=${encodeURIComponent(pUrl)}">IINA 打开</a>
     <a class="btn" href="potplayer://${esc(pUrl)}">PotPlayer 打开</a>` : '';
-  res.send(page(row.fileName, `<div class="topbar playhead"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span>${(kind === 'video' || kind === 'audio') ? '<span class="nowplay" id="nowplay"><span class="eq"><i></i><i></i><i></i><i></i></span><span id="nowplaytxt">正在播放</span></span>' : ''}</div></div><div class="card"><div class="playhead"><h2>📄 ${esc(row.fileName)}</h2>
+  res.send(page(row.fileName, `<div class="topbar playhead"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span>${(kind === 'video' || kind === 'audio') ? '<span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span>' : ''}</div></div><div class="card"><div class="playhead"><h2>📄 ${esc(row.fileName)}</h2>
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}</div>
     ${player}
