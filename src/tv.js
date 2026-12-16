@@ -70,7 +70,9 @@ const PRESET_CHANNELS_V3 = [
 ];
 
 // 央视+湖南卫视预置（2026-12-16 实测）：央视官方 CDN（阿里/腾讯云）清单+分片 200、
-// H.264 可播，优选 HD：CCTV-1 主清单最高 1080p，CCTV-6/8 最高 720p；
+// H.264+AAC，优选 HD：CCTV-1 主清单最高 1080p，CCTV-6/8 最高 720p。
+// 注意央视 CDN 对海外 IP 地区限制，经华盛顿代理转发用户实测白屏；清单/分片带
+// CORS 头，播放器对这类域名默认手机直连，失败再自动切代理（见 play()）。
 // 湖南卫视芒果TV 官方 CDN 清单+分片 200（4K HEVC，部分手机浏览器可能解不了）。
 // 央视网/央视频主站流从海外服务器 403 地区限制，不放。
 const PRESET_CHANNELS_V4 = [
@@ -380,26 +382,52 @@ module.exports = function createTv(deps) {
           +'<button type="button" data-del="'+escH(c.id)+'">删除</button></span></div>').join('')
           ||'<p><small>没有频道。在下面加一个，或导入 m3u 列表。</small></p>';
       }
-      function play(c){
-        current=c;$('perr').textContent='';$('now').textContent='▶️ '+c.name+'（'+c.group+'）加载中…';
-        const src=$('useProxy').checked?'/tv/proxy?u='+encodeURIComponent(c.url):c.url;
+      // 央视官方 CDN 对海外服务器 IP 有地区限制：经华盛顿服务器代理转发拉不到/极慢，
+      // 播放器白屏；但清单/分片带 CORS 头，用户手机直连可播。故央视类频道默认直连，
+      // 其余按勾选；任一方式失败/长时间不出画面，自动切换另一种方式重试一次。
+      const preferDirect=c=>/myalicdn\\.com|myqcloud\\.com/i.test(c.url);
+      let playSeq=0;
+      function play(c,mode,tried){
+        current=c;const seq=++playSeq;
+        if(!mode)mode=preferDirect(c)?'direct':($('useProxy').checked?'proxy':'direct');
+        tried=tried||[];
+        $('perr').textContent='';
+        $('now').textContent='▶️ '+c.name+'（'+c.group+'）加载中…'+(mode==='direct'?'（直连）':'（服务器代理）');
+        const src=mode==='proxy'?'/tv/proxy?u='+encodeURIComponent(c.url):c.url;
         const v=$('player');
         if(hls){hls.destroy();hls=null;}
-        const fail=msg=>{$('perr').textContent='❌ 播放失败：'+msg+'。可以切换上面「服务器代理转发」再试，或换个频道（源可能已失效）。';};
-        v.onerror=()=>fail('浏览器解不了这个源（格式不支持或源失效）');
+        let started=false;
+        const onPlaying=()=>{started=true;if(seq===playSeq)$('now').textContent='▶️ 正在播放：'+c.name+(mode==='direct'?'（直连）':'');};
+        v.addEventListener('playing',onPlaying,{once:true});
+        const fallback=why=>{
+          if(seq!==playSeq||started)return;
+          const other=mode==='proxy'?'direct':'proxy';
+          if(!tried.includes(other)){
+            $('perr').textContent='⚠️ '+(mode==='proxy'?'服务器代理拉不到这个源（可能地区限制），自动改直连…':'直连拉不到，自动改服务器代理…');
+            play(c,other,[...tried,mode]);
+          }else{
+            $('perr').textContent='❌ 播放失败：'+why+'。直连和代理都试过了，源可能已失效或地区限制，换个频道试试。';
+          }
+        };
+        // 白屏看门狗：14 秒还没出画面就自动切换方式，不让用户对着白屏等
+        setTimeout(()=>{if(seq===playSeq&&!started&&v.readyState<2)fallback('长时间不出画面');},14000);
+        v.onerror=()=>fallback('浏览器解不了这个源（格式不支持或源失效）');
         if(v.canPlayType('application/vnd.apple.mpegurl')&&!window.Hls){
           v.src=src;v.play().catch(()=>{});
+          v.addEventListener('loadedmetadata',()=>{if(seq===playSeq)$('now').textContent='▶️ 正在播放：'+c.name;},{once:true});
         }else if(window.Hls&&Hls.isSupported()){
-          hls=new Hls({maxBufferLength:30});
+          hls=new Hls({maxBufferLength:30,capLevelToPlayerSize:true,
+            manifestLoadingTimeOut:10000,levelLoadingTimeOut:10000,
+            manifestLoadingMaxRetry:1,levelLoadingMaxRetry:1,fragLoadingMaxRetry:2});
           hls.loadSource(src);hls.attachMedia(v);
-          hls.on(Hls.Events.MANIFEST_PARSED,()=>{v.play().catch(()=>{});$('now').textContent='▶️ 正在播放：'+c.name;});
+          hls.on(Hls.Events.MANIFEST_PARSED,()=>{v.play().catch(()=>{});});
           hls.on(Hls.Events.ERROR,(e,d)=>{
             if(!d.fatal)return;
-            if(d.type===Hls.ErrorTypes.NETWORK_ERROR)fail('拉不到直播流（源失效、跨域或防盗链）');
+            if(d.type===Hls.ErrorTypes.NETWORK_ERROR)fallback('拉不到直播流（'+(d.details||'网络错误')+'）');
             else if(d.type===Hls.ErrorTypes.MEDIA_ERROR){hls.recoverMediaError();}
-            else fail('直播源格式不支持');
+            else fallback('直播源格式不支持（'+(d.details||'')+'）');
           });
-        }else{fail('这个浏览器不支持 HLS 直播，换 Chrome/Edge/Safari 试试');}
+        }else{$('perr').textContent='❌ 这个浏览器不支持 HLS 直播，换 Chrome/Edge/Safari 试试';}
       }
       $('list').addEventListener('click',async e=>{
         const p=e.target.closest('[data-play]');
