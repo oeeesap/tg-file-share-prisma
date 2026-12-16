@@ -835,7 +835,7 @@ app.get('/s/:code', async (req, res) => {
     : v.status === 'failed' ? `${n} 生成失败`
     : `${n} 排队中`; };
   const qualityBar = kind === 'video' ? `<div class="btnrow" id="qbar">
-    <span class="qnow" id="qnow">当前：原画</span>
+    <span class="qnow" id="qnow">当前：原画</span><span class="qnow" id="bufnow" title="已缓冲时长（浏览器分段预取）">缓冲 --s</span>
     <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
     ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" aria-pressed="false" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
     </div>` : '';
@@ -1082,6 +1082,32 @@ app.get('/s/:code', async (req, res) => {
       qbar.addEventListener('click',()=>{if(syncAudio)setTimeout(()=>{syncAudio.src=player.src;syncAudio.load();},50);});
       const linebarEl=document.getElementById('linebar');
       if(linebarEl)linebarEl.addEventListener('click',()=>{if(syncAudio)setTimeout(()=>{syncAudio.src=player.src;syncAudio.load();},50);});
+      // YouTube 式缓冲/卡顿自恢复：浏览器用 Range 分段预取（等效 MSE 分段拉取，
+      // 但音视频同轨原生解码，iOS 也能播）；显示已缓冲秒数，卡住超 10 秒自动
+      // 同地址同进度重连一次（最多 3 次），不降清晰度、不切线路。
+      const bufnow=document.getElementById('bufnow');
+      const bufLabel=()=>{if(!bufnow)return;let ahead=0;
+        try{for(let i=0;i<player.buffered.length;i++){
+          if(player.buffered.start(i)<=player.currentTime+0.5&&player.buffered.end(i)>player.currentTime)
+            ahead=Math.max(ahead,player.buffered.end(i)-player.currentTime);}}catch{}
+        bufnow.textContent='缓冲 '+ahead.toFixed(0)+'s';};
+      player.addEventListener('progress',bufLabel);
+      player.addEventListener('timeupdate',bufLabel);
+      let stallTimer=null,stallRetries=0,stallAt=0;
+      player.addEventListener('waiting',()=>{
+        if(player.paused||stallTimer)return;stallAt=player.currentTime;
+        stallTimer=setTimeout(()=>{stallTimer=null;
+          if(player.paused||player.ended)return;
+          if(Math.abs(player.currentTime-stallAt)>0.5||stallRetries>=3)return;
+          stallRetries++;const t=player.currentTime,src=player.currentSrc||player.src;
+          const qn=document.getElementById('qnow');
+          if(qn)qn.textContent='缓冲卡住，正在重连（第 '+stallRetries+' 次）…';
+          player.src=src;player.load();
+          player.addEventListener('loadedmetadata',function h(){player.removeEventListener('loadedmetadata',h);
+            try{player.currentTime=t;}catch{}player.play().catch(()=>{});});
+        },10000);
+      });
+      player.addEventListener('playing',()=>{if(stallTimer){clearTimeout(stallTimer);stallTimer=null;}bufLabel();});
     }</script>`));
 });
 
