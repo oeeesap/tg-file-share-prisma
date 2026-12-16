@@ -403,7 +403,10 @@ small{color:#9db8d6}
 @keyframes pslide{from{transform:translateX(-60%)}to{transform:translateX(260%)}}
 video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background:#000;margin:10px 0;border:1px solid rgba(140,190,255,.25)}
 .btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.btnrow .btn,.btnrow button{padding:9px 15px;min-height:40px;font-size:14px}
-.qbtn{background:rgba(255,255,255,.07);box-shadow:none}
+.qbtn{background:rgba(255,255,255,.05);border:1px solid rgba(140,190,255,.45);color:#bcd7f5;box-shadow:none;font-weight:600}
+.qbtn.on{background:linear-gradient(92deg,#0284c7,#38bdf8);border-color:#bae6fd;color:#fff;font-weight:850;box-shadow:0 0 0 2px rgba(56,189,248,.45),0 8px 20px rgba(2,132,199,.45)}
+.qbtn:disabled{background:rgba(100,116,139,.18);border-color:rgba(148,163,184,.3);color:#94a3b8;opacity:1}
+.qnow{align-self:center;font-weight:800;color:#7dd3fc;background:rgba(14,165,233,.14);border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:7px 13px;font-size:14px}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
@@ -674,8 +677,9 @@ app.get('/s/:code', async (req, res) => {
     : v.status === 'failed' ? `${v.quality}p 生成失败`
     : `${v.quality}p 排队中`;
   const qualityBar = kind === 'video' ? `<div class="btnrow" id="qbar">
-    <button type="button" data-q="" class="qbtn">原画</button>
-    ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
+    <span class="qnow" id="qnow">当前：原画</span>
+    <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
+    ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" aria-pressed="false" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
     </div>` : '';
   const player = kind === 'video'
     ? `<video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>${qualityBar}`
@@ -705,8 +709,18 @@ app.get('/s/:code', async (req, res) => {
     const player=document.getElementById('player'),qbar=document.getElementById('qbar');
     if(player&&qbar){
       const code=${JSON.stringify(row.shortCode)};
-      const mark=q=>qbar.querySelectorAll('.qbtn').forEach(b=>{
-        b.style.outline=(b.dataset.q===q)?'2px solid #7cc4ff':'';});
+      let curQ='';
+      const qName=q=>q?q+'p':'原画';
+      const mark=q=>{curQ=q;
+        qbar.querySelectorAll('.qbtn').forEach(b=>{
+          const on=b.dataset.q===q;
+          b.classList.toggle('on',on);
+          b.setAttribute('aria-pressed',on?'true':'false');
+          const base=b.dataset.q?b.textContent.replace(/^✓ /,''):qName('');
+          if(!b.disabled||!b.dataset.q)b.textContent=(on?'✓ ':'')+(b.dataset.q?b.dataset.q+'p':base);
+        });
+        const qn=document.getElementById('qnow');
+        if(qn)qn.textContent='当前：'+qName(q);};
       mark('');
       qbar.addEventListener('click',e=>{
         const b=e.target.closest('.qbtn');if(!b||b.disabled)return;
@@ -730,7 +744,7 @@ app.get('/s/:code', async (req, res) => {
           let pending=false;
           for(const v of j.variants){
             const b=qbar.querySelector('[data-q="'+v.quality+'"]');if(!b)continue;
-            b.textContent=label(v);b.disabled=v.status!=='done';
+            b.textContent=(String(v.quality)===curQ?'✓ ':'')+label(v);b.disabled=v.status!=='done';
             if(['queued','running','none'].includes(v.status))pending=true;
           }
           if(pending)setTimeout(poll,10000);
