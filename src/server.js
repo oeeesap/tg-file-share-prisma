@@ -109,7 +109,8 @@ const shortCode = (n = 8) => [...crypto.randomBytes(n)].map(b => B62[b % 62]).jo
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtSize = n => { if (n == null) return '-'; n = Number(n); return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(2) + ' MB' : (n / 1073741824).toFixed(2) + ' GB'; };
 const baseUrl = req => (BASE_URL && !BASE_URL.includes('localhost')) ? BASE_URL
-  : req ? `https://${req.headers.host}` : `http://localhost:${PORT}`;
+  : req?.headers?.host && !req.headers.host.includes('localhost') ? `https://${req.headers.host}`
+  : cfg.publicHost ? `https://${cfg.publicHost}` : `http://localhost:${PORT}`;
 const shareUrl = (code, req) => `${baseUrl(req)}/s/${code}`;
 const downloadUrl = (code, req) => `${baseUrl(req)}/d/${code}`;
 
