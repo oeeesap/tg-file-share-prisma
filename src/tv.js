@@ -162,6 +162,44 @@ const PRESET_CHANNELS_V6 = [
   },
 ];
 
+// 全球电影 HD 预置（2026-12-16 实测清单+分片 200/206，HD 优先）：
+// Lionsgate MovieSphere 授权 FAST 三个地区版均 1080p；
+// Runtime Español（Runtime 官方 Ottera 流）720p；
+// FilmRise Binge Watch France（Rakuten TV 法国授权 FAST）720p。
+// FilmRise Free Movies/Action Hollywood/Rakuten EU 等源本机连不上，不放。
+const PRESET_CHANNELS_V7 = [
+  {
+    name: 'MovieSphere 电影（美国·1080p）',
+    url: 'https://amg00353-lionsgatestudio-moviesphere-xumo-zh5u0.amagi.tv/playlist.m3u8',
+    group: '全球电影',
+    logo: '',
+  },
+  {
+    name: 'MovieSphere 电影（澳洲·1080p）',
+    url: 'https://amg00353-lionsgatefilmsi-moviesphereaus-samsungau-7qzhf.amagi.tv/playlist/amg00353-lionsgatefilmsi-moviesphereaus-samsungau/playlist.m3u8',
+    group: '全球电影',
+    logo: '',
+  },
+  {
+    name: 'MovieSphere 电影（巴西·1080p）',
+    url: 'https://cdn-uw2-prod.tsv2.amagi.tv/linear/amg00353-lionsgatestudio-moviespherebrazil-runtimelatam/playlist.m3u8',
+    group: '全球电影',
+    logo: '',
+  },
+  {
+    name: 'Runtime 电影（西班牙语·720p）',
+    url: 'https://run-rt-uh-roku.otteravision.com/run/rt_uh/rt_uh.m3u8',
+    group: '全球电影',
+    logo: '',
+  },
+  {
+    name: 'FilmRise 电影（法国·720p）',
+    url: 'https://d39g1vxj2ef6in.cloudfront.net/v1/master/3fec3e5cac39a52b2132f9c66c83dae043dc17d4/prod-rakuten-stitched/master.m3u8?ads.xumo_channelId=88883021',
+    group: '全球电影',
+    logo: '',
+  },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -315,7 +353,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -439,6 +477,18 @@ module.exports = function createTv(deps) {
           }
         } else if (!mem.some(c => c.group === '日本')) {
           await addChannels(PRESET_CHANNELS_V6);
+        }
+        // 全球电影 HD 预置只补一次，规则同上
+        if (prisma) {
+          const doneMovies = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v11_movies'");
+          if (!doneMovies.length) {
+            await addChannels(PRESET_CHANNELS_V7);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v11_movies','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '全球电影')) {
+          await addChannels(PRESET_CHANNELS_V7);
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
