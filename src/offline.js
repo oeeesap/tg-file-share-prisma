@@ -753,9 +753,10 @@ module.exports = function createOffline(deps) {
         // 独立内存刹车（每 5 秒）：读片可能堵在分片转存电报上，刹车不能只靠读片循环。
         // store 超上限就淘汰读指针窗口外的片并清 bitfield（以后重下），撤选+限速停新请求。
         const st = EvictStore.last;
-        if (st && st.bytes > STREAM_STORE_CAP && torrent.metadata && handle.readPiece != null) {
-          const evicted = st.evictOutside(handle.readPiece,
-            Math.min(handle.endPiece ?? handle.readPiece, handle.readPiece + (handle.windowPieces || 8) - 1));
+        if (st && st.bytes > STREAM_STORE_CAP && torrent.metadata) {
+          const rp = handle.readPiece ?? 0;
+          const evicted = st.evictOutside(rp,
+            Math.min(handle.endPiece ?? rp, rp + (handle.windowPieces || 8) - 1));
           if (evicted.length) {
             try {
               const Piece = require('torrent-piece');
@@ -820,6 +821,7 @@ module.exports = function createOffline(deps) {
       if (Array.isArray(torrent._selections))
         torrent._selections = torrent._selections.filter(s => s.priority);
       if (store && store.onBytes) store.onBytes(store.bytes);
+      state.streamStage='metadata-ok';
       const total = torrent.length;
       if (total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
       task.size = total;
@@ -840,6 +842,7 @@ module.exports = function createOffline(deps) {
       if (files.length > 1)
         await taskStore.update(task.id, { error: `多文件种子共 ${files.length} 个文件，逐个边下边转存${skipped ? `（跳过 ${skipped} 个空文件）` : ''}` });
       const rows = [];
+      state.streamStage='files-'+files.length+'-fi'+st.fileIndex;
       for (let fi = st.fileIndex; fi < files.length; fi++) {
         if (handle.cancelled) return;
         const file = files[fi];
@@ -878,7 +881,7 @@ module.exports = function createOffline(deps) {
           selFrom = from; selTo = to;
         };
         let pos = uploader.uploaded; // 文件内偏移
-        handle.endPiece = endPiece; handle.windowPieces = windowPieces;
+        handle.endPiece = endPiece; handle.windowPieces = windowPieces; state.streamStage='reading'; state.streamPieceLen=pieceLen;
         while (pos < file.length) {
           if (handle.cancelled) return;
           const piece = Math.floor((file.offset + pos) / pieceLen);
@@ -1521,7 +1524,7 @@ module.exports = function createOffline(deps) {
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
-      streamSpeedKBs: state.streamSpeedKBs || 0,
+      streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
