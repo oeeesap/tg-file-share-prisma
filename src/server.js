@@ -771,9 +771,15 @@ app.get('/s/:code', async (req, res) => {
       document.addEventListener('mousemove',()=>{const n=Date.now();if(n-lastMove>800){lastMove=n;poke();}});
       const tap=document.getElementById('vtap');
       if(tap){
-        tap.addEventListener('click',e=>{e.preventDefault();poke();});
-        tap.addEventListener('dblclick',e=>{e.preventDefault();poke();
-          if(el.paused)el.play().catch(()=>{});else el.pause();});
+        // 未播放时单击画面直接播放（点击层盖住了原生大播放按钮，必须接管）；
+        // 播放中单击只显示功能，双击暂停。用短延时区分单/双击。
+        let tapTimer=null;
+        tap.addEventListener('click',e=>{
+          e.preventDefault();poke();
+          if(el.paused||el.ended){clearTimeout(tapTimer);tapTimer=null;el.play().catch(()=>{});return;}
+          if(tapTimer){clearTimeout(tapTimer);tapTimer=null;el.pause();return;}
+          tapTimer=setTimeout(()=>{tapTimer=null;},300);
+        });
       }
     })();
     // 播放设置折叠：点标题展开/收起，记住状态
@@ -1012,31 +1018,27 @@ app.all('/p/:code', async (req, res) => {
   if (req.method === 'HEAD') return res.end();
   try {
     const plan = planChunks(sizes, start, end);
-    // 预取下一片：播当前片时就把下一片的 getFile/连接建好，片间不停顿、不卡帧
-    const fetchPart = part => {
+    // 并行预取 3 片：电报单连接速度有限（实测约 4.3Mbps，低于 1080 原画码率会卡），
+    // 多片并行拉取叠加带宽，按序写出；缓冲上限约 3 片 12MB，内存可控。
+    const fetchPartBuf = async part => {
       const c = chunks[part.index];
-      return fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId ?? row.messageId).catch(() => null);
-    };
-    let nextFetch = plan.length ? fetchPart(plan[0]) : null;
-    for (let pi = 0; pi < plan.length; pi++) {
-      const part = plan[pi];
-      if (res.destroyed) return;
-      const up = await nextFetch;
-      nextFetch = pi + 1 < plan.length ? fetchPart(plan[pi + 1]) : null;
+      const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId ?? row.messageId).catch(() => null);
       if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
-      const reader = up.body.getReader();
-      let skip = part.offset, remain = part.length;
-      while (remain > 0) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        let buf = Buffer.from(value);
-        if (skip > 0) { if (buf.length <= skip) { skip -= buf.length; continue; } buf = buf.subarray(skip); skip = 0; }
-        if (buf.length > remain) buf = buf.subarray(0, remain);
-        remain -= buf.length;
-        if (!res.write(buf)) await new Promise(r => res.once('drain', r));
-      }
-      reader.cancel().catch(() => {});
-      if (remain > 0) throw new Error('chunk ' + (part.index + 1) + ' short read');
+      const buf = Buffer.from(await up.arrayBuffer());
+      const out = buf.subarray(part.offset, part.offset + part.length);
+      if (out.length < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
+      return out;
+    };
+    const WINDOW = 3;
+    const pending = new Map();
+    const launch = i => { if (i < plan.length && !pending.has(i)) pending.set(i, fetchPartBuf(plan[i])); };
+    for (let i = 0; i < Math.min(WINDOW, plan.length); i++) launch(i);
+    for (let pi = 0; pi < plan.length; pi++) {
+      if (res.destroyed) return;
+      const buf = await pending.get(pi);
+      pending.delete(pi);
+      launch(pi + WINDOW);
+      if (!res.write(buf)) await new Promise(r => res.once('drain', r));
     }
     res.end();
   } catch (e) { console.error('play error:', e.message); res.end(); }
