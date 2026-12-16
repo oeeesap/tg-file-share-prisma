@@ -542,13 +542,14 @@ app.get('/', requireAuthPage, async (req, res) => {
     async function submitOffline(link){
       if(!link){oout.textContent='❌ 先把磁力/电驴地址粘贴到框里';linkInput.focus();return;}
       const btn=$('offlineBtn');btn.disabled=true;btn.textContent='提交中…';
-      oout.textContent='⏳ 提交中…地址还在框里，不会消失。磁力提交后先找源，0% 是在等源。';
+      oout.textContent='⏳ 提交中…磁力提交后先找源，0% 是在等源。';
       oout.scrollIntoView({block:'center',behavior:'smooth'});
       try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),30000);
       const r=await fetch('/api/offline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link}),signal:ctl.signal});
       clearTimeout(timer);
       const j=await r.json().catch(()=>({}));
-      // 不清空输入框：清掉看起来像“闪一下不见了”，留着方便核对/重试，重复提交服务端会提示已在下载
+      // 提交成功清空输入框（用户要求）；失败保留地址方便改了再提交
+      if(j.ok)linkInput.value='';
       oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):j.retried?('✅ 之前失败的任务已重新开始：'+j.task.name+'，已下部分续传，看下面任务列表进度'):(j.task.status==='queued'?('⏳ 已排队：'+j.task.name+'，前面任务完成自动开始（最多2个同时下载），下好后机器人会回下载地址'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址')))
         :('❌ 提交失败：'+(j.error||'服务器返回 '+r.status)+'。地址还留在框里，可以再点一次。');
       }catch(err){oout.textContent='❌ 提交失败：'+(err.name==='AbortError'?'等太久没回应':err.message)+'。地址还留在框里，可以再点一次。';}
