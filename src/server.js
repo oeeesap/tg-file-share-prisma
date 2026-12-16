@@ -381,7 +381,7 @@ const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charse
 body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;line-height:1.55;min-height:100vh;background:radial-gradient(900px 520px at 85% -10%,rgba(29,78,137,.85),transparent 60%),radial-gradient(700px 480px at -10% 30%,rgba(14,116,144,.35),transparent 55%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
 .wrap{max-width:820px;margin:0 auto;padding:18px 14px 48px}
 .topbar{position:sticky;top:10px;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:16px;border-radius:16px;background:rgba(8,25,47,.72);border:1px solid rgba(140,190,255,.28);backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
-.brand{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:800;letter-spacing:.02em;white-space:nowrap}.brand .logo{width:38px;height:38px;border-radius:10px;flex:0 0 38px;box-shadow:0 4px 14px rgba(2,132,199,.45)}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
+.brand{display:flex;align-items:center;gap:8px;font-size:19px;font-weight:800;letter-spacing:.02em;white-space:nowrap}.brand .logo{width:28px;height:28px;border-radius:8px;flex:0 0 28px;box-shadow:0 3px 10px rgba(2,132,199,.4)}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
 .nav{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .nav a{color:#cfe6ff;text-decoration:none;font-size:13px;padding:7px 12px;border-radius:999px;border:1px solid rgba(140,190,255,.3);background:rgba(255,255,255,.05)}
 .nav a:active,.nav a:hover{background:rgba(56,189,248,.22);color:#fff}
@@ -418,7 +418,7 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background
 .qnow{align-self:center;font-weight:800;color:#7dd3fc;background:rgba(14,165,233,.14);border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:7px 13px;font-size:14px}
 .fold-head{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}.fold-head .cnt{margin-left:2px;padding:1px 9px;border-radius:999px;background:rgba(56,189,248,.2);border:1px solid rgba(140,190,255,.4);font-size:12px;font-weight:700}.fold-head .arrow{margin-left:auto;color:#9db8d6;transition:transform .25s;font-size:14px}.fold-head.open .arrow{transform:rotate(180deg)}.fold-body{display:none}.fold-body.open{display:block}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
-@media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
+@media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
 // ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
