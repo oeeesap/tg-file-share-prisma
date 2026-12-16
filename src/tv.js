@@ -96,9 +96,10 @@ const PRESET_CHANNELS_V4 = [
 
 // 其他卫视 HD 预置（2026-12-16 实测清单+分片 200/206）：浙江卫视浙江广电
 // 官方 CDN 1080p H.264+AAC；河北卫视河北广电官方 CDN，原 live101 单档
-// 4K 约 7.2Mbps 用户手机卡音，改用同官方 720p 单档 live101_720p
-// （1280x720 约 1.14Mbps，实测清单+分片正常），已入库旧行由
-// preset_v8_hebei_720 一次性换地址，收藏保留。
+// 4K 约 7.2Mbps；实测官方只有 4K(live101)/720p/480p/360p，
+// 无 1080p 单档（live101_1080p 等命名均 404）。用户不要 720p，
+// 恢复 4K 直连 + 加大缓冲防卡音，已入库旧行由
+// preset_v9_hebei_4k 一次性换回，收藏保留。
 // 东方卫视百视通源清单取回不稳定、广东/深圳/黑龙江官方源 403/404/超时，
 // 均不放，避免白屏频道。
 const PRESET_CHANNELS_V5 = [
@@ -110,7 +111,7 @@ const PRESET_CHANNELS_V5 = [
   },
   {
     name: '河北卫视高清',
-    url: 'https://event.pull.hebtv.com/live/live101_720p.m3u8',
+    url: 'https://event.pull.hebtv.com/live/live101.m3u8',
     group: '卫视',
     logo: '',
   },
@@ -367,20 +368,20 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.name === '浙江卫视高清')) {
           await addChannels(PRESET_CHANNELS_V5);
         }
-        // 河北卫视 4K 卡音换 720p：已入库旧预置行一次性换地址
+        // 河北卫视用户不要 720p：已入库 720 行一次性换回 4K live101
         if (prisma) {
           const doneHb = await prisma.$queryRawUnsafe(
-            "SELECT value FROM tv_meta WHERE key='preset_v8_hebei_720'");
+            "SELECT value FROM tv_meta WHERE key='preset_v9_hebei_4k'");
           if (!doneHb.length) {
             await prisma.$executeRawUnsafe(
-              "UPDATE tv_channels SET url='https://event.pull.hebtv.com/live/live101_720p.m3u8' WHERE name='河北卫视高清' AND url='https://event.pull.hebtv.com/live/live101.m3u8'");
+              "UPDATE tv_channels SET url='https://event.pull.hebtv.com/live/live101.m3u8' WHERE name='河北卫视高清' AND url='https://event.pull.hebtv.com/live/live101_720p.m3u8'");
             await prisma.$executeRawUnsafe(
-              "INSERT INTO tv_meta(key,value) VALUES('preset_v8_hebei_720','1') ON CONFLICT(key) DO NOTHING");
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v9_hebei_4k','1') ON CONFLICT(key) DO NOTHING");
           }
         } else {
           for (const c of mem)
-            if (c.name === '河北卫视高清' && c.url === 'https://event.pull.hebtv.com/live/live101.m3u8')
-              c.url = 'https://event.pull.hebtv.com/live/live101_720p.m3u8';
+            if (c.name === '河北卫视高清' && c.url === 'https://event.pull.hebtv.com/live/live101_720p.m3u8')
+              c.url = 'https://event.pull.hebtv.com/live/live101.m3u8';
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
@@ -484,10 +485,10 @@ module.exports = function createTv(deps) {
           v.src=src;v.play().catch(()=>{});
           v.addEventListener('loadedmetadata',()=>{if(seq===playSeq)$('now').textContent='▶️ 正在播放：'+c.name;},{once:true});
         }else if(window.Hls&&Hls.isSupported()){
-          hls=new Hls({maxBufferLength:30,maxMaxBufferLength:60,
+          hls=new Hls({maxBufferLength:60,maxMaxBufferLength:120,backBufferLength:30,
             capLevelToPlayerSize:true,
-            abrEwmaDefaultEstimate:800000,liveSyncDurationCount:3,
-            liveMaxLatencyDurationCount:6,
+            abrEwmaDefaultEstimate:800000,liveSyncDurationCount:4,
+            liveMaxLatencyDurationCount:10,
             manifestLoadingTimeOut:10000,levelLoadingTimeOut:10000,
             fragLoadingTimeOut:15000,
             manifestLoadingMaxRetry:1,levelLoadingMaxRetry:1,fragLoadingMaxRetry:2});
