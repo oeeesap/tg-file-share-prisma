@@ -418,6 +418,9 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background
 .qnow{align-self:center;font-weight:800;color:#7dd3fc;background:rgba(14,165,233,.14);border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:7px 13px;font-size:14px}
 input[type=range].vol{flex:1 1 160px;width:auto;min-width:140px;margin:0;padding:0;border:none;background:transparent;accent-color:#38bdf8;height:40px}
 .fold-head{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}.fold-head .cnt{margin-left:2px;padding:1px 9px;border-radius:999px;background:rgba(56,189,248,.2);border:1px solid rgba(140,190,255,.4);font-size:12px;font-weight:700}.fold-head .arrow{margin-left:auto;color:#9db8d6;transition:transform .25s;font-size:14px}.fold-head.open .arrow{transform:rotate(180deg)}.fold-body{display:none}.fold-body.open{display:block}
+.vwrap{position:relative}.vwrap video{display:block}.vtap{position:absolute;left:0;right:0;top:0;bottom:56px;z-index:2;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.playui{max-height:900px;overflow:hidden;opacity:1;visibility:visible;transition:opacity .45s ease,max-height .45s ease,visibility .45s}
+body.ui-hidden .playui{opacity:0;visibility:hidden;pointer-events:none;max-height:0}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
@@ -717,9 +720,9 @@ app.get('/s/:code', async (req, res) => {
   // 播放设置（分辨率/音画同步/音量）折叠式：点标题展开，不占地方，记住开合状态
   const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（分辨率 · 音画同步 · 音量）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
   const player = kind === 'video'
-    ? `<video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>${controlsFold(qualityBar + syncBar + volBar)}`
+    ? `<div class="vwrap"><video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video><div class="vtap" id="vtap" title="点一下显示功能，双击暂停/播放"></div></div>`
     : kind === 'audio'
-    ? `<audio id="player" controls preload="metadata" src="/p/${row.shortCode}"></audio>${controlsFold(volBar)}`
+    ? `<audio id="player" controls preload="metadata" src="/p/${row.shortCode}"></audio>`
     : kind === 'image'
     ? `<img class="preview" alt="${esc(row.fileName)}" src="/p/${row.shortCode}">`
     : '';
@@ -731,15 +734,48 @@ app.get('/s/:code', async (req, res) => {
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}
     ${player}
+    <div class="playui" id="playui">${(kind === 'video' || kind === 'audio') ? controlsFold(kind === 'video' ? qualityBar + syncBar + volBar : volBar) : ''}
     <div class="btnrow">
     <a class="btn" href="/d/${row.shortCode}">⬇️ 下载文件</a>
     <button type="button" id="copyPlay">📋 复制播放地址</button>${thirdParty}
     </div>
-    <p class="meta"><small>播放地址：${esc(pUrl)}<br>分享链接：${esc(shareUrl(row.shortCode, req))}</small></p></div>
+    <p class="meta"><small>播放地址：${esc(pUrl)}<br>分享链接：${esc(shareUrl(row.shortCode, req))}</small></p></div></div>
     <script>document.getElementById('copyPlay').onclick=async e=>{
       const url=${JSON.stringify(pUrl)};
       try{await navigator.clipboard.writeText(url);e.target.textContent='✅ 已复制播放地址';}
       catch{prompt('复制播放地址：',url);}};
+    // 正常播放时功能区自动隐藏，点画面/页面任意处重新显示；暂停时保持显示。
+    // 点画面只显示功能（不误暂停），双击画面暂停/播放；底部原生控制条不被遮挡。
+    (function(){
+      const el=document.getElementById('player'),ui=document.getElementById('playui');
+      if(!el||!ui)return;
+      let timer=null;
+      const show=()=>{document.body.classList.remove('ui-hidden');};
+      const schedule=()=>{
+        clearTimeout(timer);
+        if(el.paused||el.ended)return;
+        timer=setTimeout(()=>{
+          const body=document.getElementById('ctlbody');
+          if(body&&body.classList.contains('open')){schedule();return;} // 设置展开中不打扰，关了再隐藏
+          if(!el.paused&&!el.ended)document.body.classList.add('ui-hidden');
+        },3500);
+      };
+      const poke=()=>{show();schedule();};
+      el.addEventListener('play',poke);
+      el.addEventListener('playing',poke);
+      el.addEventListener('pause',()=>{clearTimeout(timer);show();});
+      el.addEventListener('ended',()=>{clearTimeout(timer);show();});
+      el.addEventListener('waiting',show);
+      document.addEventListener('pointerdown',poke,true);
+      let lastMove=0;
+      document.addEventListener('mousemove',()=>{const n=Date.now();if(n-lastMove>800){lastMove=n;poke();}});
+      const tap=document.getElementById('vtap');
+      if(tap){
+        tap.addEventListener('click',e=>{e.preventDefault();poke();});
+        tap.addEventListener('dblclick',e=>{e.preventDefault();poke();
+          if(el.paused)el.play().catch(()=>{});else el.pause();});
+      }
+    })();
     // 播放设置折叠：点标题展开/收起，记住状态
     (function(){
       const head=document.getElementById('ctlhead'),body=document.getElementById('ctlbody');
