@@ -378,11 +378,17 @@ module.exports = function createOffline(deps) {
       if (prisma) {
         const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name', size: 'size',
           mode: 'mode', uploadedBytes: 'uploaded_bytes', chunkCount: 'chunk_count', chunksJson: 'chunks_json', streamState: 'stream_state' };
-        for (const [k, v] of Object.entries(patch)) {
-          if (!cols[k]) continue;
+        // 单条 UPDATE 原子落库：逐列更新时进程重启/断连会撕裂，
+        // uploaded_bytes 先落、chunks_json 没落，续传偏移比实际分片记录多一片，
+        // 最后分片数对不上（2026-12-16 实测 332/333 片卡 99%）
+        const entries = Object.entries(patch).filter(([k]) => cols[k]);
+        if (entries.length) {
+          const sets = entries.map(([k], i) => `${cols[k]}=$${i + 1}`).join(',');
+          const vals = entries.map(([k, v]) =>
+            (k === 'size' || k === 'uploadedBytes') && v != null ? BigInt(Math.round(v)) : v);
           await prisma.$executeRawUnsafe(
-            `UPDATE offline_tasks SET ${cols[k]}=$1, updated_at=NOW() WHERE id=$2`,
-            (k === 'size' || k === 'uploadedBytes') && v != null ? BigInt(Math.round(v)) : v, id).catch(() => {});
+            `UPDATE offline_tasks SET ${sets}, updated_at=NOW() WHERE id=$${entries.length + 1}`,
+            ...vals, id).catch(e => console.error('taskStore.update 失败:', e.message));
         }
       } else { const t = memTasks.get(id); if (t) Object.assign(t, patch); }
     },
@@ -518,6 +524,22 @@ module.exports = function createOffline(deps) {
       this.task = task; this.fileName = fileName; this.fileSize = fileSize || null;
       this.chunks = resume?.chunks || [];
       this.uploaded = resume?.uploaded || 0; // 已转存字节（续传偏移）
+      // 续传对账：以分片记录大小总和为准，不信 uploaded_bytes 列。
+      // 落库撕裂时 uploaded_bytes 可能比分片记录多一片（尾片/整片记录丢了）：
+      // 丢的是尾片（不足 4MB）或还没下完时的最近一片，退回记录总和处只补那一段；
+      // 已下满且丢了整片、文件大小又不是 4MB 整数倍时，缺口位置不明，
+      // 标 gapUnknown 让 finish 明确报错，绝不拼出损坏文件冒充完成。
+      this.gapUnknown = false;
+      if (this.chunks.length) {
+        const sum = this.chunks.reduce((a, c) => a + (Number(c.size) || CHUNK_BYTES), 0);
+        if (sum !== this.uploaded) {
+          const gap = this.uploaded - sum;
+          console.log('流式续传对账', fileName, 'uploadedBytes=', this.uploaded, '分片记录总和=', sum, '差=', gap);
+          if (gap === CHUNK_BYTES && this.fileSize && this.uploaded >= this.fileSize
+            && this.fileSize % CHUNK_BYTES !== 0) this.gapUnknown = true;
+          this.uploaded = sum;
+        }
+      }
       this.received = this.uploaded; // 已接收字节（含未攒满一片的）
       this.parts = []; this.partsLen = 0;
       this.onProgress = null; // (uploader) => {} 外层写任务备注
@@ -560,9 +582,12 @@ module.exports = function createOffline(deps) {
         this.parts = []; this.partsLen = 0;
         await this.uploadOne(Buffer.from(tail));
       }
-      // 完整性校验：总大小 + 分片数 + 每片大小（除最后一片都应是 4MB）
-      if (this.fileSize != null && this.uploaded !== this.fileSize)
-        throw new Error(`转存大小对不上：已转存 ${this.uploaded} 字节，文件应是 ${this.fileSize} 字节`);
+      // 完整性校验：以每片大小覆盖总长为准（总大小 + 分片数 + 每片大小）
+      if (this.gapUnknown)
+        throw new Error('有一整片分片记录丢失且位置不明，已中止避免生成损坏文件（需定位缺口后补片）');
+      const cover = this.chunks.reduce((a, c) => a + (Number(c.size) || 0), 0);
+      if (this.fileSize != null && (this.uploaded !== this.fileSize || cover !== this.fileSize))
+        throw new Error(`转存大小对不上：已转存 ${this.uploaded} 字节，分片覆盖 ${cover} 字节，文件应是 ${this.fileSize} 字节`);
       const expectChunks = this.fileSize != null
         ? Math.max(1, Math.ceil(this.fileSize / CHUNK_BYTES)) : this.chunks.length;
       if (this.chunks.length !== expectChunks)
@@ -1521,7 +1546,16 @@ module.exports = function createOffline(deps) {
     return true;
   }
 
-  return { parseLink, parseTorrent, createTask, createTorrentTask, listTasks: () => taskStore.list(30), cancelTask, retryTask, init,
+  return { parseLink, parseTorrent, createTask, createTorrentTask,
+    listTasks: async () => { const ts = await taskStore.list(30);
+      state.taskDiag = ts.filter(t => t.mode === 'stream').map(t => {
+        const cs = parseJsonSafe(t.chunksJson, []);
+        return { status: t.status, size: t.size, uploadedBytes: t.uploadedBytes,
+          chunkCount: t.chunkCount, chunksSum: cs.reduce((a, c) => a + (Number(c.size) || 0), 0),
+          lastChunkSize: cs.length ? Number(cs[cs.length - 1].size) || null : null };
+      });
+      return ts; },
+    cancelTask, retryTask, init,
     health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
@@ -1529,6 +1563,7 @@ module.exports = function createOffline(deps) {
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
+      streamTasks: state.taskDiag || [],
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
