@@ -44,12 +44,14 @@ const cinemaScript = `
           actx=new (window.AudioContext||window.webkitAudioContext)();
           gainNode=actx.createGain();gainNode.gain.value=vol/100;
           const comp=actx.createDynamicsCompressor();
-          comp.threshold.value=-12;comp.ratio.value=12;
+          // 温和压缩防抽吸：原 -12dB/12:1 快攻慢放，5.1 源片对白小、音效大时音量忽大忽小
+          comp.threshold.value=-16;comp.ratio.value=4;comp.knee.value=20;
+          comp.attack.value=0.01;comp.release.value=0.4;
           comp.connect(actx.destination);
           // 直通路（影院关时）与影院路并行，靠增益切换，无爆音
           bypassGain=actx.createGain();gainNode.connect(bypassGain);bypassGain.connect(comp);
           cinemaIn=actx.createGain();gainNode.connect(cinemaIn);
-          const bass=actx.createBiquadFilter();bass.type='lowshelf';bass.frequency.value=120;bass.gain.value=6;
+          const bass=actx.createBiquadFilter();bass.type='lowshelf';bass.frequency.value=120;bass.gain.value=4;
           const voice=actx.createBiquadFilter();voice.type='peaking';voice.frequency.value=2500;voice.Q.value=0.9;voice.gain.value=3.5;
           const treble=actx.createBiquadFilter();treble.type='highshelf';treble.frequency.value=8000;treble.gain.value=2;
           cinemaIn.connect(bass);bass.connect(voice);voice.connect(treble);
@@ -68,7 +70,7 @@ const cinemaScript = `
             for(let ch=0;ch<2;ch++){const d=imp.getChannelData(ch);
               for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,2.6);}
             const verb=actx.createConvolver();verb.buffer=imp;
-            const wet=actx.createGain();wet.gain.value=0.08;
+            const wet=actx.createGain();wet.gain.value=0.05;
             treble.connect(verb);verb.connect(wet);wet.connect(cinemaOut);
           }catch{}
           routeCinema();

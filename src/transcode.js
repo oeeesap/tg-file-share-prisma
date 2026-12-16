@@ -49,7 +49,8 @@ function ffmpegArgs(inputUrl, quality) {
     // 不用 loudnorm（升采样 192k 太重，1vCPU 转码会被拖慢）；p=0.95 峰值留余量防爆音。
     // 音画同步：aresample async 吸收源音频时间戳漂移/起始偏移，first_pts=0 对齐音视频起点，
     // avoid_negative_ts 把 AAC priming 的负时间戳归零，防手机播放口型对不上
-    '-af', 'dynaudnorm=f=150:g=15:p=0.95:m=10,aresample=async=1000:first_pts=0',
+    // m=4 限制最大增益、f=200 拉长分析窗：原 m=10 增益摆动过大，音量忽大忽小（实测源片 mean -30dB、峰值 -5dB）
+    '-af', 'dynaudnorm=f=200:g=15:p=0.92:m=4,aresample=async=1000:first_pts=0',
     '-c:a', 'aac', '-b:a', p.audio, '-ac', '2', '-ar', '48000',
     '-fps_mode', 'cfr', '-avoid_negative_ts', 'make_zero',
     '-max_muxing_queue_size', '4096',
