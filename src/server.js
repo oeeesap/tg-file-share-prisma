@@ -545,7 +545,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       +(t.error?' · '+escH(t.error):'')+'</small>'+bar+'</div>'
       +(t.shareCode?'<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end"><a class="btn" href="/s/'+t.shareCode+'">▶️ 播放</a><a class="btn" href="/d/'+t.shareCode+'">下载</a></span>'
         :'<span>'+(['failed','cancelled'].includes(t.status)?'<button type="button" data-retry="'+escH(t.id)+'">重试</button> ':'')
-        +'<button type="button" data-cancel="'+escH(t.id)+'">取消</button></span>')+'</div>'};
+        +'<button type="button" data-cancel="'+escH(t.id)+'" data-name="'+escH(t.name)+'">取消</button></span>')+'</div>'};
       const active=j.tasks.filter(t=>t.status!=='done'),done=j.tasks.filter(t=>t.status==='done');
       otasks.innerHTML=active.map(taskRow).join('')
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
@@ -562,6 +562,8 @@ app.get('/', requireAuthPage, async (req, res) => {
         }catch(err){oout.textContent='❌ 重试失败：'+err.message}
         loadTasks();return;}
       const b=e.target.closest('[data-cancel]');if(!b)return;
+      // 二次确认防误点取消（和电视台删除一样）：确定才取消
+      if(!confirm('确定取消任务「'+(b.dataset.name||'这个任务')+'」吗？已转存的分片会保留，之后可重试续传。'))return;
       await fetch('/api/offline/'+encodeURIComponent(b.dataset.cancel),{method:'DELETE'});loadTasks();});
     async function submitOffline(link){
       if(!link){oout.textContent='❌ 先把磁力/电驴地址粘贴到框里';linkInput.focus();return;}

@@ -361,7 +361,10 @@ module.exports = function createTv(deps) {
         const f=e.target.closest('[data-fav]');
         if(f){await fetch('/api/tv/channels/'+encodeURIComponent(f.dataset.fav)+'/favorite',{method:'POST'});load();return;}
         const d=e.target.closest('[data-del]');
-        if(d&&confirm('删除这个频道？')){await fetch('/api/tv/channels/'+encodeURIComponent(d.dataset.del),{method:'DELETE'});load();}
+        if(d){const c=channels.find(x=>x.id===d.dataset.del);
+          // 二次确认防误删（用户要求）：带频道名，确定才删，取消不删
+          if(confirm('确定删除频道「'+(c?c.name:'这个频道')+'」吗？删了就没了。')){
+            await fetch('/api/tv/channels/'+encodeURIComponent(d.dataset.del),{method:'DELETE'});load();}}
       });
       ['q','grp','favOnly'].forEach(id=>$(id).addEventListener('input',render));
       $('useProxy').addEventListener('change',()=>{if(current)play(current);});
