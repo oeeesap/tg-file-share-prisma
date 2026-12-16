@@ -65,9 +65,9 @@ const lineHost = (env, key, def) => String(process.env[env] || cfg.lineHosts?.[k
 const PLAY_LINES = [
   { id: 'was', name: '华盛顿', cc: 'us', country: '美国', host: '' }, // 空=当前域名（yss/源站）
   { id: 'sfo', name: '旧金山', cc: 'us', country: '美国', host: lineHost('LINE_SFO', 'sfo', OLD_HOST) },
-  { id: 'sin', name: '新加坡', cc: 'sg', country: '新加坡', host: lineHost('LINE_SIN', 'sin') },
-  { id: 'dal', name: '达拉斯', cc: 'us', country: '美国', host: lineHost('LINE_DAL', 'dal') },
-  { id: 'fra', name: '法兰克福', cc: 'de', country: '德国', host: lineHost('LINE_FRA', 'fra') },
+  { id: 'sin', name: '新加坡', cc: 'sg', country: '新加坡', host: lineHost('LINE_SIN', 'sin', 'cold-pond-77afu4zj.sin.unikraft.app') },
+  { id: 'dal', name: '达拉斯', cc: 'us', country: '美国', host: lineHost('LINE_DAL', 'dal', 'patient-sea-mgufqx5p.dal.unikraft.app') },
+  { id: 'fra', name: '法兰克福', cc: 'de', country: '德国', host: lineHost('LINE_FRA', 'fra', 'wandering-fog-6zg414bm.fra.unikraft.app') },
 ];
 // 国旗用图片（emoji 国旗用户手机不显示）；线路 IP 服务端解析区域域名自动识别，缓存 10 分钟
 const flagImg = cc => `<img src="https://flagcdn.com/w40/${cc}.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">`;
