@@ -416,6 +416,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
+    <div class="card" id="odoneWrap" style="margin-top:16px;display:none"><h3>✅ 已下载完成</h3><div id="odone"></div></div>
     <div class="card" style="margin-top:16px"><h3>最近分享</h3><div id="recentList">${list}</div></div>
     <script>const CHUNK=${CHUNK_BYTES};
     const $=id=>document.getElementById(id);
@@ -451,20 +452,24 @@ app.get('/', requireAuthPage, async (req, res) => {
       if(!r.ok||!j.ok||!Array.isArray(j.tasks))throw new Error(j.error||('服务器返回 '+r.status));
       otaskerr.textContent='';
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间约 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
-      otasks.innerHTML=j.tasks.map(t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
+      const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
       const bar='<div class="pbar"><div class="pfill '+((searching||queued)?'searching':t.status==='done'?'done':['failed','cancelled'].includes(t.status)?'failed':'')+'" style="width:'+pct+'%"></div></div>';
       return '<div class="row"><div style="flex:1;min-width:0">'+escH(t.name)+'<br><small>'
       +(queued?'⏳ 排队中（前面完成自动开始）· '+Math.round(pct)+'%':searching?'🔎 找源/获取文件信息中（还没开始下文件）· 0%'
         :(stTxt[t.status]||t.status)+' · 已下 '+Math.round(pct)+'%')
-      +(t.mode==='stream'?' · 边下边转存':'')
-      +(t.uploadedBytes>0?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
+      +(t.mode==='stream'&&t.status!=='done'?' · 边下边转存':'')
+      +(t.uploadedBytes>0&&t.status!=='done'?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
       +(t.size?' · 共 '+(Number(t.size)/1048576).toFixed(1)+'MB':'')
       +(t.error?' · '+escH(t.error):'')+'</small>'+bar+'</div>'
-      +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>'
+      +(t.shareCode?'<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end"><a class="btn" href="/s/'+t.shareCode+'">▶️ 播放</a><a class="btn" href="/d/'+t.shareCode+'">下载</a></span>'
         :'<span>'+(['failed','cancelled'].includes(t.status)?'<button type="button" data-retry="'+escH(t.id)+'">重试</button> ':'')
-        +'<button type="button" data-cancel="'+escH(t.id)+'">取消</button></span>')+'</div>'}).join('')
-      ||'<p><small>还没有离线任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」。</small></p>';
+        +'<button type="button" data-cancel="'+escH(t.id)+'">取消</button></span>')+'</div>'};
+      const active=j.tasks.filter(t=>t.status!=='done'),done=j.tasks.filter(t=>t.status==='done');
+      otasks.innerHTML=active.map(taskRow).join('')
+      ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
+      $('odoneWrap').style.display=done.length?'':'none';
+      $('odone').innerHTML=done.map(taskRow).join('');
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
     otasks.addEventListener('click',async e=>{
       const rb=e.target.closest('[data-retry]');
