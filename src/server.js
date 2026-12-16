@@ -416,6 +416,7 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background
 .qbtn.on{background:linear-gradient(92deg,#0284c7,#38bdf8);border-color:#bae6fd;color:#fff;font-weight:850;box-shadow:0 0 0 2px rgba(56,189,248,.45),0 8px 20px rgba(2,132,199,.45)}
 .qbtn:disabled{background:rgba(100,116,139,.18);border-color:rgba(148,163,184,.3);color:#94a3b8;opacity:1}
 .qnow{align-self:center;font-weight:800;color:#7dd3fc;background:rgba(14,165,233,.14);border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:7px 13px;font-size:14px}
+input[type=range].vol{flex:1 1 160px;width:auto;min-width:140px;margin:0;padding:0;border:none;background:transparent;accent-color:#38bdf8;height:40px}
 .fold-head{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}.fold-head .cnt{margin-left:2px;padding:1px 9px;border-radius:999px;background:rgba(56,189,248,.2);border:1px solid rgba(140,190,255,.4);font-size:12px;font-weight:700}.fold-head .arrow{margin-left:auto;color:#9db8d6;transition:transform .25s;font-size:14px}.fold-head.open .arrow{transform:rotate(180deg)}.fold-body{display:none}.fold-body.open{display:block}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
@@ -708,10 +709,17 @@ app.get('/s/:code', async (req, res) => {
     <button type="button" class="qbtn" data-sync="0.1">声音延后 0.1s</button>
     <button type="button" class="qbtn" data-sync="reset">重置</button>
     </div>` : '';
+  // 音量增益：源片声音小，滑杆放大到 200%（WebAudio GainNode），默认 100%，记住设置
+  const volBar = (kind === 'video' || kind === 'audio') ? `<div class="btnrow" id="volbar">
+    <span class="qnow" id="volnow">🔊 音量：100%</span>
+    <input type="range" class="vol" id="volslider" min="0" max="200" step="10" value="100" aria-label="音量增益">
+    </div>` : '';
+  // 播放设置（分辨率/音画同步/音量）折叠式：点标题展开，不占地方，记住开合状态
+  const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（分辨率 · 音画同步 · 音量）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
   const player = kind === 'video'
-    ? `<video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>${qualityBar}${syncBar}`
+    ? `<video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>${controlsFold(qualityBar + syncBar + volBar)}`
     : kind === 'audio'
-    ? `<audio controls preload="metadata" src="/p/${row.shortCode}"></audio>`
+    ? `<audio id="player" controls preload="metadata" src="/p/${row.shortCode}"></audio>${controlsFold(volBar)}`
     : kind === 'image'
     ? `<img class="preview" alt="${esc(row.fileName)}" src="/p/${row.shortCode}">`
     : '';
@@ -732,6 +740,56 @@ app.get('/s/:code', async (req, res) => {
       const url=${JSON.stringify(pUrl)};
       try{await navigator.clipboard.writeText(url);e.target.textContent='✅ 已复制播放地址';}
       catch{prompt('复制播放地址：',url);}};
+    // 播放设置折叠：点标题展开/收起，记住状态
+    (function(){
+      const head=document.getElementById('ctlhead'),body=document.getElementById('ctlbody');
+      if(!head||!body)return;
+      const set=open=>{head.classList.toggle('open',open);body.classList.toggle('open',open);
+        head.setAttribute('aria-expanded',open?'true':'false');
+        localStorage.setItem('playctl-open',open?'1':'0');};
+      set(localStorage.getItem('playctl-open')==='1');
+      head.addEventListener('click',()=>set(!body.classList.contains('open')));
+      head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();set(!body.classList.contains('open'));}});
+    })();
+    // 音量增益：WebAudio GainNode 放大到 200%（+压缩防爆音），默认 100%，记住设置。
+    // 懒初始化：没动过滑杆且记住的是 100% 时不接管音频，零影响；动了/记住非 100% 才接管。
+    // 音画同步的独立音轨也走同一个增益（window.__gainConnect 由同步代码创建音轨时调用）。
+    (function(){
+      const slider=document.getElementById('volslider'),volnow=document.getElementById('volnow');
+      const el=document.getElementById('player');
+      if(!slider||!el)return;
+      let vol=Math.max(0,Math.min(200,parseInt(localStorage.getItem('volgain')||'100',10)||100));
+      let actx=null,gainNode=null;const connected=new WeakSet();
+      const label=()=>{if(volnow)volnow.textContent='🔊 音量：'+vol+'%'+(vol>100?'（增益）':'');slider.value=vol;};
+      const connect=target=>{
+        if(!actx||!target||connected.has(target))return;
+        try{actx.createMediaElementSource(target).connect(gainNode);connected.add(target);}catch{}
+      };
+      window.__gainConnect=connect;
+      const ensure=()=>{
+        if(actx){if(actx.state==='suspended')actx.resume().catch(()=>{});return true;}
+        try{
+          actx=new (window.AudioContext||window.webkitAudioContext)();
+          gainNode=actx.createGain();
+          const comp=actx.createDynamicsCompressor();
+          comp.threshold.value=-12;comp.ratio.value=12;
+          gainNode.connect(comp);comp.connect(actx.destination);
+          connect(el);connect(window.__syncAudioEl);
+          if(actx.state==='suspended')actx.resume().catch(()=>{});
+          return true;
+        }catch{actx=null;return false;}
+      };
+      const apply=()=>{
+        label();localStorage.setItem('volgain',String(vol));
+        if(vol===100&&!actx)return; // 默认不动音频链
+        if(ensure())gainNode.gain.value=vol/100;
+        else el.volume=Math.min(1,vol/100); // WebAudio 不可用兜底（最高 100%）
+      };
+      slider.addEventListener('input',()=>{vol=parseInt(slider.value,10)||100;apply();});
+      // 记住的不是 100%：首次播放（用户手势）时接管增益
+      el.addEventListener('play',()=>{if(vol!==100)apply();});
+      label();
+    })();
     // 分辨率切换：保持播放进度和播放状态；未生成好的档位轮询状态，好了自动可点
     const player=document.getElementById('player'),qbar=document.getElementById('qbar');
     if(player&&qbar){
@@ -795,6 +853,8 @@ app.get('/s/:code', async (req, res) => {
         syncAudio=document.createElement('audio');
         syncAudio.preload='auto';syncAudio.src=player.currentSrc||player.src;
         syncAudio.style.display='none';document.body.appendChild(syncAudio);
+        window.__syncAudioEl=syncAudio;
+        if(window.__gainConnect)window.__gainConnect(syncAudio); // 独立音轨也走音量增益
         player.muted=true;
         syncAudio.addEventListener('loadedmetadata',()=>{syncAlign(true);if(!player.paused)syncAudio.play().catch(()=>{});});
         player.addEventListener('play',()=>{syncAlign(true);syncAudio.play().catch(()=>{});});
@@ -806,7 +866,7 @@ app.get('/s/:code', async (req, res) => {
       const syncApply=()=>{
         syncLabel();
         localStorage.setItem('avsync:'+code,String(syncOff));
-        if(!syncOff){if(syncAudio){syncAudio.pause();syncAudio.remove();syncAudio=null;}player.muted=false;return;}
+        if(!syncOff){if(syncAudio){syncAudio.pause();syncAudio.remove();syncAudio=null;window.__syncAudioEl=null;}player.muted=false;return;}
         syncEnable();syncAlign(true);
         if(syncAudio&&!player.paused)syncAudio.play().catch(()=>{});
       };
