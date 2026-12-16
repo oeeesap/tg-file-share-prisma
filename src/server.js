@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const multer = require('multer');
+const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks } = require('./media');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -113,6 +114,7 @@ const baseUrl = req => (BASE_URL && !BASE_URL.includes('localhost')) ? BASE_URL
   : cfg.publicHost ? `https://${cfg.publicHost}` : `http://localhost:${PORT}`;
 const shareUrl = (code, req) => `${baseUrl(req)}/s/${code}`;
 const downloadUrl = (code, req) => `${baseUrl(req)}/d/${code}`;
+const playUrl = (code, req) => `${baseUrl(req)}/p/${code}`; // 播放直链：Range+inline，第三方播放器可直接打开
 
 async function tg(method, body) {
   const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
@@ -145,7 +147,7 @@ function noteHost(req) {
 async function notifyStorageAddress(row, req) {
   if (!STORAGE_CHAT_ID) return;
   await tgSend(STORAGE_CHAT_ID,
-    `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`);
+    `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`);
 }
 
 /** 文件名兜底：电报很多类型不带 file_name（图片/贴纸/动画/语音…），
@@ -258,7 +260,7 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
 // ---------- 离线下载（电驴/磁力/直链/迅雷等，见 src/offline.js） ----------
 const offline = require('./offline')({
   DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare, sendChunkToTelegram,
-  notifyStorageAddress, tgSend, downloadUrl, shareUrl, cfg, saveCfg,
+  notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg,
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -334,7 +336,9 @@ input,textarea{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;
 .pfill{height:100%;border-radius:6px;background:linear-gradient(90deg,#0ea5e9,#38bdf8);transition:width .6s}
 .pfill.done{background:linear-gradient(90deg,#16a34a,#4ade80)}.pfill.failed{background:linear-gradient(90deg,#dc2626,#f87171)}
 .pfill.searching{width:35%!important;background:repeating-linear-gradient(45deg,#0ea5e9 0 12px,#38bdf8 12px 24px);animation:pslide 1.1s linear infinite}
-@keyframes pslide{from{transform:translateX(-60%)}to{transform:translateX(260%)}}</style></head>
+@keyframes pslide{from{transform:translateX(-60%)}to{transform:translateX(260%)}}
+video,audio,img.preview{width:100%;max-height:70vh;border-radius:12px;background:#000;margin:10px 0}
+.btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.btnrow .btn,.btnrow button{padding:9px 14px;font-size:14px}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
 app.get('/login', (req, res) => {
@@ -581,11 +585,32 @@ app.get('/s/:code', async (req, res) => {
   const row = await store.byCode(req.params.code).catch(() => null);
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date()))
     return res.status(404).send(page('不存在', '<div class="card">链接不存在或已过期。<br><a href="/">回首页</a></div>'));
+  const kind = mediaKind(row.fileName, row.mimeType);
+  const pUrl = playUrl(row.shortCode, req);
+  const player = kind === 'video'
+    ? `<video controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>`
+    : kind === 'audio'
+    ? `<audio controls preload="metadata" src="/p/${row.shortCode}"></audio>`
+    : kind === 'image'
+    ? `<img class="preview" alt="${esc(row.fileName)}" src="/p/${row.shortCode}">`
+    : '';
+  const thirdParty = (kind === 'video' || kind === 'audio') ? `
+    <a class="btn" href="vlc://${esc(pUrl)}">VLC 打开</a>
+    <a class="btn" href="iina://weblink?url=${encodeURIComponent(pUrl)}">IINA 打开</a>
+    <a class="btn" href="potplayer://${esc(pUrl)}">PotPlayer 打开</a>` : '';
   res.send(page(row.fileName, `<div class="card"><h2>📄 ${esc(row.fileName)}</h2>
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}
+    ${player}
+    <div class="btnrow">
     <a class="btn" href="/d/${row.shortCode}">⬇️ 下载文件</a>
-    <p><small>分享链接：${esc(shareUrl(row.shortCode, req))}</small></p></div>`));
+    <button type="button" id="copyPlay">📋 复制播放地址</button>${thirdParty}
+    </div>
+    <p><small>播放地址：${esc(pUrl)}<br>分享链接：${esc(shareUrl(row.shortCode, req))}</small></p></div>
+    <script>document.getElementById('copyPlay').onclick=async e=>{
+      const url=${JSON.stringify(pUrl)};
+      try{await navigator.clipboard.writeText(url);e.target.textContent='✅ 已复制播放地址';}
+      catch{prompt('复制播放地址：',url);}};</script>`));
 });
 
 app.get('/d/:code', async (req, res) => {
@@ -610,6 +635,68 @@ app.get('/d/:code', async (req, res) => {
     }
     res.end();
   } catch (e) { console.error('download error:', e.message); res.end(); }
+});
+
+// 播放直链：Range + inline，网页播放器拖动进度、VLC/IINA/PotPlayer 等第三方播放器都能直接打开。
+// 跨分片定位只取需要的片、片内切片流式输出，不整文件载入内存；/d/ 下载保持原样。
+app.all('/p/:code', async (req, res) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).send('method not allowed');
+  const row = await store.byCode(req.params.code).catch(() => null);
+  if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date())) return res.status(404).send('not found');
+  if (!BOT_TOKEN) return res.status(500).send('BOT_TOKEN not configured');
+  const chunks = parseChunks(row) || [{ fileId: row.telegramFileId, chatId: row.chatId, messageId: row.messageId }];
+  const sizes = chunkSizes(chunks, row.sizeBytes != null ? Number(row.sizeBytes) : 0, CHUNK_BYTES);
+  const total = row.sizeBytes != null ? Number(row.sizeBytes) : sizes.reduce((a, s) => a + s, 0);
+  res.setHeader('Content-Type', contentTypeFor(row.fileName, row.mimeType));
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(cleanShareName(row.fileName))}`);
+  res.setHeader('Accept-Ranges', 'bytes');
+  if (!total) { // 大小未知：整文件流式（无 Range），和 /d/ 一样逐片拼
+    if (req.method === 'HEAD') return res.end();
+    try {
+      for (const c of chunks) {
+        const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId).catch(() => null);
+        if (!up) throw new Error('chunk fetch failed');
+        const reader = up.body.getReader();
+        for (;;) { const { done, value } = await reader.read(); if (done) break; if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r)); }
+      }
+      res.end();
+    } catch (e) { console.error('play error:', e.message); res.end(); }
+    return;
+  }
+  const range = parseRange(req.headers.range, total);
+  if (range === 'invalid') {
+    res.setHeader('Content-Range', `bytes */${total}`);
+    return res.status(416).send('range not satisfiable');
+  }
+  const { start, end } = range || { start: 0, end: total - 1 };
+  if (range) {
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+  }
+  res.setHeader('Content-Length', String(end - start + 1));
+  if (req.method === 'HEAD') return res.end();
+  try {
+    for (const part of planChunks(sizes, start, end)) {
+      if (res.destroyed) return;
+      const c = chunks[part.index];
+      const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId ?? row.messageId).catch(() => null);
+      if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
+      const reader = up.body.getReader();
+      let skip = part.offset, remain = part.length;
+      while (remain > 0) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        let buf = Buffer.from(value);
+        if (skip > 0) { if (buf.length <= skip) { skip -= buf.length; continue; } buf = buf.subarray(skip); skip = 0; }
+        if (buf.length > remain) buf = buf.subarray(0, remain);
+        remain -= buf.length;
+        if (!res.write(buf)) await new Promise(r => res.once('drain', r));
+      }
+      reader.cancel().catch(() => {});
+      if (remain > 0) throw new Error('chunk ' + (part.index + 1) + ' short read');
+    }
+    res.end();
+  } catch (e) { console.error('play error:', e.message); res.end(); }
 });
 
 app.get('/api/files', requireAuthApi, async (req, res) => {
@@ -749,7 +836,7 @@ app.post('/webhook', async (req, res) => {
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
       return void tgSend(chatId, rows.length
-        ? rows.map(r => `${r.fileName}\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`).join('\n\n')
+        ? rows.map(r => `${r.fileName}\n▶️ 播放地址：${playUrl(r.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`).join('\n\n')
         : '你还没有分享过文件，发个文件给我试试。', msg.message_id);
     }
     if (text.startsWith('/delete')) {
@@ -765,7 +852,7 @@ app.post('/webhook', async (req, res) => {
       const tasks = await offline.listTasks().catch(() => []);
       const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中（前面完成自动开始）', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消' };
       return void tgSend(chatId, tasks.length ? tasks.slice(0, 10).map(t =>
-        `${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
+        `${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
     if (/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(text)) {
@@ -797,7 +884,7 @@ app.post('/webhook', async (req, res) => {
       uploaderId: msg.from?.id ?? chatId, caption: msg.caption,
     });
     const tooBig = row.sizeBytes != null && Number(row.sizeBytes) > 20 * 1024 * 1024;
-    await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}${tooBig ? '\n⚠️ 超过 20MB：电报不让 bot 下载这么大的直发文件，下载地址可能打不开。大文件请用网页分片上传：' + baseUrl(req) : ''}`, msg.message_id);
+    await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}${tooBig ? '\n⚠️ 超过 20MB：电报不让 bot 下载这么大的直发文件，下载地址可能打不开。大文件请用网页分片上传：' + baseUrl(req) : ''}`, msg.message_id);
   } catch (e) {
     console.error('webhook error:', e);
     // 出错也要回话，别让用户以为机器人没反应、没给下载地址

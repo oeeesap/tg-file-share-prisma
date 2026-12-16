@@ -161,7 +161,7 @@ class EvictStore {
 
 module.exports = function createOffline(deps) {
   const { DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare,
-    sendChunkToTelegram, notifyStorageAddress, tgSend, downloadUrl, shareUrl, cfg, saveCfg } = deps;
+    sendChunkToTelegram, notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg } = deps;
   const getPrisma = deps.getPrisma;
   const ready = deps.ready; // () => {ok, error}
   const DIR = path.join(DATA_DIR, 'offline');
@@ -588,7 +588,7 @@ module.exports = function createOffline(deps) {
     releaseTask(task.id);
     if (chatId) {
       const lines = rows.map(r =>
-        `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`);
+        `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n▶️ 播放地址：${playUrl(r.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`);
       tgSend(chatId, lines.join('\n\n')).catch(() => {});
     }
     fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
@@ -1148,7 +1148,7 @@ module.exports = function createOffline(deps) {
         const total = files.reduce((a, f) => a + fs.statSync(f.path).size, 0);
         if (total > MAX_MB * 1024 * 1024) throw new Error('文件超过上限 ' + MAX_MB + 'MB');
         const row = await finishTask(task, files, req);
-        if (chatId) tgSend(chatId, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`).catch(() => {});
+        if (chatId) tgSend(chatId, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`).catch(() => {});
         fs.rmSync(dir, { recursive: true, force: true });
       } catch (e) {
         // 空间失败：进度按实际已占字节算（元数据阶段≈0），别停在误导的 99%；
@@ -1188,7 +1188,7 @@ module.exports = function createOffline(deps) {
       }
       await new Promise(r2 => ws.end(r2));
       const row = await finishTask(task, [{ path: dest, name: task.name }], req);
-      if (chatId) tgSend(chatId, `✅ 离线下载完成：${row.fileName}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`).catch(() => {});
+      if (chatId) tgSend(chatId, `✅ 离线下载完成：${row.fileName}\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`).catch(() => {});
       fs.rmSync(dir, { recursive: true, force: true });
     } catch (e) { failTask(task, e.message, chatId); }
   }
