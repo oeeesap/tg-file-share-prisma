@@ -94,6 +94,25 @@ const PRESET_CHANNELS_V4 = [
   },
 ];
 
+// 其他卫视 HD 预置（2026-12-16 实测清单+分片 200/206）：浙江卫视浙江广电
+// 官方 CDN 1080p H.264+AAC；河北卫视河北广电官方 CDN 4K H.264+AAC。
+// 东方卫视百视通源清单取回不稳定、广东/深圳/黑龙江官方源 403/404/超时，
+// 均不放，避免白屏频道。
+const PRESET_CHANNELS_V5 = [
+  {
+    name: '浙江卫视高清',
+    url: 'https://ali-m-l.cztv.com/channels/lantian/channel001/1080p.m3u8',
+    group: '卫视',
+    logo: '',
+  },
+  {
+    name: '河北卫视高清',
+    url: 'https://event.pull.hebtv.com/live/live101.m3u8',
+    group: '卫视',
+    logo: '',
+  },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -247,7 +266,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -332,6 +351,18 @@ module.exports = function createTv(deps) {
           const rmKeys = new Set(REMOVED_CCTV_PRESETS.map(([n, u]) => n + '\n' + u));
           for (let i = mem.length - 1; i >= 0; i--)
             if (rmKeys.has(mem[i].name + '\n' + mem[i].url)) mem.splice(i, 1);
+        }
+        // 其他卫视 HD 预置只补一次，规则同上
+        if (prisma) {
+          const doneWs = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v7_weishi_hd'");
+          if (!doneWs.length) {
+            await addChannels(PRESET_CHANNELS_V5);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v7_weishi_hd','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.name === '浙江卫视高清')) {
+          await addChannels(PRESET_CHANNELS_V5);
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
