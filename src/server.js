@@ -63,12 +63,27 @@ const REDIRECT_ONLY = process.env.REDIRECT_ONLY === '1' || cfg.publicHost === OL
 // 没开通的区域域名为空，页面按钮显示待开通不可点，不留假线路。
 const lineHost = (env, key, def) => String(process.env[env] || cfg.lineHosts?.[key] || def || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
 const PLAY_LINES = [
-  { id: 'was', name: '华盛顿', host: '' }, // 空=当前域名（yss/源站）
-  { id: 'sfo', name: '旧金山', host: lineHost('LINE_SFO', 'sfo', OLD_HOST) },
-  { id: 'sin', name: '新加坡', host: lineHost('LINE_SIN', 'sin') },
-  { id: 'dal', name: '达拉斯', host: lineHost('LINE_DAL', 'dal') },
-  { id: 'fra', name: '法兰克福', host: lineHost('LINE_FRA', 'fra') },
+  { id: 'was', name: '华盛顿', cc: 'us', country: '美国', host: '' }, // 空=当前域名（yss/源站）
+  { id: 'sfo', name: '旧金山', cc: 'us', country: '美国', host: lineHost('LINE_SFO', 'sfo', OLD_HOST) },
+  { id: 'sin', name: '新加坡', cc: 'sg', country: '新加坡', host: lineHost('LINE_SIN', 'sin') },
+  { id: 'dal', name: '达拉斯', cc: 'us', country: '美国', host: lineHost('LINE_DAL', 'dal') },
+  { id: 'fra', name: '法兰克福', cc: 'de', country: '德国', host: lineHost('LINE_FRA', 'fra') },
 ];
+// 国旗用图片（emoji 国旗用户手机不显示）；线路 IP 服务端解析区域域名自动识别，缓存 10 分钟
+const flagImg = cc => `<img src="https://flagcdn.com/w40/${cc}.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">`;
+const dns = require('dns').promises;
+const lineIpCache = new Map();
+async function lineIp(host) {
+  const h = host || NEW_HOST;
+  const c = lineIpCache.get(h);
+  if (c && Date.now() - c.at < 600000) return c.ip;
+  const ip = await dns.lookup(h).then(r => r.address).catch(() => '');
+  lineIpCache.set(h, { ip, at: Date.now() });
+  return ip;
+}
+async function playLinesWithIp() {
+  return Promise.all(PLAY_LINES.map(async l => ({ ...l, ip: (l.id === 'was' || l.host) ? await lineIp(l.host) : '' })));
+}
 const PROXY_TO = String(process.env.PROXY_TO || '').replace(/\/$/, '');
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
 const CHUNK_MB = 4; // 每片 4MB：Unikraft 网关 openresty 请求体上限约 8MB，8MB 分片加 multipart 开销必 413（2026-12-16 实测 7.5MB 通、8MB 413）；4MB 手机也更稳，前端遇 413 还会自动对半切
@@ -528,8 +543,12 @@ app.get('/', requireAuthPage, async (req, res) => {
   const needSetup = !prisma || !BOT_TOKEN;
   const needStart = !needSetup && !STORAGE_CHAT_ID;
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
+  const homeLines = await playLinesWithIp();
+  const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
+  const lineCard = `<div class="card"><div class="storage"><span class="dot"></span><div>当前线路：<b>${flagImg(curLine.cc)}${curLine.country} · ${curLine.name}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<br><small>播放线路：${homeLines.map(l => `${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join('　')}（分享页播放设置里切换）</small></div></div></div>`;
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a><a href="/logout">退出</a></nav></div>
+    ${lineCard}
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
     ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。</small>'}</div></div></div>` : ''}
@@ -797,9 +816,10 @@ app.get('/s/:code', async (req, res) => {
     <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
     ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" aria-pressed="false" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
     </div>` : '';
-  const lineBar = (kind === 'video' || kind === 'audio') ? `<div class="btnrow" id="linebar">
-    <span class="qnow" id="linenow">线路：华盛顿</span>
-    ${PLAY_LINES.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
+  const playLines = (kind === 'video' || kind === 'audio') ? await playLinesWithIp() : [];
+  const lineBar = playLines.length ? `<div class="btnrow" id="linebar">
+    <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${playLines[0].country} · ${playLines[0].name}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
+    ${playLines.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${l.country}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
     </div>` : '';
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
     <span class="qnow" id="syncnow">音画同步：0.0s</span>
@@ -904,11 +924,12 @@ app.get('/s/:code', async (req, res) => {
         const b=bar.querySelector('[data-line="'+id+'"]');
         if(!b||b.disabled)return false;
         window.__lineBase=b.dataset.host?'https://'+b.dataset.host:'';
+        const flag=cc=>'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">';
         bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
           x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
-          x.textContent=(on?'✓ ':'')+names[x.dataset.line]+(x.disabled?'（待开通）':'');});
+          x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+names[x.dataset.line]+(x.disabled?'（待开通）':'');});
         const ln=document.getElementById('linenow');
-        if(ln)ln.textContent='线路：'+names[id];
+        if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+b.dataset.country+' · '+names[id]+(b.dataset.ip?' · '+b.dataset.ip:'');
         localStorage.setItem('play-line',id);
         if(reload){
           const t=el.currentTime||0,wasPlaying=!el.paused;
