@@ -413,9 +413,10 @@ app.get('/', requireAuthPage, async (req, res) => {
       if(!r.ok||!j.ok||!Array.isArray(j.tasks))throw new Error(j.error||('服务器返回 '+r.status));
       otaskerr.textContent='';
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间约 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB），文件比可用空间大下不下。';
-      otasks.innerHTML=j.tasks.map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'+(stTxt[t.status]||t.status)+' '+Math.round(t.progress||0)+'%'
+      otasks.innerHTML=j.tasks.map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'
+      +(t.status==='downloading'&&!(t.progress>0)?'🔎 找源/获取文件信息中（还没开始下文件）'
+        :(stTxt[t.status]||t.status)+(t.progress>0?' · 已下 '+Math.round(t.progress)+'%':''))
       +(t.size?' · '+(Number(t.size)/1048576).toFixed(1)+'MB':'')
-      +(t.status==='downloading'&&!(t.progress>0)?' · 找源中，0% 是在等源':'')
       +(t.error?' · '+escH(t.error):'')+'</small></div>'
       +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>'
         :'<span>'+(t.status==='failed'?'<button type="button" data-retry="'+escH(t.id)+'">重试</button> ':'')
@@ -737,7 +738,7 @@ app.post('/webhook', async (req, res) => {
       const tasks = await offline.listTasks().catch(() => []);
       const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败' };
       return void tgSend(chatId, tasks.length ? tasks.slice(0, 10).map(t =>
-        `${t.name}\n${st[t.status] || t.status} ${Math.round(t.progress || 0)}%${t.shareCode ? '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
+        `${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.shareCode ? '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
     if (/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(text)) {

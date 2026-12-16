@@ -130,10 +130,13 @@ module.exports = function createOffline(deps) {
   let amuleProc = null;
   let amuleStarting = null;
 
-  const hasBin = name => ['/usr/bin/', '/usr/local/bin/', '/bin/'].some(p => fs.existsSync(p + name));
+  const hasBin = name => ['/usr/bin/', '/usr/local/bin/', '/bin/',
+    ...(process.env.PATH || '').split(':').filter(Boolean).map(p => p.replace(/\/?$/, '/'))]
+    .some(p => fs.existsSync(p + name));
 
   // ---------- 磁盘空间：下载目录在 1GB 持久卷上，Node/引擎/残留都会挤占 ----------
-  const RESERVE_BYTES = 32 * 1024 * 1024; // 留给配置/日志/控制文件的余量
+  const RESERVE_BYTES = 16 * 1024 * 1024; // 留给配置/日志/控制文件的余量
+  const fmtMB = n => (Math.max(0, Number(n) || 0) / 1048576).toFixed(1) + 'MB';
   function diskInfo(dir) {
     try {
       const s = fs.statfsSync(dir);
@@ -149,7 +152,10 @@ module.exports = function createOffline(deps) {
         const p = path.join(dir, e.name);
         try {
           if (e.isDirectory()) total += dirDiskBytes(p);
-          else { const st = fs.statSync(p); total += (st.blocks || 0) * 512 || st.size; }
+          // 必须按实际分配块算：aria2 file-allocation=none 会建逻辑大小=全文件、
+          // blocks≈0 的稀疏文件，若 blocks 为 0 时回退 st.size，就会把没下的数据
+          // 算成“已下载”，空间预检被绕过（2026-12-16 实测 1.5GB 文件因此没拦住）
+          else { const st = fs.statSync(p); total += st.blocks != null ? st.blocks * 512 : st.size; }
         } catch {}
       }
     } catch {}
@@ -173,13 +179,31 @@ module.exports = function createOffline(deps) {
           if (!keep.has(n)) fs.rmSync(path.join(INCOMING, n), { recursive: true, force: true });
     } catch (e) { console.error('offline cleanup:', e.message); }
   }
-  // 空间预检：文件比可用空间大就提前说人话，别下到一半 aria2 退出码 9
+  // 空间预检：文件比可用空间大就提前说人话，别下到一半 aria2 退出码 9/1
+  // alreadyBytes = 本任务已实际占用的磁盘字节（续传部分），可用容量 = 空闲 + 已占 - 余量
   function spaceError(sizeBytes, alreadyBytes = 0) {
     const d = diskInfo(DATA_DIR);
     if (!d || !sizeBytes) return null;
-    const avail = d.freeBytes + alreadyBytes - RESERVE_BYTES;
+    const already = Math.min(Math.max(0, alreadyBytes || 0), sizeBytes);
+    const avail = d.freeBytes + already - RESERVE_BYTES;
     if (sizeBytes <= avail) return null;
-    return `文件 ${fmtSize(sizeBytes)}，服务器可用空间只有 ${fmtSize(Math.max(0, avail))}，下不下（持久卷总共 ${d.totalMB}MB，还要放配置和引擎）。换个小一点的文件，或等扩容后再试`;
+    return `文件 ${fmtMB(sizeBytes)}，服务器可用空间约 ${fmtMB(avail)}（当前空闲 ${fmtMB(d.freeBytes)}，已留 ${fmtMB(RESERVE_BYTES)} 给配置/引擎，持久卷共 ${d.totalMB}MB），下不下。换个小一点的文件，或等扩容/边下边转存做好后再试`;
+  }
+  // 文件比整个卷还大时永远下不下：清掉这条任务的残留部分文件，把空间还给其他下载
+  // （只动本任务 incoming 目录，保留 .torrent 元数据；任务记录和文件名/大小在库里不丢）
+  function cleanupImpossiblePartial(task, dir) {
+    try {
+      const d = diskInfo(DATA_DIR);
+      if (!task.size || !d || task.size <= d.totalMB * 1048576 - RESERVE_BYTES) return false;
+      let freed = false;
+      const walk = p => fs.readdirSync(p, { withFileTypes: true }).forEach(e => {
+        const f = path.join(p, e.name);
+        if (e.isDirectory()) walk(f);
+        else if (!e.name.endsWith('.torrent')) { fs.rmSync(f, { force: true }); freed = true; }
+      });
+      if (fs.existsSync(dir)) walk(dir);
+      return freed;
+    } catch { return false; }
   }
   // aria2 退出码翻译成人话，保留退出码供排查，不把英文原文甩给用户
   const ARIA2_ERR_ZH = {
@@ -194,16 +218,48 @@ module.exports = function createOffline(deps) {
     27: '磁力地址格式不对', 28: '下载参数不对', 29: '源服务器太忙，稍后再试',
     32: '文件校验没通过，下载内容损坏',
   };
-  function aria2ErrorZh(code, task, dir) {
+  function aria2ErrorZh(code, task, dir, tail = '') {
+    // 空间不够时 aria2 不一定报退出码 9，重试实测报过退出码 1（未知错误）：
+    // 只要日志有空间字样，或已知文件大小超过可用容量，就明确报空间，别报未知错误
+    const already = dir ? dirDiskBytes(dir) : 0;
+    const sErr = task.size ? spaceError(task.size, already) : null;
+    if (code === 9 || /no space left|not enough (disk )?space|disk (is )?full|ENOSPC/i.test(tail) || sErr)
+      return '下载失败：服务器磁盘空间不足。' + (sErr || (() => {
+        const d = diskInfo(DATA_DIR);
+        return d ? `服务器只剩 ${fmtMB(d.freeBytes)} 空闲，下不下` : '下不下';
+      })());
     let msg = `下载失败：${ARIA2_ERR_ZH[code] || 'aria2 出错'}（退出码 ${code}）`;
-    if (code === 9) {
-      const d = diskInfo(DATA_DIR);
-      const already = dir ? dirDiskBytes(dir) : 0;
-      if (task.size) msg += `。文件 ${fmtSize(task.size)}，服务器可用空间约 ${fmtSize(Math.max(0, (d ? d.freeBytes : 0) + already - RESERVE_BYTES))}，下不下`;
-      else if (d) msg += `。服务器只剩 ${d.freeMB}MB 可用空间`;
-      msg += '。可以点重试（已下部分会续传），或换小一点的文件';
-    } else if ([2, 6, 29].includes(code)) msg += '。可以点重试再试一次';
+    if ([2, 6, 29].includes(code)) msg += '。可以点重试再试一次';
     return msg;
+  }
+  // 解析 aria2 汇总行 [#hash 已下/总量(百分比) CN:源数 DL:速度]
+  // 磁力先下元数据（几十 KB），那一阶段的 99% 不是文件进度，不能写进任务进度误导用户
+  const ariaSizeBytes = s => {
+    const m = String(s || '').match(/^([\d.]+)([KMG]?i?B)$/i);
+    if (!m) return null;
+    const unit = m[2].toUpperCase();
+    const mul = unit.startsWith('G') ? 1073741824 : unit.startsWith('M') ? 1048576 : unit.startsWith('K') ? 1024 : 1;
+    return Number(m[1]) * mul;
+  };
+  function parseAria2Summary(tail) {
+    const all = [...String(tail || '').matchAll(/([\d.]+[KMG]?i?B)\/([\d.]+[KMG]?i?B)\((\d+(?:\.\d+)?)%\)/gi)];
+    const last = all[all.length - 1];
+    const cn = [...String(tail || '').matchAll(/CN:(\d+)/g)].pop();
+    const dl = [...String(tail || '').matchAll(/DL:([\d.]+[KMG]?i?B)/g)].pop();
+    return {
+      downloadedBytes: last ? ariaSizeBytes(last[1]) : null,
+      totalBytes: last ? ariaSizeBytes(last[2]) : null,
+      pct: last ? Number(last[3]) : null,
+      peers: cn ? cn[1] : null,
+      speed: dl ? dl[1] : null,
+      metadata: /\[METADATA\]|metadata/i.test(tail || ''),
+    };
+  }
+  // 汇总总量和已知文件大小对不上（差一个数量级）= 还在元数据/找源阶段，百分比不算文件进度
+  function isFilePhase(task, sum) {
+    if (!sum || sum.pct == null) return false;
+    if (task.size && sum.totalBytes != null) return sum.totalBytes >= task.size * 0.5;
+    return !sum.metadata;
   }
   // 磁力拿到种子信息后 aria2 会在下载目录存 <hash>.torrent，读出真实文件名/大小回写任务
   function readMetadata(task, dir) {
@@ -357,8 +413,10 @@ module.exports = function createOffline(deps) {
     await taskStore.update(task.id, { status: 'done', progress: 100, shareCode: first.shortCode, error: '' });
     return first;
   }
-  async function failTask(task, msg, chatId) {
-    await taskStore.update(task.id, { status: 'failed', error: String(msg).slice(0, 300) });
+  async function failTask(task, msg, chatId, progress) {
+    const patch = { status: 'failed', error: String(msg).slice(0, 300) };
+    if (progress != null) patch.progress = progress;
+    await taskStore.update(task.id, patch);
     if (chatId) tgSend(chatId, `❌ 离线下载失败：${task.name}\n${String(msg).slice(0, 200)}`).catch(() => {});
   }
 
@@ -366,6 +424,15 @@ module.exports = function createOffline(deps) {
   function runAria2(task, req, chatId) {
     const dir = path.join(INCOMING, task.id);
     fs.mkdirSync(dir, { recursive: true });
+    // 已知大小（种子/重试/直链 xl）先预检，空间不够直接失败，不启动 aria2 白下
+    if (task.size) {
+      const preErr = spaceError(task.size, dirDiskBytes(dir));
+      if (preErr) {
+        cleanupImpossiblePartial(task, dir);
+        failTask(task, '下载失败：服务器磁盘空间不足。' + preErr, chatId, 0);
+        return;
+      }
+    }
     let input = task.link;
     if (task.kind === 'torrent') { // 种子文件存 base64 在 link 里，重启也能恢复
       input = path.join(dir, 'task.torrent');
@@ -396,21 +463,33 @@ module.exports = function createOffline(deps) {
         '--dht-entry-point=router.bittorrent.com:6881',
         '--dht-file-path=' + path.join(DIR, 'dht.dat'),
         '--bt-max-peers=100', '--bt-request-peer-speed-limit=0');
-      taskStore.update(task.id, { error: '找源中：磁力先找源/获取文件信息，0% 是在等源，热门文件几分钟内有进度' }).catch(() => {});
+      taskStore.update(task.id, { progress: 0,
+        error: '找源/获取文件信息中：还没开始下文件，拿到文件大小先查空间够不够' }).catch(() => {});
     }
     args.push(input);
     if (task.kind === 'http') args.splice(args.length - 1, 0, '--out=' + task.name.replace(/[\\/]/g, '_'));
     const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     running.set(task.id, child);
-    // 拿到种子信息就回写真实文件名/大小；文件比可用空间大就提前停，别下满磁盘才失败
+    // 拿到种子信息就回写真实文件名/大小；文件比可用空间大立刻停，别下满磁盘才失败。
+    // 检查要密（1 秒 + 每批输出）：aria2 拿到元数据后几秒内就能把盘写满/退出
     let spaceFailMsg = '';
-    const metaTimer = setInterval(() => {
+    let tail = '';
+    const checkSpace = () => {
+      if (spaceFailMsg) return true;
       const meta = readMetadata(task, dir);
-      if (meta && meta.size) {
-        const err = spaceError(meta.size, dirDiskBytes(dir));
-        if (err) { spaceFailMsg = err; clearInterval(metaTimer); try { child.kill(); } catch {} }
+      const size = (meta && meta.size) || task.size;
+      if (size) {
+        const err = spaceError(size, dirDiskBytes(dir));
+        if (err) {
+          spaceFailMsg = '下载失败：服务器磁盘空间不足。' + err;
+          clearInterval(metaTimer);
+          try { child.kill('SIGTERM'); } catch {}
+          return true;
+        }
       }
-    }, 5000);
+      return false;
+    };
+    const metaTimer = setInterval(checkSpace, 1000);
     console.log('离线任务启动 aria2', task.kind, task.hash || '', task.name);
     child.on('error', e => { // spawn 失败没人接会把整个面板进程打崩（页面闪退）
       clearInterval(metaTimer);
@@ -418,27 +497,35 @@ module.exports = function createOffline(deps) {
       console.error('aria2 启动失败', task.id, e.message);
       failTask(task, 'aria2 引擎启动失败：' + e.message, chatId);
     });
-    let tail = '';
     let lastNote = 0;
+    let lastCheck = 0;
     child.stdout.on('data', d => {
       tail = (tail + d).slice(-4000);
-      const m = tail.match(/\((\d+(?:\.\d+)?)%\)/g);
-      const pct = m ? Math.min(99, Number(m[m.length - 1].match(/[\d.]+/)[0])) : null;
-      if (pct != null && pct > 0) taskStore.update(task.id, { progress: pct }).catch(() => {});
-      // 找源阶段也要有动静：每 15 秒把连接数/速度写进任务备注，别让用户以为没反应
-      if (Date.now() - lastNote > 15000) {
-        const cn = tail.match(/CN:(\d+)/g);
-        const dl = tail.match(/DL:([\d.]+[KMG]?i?B)/g);
-        const meta = /metadata/i.test(tail);
-        if (cn || meta) {
-          lastNote = Date.now();
-          const peers = cn ? cn[cn.length - 1].slice(3) : '0';
-          const speed = dl ? dl[dl.length - 1].slice(3) : '0B';
-          const note = pct > 0
-            ? `下载中：连接 ${peers} 个源，速度 ${speed}/s`
-            : `找源中：已连接 ${peers} 个源${meta ? '，正在获取文件信息' : ''}，0% 是在等源（无入站端口，冷门文件可能很久）`;
-          taskStore.update(task.id, { error: note }).catch(() => {});
+      if (Date.now() - lastCheck > 1000) { lastCheck = Date.now(); if (checkSpace()) return; }
+      const sum = parseAria2Summary(tail);
+      const filePhase = isFilePhase(task, sum);
+      // 只有文件阶段的百分比才是文件进度；元数据阶段进度保持 0 并标注阶段
+      if (filePhase && sum.pct != null)
+        taskStore.update(task.id, { progress: Math.min(99, sum.pct) }).catch(() => {});
+      // 直链总量从汇总行得知时也查空间（提交时不知道大小）
+      if (!task.size && sum.totalBytes) {
+        const err = spaceError(sum.totalBytes, dirDiskBytes(dir));
+        if (err && !spaceFailMsg) {
+          spaceFailMsg = '下载失败：服务器磁盘空间不足。' + err;
+          clearInterval(metaTimer);
+          try { child.kill('SIGTERM'); } catch {}
+          return;
         }
+      }
+      // 找源阶段也要有动静：每 15 秒把连接数/速度写进任务备注，别让用户以为没反应
+      if (Date.now() - lastNote > 15000 && (sum.peers != null || sum.metadata)) {
+        lastNote = Date.now();
+        const peers = sum.peers ?? '0';
+        const speed = sum.speed || '0B';
+        const note = filePhase && sum.pct > 0
+          ? `文件下载中：已下 ${Math.round(sum.pct)}%，连接 ${peers} 个源，速度 ${speed}/s`
+          : `找源/获取文件信息中：已连接 ${peers} 个源，还没开始下文件（无入站端口，冷门文件可能很久）`;
+        taskStore.update(task.id, { error: note }).catch(() => {});
       }
     });
     child.stderr.on('data', d => { tail = (tail + d).slice(-4000); });
@@ -450,13 +537,16 @@ module.exports = function createOffline(deps) {
         if (spaceFailMsg) throw new Error(spaceFailMsg);
         if (code !== 0) {
           console.error('aria2 退出', code, task.kind, tail.slice(-300));
-          throw new Error(aria2ErrorZh(code, task, dir));
+          throw new Error(aria2ErrorZh(code, task, dir, tail));
         }
         const files = [];
         const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(e => {
           const p = path.join(d, e.name);
           if (e.isDirectory()) walk(p);
-          else if (!e.name.endsWith('.aria2') && e.name !== 'task.torrent' && fs.statSync(p).size > 0) files.push({ path: p, name: e.name });
+          // 排除 aria2 控制文件和磁力元数据 .torrent（bt-save-metadata 存的），别把种子文件当下载成果转存
+          else if (!e.name.endsWith('.aria2') && e.name !== 'task.torrent'
+            && !((task.kind === 'magnet-bt' || task.kind === 'torrent') && e.name.endsWith('.torrent') && e.name !== task.name)
+            && fs.statSync(p).size > 0) files.push({ path: p, name: e.name });
         });
         walk(dir);
         if (!files.length) throw new Error('下载完了但没找到文件');
@@ -465,7 +555,17 @@ module.exports = function createOffline(deps) {
         const row = await finishTask(task, files, req);
         if (chatId) tgSend(chatId, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`).catch(() => {});
         fs.rmSync(dir, { recursive: true, force: true });
-      } catch (e) { failTask(task, e.message, chatId); }
+      } catch (e) {
+        // 空间失败：进度按实际已占字节算（元数据阶段≈0），别停在误导的 99%；
+        // 文件比整个卷大时清残留部分文件，把空间还出来
+        const isSpace = /磁盘空间不足|下不下/.test(e.message);
+        let progress;
+        if (isSpace) {
+          progress = task.size ? Math.min(99, Math.round(dirDiskBytes(dir) / task.size * 100)) : 0;
+          if (cleanupImpossiblePartial(task, dir)) progress = 0;
+        }
+        failTask(task, e.message, chatId, progress);
+      }
     });
   }
   async function runFetch(task, req, chatId) {
@@ -479,7 +579,7 @@ module.exports = function createOffline(deps) {
       const total = Number(r.headers.get('content-length')) || task.size || 0;
       if (total > MAX_MB * 1024 * 1024) throw new Error('文件超过上限 ' + MAX_MB + 'MB');
       const sErr = spaceError(total);
-      if (sErr) throw new Error(sErr);
+      if (sErr) throw new Error('下载失败：服务器磁盘空间不足。' + sErr);
       const ws = fs.createWriteStream(dest);
       let got = 0;
       const reader = r.body.getReader();
@@ -513,11 +613,17 @@ module.exports = function createOffline(deps) {
     // 同一磁力之前失败过：复活原任务续传已下部分，不新建、不被重复 hash 挡住
     const failed = tasks.find(t => t.hash && parsed.hash && t.hash === parsed.hash && t.status === 'failed');
     if (failed) {
-      const already = dirDiskBytes(path.join(INCOMING, failed.id));
-      const err = spaceError(failed.size || parsed.size, already);
-      if (err) { await taskStore.update(failed.id, { error: err }); throw new Error(err); }
+      const dir = path.join(INCOMING, failed.id);
+      const err = spaceError(failed.size || parsed.size, dirDiskBytes(dir));
+      if (err) {
+        const msg = '下载失败：服务器磁盘空间不足。' + err;
+        cleanupImpossiblePartial({ ...failed, size: failed.size || parsed.size }, dir);
+        await taskStore.update(failed.id, { error: msg, progress: 0 });
+        throw new Error(msg);
+      }
       failed.status = 'downloading';
-      await taskStore.update(failed.id, { status: 'downloading', error: '重试中：续传已下部分…' });
+      const pct = failed.size ? Math.min(99, Math.round(dirDiskBytes(dir) / failed.size * 100)) : 0;
+      await taskStore.update(failed.id, { status: 'downloading', progress: pct, error: '重试中：续传已下部分…' });
       startTask(failed, req, chatId).catch(e => failTask(failed, e.message, chatId));
       return { task: failed, retried: true };
     }
@@ -633,6 +739,17 @@ module.exports = function createOffline(deps) {
     state.aria2 = hasBin('aria2c');
     fs.mkdirSync(INCOMING, { recursive: true });
     await cleanupStale();
+    // 修正旧版误报的空间失败：进度停在元数据阶段 99%、错误是“未知错误（退出码1）”的，
+    // 改成明确的空间提示并清掉永远下不下的残留，用户不用再点重试才看懂
+    for (const t of (await taskStore.list(50).catch(() => []))
+      .filter(t => t.status === 'failed' && t.size)) {
+      const dir = path.join(INCOMING, t.id);
+      const err = spaceError(t.size, dirDiskBytes(dir));
+      if (err && /未知错误|退出码|磁盘|空间|下不下/.test(t.error || '')) {
+        cleanupImpossiblePartial(t, dir);
+        await taskStore.update(t.id, { progress: 0, error: '下载失败：服务器磁盘空间不足。' + err }).catch(() => {});
+      }
+    }
     // 恢复未完成任务；只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
     const tasks = await taskStore.list(50).catch(() => []);
     for (const t of tasks.filter(t => ['downloading', 'queued'].includes(t.status)
@@ -671,11 +788,17 @@ module.exports = function createOffline(deps) {
       return { ok: false, error: '这个任务已经在下载了' };
     if (t.status === 'done') return { ok: false, error: '这个任务已经完成了' };
     await cleanupStale();
-    const already = dirDiskBytes(path.join(INCOMING, t.id));
-    const err = spaceError(t.size, already);
-    if (err) { await taskStore.update(t.id, { error: err }); return { ok: false, error: err }; }
+    const dir = path.join(INCOMING, t.id);
+    const err = spaceError(t.size, dirDiskBytes(dir));
+    if (err) {
+      const msg = '下载失败：服务器磁盘空间不足。' + err;
+      cleanupImpossiblePartial(t, dir);
+      await taskStore.update(t.id, { error: msg, progress: 0 });
+      return { ok: false, error: msg };
+    }
     t.status = 'downloading';
-    await taskStore.update(t.id, { status: 'downloading', error: '重试中：续传已下部分…' });
+    const pct = t.size ? Math.min(99, Math.round(dirDiskBytes(dir) / t.size * 100)) : 0;
+    await taskStore.update(t.id, { status: 'downloading', progress: pct, error: '重试中：续传已下部分…' });
     startTask(t, req, chatId).catch(e => failTask(t, e.message, chatId));
     return { ok: true, task: t };
   }
@@ -694,5 +817,6 @@ module.exports = function createOffline(deps) {
 
   return { parseLink, parseTorrent, createTask, createTorrentTask, listTasks: () => taskStore.list(30), cancelTask, retryTask, init,
     health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined,
-      disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }) };
+      disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
+    _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh } };
 };
