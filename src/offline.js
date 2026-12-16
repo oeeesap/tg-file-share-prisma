@@ -803,7 +803,10 @@ module.exports = function createOffline(deps) {
               reject(new Error('找源超时：30 分钟没找到可用源（已连接 ' + (torrent.numPeers || 0) + ' 个源）。冷门文件可能没源了，可以点重试再试'));
             }
           }, 30000);
-          torrent.on('metadata', () => { clearInterval(stall); resolve(); });
+          // 带 .torrent 元数据启动时 metadata 可能在注册监听前就已发出，漏听会永远等下去：
+          // 下载在后台囤片、读片/转存永不开始、约 30 分钟 OOM 重启循环（2026-12-16 根因）
+          if (torrent.metadata) { clearInterval(stall); resolve(); }
+          else torrent.on('metadata', () => { clearInterval(stall); resolve(); });
           torrent.on('error', e => { clearInterval(stall); reject(new Error('磁力下载出错：' + e.message)); });
         });
       } catch (e) { clearInterval(noteTimer); throw e; }
