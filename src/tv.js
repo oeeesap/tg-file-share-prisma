@@ -7,6 +7,7 @@
 const crypto = require('crypto');
 const dns = require('dns').promises;
 const net = require('net');
+const { cinemaBarHtml, cinemaScript } = require('./cinema');
 
 // 预置公开合法直播流（2026-12-16 curl 实测 m3u8 可取）；其余频道用户自定义添加
 const PRESET_CHANNELS = [
@@ -288,7 +289,8 @@ module.exports = function createTv(deps) {
       res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
       <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
       <div class="card">
-        <video id="player" controls playsinline style="max-height:60vh;margin-top:0"></video>
+        <div class="vwrap"><video id="player" controls playsinline style="max-height:60vh;margin-top:0"></video></div>
+        ${cinemaBarHtml}
         <p id="now" style="font-weight:700;margin:8px 0 0">选一个频道开始播放</p>
         <p id="perr" style="color:#fda4af;margin:4px 0 0"></p>
         <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="useProxy" checked style="margin:0"> <small>服务器代理转发（解决跨域/防盗链，费服务器流量；直连能播就关掉省流量）</small></label>
@@ -313,6 +315,7 @@ module.exports = function createTv(deps) {
         <p id="out"></p>
       </div>
       <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+      <script>${cinemaScript}</script>
       <script>
       const $=id=>document.getElementById(id);
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));

@@ -1,0 +1,102 @@
+// 家庭影院/音量增益统一音频链：分享页与电视台共用同一套代码和设置
+// （localStorage: cinema-mode / volgain），一条链：音源→增益→[直通|影院EQ/展宽/混响]→压缩→输出。
+// 音画同步的独立音轨经 window.__gainConnect 接入同一条链。模拟环绕，非真杜比。
+const cinemaBarHtml = `<div class="btnrow" id="cinemabar">
+  <button type="button" class="qbtn" id="cinemabtn" aria-pressed="false">🎬 家庭影院模式：关</button>
+  <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span></div>
+  <div class="btnrow" id="volbar"><span class="qnow" id="volnow">🔊 音量：100%</span>
+  <input type="range" class="vol" id="volslider" min="0" max="200" step="10" value="100" aria-label="音量增益"></div>`;
+const cinemaScript = `
+    // 音量增益：WebAudio GainNode 放大到 200%（+压缩防爆音），默认 100%，记住设置。
+    // 懒初始化：没动过滑杆且记住的是 100% 时不接管音频，零影响；动了/记住非 100% 才接管。
+    // 音画同步的独立音轨也走同一个增益（window.__gainConnect 由同步代码创建音轨时调用）。
+    (function(){
+      const slider=document.getElementById('volslider'),volnow=document.getElementById('volnow');
+      const el=document.getElementById('player');
+      if(!el)return;
+      let vol=Math.max(0,Math.min(200,parseInt(localStorage.getItem('volgain')||'100',10)||100));
+      // 家庭影院模式（模拟环绕，非真杜比）：立体声展宽+适度混响+低音/人声 EQ，记住设置
+      let cinema=localStorage.getItem('cinema-mode')==='1';
+      const cinemaBtn=document.getElementById('cinemabtn'),cinemaNow=document.getElementById('cinemanow');
+      let actx=null,gainNode=null,cinemaIn=null,bypassGain=null;const connected=new WeakSet();
+      const cinemaLabel=()=>{
+        document.body.classList.toggle('cinema',cinema);
+        if(cinemaBtn){cinemaBtn.classList.toggle('on',cinema);
+          cinemaBtn.setAttribute('aria-pressed',cinema?'true':'false');
+          cinemaBtn.textContent=(cinema?'✓ ':'')+'🎬 家庭影院模式：'+(cinema?'开':'关');}
+        if(cinemaNow)cinemaNow.textContent=cinema?'🎬 影院音效已开（虚拟环绕）':'虚拟环绕 · 低音增强 · 人声清晰';
+      };
+      const label=()=>{if(volnow)volnow.textContent='🔊 音量：'+vol+'%'+(vol>100?'（增益）':'');if(slider)slider.value=vol;};
+      const connect=target=>{
+        if(!actx||!target||connected.has(target))return;
+        try{actx.createMediaElementSource(target).connect(gainNode);connected.add(target);}catch{}
+      };
+      window.__gainConnect=connect;
+      const routeCinema=()=>{
+        if(!actx||!cinemaIn||!bypassGain)return;
+        const t=actx.currentTime;
+        cinemaIn.gain.setTargetAtTime(cinema?1:0,t,0.05);
+        bypassGain.gain.setTargetAtTime(cinema?0:1,t,0.05);
+      };
+      const ensure=()=>{
+        if(actx){if(actx.state==='suspended')actx.resume().catch(()=>{});routeCinema();return true;}
+        try{
+          actx=new (window.AudioContext||window.webkitAudioContext)();
+          gainNode=actx.createGain();gainNode.gain.value=vol/100;
+          const comp=actx.createDynamicsCompressor();
+          comp.threshold.value=-12;comp.ratio.value=12;
+          comp.connect(actx.destination);
+          // 直通路（影院关时）与影院路并行，靠增益切换，无爆音
+          bypassGain=actx.createGain();gainNode.connect(bypassGain);bypassGain.connect(comp);
+          cinemaIn=actx.createGain();gainNode.connect(cinemaIn);
+          const bass=actx.createBiquadFilter();bass.type='lowshelf';bass.frequency.value=120;bass.gain.value=6;
+          const voice=actx.createBiquadFilter();voice.type='peaking';voice.frequency.value=2500;voice.Q.value=0.9;voice.gain.value=3.5;
+          const treble=actx.createBiquadFilter();treble.type='highshelf';treble.frequency.value=8000;treble.gain.value=2;
+          cinemaIn.connect(bass);bass.connect(voice);voice.connect(treble);
+          // 立体声展宽：L'=L+k(L-R), R'=R+k(R-L)，k=0.35 适度不空
+          const split=actx.createChannelSplitter(2),merge=actx.createChannelMerger(2),k=0.35;
+          const gLL=actx.createGain(),gLR=actx.createGain(),gRL=actx.createGain(),gRR=actx.createGain();
+          gLL.gain.value=1+k;gLR.gain.value=-k;gRL.gain.value=-k;gRR.gain.value=1+k;
+          treble.connect(split);
+          split.connect(gLL,0);split.connect(gRL,0);split.connect(gLR,1);split.connect(gRR,1);
+          gLL.connect(merge,0,0);gLR.connect(merge,0,0);gRL.connect(merge,0,1);gRR.connect(merge,0,1);
+          const cinemaOut=actx.createGain();cinemaOut.gain.value=0.92;
+          merge.connect(cinemaOut);cinemaOut.connect(comp);
+          // 适度混响：生成 1.2s 衰减脉冲，湿声 8%，营造空间感不糊
+          try{
+            const len=Math.floor(actx.sampleRate*1.2),imp=actx.createBuffer(2,len,actx.sampleRate);
+            for(let ch=0;ch<2;ch++){const d=imp.getChannelData(ch);
+              for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,2.6);}
+            const verb=actx.createConvolver();verb.buffer=imp;
+            const wet=actx.createGain();wet.gain.value=0.08;
+            treble.connect(verb);verb.connect(wet);wet.connect(cinemaOut);
+          }catch{}
+          routeCinema();
+          connect(el);connect(window.__syncAudioEl);
+          if(actx.state==='suspended')actx.resume().catch(()=>{});
+          return true;
+        }catch{actx=null;return false;}
+      };
+      const apply=()=>{
+        label();localStorage.setItem('volgain',String(vol));
+        if(vol===100&&!cinema&&!actx)return; // 默认不动音频链
+        // 跨域直连流接 WebAudio 会被浏览器静音（无 CORS）：不接管，提示开代理
+        try{const src=el.currentSrc||el.src;
+          if(src&&new URL(src,location.href).origin!==location.origin){
+            if(cinemaNow)cinemaNow.textContent='⚠️ 直连跨域流不能开影院音效，开服务器代理转发即可';
+            return;}}catch{}
+        if(ensure())gainNode.gain.value=vol/100;
+        else el.volume=Math.min(1,vol/100); // WebAudio 不可用兜底（最高 100%）
+      };
+      if(slider)slider.addEventListener('input',()=>{vol=parseInt(slider.value,10)||100;apply();});
+      if(cinemaBtn)cinemaBtn.addEventListener('click',()=>{
+        cinema=!cinema;localStorage.setItem('cinema-mode',cinema?'1':'0');
+        cinemaLabel();
+        if(cinema||actx)apply(); // 开影院接管音效链；关时切回直通
+      });
+      // 记住的增益/影院模式：首次播放（用户手势）时接管
+      el.addEventListener('play',()=>{if(vol!==100||cinema)apply();});
+      cinemaLabel();label();
+    })();
+`;
+module.exports={cinemaBarHtml,cinemaScript};
