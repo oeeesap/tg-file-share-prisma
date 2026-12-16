@@ -1,0 +1,344 @@
+'use strict';
+/**
+ * 流媒体电视台：用户自己加频道（m3u/m3u8 导入、手动添加），不内置盗版源。
+ * 频道存 Prisma tv_channels 表；播放走 HLS（hls.js / Safari 原生），
+ * 可选服务器代理转发 m3u8 解决跨域（带 SSRF 防护：只 http/https、禁内网地址）。
+ */
+const crypto = require('crypto');
+const dns = require('dns').promises;
+const net = require('net');
+
+const TEST_CHANNEL = {
+  name: '测试频道（Big Buck Bunny）',
+  url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+  group: '测试',
+  logo: '',
+};
+
+function isPrivateIp(ip) {
+  if (!ip) return true;
+  if (net.isIPv4(ip)) {
+    const p = ip.split('.').map(Number);
+    return p[0] === 10 || p[0] === 127 || p[0] === 0 ||
+      (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+      (p[0] === 192 && p[1] === 168) ||
+      (p[0] === 169 && p[1] === 254) ||
+      (p[0] === 100 && p[1] >= 64 && p[1] <= 127) || p[0] >= 224;
+  }
+  const s = ip.toLowerCase();
+  return s === '::1' || s.startsWith('fe80') || s.startsWith('fc') || s.startsWith('fd') ||
+    s.startsWith('::ffff:127.') || s.startsWith('::ffff:10.') || s.startsWith('::ffff:192.168.');
+}
+
+/** 校验外部 URL：只允许 http/https，且域名不能解析到内网/本机（防 SSRF 偷内网/偷流量） */
+async function assertPublicUrl(raw) {
+  let u;
+  try { u = new URL(String(raw || '').trim()); } catch { throw new Error('地址格式不对，要 http:// 或 https:// 开头'); }
+  if (!/^https?:$/.test(u.protocol)) throw new Error('只支持 http/https 地址');
+  const host = u.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal'))
+    throw new Error('不能填本机/内网地址');
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) throw new Error('不能填内网 IP 地址');
+    return u;
+  }
+  const addrs = await dns.lookup(host, { all: true }).catch(() => null);
+  if (!addrs || !addrs.length) throw new Error('域名解析失败，检查地址对不对');
+  if (addrs.some(a => isPrivateIp(a.address))) throw new Error('该域名指向内网地址，已拦截');
+  return u;
+}
+
+/** 带 SSRF 校验的 fetch：手动跟跳转，每跳都重新校验 */
+async function safeFetch(raw, opts = {}, hops = 0) {
+  const u = await assertPublicUrl(raw);
+  const r = await fetch(u, {
+    ...opts, redirect: 'manual',
+    headers: { 'User-Agent': 'Mozilla/5.0', ...(opts.headers || {}) },
+    signal: opts.signal || AbortSignal.timeout(20000),
+  });
+  if ([301, 302, 303, 307, 308].includes(r.status)) {
+    const loc = r.headers.get('location');
+    if (!loc || hops >= 4) throw new Error('直播源跳转太多次或没给新地址');
+    return safeFetch(new URL(loc, u).href, opts, hops + 1);
+  }
+  return { res: r, finalUrl: u.href };
+}
+
+/** 解析 m3u 播放列表：#EXTINF 的 tvg-logo / group-title / 频道名 + 下一行地址 */
+function parseM3u(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const out = [];
+  let pending = null;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXTINF')) {
+      const attr = k => {
+        const m = line.match(new RegExp(k + '="([^"]*)"', 'i'));
+        return m ? m[1].trim() : '';
+      };
+      const name = line.slice(line.lastIndexOf(',') + 1).trim();
+      pending = { name: name || '未命名频道', logo: attr('tvg-logo'), group: attr('group-title') || '未分组' };
+    } else if (line.startsWith('#')) {
+      continue;
+    } else if (/^https?:\/\//i.test(line)) {
+      out.push({ ...(pending || { name: line, logo: '', group: '未分组' }), url: line });
+      pending = null;
+      if (out.length >= 2000) break;
+    }
+  }
+  return out;
+}
+
+/** 把 m3u8 清单里的分片/子清单地址改写成走本服务器代理，解决跨域 */
+function rewriteM3u8(text, baseUrl, proxyPrefix) {
+  const wrap = uri => {
+    try { return proxyPrefix + encodeURIComponent(new URL(uri, baseUrl).href); }
+    catch { return uri; }
+  };
+  return String(text).split(/\r?\n/).map(line => {
+    const t = line.trim();
+    if (!t) return line;
+    if (t.startsWith('#')) return line.replace(/URI="([^"]+)"/g, (m, uri) => `URI="${wrap(uri)}"`);
+    return wrap(t);
+  }).join('\n');
+}
+
+module.exports = function createTv(deps) {
+  const { getPrisma, esc, page, requireAuthPage, requireAuthApi } = deps;
+  const mem = [];
+  let tableReady = null;
+  function ensureTable() {
+    const prisma = getPrisma();
+    if (!prisma) return Promise.resolve(false);
+    if (!tableReady) tableReady = prisma.$executeRawUnsafe(
+      `CREATE TABLE IF NOT EXISTS tv_channels (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
+        logo TEXT DEFAULT '', group_name TEXT DEFAULT '未分组',
+        favorite BOOLEAN DEFAULT FALSE, sort INT DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW())`)
+      .then(() => true).catch(e => { tableReady = null; throw e; });
+    return tableReady;
+  }
+  const rowOut = r => ({
+    id: r.id, name: r.name, url: r.url, logo: r.logo || '',
+    group: r.group_name || r.group || '未分组', favorite: !!r.favorite,
+  });
+  async function listChannels() {
+    const prisma = getPrisma();
+    if (!prisma) return mem.map(rowOut);
+    await ensureTable();
+    const rows = await prisma.$queryRawUnsafe(
+      'SELECT * FROM tv_channels ORDER BY favorite DESC, group_name, sort, created_at');
+    return rows.map(rowOut);
+  }
+  async function addChannels(list) {
+    const prisma = getPrisma();
+    const existing = new Set((await listChannels()).map(c => c.url));
+    const fresh = list.filter(c => c.url && !existing.has(c.url));
+    if (!prisma) {
+      for (const c of fresh) mem.push({ id: crypto.randomUUID(), favorite: false, ...c });
+      return fresh.length;
+    }
+    await ensureTable();
+    let n = 0;
+    for (const c of fresh) {
+      await prisma.$executeRawUnsafe(
+        'INSERT INTO tv_channels(id,name,url,logo,group_name) VALUES($1,$2,$3,$4,$5)',
+        crypto.randomUUID(), String(c.name).slice(0, 200), c.url,
+        String(c.logo || '').slice(0, 500), String(c.group || '未分组').slice(0, 100));
+      n++;
+    }
+    return n;
+  }
+  async function seedIfEmpty() {
+    try {
+      const rows = await listChannels();
+      if (!rows.length) await addChannels([TEST_CHANNEL]);
+    } catch (e) { console.error('tv seed:', e.message); }
+  }
+
+  function mount(app) {
+    app.get('/tv', requireAuthPage, (req, res) => {
+      res.send(page('流媒体电视台', `<h1>📺 流媒体电视台 <small style="font-size:14px"><a href="/">回首页</a> · <a href="/logout">退出登录</a></small></h1>
+      <div class="card">
+        <video id="player" controls playsinline style="width:100%;max-height:60vh;background:#000;border-radius:12px"></video>
+        <p id="now" style="font-weight:600;margin:8px 0 0">选一个频道开始播放</p>
+        <p id="perr" style="color:#fda4af;margin:4px 0 0"></p>
+        <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="useProxy" checked style="width:auto;margin:0"> 服务器代理转发（解决跨域/防盗链，费服务器流量；直连能播就关掉省流量）</label>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input id="q" placeholder="搜索频道" style="flex:2;min-width:140px">
+          <select id="grp" style="flex:1;min-width:110px;padding:10px;border-radius:10px;background:rgba(0,0,0,.25);color:#fff;border:1px solid rgba(140,190,255,.35)"><option value="">全部分组</option></select>
+          <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="favOnly" style="width:auto;margin:0"> 只看收藏</label>
+        </div>
+        <div id="list"><small>加载频道中…</small></div>
+      </div>
+      <div class="card" style="margin-top:16px"><h3>➕ 加频道</h3>
+        <form id="addF"><input name="name" placeholder="频道名称" required>
+        <input name="url" placeholder="直播地址 https://…/xxx.m3u8" required>
+        <input name="group" placeholder="分组（可不填）">
+        <button>添加频道</button></form>
+        <h3 style="margin-top:20px">📥 导入播放列表</h3>
+        <form id="impF"><input name="url" placeholder="m3u 列表地址 https://…/list.m3u（和下面文本二选一）">
+        <textarea name="text" rows="4" placeholder="或把 m3u 文本粘贴到这里"></textarea>
+        <button>导入频道</button> <small>重复地址自动跳过，最多导入 2000 个</small></form>
+        <p id="out"></p>
+      </div>
+      <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+      <script>
+      const $=id=>document.getElementById(id);
+      const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+      let channels=[],hls=null,current=null;
+      async function load(){
+        const r=await fetch('/api/tv/channels');const j=await r.json().catch(()=>({}));
+        channels=j.channels||[];
+        const groups=[...new Set(channels.map(c=>c.group))];
+        $('grp').innerHTML='<option value="">全部分组</option>'+groups.map(g=>'<option>'+escH(g)+'</option>').join('');
+        render();
+      }
+      function render(){
+        const q=$('q').value.trim().toLowerCase(),g=$('grp').value,fav=$('favOnly').checked;
+        const rows=channels.filter(c=>(!q||c.name.toLowerCase().includes(q))&&(!g||c.group===g)&&(!fav||c.favorite));
+        $('list').innerHTML=rows.map(c=>'<div class="row"><div style="flex:1;min-width:0">'
+          +(c.logo?'<img src="'+escH(c.logo)+'" style="height:22px;vertical-align:middle;margin-right:6px" onerror="this.remove()">':'')
+          +'<a href="#" data-play="'+escH(c.id)+'">'+escH(c.name)+'</a><br><small>'+escH(c.group)+'</small></div>'
+          +'<span><button type="button" data-fav="'+escH(c.id)+'" title="收藏">'+(c.favorite?'⭐':'☆')+'</button> '
+          +'<button type="button" data-del="'+escH(c.id)+'">删除</button></span></div>').join('')
+          ||'<p><small>没有频道。在下面加一个，或导入 m3u 列表。</small></p>';
+      }
+      function play(c){
+        current=c;$('perr').textContent='';$('now').textContent='▶️ '+c.name+'（'+c.group+'）加载中…';
+        const src=$('useProxy').checked?'/tv/proxy?u='+encodeURIComponent(c.url):c.url;
+        const v=$('player');
+        if(hls){hls.destroy();hls=null;}
+        const fail=msg=>{$('perr').textContent='❌ 播放失败：'+msg+'。可以切换上面「服务器代理转发」再试，或换个频道（源可能已失效）。';};
+        v.onerror=()=>fail('浏览器解不了这个源（格式不支持或源失效）');
+        if(v.canPlayType('application/vnd.apple.mpegurl')&&!window.Hls){
+          v.src=src;v.play().catch(()=>{});
+        }else if(window.Hls&&Hls.isSupported()){
+          hls=new Hls({maxBufferLength:30});
+          hls.loadSource(src);hls.attachMedia(v);
+          hls.on(Hls.Events.MANIFEST_PARSED,()=>{v.play().catch(()=>{});$('now').textContent='▶️ 正在播放：'+c.name;});
+          hls.on(Hls.Events.ERROR,(e,d)=>{
+            if(!d.fatal)return;
+            if(d.type===Hls.ErrorTypes.NETWORK_ERROR)fail('拉不到直播流（源失效、跨域或防盗链）');
+            else if(d.type===Hls.ErrorTypes.MEDIA_ERROR){hls.recoverMediaError();}
+            else fail('直播源格式不支持');
+          });
+        }else{fail('这个浏览器不支持 HLS 直播，换 Chrome/Edge/Safari 试试');}
+      }
+      $('list').addEventListener('click',async e=>{
+        const p=e.target.closest('[data-play]');
+        if(p){e.preventDefault();const c=channels.find(x=>x.id===p.dataset.play);if(c)play(c);return;}
+        const f=e.target.closest('[data-fav]');
+        if(f){await fetch('/api/tv/channels/'+encodeURIComponent(f.dataset.fav)+'/favorite',{method:'POST'});load();return;}
+        const d=e.target.closest('[data-del]');
+        if(d&&confirm('删除这个频道？')){await fetch('/api/tv/channels/'+encodeURIComponent(d.dataset.del),{method:'DELETE'});load();}
+      });
+      ['q','grp','favOnly'].forEach(id=>$(id).addEventListener('input',render));
+      $('useProxy').addEventListener('change',()=>{if(current)play(current);});
+      $('addF').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);
+        const r=await fetch('/api/tv/channels',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({name:fd.get('name'),url:fd.get('url'),group:fd.get('group')})});
+        const j=await r.json().catch(()=>({}));
+        $('out').textContent=j.ok?'✅ 频道已添加':'❌ '+(j.error||'添加失败');
+        if(j.ok){e.target.reset();load();}};
+      $('impF').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);
+        $('out').textContent='导入中…';
+        const r=await fetch('/api/tv/import',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({url:fd.get('url'),text:fd.get('text')})});
+        const j=await r.json().catch(()=>({}));
+        $('out').textContent=j.ok?('✅ 导入完成：新增 '+j.added+' 个频道（共解析 '+j.total+' 个，重复跳过）'):('❌ '+(j.error||'导入失败'));
+        if(j.ok)load();};
+      load();
+      </script>`));
+    });
+
+    app.get('/api/tv/channels', requireAuthApi, async (req, res) => {
+      try { await seedIfEmpty(); res.json({ ok: true, channels: await listChannels() }); }
+      catch (e) { res.status(500).json({ error: '频道读取失败：' + e.message }); }
+    });
+    app.post('/api/tv/channels', requireAuthApi, async (req, res) => {
+      try {
+        const { name, url, group } = req.body || {};
+        if (!name || !url) return res.status(400).json({ error: '频道名称和直播地址都要填' });
+        await assertPublicUrl(url);
+        const added = await addChannels([{ name, url: String(url).trim(), group: group || '未分组', logo: '' }]);
+        res.json({ ok: true, added });
+      } catch (e) { res.status(400).json({ error: e.message }); }
+    });
+    app.delete('/api/tv/channels/:id', requireAuthApi, async (req, res) => {
+      const prisma = getPrisma();
+      if (!prisma) { const i = mem.findIndex(c => c.id === req.params.id); if (i >= 0) mem.splice(i, 1); return res.json({ ok: true }); }
+      await ensureTable();
+      await prisma.$executeRawUnsafe('DELETE FROM tv_channels WHERE id=$1', req.params.id);
+      res.json({ ok: true });
+    });
+    app.post('/api/tv/channels/:id/favorite', requireAuthApi, async (req, res) => {
+      const prisma = getPrisma();
+      if (!prisma) { const c = mem.find(c => c.id === req.params.id); if (c) c.favorite = !c.favorite; return res.json({ ok: true }); }
+      await ensureTable();
+      await prisma.$executeRawUnsafe('UPDATE tv_channels SET favorite=NOT favorite WHERE id=$1', req.params.id);
+      res.json({ ok: true });
+    });
+    app.post('/api/tv/import', requireAuthApi, async (req, res) => {
+      try {
+        let text = String(req.body?.text || '').trim();
+        if (!text && req.body?.url) {
+          const { res: r } = await safeFetch(req.body.url);
+          if (!r.ok) throw new Error('列表地址打开失败（HTTP ' + r.status + '）');
+          text = (await r.text()).slice(0, 5 * 1024 * 1024);
+        }
+        if (!text) return res.status(400).json({ error: '填 m3u 列表地址，或粘贴 m3u 文本' });
+        const list = parseM3u(text);
+        if (!list.length) return res.status(400).json({ error: '没解析到频道，确认是 m3u 播放列表格式' });
+        for (const c of list) { try { await assertPublicUrl(c.url); } catch { c.url = ''; } }
+        const valid = list.filter(c => c.url);
+        const added = await addChannels(valid);
+        res.json({ ok: true, added, total: list.length });
+      } catch (e) { res.status(400).json({ error: e.message }); }
+    });
+
+    // 代理转发：m3u8 清单改写分片地址，其余（ts/key 等）流式透传
+    app.get('/tv/proxy', requireAuthApi, async (req, res) => {
+      try {
+        const target = String(req.query.u || '');
+        if (!target) return res.status(400).send('missing u');
+        const { res: up, finalUrl } = await safeFetch(target, {
+          headers: req.headers.range ? { Range: req.headers.range } : {},
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!up.ok && up.status !== 206)
+          return res.status(502).send('直播源打开失败（HTTP ' + up.status + '），源可能已失效或防盗链');
+        const ct = up.headers.get('content-type') || '';
+        const isM3u8 = /mpegurl/i.test(ct) || /\.m3u8?(\?|$)/i.test(finalUrl);
+        if (isM3u8) {
+          const text = await up.text();
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+          res.setHeader('Cache-Control', 'no-cache');
+          return res.send(rewriteM3u8(text, finalUrl, '/tv/proxy?u='));
+        }
+        res.status(up.status);
+        res.setHeader('Content-Type', ct || 'application/octet-stream');
+        for (const h of ['content-length', 'content-range', 'accept-ranges']) {
+          const v = up.headers.get(h); if (v) res.setHeader(h, v);
+        }
+        const reader = up.body.getReader();
+        req.on('close', () => reader.cancel().catch(() => {}));
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r));
+        }
+        res.end();
+      } catch (e) {
+        if (!res.headersSent) res.status(502).send('代理转发失败：' + e.message);
+        else res.end();
+      }
+    });
+  }
+
+  return { mount, seedIfEmpty, parseM3u, rewriteM3u8, assertPublicUrl };
+};

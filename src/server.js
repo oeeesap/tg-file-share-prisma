@@ -382,6 +382,10 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:12px;background
 .btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.btnrow .btn,.btnrow button{padding:9px 14px;font-size:14px}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
+// ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
+const tv = require('./tv')({ getPrisma: () => prisma, esc, page, requireAuthPage, requireAuthApi });
+tv.mount(app);
+
 app.get('/login', (req, res) => {
   if (!ADMIN_PASSWORD) return res.redirect('/setup');
   if (isAuthed(req)) return res.redirect(safeNext(req.query.next));
@@ -425,7 +429,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const needSetup = !prisma || !BOT_TOKEN;
   const needStart = !needSetup && !STORAGE_CHAT_ID;
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
-  res.send(page('文件分享', `<h1>📁 文件分享 <small style="font-size:14px"><a href="/logout">退出登录</a></small></h1>
+  res.send(page('文件分享', `<h1>📁 文件分享 <small style="font-size:14px"><a href="/tv">📺 电视台</a> · <a href="/logout">退出登录</a></small></h1>
     ${needSetup ? '<div class="card" style="margin-bottom:16px">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card" style="margin-bottom:16px">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
     ${STORAGE_CHAT_ID ? `<div class="card" style="margin-bottom:16px">🗄️ 分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。</small>'}</div>` : ''}
