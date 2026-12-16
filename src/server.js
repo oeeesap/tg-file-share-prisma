@@ -479,6 +479,24 @@ body.ui-hidden .topbar.playhead{padding-top:0;padding-bottom:0;margin-bottom:0;b
 .nowplay.paused{border-color:rgba(148,163,184,.4);background:rgba(100,116,139,.16);color:#94a3b8}
 .nowplay.paused .eq i{animation-play-state:paused;transform:none;opacity:.6;background:#64748b;box-shadow:none}
 @media(max-width:560px){.nowplay{margin-left:5px;padding:3px 7px;font-size:11px}.nowplay .eq{gap:6px}.nowplay .eq i{width:7px;height:7px}}
+/* 区域识别板块：军蓝极光+耀眼流动条纹+四色圆点（复用正在播放圆点） */
+.region-panel{position:relative;overflow:hidden;border:1px solid rgba(125,211,252,.55)!important;background:linear-gradient(115deg,rgba(2,32,71,.92),rgba(8,74,140,.78) 38%,rgba(14,116,144,.72) 68%,rgba(30,27,120,.85))!important;box-shadow:0 0 0 1px rgba(56,189,248,.25),0 12px 34px rgba(2,132,199,.4),inset 0 1px 0 rgba(186,230,253,.45)}
+.region-panel::before{content:"";position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(115deg,transparent 0 26px,rgba(125,211,252,.16) 26px 30px,rgba(167,139,250,.14) 30px 33px,transparent 33px 62px);background-size:200% 100%;animation:regionstripes 7s linear infinite}
+.region-panel::after{content:"";position:absolute;inset:-40% -10%;pointer-events:none;background:radial-gradient(45% 60% at 18% 0%,rgba(56,189,248,.5),transparent 70%),radial-gradient(40% 55% at 85% 100%,rgba(139,92,246,.45),transparent 70%);filter:blur(6px)}
+.region-panel>*{position:relative;z-index:1}
+@keyframes regionstripes{from{background-position:0 0}to{background-position:200% 0}}
+.region-panel .eq{display:inline-flex;align-items:center;gap:7px;margin-left:8px;vertical-align:middle}
+.region-panel .eq i{width:8px;height:8px;border-radius:50%;animation:dotpulse 1.1s ease-in-out infinite}
+.region-panel .eq i:nth-child(1){background:#f43f5e;box-shadow:0 0 10px 2px rgba(244,63,94,.9)}
+.region-panel .eq i:nth-child(2){background:#f59e0b;box-shadow:0 0 10px 2px rgba(245,158,11,.9);animation-delay:.18s}
+.region-panel .eq i:nth-child(3){background:#10b981;box-shadow:0 0 10px 2px rgba(16,185,129,.9);animation-delay:.36s}
+.region-panel .eq i:nth-child(4){background:#8b5cf6;box-shadow:0 0 10px 2px rgba(139,92,246,.9);animation-delay:.54s}
+#regionbar,#linebar.region-panel{border-radius:14px;padding:8px 10px;margin:8px 0;gap:6px}
+.region-panel{padding:10px 12px!important;margin-bottom:12px}
+.region-panel .eq{gap:6px;margin-left:6px}
+.region-panel .eq i{width:7px;height:7px}
+#linebar .qbtn{padding:6px 10px;min-height:34px;font-size:13px}
+#linebar .qnow{padding:5px 10px;font-size:13px}
 /* 家庭影院模式：影院黑氛围+氛围光晕+画面增强（适度，不糊不假） */
 body.cinema{background:radial-gradient(120% 90% at 50% 0%,#0a1e3d 0%,#02060f 55%,#000 100%)}
 body.cinema .card{box-shadow:0 0 0 1px rgba(56,189,248,.18),0 24px 70px rgba(0,0,0,.75),0 0 90px rgba(14,116,233,.22)}
@@ -545,7 +563,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
   const homeLines = await playLinesWithIp();
   const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
-  const lineCard = `<div class="card"><div class="storage"><span class="dot"></span><div>当前线路：<b>${flagImg(curLine.cc)}${curLine.country} · ${curLine.name}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<br><small>播放线路：${homeLines.map(l => `${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join('　')}（分享页播放设置里切换）</small></div></div></div>`;
+  const lineCard = `<div class="card region-panel"><div class="storage"><span class="dot"></span><div>当前线路：<b>${flagImg(curLine.cc)}${curLine.country} · ${curLine.name}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><br><small>播放线路：${homeLines.map(l => `${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join('　')}（分享页播放设置里切换）</small></div></div></div>`;
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a><a href="/logout">退出</a></nav></div>
     ${lineCard}
@@ -817,8 +835,8 @@ app.get('/s/:code', async (req, res) => {
     ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" aria-pressed="false" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
     </div>` : '';
   const playLines = (kind === 'video' || kind === 'audio') ? await playLinesWithIp() : [];
-  const lineBar = playLines.length ? `<div class="btnrow" id="linebar">
-    <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${playLines[0].country} · ${playLines[0].name}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
+  const lineBar = playLines.length ? `<div class="btnrow region-panel" id="linebar">
+    <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${playLines[0].country} · ${playLines[0].name}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span><span class="eq"><i></i><i></i><i></i><i></i></span>
     ${playLines.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${l.country}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
     </div>` : '';
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
