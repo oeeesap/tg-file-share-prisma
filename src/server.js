@@ -30,6 +30,12 @@ let BASE_URL = (process.env.BASE_URL || cfg.baseUrl || '').replace(/\/$/, '');
 let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
 let BOT_USERNAME = cfg.botUsername || '';
+// 旧金山旧域名已停用：旧实例只做 302 跳转到华盛顿新域名（保留 path+query），
+// 这样电报里旧的 /s/、/d/ 链接自动变成新链接；旧实例不绑 webhook、不装离线引擎、不抢机器人。
+const OLD_HOST = 'late-glitter-u7cam392.sfo.unikraft.app';
+const NEW_HOST = 'restless-snowflake-j97asogl.was.unikraft.app';
+const hostOf = req => String(req?.headers?.host || '').split(':')[0].toLowerCase();
+const REDIRECT_ONLY = process.env.REDIRECT_ONLY === '1' || cfg.publicHost === OLD_HOST;
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
 const CHUNK_MB = 4; // 每片 4MB：Unikraft 网关 openresty 请求体上限约 8MB，8MB 分片加 multipart 开销必 413（2026-12-16 实测 7.5MB 通、8MB 413）；4MB 手机也更稳，前端遇 413 还会自动对半切
 const CHUNK_BYTES = CHUNK_MB * 1024 * 1024;
@@ -118,7 +124,7 @@ async function tgSend(chatId, text, replyTo) {
 // （2026-12-16 实测：新实例 setup 保存时 BOT_TOKEN 还没从 Prisma 恢复，webhook 没绑，机器人一直回旧实例的错）
 let webhookBoundHost = '';
 async function bindWebhook(host) {
-  if (!BOT_TOKEN || !host || host.includes('localhost')) return null;
+  if (!BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY) return null;
   const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined }).catch(() => null);
   if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); }
   else console.error('webhook 绑定失败:', j?.description || '无响应');
@@ -127,7 +133,7 @@ async function bindWebhook(host) {
 // 记住本机域名（存持久卷 cfg，不进 Prisma 备份，免得换实例恢复出旧域名）；域名变了就重绑
 function noteHost(req) {
   const host = req?.headers?.host;
-  if (!host || host.includes('localhost')) return;
+  if (!host || host.includes('localhost') || hostOf(req) === OLD_HOST || REDIRECT_ONLY) return;
   if (cfg.publicHost !== host) { cfg.publicHost = host; try { saveCfg(); } catch {} }
   if (BOT_TOKEN && webhookBoundHost !== host) bindWebhook(host).catch(() => {});
 }
@@ -257,6 +263,11 @@ const offline = require('./offline')({
 
 // ---------- Web ----------
 const app = express();
+// 旧域名所有请求最先 302 跳新域名（保留 path+query），在任何业务/登录/webhook 处理之前
+app.use((req, res, next) => {
+  if (hostOf(req) === OLD_HOST) return res.redirect(302, `https://${NEW_HOST}${req.originalUrl || '/'}`);
+  next();
+});
 app.use(express.json({ limit: '2mb' }));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_MB * 1024 * 1024 } });
 const uploadChunk = multer({ storage: multer.memoryStorage(), limits: { fileSize: (CHUNK_MB + 1) * 1024 * 1024 } });
@@ -366,7 +377,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），上限 ${MAX_MB}MB，突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
     <div class="card" style="margin-top:16px"><h3>⚡ 离线下载</h3>
-    <form id="of"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required></textarea>
+    <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
     <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
@@ -403,12 +414,12 @@ app.get('/', requireAuthPage, async (req, res) => {
       otasks.innerHTML=j.tasks.map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'+(stTxt[t.status]||t.status)+' '+Math.round(t.progress||0)+'%'
       +(t.status==='downloading'&&!(t.progress>0)?' · 找源中，0% 是在等源':'')
       +(t.error?' · '+escH(t.error):'')+'</small></div>'
-      +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>':'<button type="button" onclick="cancelTask(\''+t.id+'\')">取消</button>')+'</div>').join('')
+      +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>':'<button type="button" data-cancel="'+escH(t.id)+'">取消</button>')+'</div>').join('')
       ||'<p><small>还没有离线任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」。</small></p>';
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
-    window.cancelTask=async id=>{await fetch('/api/offline/'+id,{method:'DELETE'});loadTasks();};
-    of.addEventListener('submit',async e=>{e.preventDefault();
-      const link=linkInput.value.trim();
+    otasks.addEventListener('click',async e=>{const b=e.target.closest('[data-cancel]');if(!b)return;
+      await fetch('/api/offline/'+encodeURIComponent(b.dataset.cancel),{method:'DELETE'});loadTasks();});
+    async function submitOffline(link){
       if(!link){oout.textContent='❌ 先把磁力/电驴地址粘贴到框里';linkInput.focus();return;}
       const btn=$('offlineBtn');btn.disabled=true;btn.textContent='提交中…';
       oout.textContent='⏳ 提交中…地址还在框里，不会消失。磁力提交后先找源，0% 是在等源。';
@@ -422,14 +433,19 @@ app.get('/', requireAuthPage, async (req, res) => {
         :('❌ 提交失败：'+(j.error||'服务器返回 '+r.status)+'。地址还留在框里，可以再点一次。');
       }catch(err){oout.textContent='❌ 提交失败：'+(err.name==='AbortError'?'等太久没回应':err.message)+'。地址还留在框里，可以再点一次。';}
       btn.disabled=false;btn.textContent='开始离线下载';
-      await loadTasks();oout.scrollIntoView({block:'center',behavior:'smooth'});});
+      await loadTasks();oout.scrollIntoView({block:'center',behavior:'smooth'});}
+    of.addEventListener('submit',e=>{e.preventDefault();submitOffline(linkInput.value.trim());});
     tf.onsubmit=async e=>{e.preventDefault();oout.textContent='⏳ 提交种子中…';oout.scrollIntoView({block:'center',behavior:'smooth'});
       try{const r=await fetch('/api/offline/torrent',{method:'POST',body:new FormData(tf)});
       const j=await r.json().catch(()=>({}));
       oout.textContent=j.ok?('✅ 已开始离线下载种子：'+j.task.name+'，看下面任务列表进度'):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));}
       catch(err){oout.textContent='❌ 提交失败：'+err.message}
       loadTasks();};
-    loadTasks();setInterval(loadTasks,5000);</script>`));
+    loadTasks();setInterval(loadTasks,5000);
+    // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
+    const qLink=new URLSearchParams(location.search).get('link');
+    if(qLink){history.replaceState(null,'',location.pathname);
+      linkInput.value=qLink;submitOffline(qLink.trim());}</script>`));
 });
 
 function requireUploadReady(res) {
@@ -805,9 +821,16 @@ async function syncConfigWithDb() {
 }
 
 if (require.main === module) {
-  ensureTables().then(syncConfigWithDb)
-    .then(() => bindWebhook(cfg.publicHost)) // 配置恢复后把 webhook 绑回本域名，旧实例不再收到机器人消息
-    .then(() => offline.init().catch(e => console.error('offline init:', e.message))).finally(() =>
-    app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN}`)));
+  // 旧域名实例只做跳转；还没配置的实例（旧实例无卷、配置已丢）也别装离线引擎/绑 webhook 抢机器人，
+  // 配置好保存重启后 hasConfig 为真，引擎和 webhook 才正常启动。
+  const hasConfig = !!(cfg.databaseUrl || process.env.DATABASE_URL || BOT_TOKEN);
+  const boot = REDIRECT_ONLY ? Promise.resolve()
+    : ensureTables().then(syncConfigWithDb)
+      .then(() => bindWebhook(cfg.publicHost)); // 配置恢复后把 webhook 绑回本域名，旧实例不再收到机器人消息
+  boot.then(() => (REDIRECT_ONLY || !hasConfig)
+      ? console.log('redirect-only/未配置：跳过离线引擎启动')
+      : offline.init().catch(e => console.error('offline init:', e.message)))
+    .finally(() =>
+    app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST };
