@@ -419,8 +419,9 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background
 input[type=range].vol{flex:1 1 160px;width:auto;min-width:140px;margin:0;padding:0;border:none;background:transparent;accent-color:#38bdf8;height:40px}
 .fold-head{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}.fold-head .cnt{margin-left:2px;padding:1px 9px;border-radius:999px;background:rgba(56,189,248,.2);border:1px solid rgba(140,190,255,.4);font-size:12px;font-weight:700}.fold-head .arrow{margin-left:auto;color:#9db8d6;transition:transform .25s;font-size:14px}.fold-head.open .arrow{transform:rotate(180deg)}.fold-body{display:none}.fold-body.open{display:block}
 .vwrap{position:relative}.vwrap video{display:block}.vtap{position:absolute;left:0;right:0;top:0;bottom:56px;z-index:2;cursor:pointer;-webkit-tap-highlight-color:transparent}
-.playui{max-height:900px;overflow:hidden;opacity:1;visibility:visible;transition:opacity .45s ease,max-height .45s ease,visibility .45s}
-body.ui-hidden .playui{opacity:0;visibility:hidden;pointer-events:none;max-height:0}
+.playui,.playhead{max-height:900px;overflow:hidden;opacity:1;visibility:visible;transition:opacity .45s ease,max-height .45s ease,visibility .45s,padding .45s ease,margin .45s ease}
+body.ui-hidden .playui,body.ui-hidden .playhead{opacity:0;visibility:hidden;pointer-events:none;max-height:0}
+body.ui-hidden .topbar.playhead{padding-top:0;padding-bottom:0;margin-bottom:0;border-width:0}
 /* 家庭影院模式：影院黑氛围+氛围光晕+画面增强（适度，不糊不假） */
 body.cinema{background:radial-gradient(120% 90% at 50% 0%,#0a1e3d 0%,#02060f 55%,#000 100%)}
 body.cinema .card{box-shadow:0 0 0 1px rgba(56,189,248,.18),0 24px 70px rgba(0,0,0,.75),0 0 90px rgba(14,116,233,.22)}
@@ -740,9 +741,9 @@ app.get('/s/:code', async (req, res) => {
     <a class="btn" href="vlc://${esc(pUrl)}">VLC 打开</a>
     <a class="btn" href="iina://weblink?url=${encodeURIComponent(pUrl)}">IINA 打开</a>
     <a class="btn" href="potplayer://${esc(pUrl)}">PotPlayer 打开</a>` : '';
-  res.send(page(row.fileName, `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div></div><div class="card"><h2>📄 ${esc(row.fileName)}</h2>
+  res.send(page(row.fileName, `<div class="topbar playhead"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div></div><div class="card"><div class="playhead"><h2>📄 ${esc(row.fileName)}</h2>
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
-    ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}
+    ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}</div>
     ${player}
     <div class="playui" id="playui">${(kind === 'video' || kind === 'audio') ? controlsFold(kind === 'video' ? qualityBar + cinemaBarHtml + syncBar : cinemaBarHtml) : ''}
     <div class="btnrow">
