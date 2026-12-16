@@ -9,8 +9,14 @@ const { execFileSync } = require('child_process');
 const createTranscode = require('../src/transcode');
 const { mediaKind } = require('../src/media');
 
-assert.deepStrictEqual(createTranscode.QUALITIES, [720, 480]);
-const probe = createTranscode.parseProbe('Duration: 00:45:12.34, start: 0\nStream #0:0: Video: h264, yuv420p, 1920x1080, 25 fps');
+assert.deepStrictEqual(createTranscode.QUALITIES, [1080, 720, 480]);
+const probe = createTranscode.parseProbe('Input #0, mov,mp4,m4a,3gp,3g2,mj2, from x:\nDuration: 00:45:12.34, start: 0\nStream #0:0: Video: h264 (High), yuv420p, 1920x1080, 25 fps\nStream #0:1: Audio: aac, 48000 Hz, stereo');
+assert.strictEqual(probe.compatible, true, JSON.stringify(probe));
+const probeHevc = createTranscode.parseProbe('Input #0, matroska,webm, from x:\nDuration: 00:10:00.00, start: 0\nStream #0:0: Video: hevc (Main 10), yuv420p10le, 3840x2160, 25 fps\nStream #0:1: Audio: dts, 48000 Hz, 5.1');
+assert.strictEqual(probeHevc.compatible, false);
+assert.ok(probeHevc.incompatReasons.length >= 3, JSON.stringify(probeHevc));
+const argsCompat = createTranscode.ffmpegArgs('http://x/p/abc', 1080).join(' ');
+assert.ok(argsCompat.includes('min(1080,ih)') && argsCompat.includes('-maxrate 6000k'));
 assert.strictEqual(probe.height, 1080);
 assert.ok(Math.abs(probe.durationS - 2712.34) < 0.01);
 assert.strictEqual(createTranscode.parseProgressTime('frame=1 time=00:01:30.50 bitrate=1'), 90.5);
@@ -61,6 +67,8 @@ assert.ok(args720.includes('empty_moov') && args720.includes('libx264') && args7
   assert.strictEqual(v480.status, 'done', JSON.stringify(v480));
   assert.ok(v480.size > 10000 && captured.length >= 1);
   assert.ok(captured.every(c => c.name === 'sample_480p.mp4'));
+  const vCompat = vs.find(v => v.quality === 1080);
+  assert.strictEqual(vCompat.status, 'skipped', JSON.stringify(vCompat)); // h264+aac 原画已兼容
   const out = Buffer.concat(captured.map(c => c.buf));
   assert.strictEqual(out.length, v480.size);
   const outPath = path.join(dir, 'out480.mp4');

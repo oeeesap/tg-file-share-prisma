@@ -724,11 +724,12 @@ app.get('/s/:code', async (req, res) => {
   // 打开分享页也触发补生成（已有文件/失败重试），后台排队不挡页面
   if (kind === 'video') transcode.enqueueShare(row, { priority: true }).catch(() => {});
   const variants = kind === 'video' ? await transcode.variantsFor(row).catch(() => []) : [];
-  const vLabel = v => v.status === 'done' ? `${v.quality}p`
-    : v.status === 'skipped' ? `${v.quality}p（原画更低）`
-    : v.status === 'running' ? `${v.quality}p 生成中 ${v.progress || 0}%`
-    : v.status === 'failed' ? `${v.quality}p 生成失败`
-    : `${v.quality}p 排队中`;
+  const vLabel = v => { const n = v.quality === 1080 ? '兼容档' : `${v.quality}p`;
+    return v.status === 'done' ? n
+    : v.status === 'skipped' ? (v.quality === 1080 ? '兼容档（原画已兼容）' : `${n}（原画更低）`)
+    : v.status === 'running' ? `${n} 生成中 ${v.progress || 0}%`
+    : v.status === 'failed' ? `${n} 生成失败`
+    : `${n} 排队中`; };
   const qualityBar = kind === 'video' ? `<div class="btnrow" id="qbar">
     <span class="qnow" id="qnow">当前：原画</span>
     <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
@@ -741,7 +742,7 @@ app.get('/s/:code', async (req, res) => {
     <button type="button" class="qbtn" data-sync="reset">重置</button>
     </div>` : '';
   // 播放设置（分辨率/音画同步/音量/家庭影院）折叠式：点标题展开，不占地方，记住开合状态
-  const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（分辨率 · 音画同步 · 音量 · 家庭影院）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
+  const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（兼容档/分辨率 · 音画同步 · 音量 · 家庭影院）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
   const player = kind === 'video'
     ? `<div class="vwrap"><video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video><div class="vtap" id="vtap" title="点一下显示功能，双击暂停/播放"></div></div>`
     : kind === 'audio'
@@ -831,14 +832,14 @@ app.get('/s/:code', async (req, res) => {
     if(player&&qbar){
       const code=${JSON.stringify(row.shortCode)};
       let curQ='';
-      const qName=q=>q?q+'p':'原画';
+      const qName=q=>q==='1080'?'兼容档':q?q+'p':'原画';
       const mark=q=>{curQ=q;
         qbar.querySelectorAll('.qbtn').forEach(b=>{
           const on=b.dataset.q===q;
           b.classList.toggle('on',on);
           b.setAttribute('aria-pressed',on?'true':'false');
           const base=b.dataset.q?b.textContent.replace(/^✓ /,''):qName('');
-          if(!b.disabled||!b.dataset.q)b.textContent=(on?'✓ ':'')+(b.dataset.q?b.dataset.q+'p':base);
+          if(!b.disabled||!b.dataset.q)b.textContent=(on?'✓ ':'')+(b.dataset.q?qName(b.dataset.q):base);
         });
         const qn=document.getElementById('qnow');
         if(qn)qn.textContent='当前：'+qName(q);};
@@ -854,10 +855,11 @@ app.get('/s/:code', async (req, res) => {
         });
         player.load();
       });
-      const label=v=>v.status==='done'?v.quality+'p'
-        :v.status==='skipped'?v.quality+'p（原画更低）'
-        :v.status==='running'?v.quality+'p 生成中 '+(v.progress||0)+'%'
-        :v.status==='failed'?v.quality+'p 生成失败':v.quality+'p 排队中';
+      const label=v=>{const n=v.quality===1080?'兼容档':v.quality+'p';
+        return v.status==='done'?n
+        :v.status==='skipped'?(v.quality===1080?'兼容档（原画已兼容）':n+'（原画更低）')
+        :v.status==='running'?n+' 生成中 '+(v.progress||0)+'%'
+        :v.status==='failed'?n+' 生成失败':n+' 排队中';};
       const poll=async()=>{
         try{
           const r=await fetch('/api/variants/'+code);const j=await r.json();
@@ -872,6 +874,17 @@ app.get('/s/:code', async (req, res) => {
         }catch{setTimeout(poll,15000);}
       };
       if(qbar.querySelector('.qbtn[disabled]'))setTimeout(poll,8000);
+      // 解码失败自动切兼容档：原画编码手机解不了时，不用用户自己找按钮
+      let autoCompatTried=false;
+      player.addEventListener('error',()=>{
+        const err=player.error;if(!err||autoCompatTried||curQ)return;
+        if(err.code!==3&&err.code!==4)return; // 3=解码错误 4=格式不支持
+        autoCompatTried=true;
+        const cb=qbar.querySelector('[data-q="1080"]');
+        const qn=document.getElementById('qnow');
+        if(cb&&!cb.disabled){if(qn)qn.textContent='原画解码不支持，已自动切兼容档';cb.click();}
+        else if(qn)qn.textContent='原画解码不支持，兼容档生成中，好了点兼容档';
+      });
       // 音画同步微调：原文件时间戳正常时不用动；手机解码漂移/源片固定偏移时，
       // 启用独立音轨（同地址）按偏移播放，视频静音，漂移超 0.35s 自动校正。
       // 正偏移=声音延后，负偏移=声音提前；按文件记住，下次打开自动生效。
@@ -931,12 +944,12 @@ async function variantSource(row, req) {
   if (!transcode.QUALITIES.includes(q)) return { error: '不支持的分辨率档位' };
   const v = await transcode.getVariant(row.shortCode, q).catch(() => null);
   if (!v || v.status !== 'done')
-    return { error: v?.status === 'skipped' ? `原画分辨率更低，没有 ${q}p 档` : `${q}p 还在生成中，稍后再试` };
+    return { error: v?.status === 'skipped' ? (q === 1080 ? '原画已兼容，不用兼容档' : `原画分辨率更低，没有 ${q}p 档`) : `${q === 1080 ? '兼容档' : q + 'p'} 还在生成中，稍后再试` };
   let chunks = null;
   try { chunks = JSON.parse(v.chunksJson || 'null'); } catch {}
   if (!Array.isArray(chunks) || !chunks.length) return { error: `${q}p 记录不完整` };
   return { chunks, size: v.size, quality: q,
-    fileName: String(row.fileName || 'video').replace(/\.[a-z0-9]+$/i, '') + `_${q}p.mp4` };
+    fileName: String(row.fileName || 'video').replace(/\.[a-z0-9]+$/i, '') + (q === 1080 ? '_兼容档.mp4' : `_${q}p.mp4`) };
 }
 
 app.get('/d/:code', async (req, res) => {

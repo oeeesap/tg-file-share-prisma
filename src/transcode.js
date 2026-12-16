@@ -9,10 +9,11 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 
-const QUALITIES = [720, 480];
+const QUALITIES = [1080, 720, 480]; // 1080 = 解码兼容档（上限1080p，H.264+AAC）；720/480 分辨率档
 // 码率上限按档位封顶：720p 2.5Mbps / 480p 1.2Mbps，手机流量和弱网都流畅，
 // CRF 保画质、maxrate 防码率尖峰把播放缓冲冲卡。
 const PRESETS = {
+  1080: { crf: 20, maxrate: '6000k', bufsize: '12000k', audio: '160k' },
   720: { crf: 22, maxrate: '2500k', bufsize: '5000k', audio: '128k' },
   480: { crf: 23, maxrate: '1200k', bufsize: '2400k', audio: '96k' },
 };
@@ -22,10 +23,24 @@ function parseProbe(text) {
   const s = String(text || '');
   const dur = s.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
   const vid = s.match(/Video:[^\n]*?(\d{2,5})x(\d{2,5})/);
+  const vcodec = (s.match(/Video:\s*([a-z0-9_]+)/i) || [])[1]?.toLowerCase() || '';
+  const acodec = (s.match(/Audio:\s*([a-z0-9_]+)/i) || [])[1]?.toLowerCase() || '';
+  const pixFmt = (s.match(/Video:[^\n]*?,\s*([a-z0-9_]+)(?:\([^)]*\))?,\s*\d{2,5}x\d{2,5}/i) || [])[1]?.toLowerCase() || '';
+  const container = (s.match(/Input #0,\s*([^,]+),/) || [])[1]?.toLowerCase() || '';
+  // 浏览器普遍能播：H.264 8bit yuv420p + AAC/MP3/无音轨 + MP4/MOV 容器。
+  // HEVC/AV1/VP9/DTS/AC3/EAC3/10bit/MKV 等任一命中就要兼容档。
+  const reasons = [];
+  if (vcodec && vcodec !== 'h264') reasons.push('视频编码 ' + vcodec);
+  if (pixFmt && pixFmt !== 'yuv420p') reasons.push('像素格式 ' + pixFmt);
+  if (acodec && !['aac', 'mp3'].includes(acodec)) reasons.push('音频编码 ' + acodec);
+  if (container && !/(mp4|mov|m4a)/.test(container)) reasons.push('容器 ' + container);
   return {
     durationS: dur ? Number(dur[1]) * 3600 + Number(dur[2]) * 60 + Number(dur[3]) : 0,
     width: vid ? Number(vid[1]) : 0,
     height: vid ? Number(vid[2]) : 0,
+    vcodec, acodec, pixFmt, container,
+    compatible: reasons.length === 0,
+    incompatReasons: reasons,
   };
 }
 function parseProgressTime(text) {
@@ -213,7 +228,15 @@ module.exports = function createTranscode(deps) {
     }
     const inputUrl = inputUrlFor(row);
     const info = await probe(bin, inputUrl);
-    if (info.height && info.height <= quality) {
+    if (quality === 1080) {
+      // 兼容档：原画已是 H.264+AAC 且不超 1080p 就不用转；否则生成上限 1080p 兼容版
+      if (info.compatible && info.height && info.height <= 1080) {
+        await vstore.upsert({ shareCode: code, quality, status: 'skipped', progress: 100,
+          error: '原画已兼容（H.264+AAC），不用兼容档', attempts: 0 }).catch(() => {});
+        return;
+      }
+      console.log(`兼容档需要生成 ${code}:`, info.incompatReasons.join('、') || ('原画 ' + info.height + 'p 超 1080'));
+    } else if (info.height && info.height <= quality) {
       await vstore.upsert({ shareCode: code, quality, status: 'skipped', progress: 100,
         error: `原画只有 ${info.height}p，不用生成 ${quality}p`, attempts: 0 }).catch(() => {});
       return;
@@ -221,7 +244,7 @@ module.exports = function createTranscode(deps) {
     await vstore.upsert({ shareCode: code, quality, status: 'running', progress: 0, error: '', attempts }).catch(() => {});
     console.log(`转码开始 ${code} ${quality}p 原画 ${info.width}x${info.height} 时长 ${Math.round(info.durationS)}s`);
     const base = String(row.fileName || 'video').replace(/\.[a-z0-9]+$/i, '');
-    const outName = `${base}_${quality}p.mp4`;
+    const outName = quality === 1080 ? `${base}_兼容档.mp4` : `${base}_${quality}p.mp4`;
     const chunks = [];
     let totalOut = 0;
     const child = spawn(hasBin('nice') ? 'nice' : bin,
