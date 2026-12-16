@@ -232,7 +232,7 @@ module.exports = function createOffline(deps) {
     } catch {}
     try {
       const tasks = await taskStore.list(100).catch(() => []);
-      const keep = new Set(tasks.filter(t => ['downloading', 'queued', 'uploading', 'failed', 'cancelled'].includes(t.status)).map(t => t.id));
+      const keep = new Set(tasks.filter(t => ['downloading', 'queued', 'uploading', 'failed', 'cancelled', 'paused'].includes(t.status)).map(t => t.id));
       if (fs.existsSync(INCOMING))
         for (const n of fs.readdirSync(INCOMING))
           if (!keep.has(n)) fs.rmSync(path.join(INCOMING, n), { recursive: true, force: true });
@@ -1566,7 +1566,7 @@ module.exports = function createOffline(deps) {
       t.hash && parsed.hash && t.hash === parsed.hash && ['downloading', 'uploading', 'queued'].includes(t.status));
     if (existing) return { task: existing, duplicate: true };
     // 同一磁力之前失败/取消过：复活原任务续传（流式按已转存偏移，aria2 续传已下部分），不新建
-    const failed = tasks.find(t => t.hash && parsed.hash && t.hash === parsed.hash && ['failed', 'cancelled'].includes(t.status));
+    const failed = tasks.find(t => t.hash && parsed.hash && t.hash === parsed.hash && ['failed', 'cancelled', 'paused'].includes(t.status));
     if (failed) {
       const dir = path.join(INCOMING, failed.id);
       const size = failed.size || parsed.size;
@@ -1941,28 +1941,48 @@ module.exports = function createOffline(deps) {
     return { ok: true, task: t };
   }
 
-  async function cancelTask(id) {
-    const tasks = await taskStore.list(50);
-    const t = tasks.find(x => x.id === id);
-    if (!t) return false;
-    const child = running.get(id);
+  // 停引擎但不删任务/链接/已下部分：暂停和取消共用，之后可继续/重试续传
+  async function stopTask(t) {
+    const child = running.get(t.id);
     if (child) {
-      // aria2 是子进程，流式是带 destroy 的 handle
       if (child.stream) child.destroy(); else child.kill();
-      running.delete(id);
+      running.delete(t.id);
     }
     if (t.kind === 'ed2k' && t.hash && state.amuleRunning) await njCmd(['--remote', 'cancel', t.hash]).catch(() => {});
-    ed2kUploaders.delete(id);
-    fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true });
-    if (t.mode === 'stream' && (t.uploadedBytes > 0 || t.chunkCount > 0)) {
-      // 已转存分片保留在电报会话（不删用户文件），记录留着点重试可续传，未生成分享链接
-      await taskStore.update(id, { status: 'cancelled',
-        error: `已取消。已转存 ${fmtMB(t.uploadedBytes)}（${t.chunkCount} 片）保留在电报会话，未生成分享链接；点重试可从已转存处续传` });
-    } else {
-      await taskStore.remove(id);
-    }
-    releaseTask(id); // 取消后排队任务自动顶上
+    ed2kUploaders.delete(t.id);
+    pendingCtx.delete(t.id);
+  }
+  async function pauseTask(id) {
+    const t = (await taskStore.list(50)).find(x => x.id === id);
+    if (!t || !['downloading', 'queued', 'uploading'].includes(t.status)) return { ok: false, error: '只有排队/下载中的任务能暂停' };
+    await stopTask(t);
+    await taskStore.update(id, { status: 'paused',
+      error: '已暂停。原始地址和已下/已转存部分都保留，点「继续」接着下' });
+    releaseTask(id); // 让排队任务顶上
+    return { ok: true };
+  }
+  async function cancelTask(id) {
+    const t = (await taskStore.list(50)).find(x => x.id === id);
+    if (!t) return false;
+    if (t.status === 'done') return false;
+    await stopTask(t);
+    // 取消只停下载，任务和原始地址保留（之前非流式任务取消会删记录，网址就没了）
+    await taskStore.update(id, { status: 'cancelled',
+      error: t.mode === 'stream' && (t.uploadedBytes > 0 || t.chunkCount > 0)
+        ? `已取消。原始地址保留，已转存 ${fmtMB(t.uploadedBytes)}（${t.chunkCount} 片）在电报会话；点「继续」可从已转存处续传，点「删除任务」才移除`
+        : '已取消。原始地址保留，点「继续」可重新下载，点「删除任务」才移除' });
+    releaseTask(id);
     return true;
+  }
+  // 只有删除才移除任务记录和本地残留；已转存到电报的分片/已生成分享不删
+  async function deleteTask(id) {
+    const t = (await taskStore.list(50)).find(x => x.id === id);
+    if (!t) return { ok: false, error: '任务不存在' };
+    await stopTask(t);
+    fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true });
+    await taskStore.remove(id);
+    releaseTask(id);
+    return { ok: true };
   }
 
   return { parseLink, parseTorrent, createTask, createTorrentTask,
@@ -1974,7 +1994,7 @@ module.exports = function createOffline(deps) {
           lastChunkSize: cs.length ? Number(cs[cs.length - 1].size) || null : null };
       });
       return ts; },
-    cancelTask, retryTask, init,
+    cancelTask, retryTask, pauseTask, deleteTask, init,
     health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,

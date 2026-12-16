@@ -403,7 +403,7 @@ input[type=file]{padding:14px;border-style:dashed;background:rgba(14,165,233,.07
 input[type=checkbox]{width:20px;height:20px;flex:0 0 20px;accent-color:#0ea5e9}
 textarea{word-break:break-all;resize:vertical}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 12px;margin:8px 0;border:1px solid rgba(140,190,255,.16);border-radius:14px;background:rgba(255,255,255,.045)}
-.row>div{min-width:0;word-break:break-all}.row .btn,.row button{padding:8px 14px;min-height:38px;font-size:14px;white-space:nowrap}
+.row>div{min-width:0;word-break:break-all}.ops{width:auto!important;margin:0!important;padding:8px 10px!important;min-height:38px;font-size:14px!important}.row .btn,.row button{padding:8px 14px;min-height:38px;font-size:14px;white-space:nowrap}
 small{color:#9db8d6}
 .pbar{height:9px;border-radius:99px;background:rgba(140,190,255,.16);overflow:hidden;margin-top:8px;min-width:160px}
 .pfill{height:100%;border-radius:99px;background:linear-gradient(90deg,#0284c7,#38bdf8);box-shadow:0 0 10px rgba(56,189,248,.55);transition:width .6s}
@@ -547,7 +547,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     initFold('fold-odone','odoneHead','odone');
     initFold('fold-recent','recentHead','recentList');
     const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-    const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败',cancelled:'🚫 已取消'};
+    const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败',cancelled:'🚫 已取消',paused:'⏸️ 已暂停'};
     async function loadRecent(){try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
       if(!Array.isArray(rows))return;
       $('recentCnt').textContent=rows.length;
@@ -569,9 +569,15 @@ app.get('/', requireAuthPage, async (req, res) => {
       +(t.uploadedBytes>0&&t.status!=='done'?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
       +(t.size?' · 共 '+(Number(t.size)/1048576).toFixed(1)+'MB':'')
       +(t.error?' · '+escH(t.error):'')+'</small>'+bar+'</div>'
-      +(t.shareCode?'<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end"><a class="btn" href="/s/'+t.shareCode+'">▶️ 播放</a><a class="btn" href="/d/'+t.shareCode+'">下载</a></span>'
-        :'<span>'+(['failed','cancelled'].includes(t.status)?'<button type="button" data-retry="'+escH(t.id)+'">重试</button> ':'')
-        +'<button type="button" data-cancel="'+escH(t.id)+'" data-name="'+escH(t.name)+'">取消</button></span>')+'</div>'};
+      +'<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center">'
+      +(t.shareCode?'<a class="btn" href="/s/'+t.shareCode+'">▶️ 播放</a><a class="btn" href="/d/'+t.shareCode+'">下载</a>':'')
+      +'<select class="ops" data-ops="'+escH(t.id)+'" data-name="'+escH(t.name)+'" data-link="'+escH(t.link||'')+'" aria-label="任务操作">'
+      +'<option value="">操作…</option>'
+      +(['downloading','queued','uploading'].includes(t.status)?'<option value="pause">⏸️ 暂停</option>':'')
+      +(['paused','cancelled','failed'].includes(t.status)?'<option value="resume">▶️ 继续</option>':'')
+      +(['downloading','queued','uploading','paused'].includes(t.status)?'<option value="cancel">🚫 取消</option>':'')
+      +(t.link?'<option value="copy">📋 复制原始地址</option>':'')
+      +'<option value="delete">🗑️ 删除任务</option></select></span></div>'};
       const active=j.tasks.filter(t=>t.status!=='done'),done=j.tasks.filter(t=>t.status==='done');
       otasks.innerHTML=active.map(taskRow).join('')
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
@@ -579,18 +585,22 @@ app.get('/', requireAuthPage, async (req, res) => {
       $('odoneCnt').textContent=done.length;
       $('odone').innerHTML=done.map(taskRow).join('');
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
-    otasks.addEventListener('click',async e=>{
-      const rb=e.target.closest('[data-retry]');
-      if(rb){rb.disabled=true;oout.textContent='⏳ 重试中…已下部分会续传。';
-        try{const r=await fetch('/api/offline/'+encodeURIComponent(rb.dataset.retry)+'/retry',{method:'POST'});
+    const taskOps=async e=>{const sel=e.target.closest('[data-ops]');if(!sel||!sel.value)return;
+      const act=sel.value,id=sel.dataset.ops,name=sel.dataset.name||'这个任务';sel.value='';
+      if(act==='copy'){const link=sel.dataset.link;
+        try{await navigator.clipboard.writeText(link);oout.textContent='✅ 原始地址已复制';}
+        catch{prompt('复制原始地址：',link);}return;}
+      if(act==='cancel'&&!confirm('确定取消任务「'+name+'」吗？原始地址会保留，之后可继续。'))return;
+      if(act==='delete'&&!confirm('确定删除任务「'+name+'」吗？删了任务和原始地址就没了（已下好的文件不受影响）。'))return;
+      const label={pause:'暂停',resume:'继续',cancel:'取消',delete:'删除'}[act];
+      oout.textContent='⏳ '+label+'中…';
+      try{const r=await fetch('/api/offline/'+encodeURIComponent(id)+'/'+act,{method:'POST'});
         const j=await r.json().catch(()=>({}));
-        oout.textContent=j.ok?'✅ 已重新开始下载，看下面任务列表进度':'❌ '+(j.error||'重试失败，服务器返回 '+r.status);
-        }catch(err){oout.textContent='❌ 重试失败：'+err.message}
-        loadTasks();return;}
-      const b=e.target.closest('[data-cancel]');if(!b)return;
-      // 二次确认防误点取消（和电视台删除一样）：确定才取消
-      if(!confirm('确定取消任务「'+(b.dataset.name||'这个任务')+'」吗？已转存的分片会保留，之后可重试续传。'))return;
-      await fetch('/api/offline/'+encodeURIComponent(b.dataset.cancel),{method:'DELETE'});loadTasks();});
+        oout.textContent=j.ok?('✅ 已'+label+'：'+name):('❌ '+(j.error||label+'失败，服务器返回 '+r.status));
+      }catch(err){oout.textContent='❌ '+label+'失败：'+err.message}
+      loadTasks();};
+    otasks.addEventListener('change',taskOps);
+    $('odone').addEventListener('change',taskOps);
     async function submitOffline(link){
       if(!link){oout.textContent='❌ 先把磁力/电驴地址粘贴到框里';linkInput.focus();return;}
       const btn=$('offlineBtn');btn.disabled=true;btn.textContent='提交中…';
@@ -705,10 +715,32 @@ app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent')
 });
 app.get('/api/offline', requireAuthApi, async (req, res) => {
   const tasks = await offline.listTasks().catch(() => []);
-  res.json({ ok: true, engine: offline.health(), tasks: tasks.map(t => ({ ...t, size: t.size != null ? String(t.size) : null })) });
+  // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
+  res.json({ ok: true, engine: offline.health(), tasks: tasks.map(t => ({
+    id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
+    error: t.error, shareCode: t.shareCode, mode: t.mode,
+    uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
+    size: t.size != null ? String(t.size) : null,
+    link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',
+  })) });
 });
 app.delete('/api/offline/:id', requireAuthApi, async (req, res) => {
   res.json({ ok: await offline.cancelTask(req.params.id) });
+});
+app.post('/api/offline/:id/pause', requireAuthApi, async (req, res) => {
+  const r = await offline.pauseTask(req.params.id);
+  res.status(r.ok ? 200 : 400).json(r);
+});
+app.post('/api/offline/:id/cancel', requireAuthApi, async (req, res) => {
+  res.json({ ok: await offline.cancelTask(req.params.id) });
+});
+app.post('/api/offline/:id/delete', requireAuthApi, async (req, res) => {
+  const r = await offline.deleteTask(req.params.id);
+  res.status(r.ok ? 200 : 400).json(r);
+});
+app.post('/api/offline/:id/resume', requireAuthApi, async (req, res) => {
+  const r = await offline.retryTask(req.params.id, req, notifyChatId());
+  res.status(r.ok ? 200 : 400).json(r.ok ? { ok: true, task: { id: r.task.id, name: r.task.name } } : { ok: false, error: r.error });
 });
 app.post('/api/offline/:id/retry', requireAuthApi, async (req, res) => {
   const r = await offline.retryTask(req.params.id, req, notifyChatId());
@@ -1241,7 +1273,7 @@ app.post('/webhook', async (req, res) => {
     }
     if (text.startsWith('/offline')) {
       const tasks = await offline.listTasks().catch(() => []);
-      const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中（前面完成自动开始）', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消' };
+      const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中（前面完成自动开始）', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消', paused: '⏸️ 已暂停' };
       return void tgSend(chatId, tasks.length ? tasks.slice(0, 10).map(t =>
         `${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
