@@ -29,6 +29,22 @@ function saveCfg() {
 if (!process.env.DATABASE_URL && cfg.databaseUrl) process.env.DATABASE_URL = cfg.databaseUrl;
 let BOT_TOKEN = process.env.BOT_TOKEN || cfg.botToken || '';
 let STORAGE_CHAT_ID = process.env.TG_STORAGE_CHAT_ID || cfg.storageChatId || '';
+// 分片存档与通知会话分开：分片可存频道（不刷私聊），完成消息只发用户私聊。
+// 未建频道前存档=私聊，行为不变；机器人被加为频道管理员后自动切换存档到频道。
+let OWNER_CHAT_ID = cfg.ownerChatId || (STORAGE_CHAT_ID && !String(STORAGE_CHAT_ID).startsWith('-') ? STORAGE_CHAT_ID : '');
+let STORAGE_CHAT_TITLE = cfg.storageChatTitle || '';
+let STORAGE_CHAT_TYPE = cfg.storageChatType || (STORAGE_CHAT_ID ? (String(STORAGE_CHAT_ID).startsWith('-') ? 'channel' : 'private') : '');
+const notifyChatId = () => OWNER_CHAT_ID || STORAGE_CHAT_ID || null;
+const storageKind = () => !STORAGE_CHAT_ID ? 'none' : STORAGE_CHAT_TYPE === 'private' || !String(STORAGE_CHAT_ID).startsWith('-') ? 'private' : 'channel';
+const storageLabel = () => storageKind() === 'channel'
+  ? `频道${STORAGE_CHAT_TITLE ? '《' + STORAGE_CHAT_TITLE + '》' : ''}（id …${String(STORAGE_CHAT_ID).slice(-4)}）`
+  : storageKind() === 'private' ? '机器人私聊' : '未设置';
+function persistChatCfg() {
+  cfg.storageChatId = STORAGE_CHAT_ID; cfg.ownerChatId = OWNER_CHAT_ID;
+  cfg.storageChatTitle = STORAGE_CHAT_TITLE; cfg.storageChatType = STORAGE_CHAT_TYPE;
+  try { saveCfg(); } catch {}
+  backupConfigToDb().catch(() => {});
+}
 let BASE_URL = (process.env.BASE_URL || cfg.baseUrl || '').replace(/\/$/, '');
 let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
@@ -130,7 +146,7 @@ async function tgSend(chatId, text, replyTo) {
 let webhookBoundHost = '';
 async function bindWebhook(host) {
   if (!BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY) return null;
-  const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined }).catch(() => null);
+  const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined, allowed_updates: ['message', 'channel_post', 'my_chat_member'] }).catch(() => null);
   if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); }
   else console.error('webhook 绑定失败:', j?.description || '无响应');
   return j;
@@ -145,8 +161,9 @@ function noteHost(req) {
 
 /** 网页上传完成后，在机器人会话里显示下载地址（文件消息保留不删） */
 async function notifyStorageAddress(row, req) {
-  if (!STORAGE_CHAT_ID) return;
-  await tgSend(STORAGE_CHAT_ID,
+  const target = notifyChatId();
+  if (!target) return;
+  await tgSend(target,
     `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`);
 }
 
@@ -260,7 +277,7 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
 // ---------- 离线下载（电驴/磁力/直链/迅雷等，见 src/offline.js） ----------
 const offline = require('./offline')({
   DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare, sendChunkToTelegram,
-  notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg,
+  notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg, getNotifyChatId: notifyChatId,
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -387,6 +404,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   res.send(page('文件分享', `<h1>📁 文件分享 <small style="font-size:14px"><a href="/logout">退出登录</a></small></h1>
     ${needSetup ? '<div class="card" style="margin-bottom:16px">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card" style="margin-bottom:16px">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
+    ${STORAGE_CHAT_ID ? `<div class="card" style="margin-bottom:16px">🗄️ 分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。</small>'}</div>` : ''}
     <div class="card">
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），上限 ${MAX_MB}MB，突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
@@ -557,7 +575,7 @@ app.post('/api/upload', requireAuthApi, upload.single('file'), async (req, res) 
 
 app.post('/api/offline', requireAuthApi, async (req, res) => {
   try {
-    const { task, duplicate, retried } = await offline.createTask(req.body?.link, req, STORAGE_CHAT_ID || null);
+    const { task, duplicate, retried } = await offline.createTask(req.body?.link, req, notifyChatId());
     res.json({ ok: true, duplicate: !!duplicate, retried: !!retried, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -565,7 +583,7 @@ const uploadTorrent = multer({ storage: multer.memoryStorage(), limits: { fileSi
 app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: '没收到种子文件' });
-    const { task } = await offline.createTorrentTask(req.file.buffer, decodeName(req.file.originalname), req, STORAGE_CHAT_ID || null);
+    const { task } = await offline.createTorrentTask(req.file.buffer, decodeName(req.file.originalname), req, notifyChatId());
     res.json({ ok: true, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -577,7 +595,7 @@ app.delete('/api/offline/:id', requireAuthApi, async (req, res) => {
   res.json({ ok: await offline.cancelTask(req.params.id) });
 });
 app.post('/api/offline/:id/retry', requireAuthApi, async (req, res) => {
-  const r = await offline.retryTask(req.params.id, req, STORAGE_CHAT_ID || null);
+  const r = await offline.retryTask(req.params.id, req, notifyChatId());
   res.status(r.ok ? 200 : 400).json(r.ok ? { ok: true, task: { id: r.task.id, name: r.task.name } } : { ok: false, error: r.error });
 });
 
@@ -723,7 +741,7 @@ app.get('/health', async (req, res) => {
     createdAt: tasks[0].createdAt } : null;
   res.json({
     ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
-    storageChat: !!STORAGE_CHAT_ID,
+    storageChat: !!STORAGE_CHAT_ID, storageKind: storageKind(), storageTitle: STORAGE_CHAT_TITLE || null, ownerChat: !!OWNER_CHAT_ID,
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
@@ -739,7 +757,7 @@ app.get('/health', async (req, res) => {
 app.get('/setup', (req, res) => {
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<h1>⚙️ 配置</h1><div class="card">
-    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '存档会话（网页上传用）')}
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
@@ -748,7 +766,7 @@ app.get('/setup', (req, res) => {
       <input type="password" name="databaseUrl" placeholder="postgres://…@db.prisma.io:5432/postgres?sslmode=require" autocomplete="off">
       <label><small>机器人 BOT_TOKEN（@BotFather 给的，留空=不改）</small></label>
       <input type="password" name="botToken" placeholder="123456:ABC…" autocomplete="off">
-      <label><small>存档会话 chat id（频道/群负数 id，留空=不改；不填则给机器人发 /start 自动记私聊）</small></label>
+      <label><small>分片存档频道/群 chat id（负数 id，留空=不改；更简单：建频道后把机器人加为管理员，会自动切换，不用填这里）</small></label>
       <input name="storageChatId" placeholder="-1001234567890" autocomplete="off">
       <button>保存并重启生效</button>
     </form><p id="out"></p>
@@ -798,7 +816,22 @@ app.post('/setup', async (req, res) => {
       cfg.botToken = t; BOT_TOKEN = t;
       cfg.botUsername = me.result.username; BOT_USERNAME = me.result.username;
     }
-    if (b.storageChatId) { cfg.storageChatId = String(b.storageChatId).trim(); STORAGE_CHAT_ID = cfg.storageChatId; }
+    let storageMsg = '';
+    if (b.storageChatId) {
+      const id = String(b.storageChatId).trim();
+      if (!/^-?\d+$/.test(id)) return res.status(400).json({ error: '存档 chat id 应为数字，频道/群是负数（如 -1001234567890）' });
+      if (id.startsWith('-') && BOT_TOKEN) {
+        const chat = await tg('getChat', { chat_id: id }).catch(() => null);
+        if (!chat?.ok) return res.status(400).json({ error: '这个频道/群 id 查不到：先把机器人加为该频道管理员，再回来填' });
+        const me = await tg('getMe', {}).catch(() => null);
+        const member = me?.ok ? await tg('getChatMember', { chat_id: id, user_id: me.result.id }).catch(() => null) : null;
+        if (!member?.ok || !['administrator', 'creator'].includes(member.result.status))
+          return res.status(400).json({ error: '机器人还不是这个频道的管理员，先在频道里把机器人加为管理员（给发消息权限）' });
+        STORAGE_CHAT_TITLE = chat.result.title || ''; STORAGE_CHAT_TYPE = chat.result.type || 'channel';
+      } else { STORAGE_CHAT_TITLE = ''; STORAGE_CHAT_TYPE = 'private'; OWNER_CHAT_ID = id; }
+      STORAGE_CHAT_ID = id; persistChatCfg();
+      storageMsg = `分片存档已切换到${storageLabel()}。`;
+    }
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
     WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
     // 本机域名先记住：这次 BOT_TOKEN 可能还没从 Prisma 恢复绑不了，重启恢复后靠它自动绑
@@ -811,7 +844,7 @@ app.post('/setup', async (req, res) => {
       hookMsg = j?.ok ? 'webhook 已绑定。' : 'webhook 绑定失败：' + (j?.description || '');
     }
     setAuthCookie(req, res);
-    res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${hookMsg}重启后刷新首页，配置状态应全绿。` });
+    res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${storageMsg}${hookMsg}重启后刷新首页，配置状态应全绿。` });
     if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -822,16 +855,39 @@ app.post('/webhook', async (req, res) => {
     return res.status(401).send('unauthorized');
   res.send('ok'); // 先回 200，避免电报重试
   try {
+    // 机器人被加为频道管理员 -> 分片自动改存该频道，私聊只留完整版链接
+    const mcm = req.body?.my_chat_member;
+    if (mcm?.chat && ['channel', 'supergroup', 'group'].includes(mcm.chat.type)) {
+      const status = mcm.new_chat_member?.status;
+      const canPost = mcm.new_chat_member?.can_post_messages !== false;
+      if (!OWNER_CHAT_ID && mcm.from?.id) OWNER_CHAT_ID = String(mcm.from.id);
+      if (['administrator', 'creator'].includes(status) && canPost) {
+        const changed = String(STORAGE_CHAT_ID) !== String(mcm.chat.id);
+        STORAGE_CHAT_ID = String(mcm.chat.id);
+        STORAGE_CHAT_TITLE = mcm.chat.title || ''; STORAGE_CHAT_TYPE = mcm.chat.type;
+        persistChatCfg();
+        if (changed && notifyChatId())
+          await tgSend(notifyChatId(), `✅ 分片存档已切换到频道《${STORAGE_CHAT_TITLE || '未命名'}》。\n以后分片只进频道，不再刷这里；这里只收到完整版的播放/下载链接。旧文件不受影响。`);
+      } else if (['left', 'kicked'].includes(status) && String(STORAGE_CHAT_ID) === String(mcm.chat.id)) {
+        STORAGE_CHAT_ID = OWNER_CHAT_ID || ''; STORAGE_CHAT_TITLE = ''; STORAGE_CHAT_TYPE = STORAGE_CHAT_ID ? 'private' : '';
+        persistChatCfg();
+        if (notifyChatId())
+          await tgSend(notifyChatId(), '⚠️ 机器人已不在存档频道里，分片暂时改回存私聊。把机器人重新加为频道管理员即可自动切回。');
+      }
+      return;
+    }
     const msg = req.body?.message || req.body?.channel_post;
     if (!msg) return;
+    // 存档频道里的分片帖子不要当新文件处理（防重复入库/频道刷屏）
+    if (req.body?.channel_post && String(msg.chat.id) === String(STORAGE_CHAT_ID)) return;
     const chatId = msg.chat.id, text = (msg.text || '').trim();
-    if (!STORAGE_CHAT_ID && msg.chat.type === 'private') {
-      STORAGE_CHAT_ID = String(chatId); cfg.storageChatId = STORAGE_CHAT_ID;
-      try { saveCfg(); } catch {}
-      backupConfigToDb().catch(() => {}); // 存档会话也备份进 Prisma，实例重建不用再发 /start
+    if (msg.chat.type === 'private' && (OWNER_CHAT_ID !== String(chatId) || !STORAGE_CHAT_ID)) {
+      OWNER_CHAT_ID = String(chatId);
+      if (!STORAGE_CHAT_ID) { STORAGE_CHAT_ID = String(chatId); STORAGE_CHAT_TYPE = 'private'; }
+      persistChatCfg();
     }
     if (text.startsWith('/start') || text.startsWith('/help')) {
-      return void tgSend(chatId, '📁 文件分享机器人\n✅ 存档会话已记下，网页上传也开通了。\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
+      return void tgSend(chatId, `📁 文件分享机器人\n✅ 存档会话已记下，网页上传也开通了。\n🗄️ 分片存档位置：${storageLabel()}${storageKind() === 'private' ? '（建个频道把我加为管理员，分片就改存频道，这里只留完整版链接）' : ''}` + '\n\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
     }
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
@@ -933,7 +989,7 @@ async function ensureTables() {
 async function backupConfigToDb() {
   if (!prisma || !BOT_TOKEN) return;
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
-  const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID,
+  const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
     webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '' });
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
@@ -950,6 +1006,9 @@ async function syncConfigWithDb() {
         const saved = JSON.parse(rows[0].value);
         delete saved.publicHost; delete saved.baseUrl; // 域名是实例自己的，恢复旧域名会把 webhook 绑回旧实例
         BOT_TOKEN = saved.botToken || ''; STORAGE_CHAT_ID = saved.storageChatId || STORAGE_CHAT_ID;
+        OWNER_CHAT_ID = saved.ownerChatId || OWNER_CHAT_ID;
+        STORAGE_CHAT_TITLE = saved.storageChatTitle || STORAGE_CHAT_TITLE;
+        STORAGE_CHAT_TYPE = saved.storageChatType || STORAGE_CHAT_TYPE;
         BOT_USERNAME = saved.botUsername || BOT_USERNAME;
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
         ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
