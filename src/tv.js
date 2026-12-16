@@ -117,6 +117,51 @@ const PRESET_CHANNELS_V5 = [
   },
 ];
 
+// 美国/法国/英国/新加坡/日本预置（2026-12-16 实测清单+分片 200/206，HD 优先）：
+// 美国 Bloomberg TV 官方 manifest 720p（ABC/NASA/PBS/CBS 官方流 403/404 不放）；
+// 法国 France 24 英文版授权 FAST 流 1080p（live.france24.com 本机连不上、
+// Arte 403，不放）；英国 BBC News 国际版官方 Akamai 720p（Sky News 源超时不放）；
+// 新加坡 CNA 主频道 Mediacorp CDN 1080p + CNA Originals 授权 FAST 1080p；
+// 日本 NHK World 官方 720p。分组按国家。
+const PRESET_CHANNELS_V6 = [
+  {
+    name: 'Bloomberg TV（美国）',
+    url: 'https://www.bloomberg.com/media-manifest/streams/us.m3u8',
+    group: '美国',
+    logo: '',
+  },
+  {
+    name: 'France 24（法国·英文）',
+    url: 'https://amg00106-france24-amg00106c1-plex-us-6491.playouts.now.amagi.tv/playlist.m3u8',
+    group: '法国',
+    logo: '',
+  },
+  {
+    name: 'BBC News（英国）',
+    url: 'https://vs-hls-push-ww-live.akamaized.net/x=4/i=urn:bbc:pips:service:bbc_news_channel_hd/iptv_hd_abr_v1.m3u8',
+    group: '英国',
+    logo: '',
+  },
+  {
+    name: 'CNA（新加坡）',
+    url: 'https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8',
+    group: '新加坡',
+    logo: '',
+  },
+  {
+    name: 'CNA Originals（新加坡纪录）',
+    url: 'https://amg01082-cna-amg01082c1-rlaxx-us-11304.playouts.now.amagi.tv/playlist.m3u8',
+    group: '新加坡',
+    logo: '',
+  },
+  {
+    name: 'NHK World（日本·英文）',
+    url: 'https://masterpl.hls.nhkworld.jp/hls/w/live/master.m3u8',
+    group: '日本',
+    logo: '',
+  },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -270,7 +315,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -382,6 +427,18 @@ module.exports = function createTv(deps) {
           for (const c of mem)
             if (c.name === '河北卫视高清' && c.url === 'https://event.pull.hebtv.com/live/live101_720p.m3u8')
               c.url = 'https://event.pull.hebtv.com/live/live101.m3u8';
+        }
+        // 美国/法国/英国/新加坡/日本预置只补一次，规则同上
+        if (prisma) {
+          const doneWorld = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v10_world'");
+          if (!doneWorld.length) {
+            await addChannels(PRESET_CHANNELS_V6);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v10_world','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '日本')) {
+          await addChannels(PRESET_CHANNELS_V6);
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
