@@ -408,6 +408,7 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background
 .qbtn.on{background:linear-gradient(92deg,#0284c7,#38bdf8);border-color:#bae6fd;color:#fff;font-weight:850;box-shadow:0 0 0 2px rgba(56,189,248,.45),0 8px 20px rgba(2,132,199,.45)}
 .qbtn:disabled{background:rgba(100,116,139,.18);border-color:rgba(148,163,184,.3);color:#94a3b8;opacity:1}
 .qnow{align-self:center;font-weight:800;color:#7dd3fc;background:rgba(14,165,233,.14);border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:7px 13px;font-size:14px}
+.fold-head{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}.fold-head .cnt{margin-left:2px;padding:1px 9px;border-radius:999px;background:rgba(56,189,248,.2);border:1px solid rgba(140,190,255,.4);font-size:12px;font-weight:700}.fold-head .arrow{margin-left:auto;color:#9db8d6;transition:transform .25s;font-size:14px}.fold-head.open .arrow{transform:rotate(180deg)}.fold-body{display:none}.fold-body.open{display:block}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
@@ -475,8 +476,8 @@ app.get('/', requireAuthPage, async (req, res) => {
     <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
-    <div class="card" id="odoneWrap" style="display:none"><div class="sec"><span class="chip">✅</span>已下载完成</div><div id="odone"></div></div>
-    <div class="card"><div class="sec"><span class="chip">🕘</span>最近分享</div><div id="recentList">${list}</div></div>
+    <div class="card" id="odoneWrap" style="display:none"><div class="sec fold-head" id="odoneHead"><span class="chip">✅</span>已下载完成<span class="cnt" id="odoneCnt">0</span><span class="arrow">▾</span></div><div id="odone" class="fold-body"></div></div>
+    <div class="card"><div class="sec fold-head" id="recentHead"><span class="chip">🕘</span>最近分享<span class="cnt" id="recentCnt">…</span><span class="arrow">▾</span></div><div id="recentList" class="fold-body">${list}</div></div>
     <script>const CHUNK=${CHUNK_BYTES};
     const $=id=>document.getElementById(id);
     const f=$('f'),out=$('out'),of=$('of'),tf=$('tf'),oout=$('oout'),otasks=$('otasks'),otaskerr=$('otaskerr'),linkInput=$('linkInput');
@@ -499,10 +500,19 @@ app.get('/', requireAuthPage, async (req, res) => {
       const j=await r.json().catch(()=>({}));if(!j.url)throw new Error(j.error||'生成链接失败');
       out.innerHTML='✅ 下载地址：<a href="'+j.downloadUrl+'">'+j.downloadUrl+'</a><br>🔗 分享页：<a href="'+j.url+'">'+j.url+'</a>';
     }catch(err){out.textContent='❌ '+err.message}};
+    // 折叠区：默认收起只显示条数不占地方，点标题展开/收起，状态记 localStorage
+    const initFold=(key,headId,bodyId)=>{const head=$(headId),body=$(bodyId);if(!head||!body)return;
+      const apply=open=>{head.classList.toggle('open',open);body.classList.toggle('open',open);};
+      apply(localStorage.getItem(key)==='1');
+      head.addEventListener('click',()=>{const open=!body.classList.contains('open');apply(open);
+        try{localStorage.setItem(key,open?'1':'0');}catch{}});};
+    initFold('fold-odone','odoneHead','odone');
+    initFold('fold-recent','recentHead','recentList');
     const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
     const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败',cancelled:'🚫 已取消'};
     async function loadRecent(){try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
       if(!Array.isArray(rows))return;
+      $('recentCnt').textContent=rows.length;
       $('recentList').innerHTML=rows.slice(0,30).map(x=>'<div class="row"><div><a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
         +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads+' · '+new Date(x.createdAt).toLocaleString('zh-CN')
         +'</small></div><a class="btn" href="/d/'+x.code+'">下载</a></div>').join('')
@@ -528,6 +538,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       otasks.innerHTML=active.map(taskRow).join('')
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
       $('odoneWrap').style.display=done.length?'':'none';
+      $('odoneCnt').textContent=done.length;
       $('odone').innerHTML=done.map(taskRow).join('');
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
     otasks.addEventListener('click',async e=>{
