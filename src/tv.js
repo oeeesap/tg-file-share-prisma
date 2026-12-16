@@ -8,12 +8,27 @@ const crypto = require('crypto');
 const dns = require('dns').promises;
 const net = require('net');
 
-const TEST_CHANNEL = {
-  name: '测试频道（Big Buck Bunny）',
-  url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
-  group: '测试',
-  logo: '',
-};
+// 预置公开合法直播流（2026-12-16 curl 实测 m3u8 可取）；其余频道用户自定义添加
+const PRESET_CHANNELS = [
+  {
+    name: 'DW 德国之声（英文）',
+    url: 'https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8',
+    group: '新闻',
+    logo: '',
+  },
+  {
+    name: 'Red Bull TV（体育户外）',
+    url: 'https://rbmn-live.akamaized.net/hls/live/590964/BoRB-AT/master.m3u8',
+    group: '体育',
+    logo: '',
+  },
+  {
+    name: '测试频道（Big Buck Bunny）',
+    url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+    group: '测试',
+    logo: '',
+  },
+];
 
 function isPrivateIp(ip) {
   if (!ip) return true;
@@ -153,8 +168,10 @@ module.exports = function createTv(deps) {
   }
   async function seedIfEmpty() {
     try {
+      // 首次打开预置两个有效频道+测试流；用户删掉预置后不反复补回
       const rows = await listChannels();
-      if (!rows.length) await addChannels([TEST_CHANNEL]);
+      if (!rows.length) await addChannels(PRESET_CHANNELS);
+      else if (rows.length === 1 && rows[0].group === '测试') await addChannels(PRESET_CHANNELS.slice(0, 2));
     } catch (e) { console.error('tv seed:', e.message); }
   }
 
