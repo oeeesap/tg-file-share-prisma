@@ -428,6 +428,11 @@ body.cinema .vwrap{border-radius:14px;box-shadow:0 0 60px rgba(14,165,233,.35),0
 body.cinema .vwrap::after{content:'';position:absolute;inset:0;border-radius:14px;pointer-events:none;z-index:1;background:radial-gradient(115% 100% at 50% 45%,transparent 62%,rgba(0,0,0,.42) 100%)}
 body.cinema video{filter:contrast(1.09) saturate(1.16) brightness(1.03);border-color:rgba(125,211,252,.45)}
 body.cinema audio{box-shadow:0 0 40px rgba(14,165,233,.3)}
+/* HD 增强：对比/饱和/亮度微调（适度，不糊不假）；锐化层由 SVG 滤镜叠加，可与影院模式同开 */
+body.hd video{filter:contrast(1.12) saturate(1.2) brightness(1.02)}
+body.hd-sharp video{filter:url(#hdsharpen) contrast(1.12) saturate(1.2) brightness(1.02)}
+body.cinema.hd video{filter:contrast(1.16) saturate(1.26) brightness(1.03)}
+body.cinema.hd-sharp video{filter:url(#hdsharpen) contrast(1.16) saturate(1.26) brightness(1.03)}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;

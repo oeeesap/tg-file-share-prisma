@@ -1,8 +1,15 @@
 // 家庭影院/音量增益统一音频链：分享页与电视台共用同一套代码和设置
 // （localStorage: cinema-mode / volgain），一条链：音源→增益→[直通|影院EQ/展宽/混响]→压缩→输出。
 // 音画同步的独立音轨经 window.__gainConnect 接入同一条链。模拟环绕，非真杜比。
-const cinemaBarHtml = `<div class="btnrow" id="cinemabar">
+const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <filter id="hdsharpen" x="-5%" y="-5%" width="110%" height="110%">
+    <feGaussianBlur stdDeviation="0.35" result="dn"/>
+    <feConvolveMatrix in="dn" order="3" preserveAlpha="true"
+      kernelMatrix="0 -0.22 0 -0.22 1.88 -0.22 0 -0.22 0"/>
+  </filter></defs></svg>
+  <div class="btnrow" id="cinemabar">
   <button type="button" class="qbtn" id="cinemabtn" aria-pressed="false">🎬 家庭影院模式：关</button>
+  <button type="button" class="qbtn" id="hdbtn" aria-pressed="false">✨ HD 增强：关</button>
   <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span></div>
   <div class="btnrow" id="volbar"><span class="qnow" id="volnow">🔊 音量：100%</span>
   <input type="range" class="vol" id="volslider" min="0" max="160" step="10" value="100" aria-label="音量增益"></div>`;
@@ -103,6 +110,22 @@ const cinemaScript = `
       // 记住的增益/影院模式：首次播放（用户手势）时接管
       el.addEventListener('play',()=>{if(vol!==100||cinema)apply();});
       cinemaLabel();label();
+      // HD 增强：锐化+轻去噪（SVG 滤镜）+对比/饱和微调，可与影院模式叠加，记住设置。
+      // SVG 滤镜在 iOS Safari 上对 video 可能异常，只在非 iOS 启用锐化层，色彩层全平台。
+      let hd=localStorage.getItem('hd-enhance')==='1';
+      const hdBtn=document.getElementById('hdbtn');
+      const hdLabel=()=>{
+        const ios=/iPad|iPhone|iPod/.test(navigator.userAgent);
+        document.body.classList.toggle('hd',hd);
+        document.body.classList.toggle('hd-sharp',hd&&!ios);
+        if(hdBtn){hdBtn.classList.toggle('on',hd);
+          hdBtn.setAttribute('aria-pressed',hd?'true':'false');
+          hdBtn.textContent=(hd?'✓ ':'')+'✨ HD 增强：'+(hd?'开':'关');}
+      };
+      if(hdBtn)hdBtn.addEventListener('click',()=>{
+        hd=!hd;localStorage.setItem('hd-enhance',hd?'1':'0');hdLabel();
+      });
+      hdLabel();
     })();
 `;
 module.exports={cinemaBarHtml,cinemaScript};
