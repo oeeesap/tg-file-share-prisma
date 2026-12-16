@@ -53,6 +53,8 @@ let BOT_USERNAME = cfg.botUsername || '';
 // 这样电报里旧的 /s/、/d/ 链接自动变成新链接；旧实例不绑 webhook、不装离线引擎、不抢机器人。
 const OLD_HOST = 'late-glitter-u7cam392.sfo.unikraft.app';
 const NEW_HOST = 'restless-snowflake-j97asogl.was.unikraft.app';
+// 对外链接域名（机器人/分享页发的播放下载分享链接统一用它）；webhook 仍只绑 unikraft 原域名，不动
+const LINK_HOST = String(process.env.LINK_HOST || cfg.linkHost || 'yss.xccde.nyc.mn').replace(/^https?:\/\//,'').replace(/\/$/,'');
 const hostOf = req => String(req?.headers?.host || '').split(':')[0].toLowerCase();
 const REDIRECT_ONLY = process.env.REDIRECT_ONLY === '1' || cfg.publicHost === OLD_HOST;
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
@@ -126,7 +128,9 @@ const shortCode = (n = 8) => [...crypto.randomBytes(n)].map(b => B62[b % 62]).jo
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtSize = n => { if (n == null) return '-'; n = Number(n); return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(2) + ' MB' : (n / 1073741824).toFixed(2) + ' GB'; };
 const baseUrl = req => (BASE_URL && !BASE_URL.includes('localhost')) ? BASE_URL
-  : req?.headers?.host && !req.headers.host.includes('localhost') ? `https://${req.headers.host}`
+  : req?.headers?.host?.includes('localhost') ? `http://localhost:${PORT}`
+  : LINK_HOST ? `https://${LINK_HOST}`
+  : req?.headers?.host ? `https://${req.headers.host}`
   : cfg.publicHost ? `https://${cfg.publicHost}` : `http://localhost:${PORT}`;
 const shareUrl = (code, req) => `${baseUrl(req)}/s/${code}`;
 const downloadUrl = (code, req) => `${baseUrl(req)}/d/${code}`;
@@ -153,7 +157,7 @@ async function tgSend(chatId, text, replyTo) {
 // （2026-12-16 实测：新实例 setup 保存时 BOT_TOKEN 还没从 Prisma 恢复，webhook 没绑，机器人一直回旧实例的错）
 let webhookBoundHost = '';
 async function bindWebhook(host) {
-  if (!BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY) return null;
+  if (!BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // webhook 只绑 unikraft 原域名，yss 等链接域名不绑
   const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined, allowed_updates: ['message', 'channel_post', 'my_chat_member'] }).catch(() => null);
   if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); }
   else console.error('webhook 绑定失败:', j?.description || '无响应');
@@ -162,7 +166,7 @@ async function bindWebhook(host) {
 // 记住本机域名（存持久卷 cfg，不进 Prisma 备份，免得换实例恢复出旧域名）；域名变了就重绑
 function noteHost(req) {
   const host = req?.headers?.host;
-  if (!host || host.includes('localhost') || hostOf(req) === OLD_HOST || REDIRECT_ONLY) return;
+  if (!host || host.includes('localhost') || hostOf(req) === OLD_HOST || REDIRECT_ONLY || !hostOf(req).endsWith('.unikraft.app')) return; // 只记 unikraft 原域名，yss 访问不改 publicHost/webhook
   if (cfg.publicHost !== host) { cfg.publicHost = host; try { saveCfg(); } catch {} }
   if (BOT_TOKEN && webhookBoundHost !== host) bindWebhook(host).catch(() => {});
 }
@@ -1202,7 +1206,7 @@ app.post('/setup', async (req, res) => {
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
     WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
     // 本机域名先记住：这次 BOT_TOKEN 可能还没从 Prisma 恢复绑不了，重启恢复后靠它自动绑
-    if (req.headers.host && !req.headers.host.includes('localhost')) cfg.publicHost = req.headers.host;
+    if (req.headers.host && req.headers.host.endsWith('.unikraft.app')) cfg.publicHost = req.headers.host;
     saveCfg();
     // 自动绑 webhook 到本域名
     let hookMsg = '';
@@ -1411,4 +1415,4 @@ if (require.main === module) {
     .finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl };
