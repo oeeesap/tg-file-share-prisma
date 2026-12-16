@@ -95,7 +95,10 @@ const PRESET_CHANNELS_V4 = [
 ];
 
 // 其他卫视 HD 预置（2026-12-16 实测清单+分片 200/206）：浙江卫视浙江广电
-// 官方 CDN 1080p H.264+AAC；河北卫视河北广电官方 CDN 4K H.264+AAC。
+// 官方 CDN 1080p H.264+AAC；河北卫视河北广电官方 CDN，原 live101 单档
+// 4K 约 7.2Mbps 用户手机卡音，改用同官方 720p 单档 live101_720p
+// （1280x720 约 1.14Mbps，实测清单+分片正常），已入库旧行由
+// preset_v8_hebei_720 一次性换地址，收藏保留。
 // 东方卫视百视通源清单取回不稳定、广东/深圳/黑龙江官方源 403/404/超时，
 // 均不放，避免白屏频道。
 const PRESET_CHANNELS_V5 = [
@@ -107,7 +110,7 @@ const PRESET_CHANNELS_V5 = [
   },
   {
     name: '河北卫视高清',
-    url: 'https://event.pull.hebtv.com/live/live101.m3u8',
+    url: 'https://event.pull.hebtv.com/live/live101_720p.m3u8',
     group: '卫视',
     logo: '',
   },
@@ -363,6 +366,21 @@ module.exports = function createTv(deps) {
           }
         } else if (!mem.some(c => c.name === '浙江卫视高清')) {
           await addChannels(PRESET_CHANNELS_V5);
+        }
+        // 河北卫视 4K 卡音换 720p：已入库旧预置行一次性换地址
+        if (prisma) {
+          const doneHb = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v8_hebei_720'");
+          if (!doneHb.length) {
+            await prisma.$executeRawUnsafe(
+              "UPDATE tv_channels SET url='https://event.pull.hebtv.com/live/live101_720p.m3u8' WHERE name='河北卫视高清' AND url='https://event.pull.hebtv.com/live/live101.m3u8'");
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v8_hebei_720','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else {
+          for (const c of mem)
+            if (c.name === '河北卫视高清' && c.url === 'https://event.pull.hebtv.com/live/live101.m3u8')
+              c.url = 'https://event.pull.hebtv.com/live/live101_720p.m3u8';
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
