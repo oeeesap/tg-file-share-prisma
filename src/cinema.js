@@ -11,7 +11,9 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   <button type="button" class="qbtn" id="cinemabtn" aria-pressed="false">🎬 家庭影院模式：关</button>
   <button type="button" class="qbtn" id="hdbtn" aria-pressed="false">✨ HD 增强：关</button>
   <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span>
-  <span class="qnow" id="pingnow" title="当前线路延迟（实测 ping）" style="padding:4px 9px;font-size:12px">📶 -- ms</span></div>
+  <style>@keyframes pingdot{0%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.72)}100%{opacity:1;transform:scale(1.18)}}
+  #pingdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#94a3b8;box-shadow:0 0 8px #94a3b8;animation:pingdot 1s ease-in-out infinite;vertical-align:middle;margin-right:6px}</style>
+  <span class="qnow" id="pingnow" title="当前线路延迟（实测 ping）" style="padding:4px 9px;font-size:12px"><span id="pingdot"></span><span id="pingtxt">-- ms</span></span></div>
   <div class="btnrow" id="volbar"><span class="qnow" id="volnow">🔊 音量：100%</span>
   <input type="range" class="vol" id="volslider" min="0" max="160" step="10" value="100" aria-label="音量增益"></div>`;
 const cinemaScript = `
@@ -127,9 +129,10 @@ const cinemaScript = `
         hd=!hd;localStorage.setItem('hd-enhance',hd?'1':'0');hdLabel();
       });
       hdLabel();
-      // 线路延迟小图标：实测 ping 当前线路 /ping 往返 ms（取 3 次最小），
-      // 切线路后自动重测，每 30 秒刷新；颜色：绿<150 黄<400 红>=400
+      // 线路延迟小圆点：实测 ping 当前线路 /ping 往返 ms（取 3 次最小），
+      // 切线路后自动重测，每 30 秒刷新；圆点动态闪烁：绿<=400 橙401-1000 红>1000
       const pingEl=document.getElementById('pingnow');
+      const pingDot=document.getElementById('pingdot'),pingTxt=document.getElementById('pingtxt');
       if(pingEl){
         const lineNames={was:'华盛顿',sfo:'旧金山',sin:'新加坡',dal:'达拉斯',fra:'法兰克福'};
         let pinging=false;
@@ -146,10 +149,13 @@ const cinemaScript = `
             if(best===null||ms<best)best=ms;
           }
           pinging=false;
-          if(best===null){pingEl.textContent='📶 测不到';return;}
-          pingEl.textContent='📶 '+(lineNames[id]||'')+' '+best+' ms';
-          pingEl.style.color=best<150?'#4ade80':best<400?'#facc15':'#f87171';
-          pingEl.style.borderColor=best<150?'rgba(74,222,128,.5)':best<400?'rgba(250,204,21,.5)':'rgba(248,113,113,.5)';
+          if(best===null){if(pingTxt)pingTxt.textContent='测不到';
+            if(pingDot){pingDot.style.background='#94a3b8';pingDot.style.boxShadow='0 0 8px #94a3b8';}return;}
+          if(pingTxt)pingTxt.textContent=(lineNames[id]||'')+' '+best+' ms';
+          const c=best<=400?'#22c55e':best<=1000?'#f97316':'#ef4444';
+          if(pingDot){pingDot.style.background=c;pingDot.style.boxShadow='0 0 10px '+c+',0 0 4px '+c;}
+          pingEl.style.color=c;
+          pingEl.style.borderColor=c+'88';
         };
         window.__measurePing=measure;
         setTimeout(measure,600);
