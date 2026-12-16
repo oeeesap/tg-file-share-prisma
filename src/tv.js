@@ -291,7 +291,27 @@ function rewriteM3u8(text, baseUrl, proxyPrefix) {
 
 const LOGO = require('./logo');
 module.exports = function createTv(deps) {
-  const { getPrisma, esc, page, requireAuthPage, requireAuthApi } = deps;
+  const { getPrisma, esc, page, requireAuthPage, requireAuthApi,
+    playLinesWithIp, flagImg, getProxySecret } = deps;
+  // 五区域线路：代理转发可走所选区域域名（手机→区域实例→源站→直播源）。
+  // 跨域名时登录 cookie 带不过去，故页面发短期签名令牌（12 小时）给代理校验，
+  // 令牌只认 /tv/proxy，过期刷新电视台页面即换新。
+  const proxyToken = () => {
+    const secret = getProxySecret && getProxySecret();
+    if (!secret) return '';
+    const exp = Date.now() + 12 * 3600 * 1000;
+    const sig = crypto.createHmac('sha256', secret).update('tvproxy:' + exp).digest('hex');
+    return exp + '.' + sig;
+  };
+  const validProxyToken = t => {
+    const secret = getProxySecret && getProxySecret();
+    if (!secret || !t) return false;
+    const [exp, sig] = String(t).split('.');
+    if (!exp || !sig || Number(exp) < Date.now()) return false;
+    const expect = crypto.createHmac('sha256', secret).update('tvproxy:' + exp).digest('hex');
+    const a = Buffer.from(sig), b = Buffer.from(expect);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  };
   const mem = [];
   let tableReady = null;
   function ensureTable() {
@@ -496,7 +516,12 @@ module.exports = function createTv(deps) {
   }
 
   function mount(app) {
-    app.get('/tv', requireAuthPage, (req, res) => {
+    app.get('/tv', requireAuthPage, async (req, res) => {
+      const lines = playLinesWithIp ? await playLinesWithIp().catch(() => []) : [];
+      const lineBar = lines.length ? `<div class="btnrow region-panel" id="tvlinebar">
+        <span class="qnow" id="tvlinenow">当前线路：${flagImg(lines[0].cc)}${lines[0].country} · ${lines[0].name}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}</span><span class="eq"><i></i><i></i><i></i><i></i></span>
+        ${lines.map(l => `<button type="button" data-line="${l.id}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${l.country}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${l.name}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
+        </div>` : '';
       res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span><span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span></div>
       <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
       <div class="card">
@@ -505,6 +530,7 @@ module.exports = function createTv(deps) {
         <p id="now" style="font-weight:700;margin:8px 0 0">选一个频道开始播放</p>
         <p id="perr" style="color:#fda4af;margin:4px 0 0"></p>
         <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="useProxy" checked style="margin:0"> <small>服务器代理转发（解决跨域/防盗链，费服务器流量；直连能播就关掉省流量）</small></label>
+        ${lineBar}
       </div>
       <div class="card"><div class="sec"><span class="chip">📡</span>频道列表</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -531,6 +557,9 @@ module.exports = function createTv(deps) {
       const $=id=>document.getElementById(id);
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
       let channels=[],hls=null,current=null;
+      const proxyTok=${JSON.stringify(proxyToken())};
+      let lineBase='',lineName='华盛顿';
+      const proxySrc=u=>(lineBase||'')+'/tv/proxy?u='+encodeURIComponent(u)+(proxyTok?'&t='+encodeURIComponent(proxyTok):'');
       async function load(){
         const r=await fetch('/api/tv/channels');const j=await r.json().catch(()=>({}));
         channels=j.channels||[];
@@ -560,8 +589,8 @@ module.exports = function createTv(deps) {
         if(!mode)mode=preferDirect(c)?'direct':($('useProxy').checked?'proxy':'direct');
         tried=tried||[];
         $('perr').textContent='';
-        $('now').textContent='▶️ '+c.name+'（'+c.group+'）加载中…'+(mode==='direct'?'（直连）':'（服务器代理）');
-        const src=mode==='proxy'?'/tv/proxy?u='+encodeURIComponent(c.url):c.url;
+        $('now').textContent='▶️ '+c.name+'（'+c.group+'）加载中…'+(mode==='direct'?'（直连）':'（'+lineName+'线路代理）');
+        const src=mode==='proxy'?proxySrc(c.url):c.url;
         const v=$('player');
         if(hls){hls.destroy();hls=null;}
         // 手机自动播放限制：清单拉得慢的源（央视）等 MANIFEST_PARSED 再 play()
@@ -647,6 +676,31 @@ module.exports = function createTv(deps) {
         const j=await r.json().catch(()=>({}));
         $('out').textContent=j.ok?('✅ 导入完成：新增 '+j.added+' 个频道（共解析 '+j.total+' 个，重复跳过）'):('❌ '+(j.error||'导入失败'));
         if(j.ok)load();};
+      // 五区域线路选择（与分享页共用记住的选择 play-line）：代理转发走所选线路，
+      // 切线路时正在播的频道自动用新线路重播；直连频道不受影响。
+      (function(){
+        const bar=$('tvlinebar');if(!bar)return;
+        const names={was:'华盛顿',sfo:'旧金山',sin:'新加坡',dal:'达拉斯',fra:'法兰克福'};
+        const flag=cc=>'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">';
+        const apply=(id,replay)=>{
+          const b=bar.querySelector('[data-line="'+id+'"]');
+          if(!b||b.disabled)return false;
+          lineBase=b.dataset.host?'https://'+b.dataset.host:'';
+          lineName=names[id]||id;
+          bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
+            x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
+            x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+names[x.dataset.line]+(x.disabled?'（待开通）':'');});
+          const ln=$('tvlinenow');
+          if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+b.dataset.country+' · '+lineName+(b.dataset.ip?' · '+b.dataset.ip:'');
+          localStorage.setItem('play-line',id);
+          if(replay&&current&&$('useProxy').checked&&!preferDirect(current))play(current,'proxy');
+          return true;
+        };
+        const saved=localStorage.getItem('play-line');
+        if(saved&&saved!=='was')apply(saved,false);
+        bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');
+          if(b&&!b.disabled)apply(b.dataset.line,true);});
+      })();
       load();
       </script>`));
     });
@@ -696,8 +750,14 @@ module.exports = function createTv(deps) {
       } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
-    // 代理转发：m3u8 清单改写分片地址，其余（ts/key 等）流式透传
-    app.get('/tv/proxy', requireAuthApi, async (req, res) => {
+    // 代理转发：m3u8 清单改写分片地址，其余（ts/key 等）流式透传。
+    // 登录 cookie 或页面发的短期令牌任一通过即可（跨区域域名时 cookie 带不过去）；
+    // 带跨域头，hls.js 才能从区域域名拉清单/分片。
+    const proxyAuth = (req, res, next) =>
+      validProxyToken(req.query.t) ? next() : requireAuthApi(req, res, next);
+    app.get('/tv/proxy', proxyAuth, async (req, res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
       try {
         const target = String(req.query.u || '');
         if (!target) return res.status(400).send('missing u');
@@ -719,7 +779,8 @@ module.exports = function createTv(deps) {
           const text = await up.text();
           res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
           res.setHeader('Cache-Control', 'no-cache');
-          return res.send(rewriteM3u8(text, finalUrl, '/tv/proxy?u='));
+          const tok = validProxyToken(req.query.t) ? '&t=' + encodeURIComponent(req.query.t) : '';
+          return res.send(rewriteM3u8(text, finalUrl, '/tv/proxy?u=').replace(/(\/tv\/proxy\?u=[^"'\s]+)/g, '$1' + tok));
         }
         res.status(up.status);
         res.setHeader('Content-Type', ct || 'application/octet-stream');

@@ -519,7 +519,8 @@ body.cinema.hd-sharp video{filter:url(#hdsharpen) contrast(1.16) saturate(1.26) 
 
 // ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
 const { cinemaBarHtml, cinemaScript } = require('./cinema');
-const tv = require('./tv')({ getPrisma: () => prisma, esc, page, requireAuthPage, requireAuthApi });
+const tv = require('./tv')({ getPrisma: () => prisma, esc, page, requireAuthPage, requireAuthApi,
+  playLinesWithIp, flagImg, getProxySecret: () => ADMIN_PASSWORD });
 tv.mount(app);
 
 app.get('/login', (req, res) => {
