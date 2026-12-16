@@ -69,35 +69,23 @@ const PRESET_CHANNELS_V3 = [
   },
 ];
 
-// 央视+湖南卫视预置（2026-12-16 实测）：央视内地版官方 CDN（阿里/腾讯云）
-// 清单+分片 200、H.264+AAC。用户手机实测主清单（多码率）白屏播不了：主清单
-// 首档 1080p/3.2Mbps 起播慢、清单只有 3 个分片，叠加手机自动播放限制易卡白。
-// 改用单档 td 清单直达（CCTV-1 720p，CCTV-6/8 实测 960x540），起播快一截。
-// 央视 CDN 对海外 IP 地区限制，经华盛顿代理拉不到；清单/分片带 CORS 头，
-// 播放器对这类域名默认手机直连，失败再自动切代理（见 play()）。
-// 其他版本逐个实测：央视网/央视频主站流海外 403；cctvwbndbd 百度 CDN 版与
-// cctvtxyh5ca 腾讯 H5 版均 403；piccpndali 只有音频版；CGTN 西班牙语官方流
-// （espanol-livews/news.cgtn.com）清单或分片 404/空回复。均不放。
-// 湖南卫视芒果TV 官方 CDN 清单+分片 200（4K HEVC），用户实测顺畅。
+// 湖南卫视预置（2026-12-16 实测）：芒果TV 官方 CDN 清单+分片 200（4K HEVC），
+// 用户实测顺畅。
+// 央视 CCTV-1/6/8 预置已撤下（2026-12-16）：内地版官方 CDN（阿里/腾讯云）
+// 对海外服务器代理有地区限制，用户手机直连在其网络下也不可达，代理/直连
+// 都播不了白屏，故不再预置，已入库的预置行由 preset_v6_remove_cctv 一次性
+// 删除（只删名称+地址与预置完全一致的行，自定义频道不动）。其他版本逐个
+// 实测亦不可用：央视网/央视频主站流海外 403，百度/腾讯 H5 版 403，
+// CGTN 西班牙语官方流 404/空回复。
+const REMOVED_CCTV_PRESETS = [
+  ['CCTV-1 综合高清', 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1td.m3u8'],
+  ['CCTV-1 综合高清', 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1/index.m3u8'],
+  ['CCTV-6 电影高清', 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1_td.m3u8'],
+  ['CCTV-6 电影高清', 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1/index.m3u8'],
+  ['CCTV-8 电视剧高清', 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1_td.m3u8'],
+  ['CCTV-8 电视剧高清', 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1/index.m3u8'],
+];
 const PRESET_CHANNELS_V4 = [
-  {
-    name: 'CCTV-1 综合高清',
-    url: 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1td.m3u8',
-    group: '央视',
-    logo: '',
-  },
-  {
-    name: 'CCTV-6 电影高清',
-    url: 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1_td.m3u8',
-    group: '央视',
-    logo: '',
-  },
-  {
-    name: 'CCTV-8 电视剧高清',
-    url: 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1_td.m3u8',
-    group: '央视',
-    logo: '',
-  },
   {
     name: '湖南卫视高清',
     url: 'https://hlsal-ldvt.qing.mgtv.com/nn_live/nn_x64/dWlwPTEyNy4wLjAuMSZ1aWQ9cWluZy1jbXMmbm5fdGltZXpvbmU9OCZjZG5leF9pZD1hbF9obHNfbGR2dCZ1dWlkPTliODY4NmU5ZTM2YzYwMmMmZT02OTE0NjA0JnY9MSZpZD1ITldTWkdTVCZzPTcwN2RiYTc2YzJjNmJmMTQ4MmUyZGYzOWU2NWM3YWFi/HNWSZGST.m3u8',
@@ -316,7 +304,7 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.group === '台湾影视')) {
           await addChannels(PRESET_CHANNELS_V3);
         }
-        // 央视/卫视预置只补一次，规则同上
+        // 卫视预置只补一次，规则同上
         if (prisma) {
           const doneCctv = await prisma.$queryRawUnsafe(
             "SELECT value FROM tv_meta WHERE key='preset_v4_cctv'");
@@ -325,32 +313,25 @@ module.exports = function createTv(deps) {
             await prisma.$executeRawUnsafe(
               "INSERT INTO tv_meta(key,value) VALUES('preset_v4_cctv','1') ON CONFLICT(key) DO NOTHING");
           }
-        } else if (!mem.some(c => c.group === '央视')) {
+        } else if (!mem.some(c => c.group === '卫视')) {
           await addChannels(PRESET_CHANNELS_V4);
         }
-        // 央视主清单版用户手机白屏：已入库的旧预置行一次性换成单档 td 清单
-        // （只换地址，收藏保留；用户删掉的频道不补回）
+        // 央视预置撤下：已入库的 CCTV-1/6/8 预置行一次性删除
+        // （只删名称+地址与预置完全一致的行，自定义频道不动；删后不补回）
         if (prisma) {
-          const doneTd = await prisma.$queryRawUnsafe(
-            "SELECT value FROM tv_meta WHERE key='preset_v5_cctv_td'");
-          if (!doneTd.length) {
-            const swaps = [
-              ['CCTV-1 综合高清',
-                'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1/index.m3u8',
-                'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1td.m3u8'],
-              ['CCTV-6 电影高清',
-                'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1/index.m3u8',
-                'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1_td.m3u8'],
-              ['CCTV-8 电视剧高清',
-                'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1/index.m3u8',
-                'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1_td.m3u8'],
-            ];
-            for (const [name, oldUrl, newUrl] of swaps)
+          const doneRm = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v6_remove_cctv'");
+          if (!doneRm.length) {
+            for (const [name, url] of REMOVED_CCTV_PRESETS)
               await prisma.$executeRawUnsafe(
-                'UPDATE tv_channels SET url=$1 WHERE name=$2 AND url=$3', newUrl, name, oldUrl);
+                'DELETE FROM tv_channels WHERE name=$1 AND url=$2', name, url);
             await prisma.$executeRawUnsafe(
-              "INSERT INTO tv_meta(key,value) VALUES('preset_v5_cctv_td','1') ON CONFLICT(key) DO NOTHING");
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v6_remove_cctv','1') ON CONFLICT(key) DO NOTHING");
           }
+        } else {
+          const rmKeys = new Set(REMOVED_CCTV_PRESETS.map(([n, u]) => n + '\n' + u));
+          for (let i = mem.length - 1; i >= 0; i--)
+            if (rmKeys.has(mem[i].name + '\n' + mem[i].url)) mem.splice(i, 1);
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
