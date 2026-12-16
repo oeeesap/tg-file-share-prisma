@@ -147,6 +147,14 @@ class EvictStore {
   evictBefore(n) {
     for (const [i, b] of this.map) if (i < n) { this.bytes -= b.length; this.map.delete(i); }
   }
+  // 淘汰窗口外的片（返回被淘汰的 index，上层要清 bitfield 让它以后重下）
+  evictOutside(from, to) {
+    const evicted = [];
+    for (const [i, b] of this.map) if (i < from || i > to) {
+      this.bytes -= b.length; this.map.delete(i); evicted.push(i);
+    }
+    return evicted;
+  }
   close(cb) { if (cb) cb(null); }
   destroy(cb) { this.map.clear(); this.bytes = 0; if (cb) cb(null); }
 }
@@ -849,6 +857,30 @@ module.exports = function createOffline(deps) {
         while (pos < file.length) {
           if (handle.cancelled) return;
           const piece = Math.floor((file.offset + pos) / pieceLen);
+          // 硬刹车：内存分片超上限就撤掉窗口选择，不再请求新片，等转存排空再选回来。
+          // pause/throttle 实测都挡不住已有 peer 继续下（store 涨到 70MB+），撤选才停新请求。
+          if (store && store.bytes > STREAM_STORE_CAP && !(torrent.bitfield && torrent.bitfield.get(piece))) {
+            // 当前片还没下到、后面片囤满了：淘汰窗口外的片并清 bitfield/piece 状态，
+            // 以后读到那里再重下；不然 store 排不空、当前片又没人请求，死锁。
+            const evicted = store.evictOutside(piece, Math.min(endPiece, piece + windowPieces - 1));
+            if (evicted.length) {
+              try {
+                const Piece = require('torrent-piece');
+                for (const i of evicted) {
+                  torrent.bitfield.set(i, false);
+                  torrent.pieces[i] = new Piece(i === torrent.pieces.length - 1 ? torrent.lastPieceLength : pieceLen);
+                  torrent._reservations[i] = [];
+                }
+                console.log('流式淘汰窗口外分片', evicted.length, '片，storeMB=', Math.round(store.bytes / 1048576));
+              } catch (e) { console.error('淘汰分片重置失败:', e.message); }
+            }
+            if (selFrom >= 0) { try { torrent.deselect(selFrom, selTo, true); } catch {} selFrom = -1; selTo = -1; }
+            if (Array.isArray(torrent._selections)) torrent._selections = [];
+            try { client.throttleDownload(1024); } catch {}
+            await new Promise(r => setTimeout(r, 2000));
+            continue;
+          }
+          if (store && store.bytes < STREAM_STORE_LOW) { try { client.throttleDownload(-1); } catch {} }
           selectWindow(piece);
           if (!torrent.bitfield || !torrent.bitfield.get(piece)) {
             // 等这一片：源数备注由 noteTimer 每 15 秒更新
