@@ -30,6 +30,8 @@ cd /tmp/app
 npm install --omit=dev --ignore-scripts
 npm install prisma@^6 --no-save --ignore-scripts
 npx prisma generate
+# /tmp 是 tmpfs 占内存：清 npm 缓存把内存还给下载引擎（tmp 只剩约 140MB 时 apt+引擎会 OOM 崩循环）
+npm cache clean --force >/dev/null 2>&1; rm -rf /root/.npm /tmp/app.tgz; df -h /tmp /data || true
 export DATA_DIR PORT="${PORT:-3000}" RESTART_ON_SETUP=1
 while true; do
   # 从 /setup 保存的配置里读 DATABASE_URL（环境变量优先）
