@@ -255,7 +255,8 @@ module.exports = function createOffline(deps) {
     const d = diskInfo(DATA_DIR);
     return !!(d && sizeBytes > d.freeBytes - RESERVE_BYTES);
   }
-  const streamable = kind => ['http', 'magnet-bt', 'torrent'].includes(kind);
+  const streamable = kind => ['http', 'magnet-bt', 'torrent', 'ed2k'].includes(kind);
+  const isEd2kStream = t => t.kind === 'ed2k' && (t.mode === 'stream' || shouldStream(t.size));
   // 文件比整个卷还大时永远下不下：清掉这条任务的残留部分文件，把空间还给其他下载
   // （只动本任务 incoming 目录，保留 .torrent 元数据；任务记录和文件名/大小在库里不丢）
   function cleanupImpossiblePartial(task, dir) {
@@ -463,6 +464,28 @@ module.exports = function createOffline(deps) {
     amuleStarting = (async () => {
       fs.mkdirSync(NJ_INCOMING, { recursive: true });
       fs.mkdirSync(INCOMING, { recursive: true });
+      // 大文件边下边转存：预览块优先（先下首尾，连续前缀早点能转存）+
+      // 最小空闲空间降到 32MB（默认 512MB 会让大文件在 1GB 卷上一直等空间）
+      try {
+        const props = [];
+        const walk = d => { try { for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+          const f = path.join(d, e.name);
+          if (e.isDirectory() && !/temp|incoming/.test(e.name)) walk(f);
+          else if (e.name === 'njmule.properties') props.push(f);
+        } } catch {} };
+        walk(NJ_DIR);
+        if (!props.length) { fs.mkdirSync(path.join(NJ_DIR, 'config'), { recursive: true });
+          props.push(path.join(NJ_DIR, 'config', 'njmule.properties'), path.join(NJ_DIR, 'njmule.properties')); }
+        for (const f of props) {
+          let txt = ''; try { txt = fs.readFileSync(f, 'utf8'); } catch {}
+          for (const [k, v] of [['download.previewFirst', 'true'], ['download.minFreeSpaceMiB', '32']]) {
+            txt = new RegExp('^' + k.replace(/\./g, '\\.') + '=.*$', 'm').test(txt)
+              ? txt.replace(new RegExp('^' + k.replace(/\./g, '\\.') + '=.*$', 'm'), k + '=' + v)
+              : txt + (txt && !txt.endsWith('\n') ? '\n' : '') + k + '=' + v + '\n';
+          }
+          fs.writeFileSync(f, txt);
+        }
+      } catch (e) { console.error('njMule 配置写入失败:', e.message); }
       const pwFile = path.join(DIR, 'njmule-webui-password');
       fs.writeFileSync(pwFile, njPassword(), { mode: 0o600 });
       // 首次设置 webui 密码 + 开 remote API（设置命令会退出）
@@ -1537,11 +1560,7 @@ module.exports = function createOffline(deps) {
     const r = ready();
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
-    // 电驴做不了边下边转存：大文件明确提示，不假装支持
-    if (parsed.kind === 'ed2k' && parsed.size && shouldStream(parsed.size)) {
-      const d = diskInfo(DATA_DIR);
-      throw new Error(`电驴大文件暂不支持边下边转存：文件 ${fmtMB(parsed.size)}，服务器可用空间约 ${d ? fmtMB(d.freeBytes - RESERVE_BYTES) : '未知'}，下不下。换磁力/直链地址可以边下边转存，或下小一点的电驴文件`);
-    }
+    // 电驴大文件走边下边转存（连续前缀满 4MB 转存+打洞释放），不被卷大小拦
     const tasks = await taskStore.list(50);
     const existing = tasks.find(t =>
       t.hash && parsed.hash && t.hash === parsed.hash && ['downloading', 'uploading', 'queued'].includes(t.status));
@@ -1583,14 +1602,15 @@ module.exports = function createOffline(deps) {
   }
   async function startTask(task, req, chatId) {
     if (task.kind === 'ed2k') {
-      if (task.size && shouldStream(task.size))
-        throw new Error(`电驴大文件暂不支持边下边转存：文件 ${fmtMB(task.size)} 超过服务器可用空间，下不下。换磁力/直链地址可以边下边转存`);
       if (!(await ensureAmule())) throw new Error(state.error || '电驴引擎没起来');
       const res = await njCmd(['--remote', 'add', task.link]);
       if (!res.ok) throw new Error('njMule 添加失败：' + res.out.slice(0, 200));
-      await taskStore.update(task.id, { status: 'downloading',
-        error: '电驴找源中：已交给电驴引擎，正在连接服务器/Kad 找源（源数稍后显示）' });
-    } else if (streamable(task.kind) && (task.mode === 'stream' || shouldStream(task.size)
+      const stream = isEd2kStream(task);
+      await taskStore.update(task.id, { status: 'downloading', ...(stream ? { mode: 'stream' } : {}),
+        error: stream
+          ? '电驴边下边转存：找源中，连续前缀满 4MB 就转存电报并释放磁盘（无入站端口是 LowID，冷门文件可能很久）'
+          : '电驴找源中：已交给电驴引擎，正在连接服务器/Kad 找源（源数稍后显示）' });
+    } else if (task.kind !== 'ed2k' && streamable(task.kind) && (task.mode === 'stream' || shouldStream(task.size)
       || (task.kind === 'http' && /^https?:/i.test(task.link) && !task.size)
       || ((task.kind === 'magnet-bt' || task.kind === 'torrent') && !hasBin('aria2c')))) {
       // 大文件边下边转存；http 未知大小先流式探大小，探明小文件会切回 aria2；
@@ -1611,6 +1631,118 @@ module.exports = function createOffline(deps) {
       state.aria2 = true;
       runAria2(task, req, chatId);
     }
+  }
+
+
+  // ---------- 电驴大文件边下边转存 ----------
+  // njMule 按稀有块优先下，.part 是全尺寸稀疏文件，.part.met 的 gap 标签
+  // 记录还没下的区间。连续前缀 = 第一个 gap 的起点（无 gap = 全下完）。
+  // 前缀满 4MB 就转存电报并对 .part 打洞释放磁盘（keep-size，njMule 逻辑不变；
+  // 代价：已转存部分不再能上传分享，重启若 njMule 重校验会重下前缀，
+  // 已转存记录在 Prisma 里不会重复转存，打洞会再次释放）。
+  const ED2K_PART_BYTES = 9728000; // eD2k 分块 9.28MB
+  function parsePartMet(buf) {
+    if (!buf || buf.length < 27) return null;
+    let off = 1 + 4;
+    const hash = buf.subarray(off, off + 16).toString('hex'); off += 16;
+    const nParts = buf.readUInt16LE(off); off += 2 + nParts * 16;
+    if (off + 4 > buf.length) return null;
+    const nTags = buf.readUInt32LE(off); off += 4;
+    const gaps = new Map(); let size = null, name = null;
+    for (let i = 0; i < nTags && off + 3 <= buf.length; i++) {
+      const type = buf[off]; const nameLen = buf.readUInt16LE(off + 1); off += 3;
+      if (off + nameLen > buf.length) break;
+      const nameBytes = buf.subarray(off, off + nameLen); off += nameLen;
+      let val = null;
+      const need = n => { if (off + n > buf.length) throw new Error('truncated'); };
+      try {
+        if (type === 0x01) { need(16); off += 16; }
+        else if (type === 0x02) { need(2); const l = buf.readUInt16LE(off); off += 2; need(l);
+          val = buf.subarray(off, off + l).toString('utf8'); off += l; }
+        else if (type === 0x03) { need(4); val = buf.readUInt32LE(off); off += 4; }
+        else if (type === 0x04) { need(4); off += 4; }
+        else if (type === 0x05 || type === 0x09) { need(1); val = buf[off]; off += 1; }
+        else if (type === 0x06) { need(2); const bits = buf.readUInt16LE(off); off += 2 + Math.floor(bits / 8) + 1; }
+        else if (type === 0x07) { need(4); const l = buf.readUInt32LE(off); off += 4 + l; }
+        else if (type === 0x08) { need(2); val = buf.readUInt16LE(off); off += 2; }
+        else if (type === 0x0a) { need(2); const l = buf.readUInt16LE(off); off += 2 + l; }
+        else if (type === 0x0b) { need(8); val = Number(buf.readBigUInt64LE(off)); off += 8; }
+        else if (type >= 0x11 && type <= 0x20) { const l = type - 0x10; need(l);
+          val = buf.subarray(off, off + l).toString('utf8'); off += l; }
+        else break; // 不认识的类型，后面没法对齐，停
+      } catch { break; }
+      if (nameLen === 1 && nameBytes[0] === 0x01 && typeof val === 'string') name = val;
+      if (nameLen === 1 && (nameBytes[0] === 0x02 || nameBytes[0] === 0x11) && typeof val === 'number') size = val;
+      if (nameLen > 1 && typeof val === 'number' && (nameBytes[0] === 0x09 || nameBytes[0] === 0x0a)) {
+        const key = nameBytes.subarray(1).toString('ascii');
+        const g = gaps.get(key) || {}; gaps.set(key, g);
+        if (nameBytes[0] === 0x09) g.start = val; else g.end = val; // end = 第一个已下字节
+      }
+    }
+    const gapList = [...gaps.values()].filter(g => g.start != null)
+      .sort((a, b) => a.start - b.start);
+    return { hash, nParts, size, name, gaps: gapList,
+      prefix: gapList.length ? gapList[0].start : size };
+  }
+  function findPartFiles(hash) {
+    const roots = [path.join(NJ_DIR, 'temp'), NJ_DIR];
+    const seen = new Set();
+    for (const root of roots) {
+      let entries = [];
+      try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+      const dirs = [root, ...entries.filter(e => e.isDirectory()).map(e => path.join(root, e.name))];
+      for (const dir of dirs) {
+        if (seen.has(dir)) continue; seen.add(dir);
+        let names = []; try { names = fs.readdirSync(dir); } catch { continue; }
+        for (const n of names.filter(x => x.endsWith('.part.met'))) {
+          try {
+            const meta = parsePartMet(fs.readFileSync(path.join(dir, n)));
+            if (meta && meta.hash === String(hash).toLowerCase())
+              return { meta, partPath: path.join(dir, n.slice(0, -4)) }; // 去掉 .met
+          } catch {}
+        }
+      }
+    }
+    return null;
+  }
+  const ed2kUploaders = new Map(); // taskId -> ChunkUploader（跨 poll 保持）
+  function punchHole(file, offset, length) {
+    if (!length || offset % 4096 || !hasBin('fallocate')) return Promise.resolve(false);
+    return new Promise(r => execFile('fallocate',
+      ['--punch-hole', '--keep-size', '-o', String(offset), '-l', String(length), file],
+      { timeout: 30000 }, e => r(!e)));
+  }
+  // 把连续前缀里还没转存的整 4MB 片转存电报；complete=true 时连尾巴一起转完
+  async function ed2kTransferPrefix(task, partPath, prefix, complete) {
+    let up = ed2kUploaders.get(task.id);
+    if (!up) {
+      const resume = streamResume(task);
+      up = new ChunkUploader(task, task.name, task.size, resume);
+      ed2kUploaders.set(task.id, up);
+    }
+    if (up.gapUnknown) throw new Error('有一整片分片记录丢失且位置不明，已中止避免生成损坏文件');
+    const target = complete ? task.size : Math.floor(prefix / CHUNK_BYTES) * CHUNK_BYTES;
+    if (target > up.uploaded) {
+      const fd = fs.openSync(partPath, 'r');
+      try {
+        let pos = up.uploaded;
+        while (pos < target) {
+          const len = Math.min(CHUNK_BYTES, target - pos);
+          const buf = Buffer.alloc(len);
+          const n = fs.readSync(fd, buf, 0, len, pos);
+          if (n <= 0) throw new Error('读 .part 文件失败，偏移 ' + pos);
+          await up.write(buf.subarray(0, n));
+          pos += n;
+        }
+      } finally { fs.closeSync(fd); }
+    }
+    // 已转存部分打洞释放磁盘（只打整 4MB 对齐段，尾巴留着）
+    const punchTo = Math.floor(up.uploaded / CHUNK_BYTES) * CHUNK_BYTES;
+    if (punchTo > (up.punchedTo || 0)) {
+      if (await punchHole(partPath, up.punchedTo || 0, punchTo - (up.punchedTo || 0)))
+        up.punchedTo = punchTo;
+    }
+    return up;
   }
 
   // ---------- 轮询电驴进度/完成 ----------
@@ -1635,12 +1767,36 @@ module.exports = function createOffline(deps) {
         }
         if (fs.existsSync(dest) && (!task.size || fs.statSync(dest).size === task.size)) {
           try {
-            const row = await finishTask(task, [{ path: dest, name: task.name }], null);
+            let row;
+            if (isEd2kStream(task) && (task.uploadedBytes > 0 || ed2kUploaders.has(task.id))) {
+              // 已边下边转存过：只补最后没转存的尾巴，校验拼回生成分享
+              const up = await ed2kTransferPrefix(task, dest, task.size, true);
+              row = await finishStreamFile(task, up, task.name, task.size, null);
+              ed2kUploaders.delete(task.id);
+              try { fs.unlinkSync(dest); } catch {}
+              await taskStore.update(task.id, { status: 'done', progress: 100, shareCode: row.shortCode, error: '' });
+              releaseTask(task.id);
+            } else {
+              row = await finishTask(task, [{ path: dest, name: task.name }], null);
+            }
             await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, null)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, null)}\n🔗 分享页：${shareUrl(row.shortCode, null)}`, null);
             njCmd(['--remote', 'cancel', task.hash]).catch(() => {}); // 移除共享，省磁盘/流量
             console.log('离线完成', task.name, row.shortCode);
           } catch (e) { await failTask(task, '转存电报失败：' + e.message); }
           continue;
+        }
+        // 大文件边下边转存：连续前缀满 4MB 转存电报+打洞释放磁盘
+        if (isEd2kStream(task) && task.hash && task.size) {
+          try {
+            const found = findPartFiles(task.hash);
+            if (found && found.meta.prefix != null && fs.existsSync(found.partPath)) {
+              const up = await ed2kTransferPrefix(task, found.partPath, found.meta.prefix, false);
+              task.uploadedBytes = up.uploaded; task.chunkCount = up.chunks.length;
+              if (up.uploaded > 0)
+                await taskStore.update(task.id, { mode: 'stream',
+                  error: `电驴边下边转存中：连续前缀 ${fmtMB(found.meta.prefix)}，已转存 ${fmtMB(up.uploaded)}（${up.chunks.length} 片）/ 共 ${fmtMB(task.size)}，已转存部分已释放磁盘` }).catch(() => {});
+            }
+          } catch (e) { console.error('电驴边下边转存失败:', task.name, e.message); }
         }
         // 进度+源数：从 downloads 输出里找含 hash 或文件名的段落。
         // njMule 源数格式是“正在发送/已知源”如 6/48；解析不到也要写备注，别只显示链接中。
@@ -1653,9 +1809,11 @@ module.exports = function createOffline(deps) {
           const speed = seg.match(/([\d.]+)\s*(KB|MB|KiB|MiB)\/s/i);
           const patch = {};
           if (pct) patch.progress = Math.min(99, Number(pct[1]));
+          const streamNote = isEd2kStream(task) && task.uploadedBytes > 0
+            ? `，已转存 ${fmtMB(task.uploadedBytes)}（${task.chunkCount || 0} 片）` : '';
           patch.error = src
-            ? `电驴下载中：已连接 ${src[2]} 个源（${src[1]} 个正在发送）${speed ? '，速度 ' + speed[1] + speed[2] + '/s' : ''}${pct ? '，已下 ' + pct[1] + '%' : '，还没开始下文件'}（无入站端口是 LowID，冷门文件可能很久）`
-            : `电驴找源中：已连上电驴网络，正在找源${pct ? '，已下 ' + pct[1] + '%' : '，还没开始下文件'}（无入站端口是 LowID，冷门文件可能很久）`;
+            ? `电驴下载中：已连接 ${src[2]} 个源（${src[1]} 个正在发送）${speed ? '，速度 ' + speed[1] + speed[2] + '/s' : ''}${pct ? '，已下 ' + pct[1] + '%' : '，还没开始下文件'}${streamNote}（无入站端口是 LowID，冷门文件可能很久）`
+            : `电驴找源中：已连上电驴网络，正在找源${pct ? '，已下 ' + pct[1] + '%' : '，还没开始下文件'}${streamNote}（无入站端口是 LowID，冷门文件可能很久）`;
           await taskStore.update(task.id, patch);
         } else {
           await taskStore.update(task.id, { error: '电驴找源中：任务已交给电驴引擎，正在连接服务器/Kad 找源（无入站端口是 LowID，冷门文件可能很久）' }).catch(() => {});
@@ -1794,6 +1952,7 @@ module.exports = function createOffline(deps) {
       running.delete(id);
     }
     if (t.kind === 'ed2k' && t.hash && state.amuleRunning) await njCmd(['--remote', 'cancel', t.hash]).catch(() => {});
+    ed2kUploaders.delete(id);
     fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true });
     if (t.mode === 'stream' && (t.uploadedBytes > 0 || t.chunkCount > 0)) {
       // 已转存分片保留在电报会话（不删用户文件），记录留着点重试可续传，未生成分享链接
@@ -1828,5 +1987,5 @@ module.exports = function createOffline(deps) {
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
-      notifyDoneOnce, resendLostDoneNotifications, saveStreamState } };
+      notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream } };
 };
