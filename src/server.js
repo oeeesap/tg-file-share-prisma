@@ -424,17 +424,16 @@ body.ui-hidden .playui,body.ui-hidden .playhead{opacity:0;visibility:hidden;poin
 body.ui-hidden .topbar.playhead{padding-top:0;padding-bottom:0;margin-bottom:0;border-width:0}
 .nowplay{display:inline-flex;align-items:center;gap:5px;margin-left:8px;padding:3px 8px;border-radius:999px;border:1px solid rgba(56,189,248,.35);background:rgba(14,165,233,.1);color:#7dd3fc;font-size:11.5px;font-weight:700;white-space:nowrap;opacity:0;visibility:hidden;transform:translateX(-4px);transition:opacity .35s,transform .35s,visibility .35s}
 .nowplay.show{opacity:1;visibility:visible;transform:none}
-.nowplay .eq{display:inline-flex;align-items:flex-end;gap:2px;height:10px}
-.nowplay .eq i{width:2.5px;border-radius:2px;height:35%;animation:eqbounce 1.1s ease-in-out infinite}
-.nowplay .eq i:nth-child(1){background:linear-gradient(180deg,#fda4af,#f43f5e);box-shadow:0 0 4px rgba(244,63,94,.6)}
-.nowplay .eq i:nth-child(2){background:linear-gradient(180deg,#fcd34d,#f59e0b);box-shadow:0 0 4px rgba(245,158,11,.6);animation-delay:.18s}
-.nowplay .eq i:nth-child(3){background:linear-gradient(180deg,#6ee7b7,#10b981);box-shadow:0 0 4px rgba(16,185,129,.6);animation-delay:.36s}
-.nowplay .eq i:nth-child(4){background:linear-gradient(180deg,#7dd3fc,#0284c7);box-shadow:0 0 4px rgba(2,132,199,.6);animation-delay:.54s}
-.nowplay .eq i:nth-child(5){background:linear-gradient(180deg,#c4b5fd,#8b5cf6);box-shadow:0 0 4px rgba(139,92,246,.6);animation-delay:.72s}
-@keyframes eqbounce{0%,100%{height:35%}50%{height:85%}}
+.nowplay .eq{display:inline-flex;align-items:center;gap:7px}
+.nowplay .eq i{width:8px;height:8px;border-radius:50%;animation:dotpulse 1.1s ease-in-out infinite}
+.nowplay .eq i:nth-child(1){background:#f43f5e;box-shadow:0 0 7px rgba(244,63,94,.75)}
+.nowplay .eq i:nth-child(2){background:#f59e0b;box-shadow:0 0 7px rgba(245,158,11,.75);animation-delay:.18s}
+.nowplay .eq i:nth-child(3){background:#10b981;box-shadow:0 0 7px rgba(16,185,129,.75);animation-delay:.36s}
+.nowplay .eq i:nth-child(4){background:#8b5cf6;box-shadow:0 0 7px rgba(139,92,246,.75);animation-delay:.54s}
+@keyframes dotpulse{0%,100%{transform:translateY(0) scale(.82);opacity:.55}50%{transform:translateY(-3px) scale(1.15);opacity:1}}
 .nowplay.paused{border-color:rgba(148,163,184,.4);background:rgba(100,116,139,.16);color:#94a3b8}
-.nowplay.paused .eq i{animation-play-state:paused;height:35%;background:#64748b;box-shadow:none}
-@media(max-width:560px){.nowplay{margin-left:5px;padding:3px 7px;font-size:11px}.nowplay .eq{height:9px}}
+.nowplay.paused .eq i{animation-play-state:paused;transform:none;opacity:.6;background:#64748b;box-shadow:none}
+@media(max-width:560px){.nowplay{margin-left:5px;padding:3px 7px;font-size:11px}.nowplay .eq{gap:6px}.nowplay .eq i{width:7px;height:7px}}
 /* 家庭影院模式：影院黑氛围+氛围光晕+画面增强（适度，不糊不假） */
 body.cinema{background:radial-gradient(120% 90% at 50% 0%,#0a1e3d 0%,#02060f 55%,#000 100%)}
 body.cinema .card{box-shadow:0 0 0 1px rgba(56,189,248,.18),0 24px 70px rgba(0,0,0,.75),0 0 90px rgba(14,116,233,.22)}
@@ -754,7 +753,7 @@ app.get('/s/:code', async (req, res) => {
     <a class="btn" href="vlc://${esc(pUrl)}">VLC 打开</a>
     <a class="btn" href="iina://weblink?url=${encodeURIComponent(pUrl)}">IINA 打开</a>
     <a class="btn" href="potplayer://${esc(pUrl)}">PotPlayer 打开</a>` : '';
-  res.send(page(row.fileName, `<div class="topbar playhead"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span>${(kind === 'video' || kind === 'audio') ? '<span class="nowplay" id="nowplay"><span class="eq"><i></i><i></i><i></i><i></i><i></i></span><span id="nowplaytxt">正在播放</span></span>' : ''}</div></div><div class="card"><div class="playhead"><h2>📄 ${esc(row.fileName)}</h2>
+  res.send(page(row.fileName, `<div class="topbar playhead"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span>${(kind === 'video' || kind === 'audio') ? '<span class="nowplay" id="nowplay"><span class="eq"><i></i><i></i><i></i><i></i></span><span id="nowplaytxt">正在播放</span></span>' : ''}</div></div><div class="card"><div class="playhead"><h2>📄 ${esc(row.fileName)}</h2>
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}</div>
     ${player}
