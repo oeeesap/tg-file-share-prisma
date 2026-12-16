@@ -373,6 +373,38 @@ module.exports = function createOffline(deps) {
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
     },
+    async get(id) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          'SELECT * FROM offline_tasks WHERE id=$1 LIMIT 1', id).catch(() => null);
+        if (!rows || !rows.length) return null;
+        const r = rows[0];
+        return { id: r.id, link: r.link, kind: r.kind, name: r.name,
+          size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
+          progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
+          mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
+          chunkCount: Number(r.chunk_count || 0), chunksJson: r.chunks_json || '',
+          streamState: r.stream_state || '', createdAt: r.created_at, updatedAt: r.updated_at };
+      }
+      return memTasks.get(id) || null;
+    },
+    // stream_state 的 CAS 写：只有库里还是 oldState 时才写 newState。
+    // 完成通知的“抢占/确认”靠它防并发与旧快照覆盖（旧版整段覆盖会把
+    // notifiedDone 标记冲掉，重启补发就重复发，2026-12-16 实测多条）。
+    async casStreamState(id, oldState, newState) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const n = await prisma.$executeRawUnsafe(
+          "UPDATE offline_tasks SET stream_state=$1, updated_at=NOW() WHERE id=$2 AND COALESCE(stream_state,'')=$3",
+          newState, id, oldState || '').catch(e => { console.error('casStreamState 失败:', e.message); return 0; });
+        return Number(n) > 0;
+      }
+      const t = memTasks.get(id);
+      if (!t || (t.streamState || '') !== (oldState || '')) return false;
+      t.streamState = newState;
+      return true;
+    },
     async update(id, patch) {
       const prisma = getPrisma();
       if (prisma) {
@@ -386,11 +418,16 @@ module.exports = function createOffline(deps) {
           const sets = entries.map(([k], i) => `${cols[k]}=$${i + 1}`).join(',');
           const vals = entries.map(([k, v]) =>
             (k === 'size' || k === 'uploadedBytes') && v != null ? BigInt(Math.round(v)) : v);
-          await prisma.$executeRawUnsafe(
+          const n = await prisma.$executeRawUnsafe(
             `UPDATE offline_tasks SET ${sets}, updated_at=NOW() WHERE id=$${entries.length + 1}`,
-            ...vals, id).catch(e => console.error('taskStore.update 失败:', e.message));
+            ...vals, id).catch(e => { console.error('taskStore.update 失败:', e.message); return 0; });
+          return Number(n) > 0;
         }
-      } else { const t = memTasks.get(id); if (t) Object.assign(t, patch); }
+        return false;
+      }
+      const t = memTasks.get(id);
+      if (t) { Object.assign(t, patch); return true; }
+      return false;
     },
     async remove(id) {
       const prisma = getPrisma();
@@ -476,7 +513,8 @@ module.exports = function createOffline(deps) {
         fileName: cleanShareName(fileName), mimeType: mimeOf(fileName), sizeBytes: BigInt(stat.size) },
       chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'offline', chunks,
     });
-    notifyStorageAddress(row, req).catch(() => {});
+    // 不在这里发地址消息：完成通知统一由 notifyDoneOnce 发一条（旧版这里发📥、
+    // 完成处再发✅、重启再补发，一次完成收到多条，2026-12-16 实测）
     return row;
   }
   async function finishTask(task, files, req) {
@@ -640,8 +678,121 @@ module.exports = function createOffline(deps) {
         sizeBytes: BigInt(fileSize != null ? fileSize : uploader.uploaded) },
       chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'offline', chunks,
     });
-    notifyStorageAddress(row, req).catch(() => {});
+    // 不在这里发地址消息：完成通知统一由 notifyDoneOnce 发一条（旧版这里发📥、
+    // 完成处再发✅、重启再补发，一次完成收到多条，2026-12-16 实测）
     return row;
+  }
+  // ---------- 完成通知只发一条（幂等） ----------
+  // 旧版重复根因（2026-12-16 实测一次完成收到多条）：
+  // 1) 转存处发📥、完成处发✅，本身就是两条；
+  // 2) aria2/fetch/ed2k 路径发完不打 notifiedDone 标记，重启补发再发一条；
+  // 3) 标记写库失败被吞错（update/saveStreamState 都 catch 掉），下次重启再补发；
+  // 4) 标记基于内存旧 streamState 整段覆盖，可能冲掉/被冲掉。
+  // 新版：所有完成路径统一走 notifyDoneOnce——先 CAS 抢占落库（notifyState=claiming），
+  // 抢到才发送，发送成功再 CAS 确认（sent）；发送失败释放抢占，补发/重试可再发一次；
+  // 抢占后进程崩溃的，抢占过期（5 分钟）后补发一次。已确认 sent 的永不再发。
+  const NOTIFY_CLAIM_TTL_MS = 5 * 60 * 1000;
+  const NOTIFY_KEYS = ['notifyState', 'notifyClaimAt', 'notifiedDone', 'notifiedDoneAt'];
+  const notifyInFlight = new Set();
+  const notifySentLocal = new Set();
+  const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+  const notifyStateOf = st => (st.notifiedDone || st.notifyState === 'sent') ? 'sent'
+    : st.notifyState === 'claiming' ? 'claiming' : '';
+  const claimFresh = st => notifyStateOf(st) === 'claiming'
+    && Date.now() - (Number(st.notifyClaimAt) || 0) < NOTIFY_CLAIM_TTL_MS;
+  // 基于库里最新 streamState 合并修改并 CAS 落库；mutate 返回 'skip' 表示不用写。
+  async function transitionNotifyState(task, mutate) {
+    for (let a = 0; a < 4; a++) {
+      const cur = await taskStore.get(task.id).catch(() => null);
+      if (!cur) { await sleepMs(300 * (a + 1)); continue; }
+      const st = parseJsonSafe(cur.streamState, {});
+      if (mutate(st) === 'skip') return { ok: false, skipped: true, state: st };
+      const newState = JSON.stringify(st);
+      if (await taskStore.casStreamState(task.id, cur.streamState || '', newState)) {
+        task.streamState = newState;
+        return { ok: true, state: st };
+      }
+      await sleepMs(300 * (a + 1)); // 有人同时改了 streamState，重读合并再试
+    }
+    return { ok: false, skipped: false };
+  }
+  const claimDoneNotify = task => transitionNotifyState(task, st => {
+    if (notifyStateOf(st) === 'sent' || claimFresh(st)) return 'skip';
+    st.notifyState = 'claiming'; st.notifyClaimAt = Date.now(); delete st.notifiedDone;
+  });
+  const confirmDoneNotify = task => transitionNotifyState(task, st => {
+    if (notifyStateOf(st) === 'sent') return 'skip';
+    st.notifyState = 'sent'; st.notifiedDone = true; st.notifiedDoneAt = Date.now();
+    delete st.notifyClaimAt;
+  });
+  const releaseDoneNotify = task => transitionNotifyState(task, st => {
+    if (notifyStateOf(st) !== 'claiming') return 'skip';
+    delete st.notifyState; delete st.notifyClaimAt;
+  });
+  async function notifyDoneOnce(task, text, chatId, attempt = 0) {
+    const target = notifyId(chatId);
+    if (!target || !task || !task.id) return false; // 没配置通知对象就不抢占，留待补发
+    if (notifySentLocal.has(task.id) || notifyInFlight.has(task.id)) return false;
+    notifyInFlight.add(task.id);
+    try {
+      const claim = await claimDoneNotify(task);
+      if (!claim.ok) {
+        if (!claim.skipped) {
+          console.error('完成通知抢占落库失败，稍后重试（不先发，防重启重复）', task.name);
+          scheduleNotifyRetry(task, text, chatId, attempt);
+        }
+        return false;
+      }
+      const sent = await tgSend(target, text).catch(() => null);
+      if (sent?.ok) {
+        notifySentLocal.add(task.id);
+        const confirmed = await confirmDoneNotify(task);
+        if (!confirmed.ok && !confirmed.skipped)
+          console.error('完成通知已发但确认标记落库失败，抢占过期后可能补发一条', task.name);
+        return true;
+      }
+      await releaseDoneNotify(task);
+      console.error('完成通知发送失败，已释放抢占，稍后重试/重启补发', task.name);
+      scheduleNotifyRetry(task, text, chatId, attempt);
+      return false;
+    } finally { notifyInFlight.delete(task.id); }
+  }
+  function scheduleNotifyRetry(task, text, chatId, attempt) {
+    if (attempt >= 5) return;
+    const timer = setTimeout(() => notifyDoneOnce(task, text, chatId, attempt + 1).catch(() => {}), 60000);
+    if (timer.unref) timer.unref();
+  }
+  // 重启补发真丢失的完成通知：done 但未确认 sent 的，只补最近一条（3 小时内），
+  // 更早的直接标记 sent 不刷屏；新鲜抢占（可能正在发送）等过期后再查一次。
+  let resendTimer = null;
+  async function resendLostDoneNotifications() {
+    const tasks = await taskStore.list(50).catch(() => []);
+    const done = tasks.filter(t => t.status === 'done' && t.shareCode
+      && notifyStateOf(parseJsonSafe(t.streamState, {})) !== 'sent')
+      .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
+    if (!done.length) return;
+    if (!notifyId(null)) { console.log('有未通知的完成任务，但通知对象未配置，暂不标记，配置好后重启补发'); return; }
+    let waitMs = 0;
+    for (let i = 0; i < done.length; i++) {
+      const t = done[i];
+      const st = parseJsonSafe(t.streamState, {});
+      if (claimFresh(st)) { // 刚抢占，可能正在发送或刚崩溃，等过期再决定
+        waitMs = Math.max(waitMs, NOTIFY_CLAIM_TTL_MS - (Date.now() - (Number(st.notifyClaimAt) || 0)) + 5000);
+        continue;
+      }
+      const recent = Date.now() - new Date(t.updatedAt || t.createdAt).getTime() < 3 * 3600 * 1000;
+      if (i === 0 && recent) {
+        const ok = await notifyDoneOnce(t,
+          `✅ 离线下载完成：${t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`, null);
+        console.log('补发完成通知', t.name, ok ? '成功' : '未发（已通知过或发送失败待重试）');
+      } else {
+        await confirmDoneNotify(t); // 更早的标记已通知，不重复刷屏
+      }
+    }
+    if (waitMs && !resendTimer) {
+      resendTimer = setTimeout(() => { resendTimer = null; resendLostDoneNotifications().catch(() => {}); }, waitMs);
+      if (resendTimer.unref) resendTimer.unref();
+    }
   }
   async function doneStreamTask(task, rows, req, chatId) {
     await taskStore.update(task.id, { status: 'done', progress: 100,
@@ -650,11 +801,7 @@ module.exports = function createOffline(deps) {
     if (notifyId(chatId)) {
       const lines = rows.map(r =>
         `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n▶️ 播放地址：${playUrl(r.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`);
-      const sent = await tgSend(notifyId(chatId), lines.join('\n\n')).catch(() => null);
-      if (sent?.ok) {
-        const st = parseJsonSafe(task.streamState, {}); st.notifiedDone = true;
-        await saveStreamState(task, st);
-      } else console.error('完成通知发送失败，重启后会补发', task.name);
+      await notifyDoneOnce(task, lines.join('\n\n'), chatId);
     }
     fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
   }
@@ -664,8 +811,25 @@ module.exports = function createOffline(deps) {
       uploaded: Number(task.uploadedBytes || 0) };
   }
   async function saveStreamState(task, st) {
-    task.streamState = JSON.stringify(st);
-    await taskStore.update(task.id, { streamState: task.streamState, mode: 'stream' }).catch(() => {});
+    // 合并库里最新状态再 CAS 写：通知标记以库里为准，旧快照整段覆盖会把
+    // notifiedDone 冲掉导致重启重复补发；doneCodes/torrentB64 等也不被旧快照冲掉。
+    for (let a = 0; a < 4; a++) {
+      const cur = await taskStore.get(task.id).catch(() => null);
+      if (!cur) { await sleepMs(300 * (a + 1)); continue; }
+      const curSt = parseJsonSafe(cur.streamState, {});
+      const merged = { ...curSt, ...st };
+      for (const k of NOTIFY_KEYS) { if (k in curSt) merged[k] = curSt[k]; else delete merged[k]; }
+      const newState = JSON.stringify(merged);
+      if (await taskStore.casStreamState(task.id, cur.streamState || '', newState)) {
+        task.streamState = newState;
+        Object.assign(st, merged);
+        await taskStore.update(task.id, { mode: 'stream' }).catch(() => {});
+        return true;
+      }
+      await sleepMs(300 * (a + 1));
+    }
+    console.error('saveStreamState 落库失败（保留库里原状态，不盲目覆盖）', task.name);
+    return false;
   }
 
   // HTTP/FTP 直链流式：满 4MB 转存，断线按已转存偏移 Range 续传
@@ -1060,6 +1224,7 @@ module.exports = function createOffline(deps) {
       if (!rows.length && st.doneCodes.length) {
         await taskStore.update(task.id, { status: 'done', progress: 100, shareCode: st.doneCodes[0], error: '' });
         releaseTask(task.id);
+        await notifyDoneOnce(task, `✅ 离线下载完成：${task.name}（${fmtSize(task.size)}）\n▶️ 播放地址：${playUrl(st.doneCodes[0], req)}\n⬇️ 下载地址：${downloadUrl(st.doneCodes[0], req)}\n🔗 分享页：${shareUrl(st.doneCodes[0], req)}`, chatId);
         fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
       } else {
         await doneStreamTask(task, rows, req, chatId);
@@ -1262,7 +1427,7 @@ module.exports = function createOffline(deps) {
         const total = files.reduce((a, f) => a + fs.statSync(f.path).size, 0);
         if (total > MAX_MB * 1024 * 1024) throw new Error('文件超过上限 ' + MAX_MB + 'MB');
         const row = await finishTask(task, files, req);
-        if (notifyId(chatId)) tgSend(notifyId(chatId), `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`).catch(() => {});
+        await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`, chatId);
         fs.rmSync(dir, { recursive: true, force: true });
       } catch (e) {
         // 空间失败：进度按实际已占字节算（元数据阶段≈0），别停在误导的 99%；
@@ -1302,7 +1467,7 @@ module.exports = function createOffline(deps) {
       }
       await new Promise(r2 => ws.end(r2));
       const row = await finishTask(task, [{ path: dest, name: task.name }], req);
-      if (notifyId(chatId)) tgSend(notifyId(chatId), `✅ 离线下载完成：${row.fileName}\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`).catch(() => {});
+      await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`, chatId);
       fs.rmSync(dir, { recursive: true, force: true });
     } catch (e) { failTask(task, e.message, chatId); }
   }
@@ -1471,6 +1636,7 @@ module.exports = function createOffline(deps) {
         if (fs.existsSync(dest) && (!task.size || fs.statSync(dest).size === task.size)) {
           try {
             const row = await finishTask(task, [{ path: dest, name: task.name }], null);
+            await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, null)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, null)}\n🔗 分享页：${shareUrl(row.shortCode, null)}`, null);
             njCmd(['--remote', 'cancel', task.hash]).catch(() => {}); // 移除共享，省磁盘/流量
             console.log('离线完成', task.name, row.shortCode);
           } catch (e) { await failTask(task, '转存电报失败：' + e.message); }
@@ -1564,26 +1730,8 @@ module.exports = function createOffline(deps) {
       await taskStore.update(t.id, { status: 'queued',
         error: `排队中：重启后恢复，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
     }
-    // 补发丢失的完成通知：done 但没标记 notifiedDone 的，只补最近一条（3 小时内），
-    // 更早的标记已通知不重复刷屏。完成消息曾因 fire-and-forget 在重启时丢掉。
-    try {
-      const done = tasks.filter(t => t.status === 'done' && t.shareCode
-        && !parseJsonSafe(t.streamState, {}).notifiedDone)
-        .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
-      for (let i = 0; i < done.length; i++) {
-        const t = done[i];
-        const recent = Date.now() - new Date(t.updatedAt || t.createdAt).getTime() < 3 * 3600 * 1000;
-        if (i === 0 && recent && notifyId(null)) {
-          const sent = await tgSend(notifyId(null),
-            `✅ 离线下载完成：${t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`).catch(() => null);
-          console.log('补发完成通知', t.name, sent?.ok ? '成功' : '失败');
-          if (!sent?.ok) continue;
-        }
-        const st = parseJsonSafe(t.streamState, {}); st.notifiedDone = true;
-        t.streamState = JSON.stringify(st);
-        await taskStore.update(t.id, { streamState: t.streamState }).catch(() => {});
-      }
-    } catch (e) { console.error('补发完成通知出错:', e.message); }
+    // 补发真丢失的完成通知（幂等：已确认 sent 的不再发，见 notifyDoneOnce）
+    await resendLostDoneNotifications().catch(e => console.error('补发完成通知出错:', e.message));
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 20000);
@@ -1679,5 +1827,6 @@ module.exports = function createOffline(deps) {
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
-      enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT } };
+      enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
+      notifyDoneOnce, resendLostDoneNotifications, saveStreamState } };
 };

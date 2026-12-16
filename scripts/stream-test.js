@@ -37,6 +37,7 @@ const deps = {
   tgSend: async () => {},
   downloadUrl: c => 'https://example.test/d/' + c,
   shareUrl: c => 'https://example.test/s/' + c,
+  playUrl: c => 'https://example.test/p/' + c,
   cfg: {}, saveCfg: () => {},
   getPrisma: () => null,
   ready: () => ({ ok: true }),
