@@ -69,28 +69,32 @@ const PRESET_CHANNELS_V3 = [
   },
 ];
 
-// 央视+湖南卫视预置（2026-12-16 实测）：央视官方 CDN（阿里/腾讯云）清单+分片 200、
-// H.264+AAC，优选 HD：CCTV-1 主清单最高 1080p，CCTV-6/8 最高 720p。
-// 注意央视 CDN 对海外 IP 地区限制，经华盛顿代理转发用户实测白屏；清单/分片带
-// CORS 头，播放器对这类域名默认手机直连，失败再自动切代理（见 play()）。
-// 湖南卫视芒果TV 官方 CDN 清单+分片 200（4K HEVC，部分手机浏览器可能解不了）。
-// 央视网/央视频主站流从海外服务器 403 地区限制，不放。
+// 央视+湖南卫视预置（2026-12-16 实测）：央视内地版官方 CDN（阿里/腾讯云）
+// 清单+分片 200、H.264+AAC。用户手机实测主清单（多码率）白屏播不了：主清单
+// 首档 1080p/3.2Mbps 起播慢、清单只有 3 个分片，叠加手机自动播放限制易卡白。
+// 改用单档 td 清单直达（CCTV-1 720p，CCTV-6/8 实测 960x540），起播快一截。
+// 央视 CDN 对海外 IP 地区限制，经华盛顿代理拉不到；清单/分片带 CORS 头，
+// 播放器对这类域名默认手机直连，失败再自动切代理（见 play()）。
+// 其他版本逐个实测：央视网/央视频主站流海外 403；cctvwbndbd 百度 CDN 版与
+// cctvtxyh5ca 腾讯 H5 版均 403；piccpndali 只有音频版；CGTN 西班牙语官方流
+// （espanol-livews/news.cgtn.com）清单或分片 404/空回复。均不放。
+// 湖南卫视芒果TV 官方 CDN 清单+分片 200（4K HEVC），用户实测顺畅。
 const PRESET_CHANNELS_V4 = [
   {
     name: 'CCTV-1 综合高清',
-    url: 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1/index.m3u8',
+    url: 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1td.m3u8',
     group: '央视',
     logo: '',
   },
   {
     name: 'CCTV-6 电影高清',
-    url: 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1/index.m3u8',
+    url: 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1_td.m3u8',
     group: '央视',
     logo: '',
   },
   {
     name: 'CCTV-8 电视剧高清',
-    url: 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1/index.m3u8',
+    url: 'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1_td.m3u8',
     group: '央视',
     logo: '',
   },
@@ -324,6 +328,30 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.group === '央视')) {
           await addChannels(PRESET_CHANNELS_V4);
         }
+        // 央视主清单版用户手机白屏：已入库的旧预置行一次性换成单档 td 清单
+        // （只换地址，收藏保留；用户删掉的频道不补回）
+        if (prisma) {
+          const doneTd = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v5_cctv_td'");
+          if (!doneTd.length) {
+            const swaps = [
+              ['CCTV-1 综合高清',
+                'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1/index.m3u8',
+                'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1td.m3u8'],
+              ['CCTV-6 电影高清',
+                'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1/index.m3u8',
+                'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv6_1_td.m3u8'],
+              ['CCTV-8 电视剧高清',
+                'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1/index.m3u8',
+                'https://ldocctvwbcdtxy.liveplay.myqcloud.com/ldocctvwbcd/cdrmldcctv8_1_td.m3u8'],
+            ];
+            for (const [name, oldUrl, newUrl] of swaps)
+              await prisma.$executeRawUnsafe(
+                'UPDATE tv_channels SET url=$1 WHERE name=$2 AND url=$3', newUrl, name, oldUrl);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v5_cctv_td','1') ON CONFLICT(key) DO NOTHING");
+          }
+        }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
     return seeding;
@@ -396,8 +424,16 @@ module.exports = function createTv(deps) {
         const src=mode==='proxy'?'/tv/proxy?u='+encodeURIComponent(c.url):c.url;
         const v=$('player');
         if(hls){hls.destroy();hls=null;}
+        // 手机自动播放限制：清单拉得慢的源（央视）等 MANIFEST_PARSED 再 play()
+        // 时点击手势已过期，有声自动播放被浏览器拦下，只剩白屏。先静音起播
+        // （静音自动播放不拦），出画面后自动恢复声音；恢复失败提示点一下。
+        v.muted=true;
         let started=false;
-        const onPlaying=()=>{started=true;if(seq===playSeq)$('now').textContent='▶️ 正在播放：'+c.name+(mode==='direct'?'（直连）':'');};
+        const onPlaying=()=>{started=true;if(seq!==playSeq)return;
+          $('now').textContent='▶️ 正在播放：'+c.name+(mode==='direct'?'（直连）':'');
+          setTimeout(()=>{if(seq!==playSeq)return;v.muted=false;
+            if(v.paused){v.muted=true;v.play().catch(()=>{});
+              $('perr').textContent='🔇 已静音播放，点画面开声音';}},400);};
         v.addEventListener('playing',onPlaying,{once:true});
         const fallback=why=>{
           if(seq!==playSeq||started)return;
@@ -409,21 +445,25 @@ module.exports = function createTv(deps) {
             $('perr').textContent='❌ 播放失败：'+why+'。直连和代理都试过了，源可能已失效或地区限制，换个频道试试。';
           }
         };
-        // 白屏看门狗：14 秒还没出画面就自动切换方式，不让用户对着白屏等
-        setTimeout(()=>{if(seq===playSeq&&!started&&v.readyState<2)fallback('长时间不出画面');},14000);
+        // 白屏看门狗：10 秒还没出画面就自动切换方式，不让用户对着白屏等
+        setTimeout(()=>{if(seq===playSeq&&!started&&v.readyState<2)fallback('长时间不出画面');},10000);
         v.onerror=()=>fallback('浏览器解不了这个源（格式不支持或源失效）');
         if(v.canPlayType('application/vnd.apple.mpegurl')&&!window.Hls){
           v.src=src;v.play().catch(()=>{});
           v.addEventListener('loadedmetadata',()=>{if(seq===playSeq)$('now').textContent='▶️ 正在播放：'+c.name;},{once:true});
         }else if(window.Hls&&Hls.isSupported()){
-          hls=new Hls({maxBufferLength:30,capLevelToPlayerSize:true,
+          hls=new Hls({maxBufferLength:20,capLevelToPlayerSize:true,
+            abrEwmaDefaultEstimate:800000,liveSyncDurationCount:2,
+            liveMaxLatencyDurationCount:5,
             manifestLoadingTimeOut:10000,levelLoadingTimeOut:10000,
+            fragLoadingTimeOut:15000,
             manifestLoadingMaxRetry:1,levelLoadingMaxRetry:1,fragLoadingMaxRetry:2});
           hls.loadSource(src);hls.attachMedia(v);
           hls.on(Hls.Events.MANIFEST_PARSED,()=>{v.play().catch(()=>{});});
           hls.on(Hls.Events.ERROR,(e,d)=>{
             if(!d.fatal)return;
-            if(d.type===Hls.ErrorTypes.NETWORK_ERROR)fallback('拉不到直播流（'+(d.details||'网络错误')+'）');
+            if(d.type===Hls.ErrorTypes.NETWORK_ERROR)fallback('拉不到直播流（'+(d.details||'网络错误')
+              +(d.response&&d.response.code?' HTTP '+d.response.code:'')+'）');
             else if(d.type===Hls.ErrorTypes.MEDIA_ERROR){hls.recoverMediaError();}
             else fallback('直播源格式不支持（'+(d.details||'')+'）');
           });
@@ -440,6 +480,8 @@ module.exports = function createTv(deps) {
           if(confirm('确定删除频道「'+(c?c.name:'这个频道')+'」吗？删了就没了。')){
             await fetch('/api/tv/channels/'+encodeURIComponent(d.dataset.del),{method:'DELETE'});load();}}
       });
+      $('player').addEventListener('click',()=>{const v=$('player');
+        if(v.muted){v.muted=false;$('perr').textContent='';}});
       ['q','grp','favOnly'].forEach(id=>$(id).addEventListener('input',render));
       $('useProxy').addEventListener('change',()=>{if(current)play(current);});
       $('addF').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);
