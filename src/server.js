@@ -463,7 +463,7 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background
 .qnow{align-self:center;font-weight:800;color:#7dd3fc;background:rgba(14,165,233,.14);border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:7px 13px;font-size:14px}
 input[type=range].vol{flex:1 1 160px;width:auto;min-width:140px;margin:0;padding:0;border:none;background:transparent;accent-color:#38bdf8;height:40px}
 .fold-head{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}.fold-head .cnt{margin-left:2px;padding:1px 9px;border-radius:999px;background:rgba(56,189,248,.2);border:1px solid rgba(140,190,255,.4);font-size:12px;font-weight:700}.fold-head .arrow{margin-left:auto;color:#9db8d6;transition:transform .25s;font-size:14px}.fold-head.open .arrow{transform:rotate(180deg)}.fold-body{display:none}.fold-body.open{display:block}
-.vwrap{position:relative}.vwrap video{display:block}.vtap{position:absolute;left:0;right:0;top:0;bottom:56px;z-index:2;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.vwrap{position:relative}.vwrap video{display:block;margin-bottom:0}.seekbar{position:absolute;left:8px;right:8px;bottom:52px;z-index:3;display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;background:rgba(2,12,27,.72);backdrop-filter:blur(6px);opacity:1;transition:opacity .35s}.seekbar input{flex:1;margin:0;padding:0;height:28px;accent-color:#38bdf8}.seekbar span{font-size:12px;color:#dbeafe;white-space:nowrap;font-variant-numeric:tabular-nums}body.ui-hidden .seekbar{opacity:0;pointer-events:none}.qbtn{touch-action:manipulation;-webkit-tap-highlight-color:transparent}.qbtn.switching{outline:2px solid #f59e0b}
 .playui,.playhead{max-height:900px;overflow:hidden;opacity:1;visibility:visible;transition:opacity .45s ease,max-height .45s ease,visibility .45s,padding .45s ease,margin .45s ease}
 body.ui-hidden .playui,body.ui-hidden .playhead{opacity:0;visibility:hidden;pointer-events:none;max-height:0}
 body.ui-hidden .topbar.playhead{padding-top:0;padding-bottom:0;margin-bottom:0;border-width:0}
@@ -853,7 +853,7 @@ app.get('/s/:code', async (req, res) => {
   // 播放设置（分辨率/音画同步/音量/家庭影院）折叠式：点标题展开，不占地方，记住开合状态
   const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（兼容档/分辨率 · 音画同步 · 音量 · 家庭影院）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
   const player = kind === 'video'
-    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></video><div class="vtap" id="vtap" title="点一下显示功能，双击暂停/播放"></div></div>`
+    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></video><div class="seekbar" id="seekbar"><span id="seekcur">0:00</span><input type="range" id="seekrange" min="0" max="1000" value="0" aria-label="播放进度"><span id="seekdur">0:00</span></div></div>`
     : kind === 'audio'
     ? `<audio id="player" controls crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></audio>`
     : kind === 'image'
@@ -911,17 +911,25 @@ app.get('/s/:code', async (req, res) => {
       document.addEventListener('pointerdown',poke,true);
       let lastMove=0;
       document.addEventListener('mousemove',()=>{const n=Date.now();if(n-lastMove>800){lastMove=n;poke();}});
-      const tap=document.getElementById('vtap');
-      if(tap){
-        // 未播放时单击画面直接播放（点击层盖住了原生大播放按钮，必须接管）；
-        // 播放中单击只显示功能，双击暂停。用短延时区分单/双击。
-        let tapTimer=null;
-        tap.addEventListener('click',e=>{
-          e.preventDefault();poke();
-          if(el.paused||el.ended){clearTimeout(tapTimer);tapTimer=null;el.play().catch(()=>{});return;}
-          if(tapTimer){clearTimeout(tapTimer);tapTimer=null;el.pause();return;}
-          tapTimer=setTimeout(()=>{tapTimer=null;},300);
-        });
+      // 不再用透明点击层盖画面（它会挡住原生 controls，点屏幕不显示进度条）；
+      // 点画面由原生播放器处理并显示进度条，下方自有进度条同步显示可拖动。
+      el.addEventListener('click',poke);
+      const sr=document.getElementById('seekrange'),sc=document.getElementById('seekcur'),sd=document.getElementById('seekdur');
+      const fmt=t=>{if(!isFinite(t)||t<0)t=0;const m=Math.floor(t/60),x=Math.floor(t%60);return m+':'+String(x).padStart(2,'0');};
+      let seeking=false;
+      const seekSync=()=>{if(!sr||seeking)return;const d=el.duration||0;
+        sr.value=d?Math.round(el.currentTime/d*1000):0;
+        if(sc)sc.textContent=fmt(el.currentTime);if(sd)sd.textContent=fmt(d);};
+      el.addEventListener('timeupdate',seekSync);
+      el.addEventListener('loadedmetadata',seekSync);
+      el.addEventListener('durationchange',seekSync);
+      if(sr){
+        sr.addEventListener('pointerdown',()=>{seeking=true;poke();});
+        sr.addEventListener('input',()=>{const d=el.duration||0;if(sc)sc.textContent=fmt(d*sr.value/1000);});
+        sr.addEventListener('change',()=>{const d=el.duration||0;
+          if(d)try{el.currentTime=d*sr.value/1000;}catch{}
+          seeking=false;poke();});
+        sr.addEventListener('pointerup',()=>{seeking=false;});
       }
     })();
     // 播放设置折叠：点标题展开/收起，记住状态
@@ -988,14 +996,22 @@ app.get('/s/:code', async (req, res) => {
       qbar.addEventListener('click',e=>{
         const b=e.target.closest('.qbtn');if(!b||b.disabled)return;
         const q=b.dataset.q,t=player.currentTime||0,wasPlaying=!player.paused;
-        window.__curQ=q;
-        player.src=(window.__lineBase||'')+'/p/'+code+(q?'?q='+q:'');mark(q);
-        player.addEventListener('loadedmetadata',function h(){
-          player.removeEventListener('loadedmetadata',h);
-          try{player.currentTime=t;}catch{}
-          if(wasPlaying)player.play().catch(()=>{});
-        });
+        window.__curQ=q;mark(q);
+        const qn=document.getElementById('qnow');
+        if(qn)qn.textContent='正在切换：'+qName(q)+'…';
+        b.classList.add('switching');
+        document.body.classList.remove('ui-hidden');
+        let done=false;
+        const finish=()=>{if(done)return;done=true;b.classList.remove('switching');
+          if(qn)qn.textContent='当前：'+qName(q);
+          try{if(Math.abs(player.currentTime-t)>1)player.currentTime=t;}catch{}
+          if(wasPlaying)player.play().catch(()=>{});};
+        player.addEventListener('loadedmetadata',finish,{once:true});
+        player.addEventListener('canplay',finish,{once:true});
+        setTimeout(finish,6000);
+        player.src=(window.__lineBase||'')+'/p/'+code+(q?'?q='+q:'');
         player.load();
+        if(wasPlaying)player.play().catch(()=>{});
       });
       const label=v=>{const n=v.quality===1080?'兼容档':v.quality+'p';
         return v.status==='done'?n
