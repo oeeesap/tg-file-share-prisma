@@ -45,7 +45,12 @@ function ffmpegArgs(inputUrl, quality) {
     '-maxrate', p.maxrate, '-bufsize', p.bufsize,
     '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', // 固定关键帧：拖进度/切档位定位准
     '-threads', '1', // 1GB/1vCPU 实例：单线程+nice，不和下载抢爆
-    '-c:a', 'aac', '-b:a', p.audio, '-ac', '2',
+    // 音画同步：aresample async 吸收源音频时间戳漂移/起始偏移，first_pts=0 对齐音视频起点，
+    // avoid_negative_ts 把 AAC priming 的负时间戳归零，防手机播放口型对不上
+    '-af', 'aresample=async=1000:first_pts=0',
+    '-c:a', 'aac', '-b:a', p.audio, '-ac', '2', '-ar', '48000',
+    '-fps_mode', 'cfr', '-avoid_negative_ts', 'make_zero',
+    '-max_muxing_queue_size', '4096',
     '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
     '-frag_duration', '4000000', '-min_frag_duration', '2000000',
     '-f', 'mp4', 'pipe:1'];

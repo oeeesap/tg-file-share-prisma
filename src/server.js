@@ -702,8 +702,14 @@ app.get('/s/:code', async (req, res) => {
     <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
     ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" aria-pressed="false" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
     </div>` : '';
+  const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
+    <span class="qnow" id="syncnow">音画同步：0.0s</span>
+    <button type="button" class="qbtn" data-sync="-0.1">声音提前 0.1s</button>
+    <button type="button" class="qbtn" data-sync="0.1">声音延后 0.1s</button>
+    <button type="button" class="qbtn" data-sync="reset">重置</button>
+    </div>` : '';
   const player = kind === 'video'
-    ? `<video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>${qualityBar}`
+    ? `<video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video>${qualityBar}${syncBar}`
     : kind === 'audio'
     ? `<audio controls preload="metadata" src="/p/${row.shortCode}"></audio>`
     : kind === 'image'
@@ -772,6 +778,46 @@ app.get('/s/:code', async (req, res) => {
         }catch{setTimeout(poll,15000);}
       };
       if(qbar.querySelector('.qbtn[disabled]'))setTimeout(poll,8000);
+      // 音画同步微调：原文件时间戳正常时不用动；手机解码漂移/源片固定偏移时，
+      // 启用独立音轨（同地址）按偏移播放，视频静音，漂移超 0.35s 自动校正。
+      // 正偏移=声音延后，负偏移=声音提前；按文件记住，下次打开自动生效。
+      const syncbar=document.getElementById('syncbar'),syncnow=document.getElementById('syncnow');
+      let syncOff=parseFloat(localStorage.getItem('avsync:'+code)||'0')||0;
+      let syncAudio=null;
+      const syncLabel=()=>{if(syncnow)syncnow.textContent='音画同步：'+(syncOff>0?'+':'')+syncOff.toFixed(1)+'s'+(syncOff?'（已微调）':'');};
+      const syncAlign=force=>{
+        if(!syncAudio)return;
+        const target=Math.max(0,(player.currentTime||0)+syncOff);
+        if(force||Math.abs(syncAudio.currentTime-target)>0.35){try{syncAudio.currentTime=target;}catch{}}
+      };
+      const syncEnable=()=>{
+        if(syncAudio||!syncOff)return;
+        syncAudio=document.createElement('audio');
+        syncAudio.preload='auto';syncAudio.src=player.currentSrc||player.src;
+        syncAudio.style.display='none';document.body.appendChild(syncAudio);
+        player.muted=true;
+        syncAudio.addEventListener('loadedmetadata',()=>{syncAlign(true);if(!player.paused)syncAudio.play().catch(()=>{});});
+        player.addEventListener('play',()=>{syncAlign(true);syncAudio.play().catch(()=>{});});
+        player.addEventListener('pause',()=>syncAudio.pause());
+        player.addEventListener('seeked',()=>syncAlign(true));
+        player.addEventListener('ratechange',()=>{syncAudio.playbackRate=player.playbackRate;});
+        setInterval(()=>{if(syncAudio&&!player.paused&&!syncAudio.paused)syncAlign(false);},2000);
+      };
+      const syncApply=()=>{
+        syncLabel();
+        localStorage.setItem('avsync:'+code,String(syncOff));
+        if(!syncOff){if(syncAudio){syncAudio.pause();syncAudio.remove();syncAudio=null;}player.muted=false;return;}
+        syncEnable();syncAlign(true);
+        if(syncAudio&&!player.paused)syncAudio.play().catch(()=>{});
+      };
+      if(syncbar)syncbar.addEventListener('click',e=>{
+        const b=e.target.closest('[data-sync]');if(!b)return;
+        syncOff=b.dataset.sync==='reset'?0:Math.max(-3,Math.min(3,Math.round((syncOff+parseFloat(b.dataset.sync))*10)/10));
+        syncApply();
+      });
+      syncLabel();if(syncOff)syncEnable();
+      // 切分辨率时独立音轨跟着换源
+      qbar.addEventListener('click',()=>{if(syncAudio)setTimeout(()=>{syncAudio.src=player.src;syncAudio.load();},50);});
     }</script>`));
 });
 
