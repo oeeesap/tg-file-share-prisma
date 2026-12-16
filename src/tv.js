@@ -49,6 +49,25 @@ const PRESET_CHANNELS_V2 = [
   },
 ];
 
+// 台湾影视预置（2026-12-16 实测）：公视/华视/民视/台视主频官方流多为地区限制或
+// 仅 YouTube 直播，无公开可直连 HLS；改放大爱一台（大爱剧场，官方 CDN，
+// 清单/分片需带官网 Referer，代理已补，实测 200）与好消息综合台 GOOD TV
+// （官方 streamingfast 流，实测清单/分片 200）。
+const PRESET_CHANNELS_V3 = [
+  {
+    name: '大爱一台（大爱剧场）',
+    url: 'https://pulltv1.wanfudaluye.com/live/tv1.m3u8',
+    group: '台湾影视',
+    logo: '',
+  },
+  {
+    name: 'GOOD TV 好消息综合台',
+    url: 'https://live.streamingfast.net/osmflivech1.m3u8',
+    group: '台湾影视',
+    logo: '',
+  },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -202,7 +221,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -246,6 +265,18 @@ module.exports = function createTv(deps) {
           }
         } else if (!mem.some(c => c.group === '香港影视')) {
           await addChannels(PRESET_CHANNELS_V2);
+        }
+        // 台湾影视预置只补一次，规则同香港影视
+        if (prisma) {
+          const doneTw = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v3_tw'");
+          if (!doneTw.length) {
+            await addChannels(PRESET_CHANNELS_V3);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v3_tw','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '台湾影视')) {
+          await addChannels(PRESET_CHANNELS_V3);
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
@@ -401,8 +432,14 @@ module.exports = function createTv(deps) {
       try {
         const target = String(req.query.u || '');
         if (!target) return res.status(400).send('missing u');
+        const extraHeaders = {};
+        try {
+          // 大爱官方 CDN 按 Referer 防盗链，代理补官网 Referer 才能取清单/分片
+          if (new URL(target).hostname.endsWith('.wanfudaluye.com'))
+            extraHeaders.Referer = 'https://www.daai.tv/';
+        } catch {}
         const { res: up, finalUrl } = await safeFetch(target, {
-          headers: req.headers.range ? { Range: req.headers.range } : {},
+          headers: { ...extraHeaders, ...(req.headers.range ? { Range: req.headers.range } : {}) },
           signal: AbortSignal.timeout(30000),
         });
         if (!up.ok && up.status !== 206)
