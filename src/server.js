@@ -139,7 +139,15 @@ async function tg(method, body) {
   return r.json().catch(() => null);
 }
 async function tgSend(chatId, text, replyTo) {
-  return tg('sendMessage', { chat_id: chatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(() => null);
+  // 完成通知不能发了不管：失败重试并打日志（之前 fire-and-forget+吞错，
+  // 重启/网络抖动时完成消息悄悄丢了，用户私聊收不到完整版链接）
+  for (let a = 0; a < 3; a++) {
+    const j = await tg('sendMessage', { chat_id: chatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(e => ({ ok: false, description: e.message }));
+    if (j?.ok) return j;
+    console.error('tgSend 失败', a + 1, j?.description || '无响应');
+    await new Promise(r => setTimeout(r, 2000 * (a + 1)));
+  }
+  return null;
 }
 // webhook 必须绑到当前实例域名：换实例/重启恢复配置后若不重绑，机器人消息还会发到旧实例
 // （2026-12-16 实测：新实例 setup 保存时 BOT_TOKEN 还没从 Prisma 恢复，webhook 没绑，机器人一直回旧实例的错）

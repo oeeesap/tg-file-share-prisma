@@ -369,7 +369,7 @@ module.exports = function createOffline(deps) {
           progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
           mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
           chunkCount: Number(r.chunk_count || 0), chunksJson: r.chunks_json || '',
-          streamState: r.stream_state || '', createdAt: r.created_at }));
+          streamState: r.stream_state || '', createdAt: r.created_at, updatedAt: r.updated_at }));
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
     },
@@ -650,7 +650,11 @@ module.exports = function createOffline(deps) {
     if (notifyId(chatId)) {
       const lines = rows.map(r =>
         `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n▶️ 播放地址：${playUrl(r.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`);
-      tgSend(notifyId(chatId), lines.join('\n\n')).catch(() => {});
+      const sent = await tgSend(notifyId(chatId), lines.join('\n\n')).catch(() => null);
+      if (sent?.ok) {
+        const st = parseJsonSafe(task.streamState, {}); st.notifiedDone = true;
+        await saveStreamState(task, st);
+      } else console.error('完成通知发送失败，重启后会补发', task.name);
     }
     fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
   }
@@ -1560,6 +1564,26 @@ module.exports = function createOffline(deps) {
       await taskStore.update(t.id, { status: 'queued',
         error: `排队中：重启后恢复，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
     }
+    // 补发丢失的完成通知：done 但没标记 notifiedDone 的，只补最近一条（3 小时内），
+    // 更早的标记已通知不重复刷屏。完成消息曾因 fire-and-forget 在重启时丢掉。
+    try {
+      const done = tasks.filter(t => t.status === 'done' && t.shareCode
+        && !parseJsonSafe(t.streamState, {}).notifiedDone)
+        .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
+      for (let i = 0; i < done.length; i++) {
+        const t = done[i];
+        const recent = Date.now() - new Date(t.updatedAt || t.createdAt).getTime() < 3 * 3600 * 1000;
+        if (i === 0 && recent && notifyId(null)) {
+          const sent = await tgSend(notifyId(null),
+            `✅ 离线下载完成：${t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`).catch(() => null);
+          console.log('补发完成通知', t.name, sent?.ok ? '成功' : '失败');
+          if (!sent?.ok) continue;
+        }
+        const st = parseJsonSafe(t.streamState, {}); st.notifiedDone = true;
+        t.streamState = JSON.stringify(st);
+        await taskStore.update(t.id, { streamState: t.streamState }).catch(() => {});
+      }
+    } catch (e) { console.error('补发完成通知出错:', e.message); }
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 20000);
