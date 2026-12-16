@@ -305,7 +305,7 @@ const transcode = require('./transcode')({
   getPrisma: () => prisma,
   listShares: limit => store.list(limit),
   inputUrlFor: row => `http://127.0.0.1:${PORT}/p/${row.shortCode}`,
-  isDownloadBusy: () => offline.health().active || 0,
+  isDownloadBusy: () => offline.health(),
 });
 onShareSaved = row => transcode.enqueueShare(row);
 

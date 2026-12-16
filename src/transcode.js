@@ -13,8 +13,8 @@ const QUALITIES = [720, 480];
 // 码率上限按档位封顶：720p 2.5Mbps / 480p 1.2Mbps，手机流量和弱网都流畅，
 // CRF 保画质、maxrate 防码率尖峰把播放缓冲冲卡。
 const PRESETS = {
-  720: { crf: 23, maxrate: '2500k', bufsize: '5000k', audio: '128k' },
-  480: { crf: 24, maxrate: '1200k', bufsize: '2400k', audio: '96k' },
+  720: { crf: 22, maxrate: '2500k', bufsize: '5000k', audio: '128k' },
+  480: { crf: 23, maxrate: '1200k', bufsize: '2400k', audio: '96k' },
 };
 const FFMPEG_URL = 'https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz';
 
@@ -40,7 +40,7 @@ function ffmpegArgs(inputUrl, quality) {
     '-i', inputUrl,
     '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
     '-vf', `scale=w=-2:h='min(${quality},ih)'`,
-    '-c:v', 'libx264', '-preset', 'superfast', '-profile:v', 'high', '-level', '4.1',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-x264-params', 'threads=1:lookahead-threads=1:sliced-threads=0', '-profile:v', 'high', '-level', '4.1',
     '-pix_fmt', 'yuv420p', '-crf', String(p.crf),
     '-maxrate', p.maxrate, '-bufsize', p.bufsize,
     '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', // 固定关键帧：拖进度/切档位定位准
@@ -174,8 +174,12 @@ module.exports = function createTranscode(deps) {
 
   async function pump() {
     if (running || !queue.length) return;
-    // 下载占满 2 个名额时先不转码，等下载空一点；1 个下载时单线程 nice 转码可共存
-    if (isDownloadBusy() >= 2) { schedulePump(30000); return; }
+    // 流式下载(WebTorrent)+转码同跑实测把 1GB 实例挤爆重启（2026-12-16）：
+    // 有流式下载时转码排队等待，下载结束自动开始；普通下载时单线程 nice 可共存
+    const busy = isDownloadBusy();
+    const streaming = typeof busy === 'object' ? (busy.streaming || 0) : 0;
+    const active = typeof busy === 'object' ? (busy.active || 0) : busy;
+    if (streaming > 0 || active >= 2) { schedulePump(30000); return; }
     if (process.memoryUsage().rss > 620 * 1048576) { schedulePump(30000); return; }
     const job = queue.shift();
     queuedKeys.delete(keyOf(job.code, job.quality));
