@@ -30,8 +30,18 @@ cd /tmp/app
 npm install --omit=dev --ignore-scripts
 npm install prisma@^6 --no-save --ignore-scripts
 npx prisma generate
-# /tmp 是 tmpfs 占内存：清 npm 缓存把内存还给下载引擎（tmp 只剩约 140MB 时 apt+引擎会 OOM 崩循环）
-npm cache clean --force >/dev/null 2>&1; rm -rf /root/.npm /tmp/app.tgz; df -h /tmp /data || true
+# /tmp 是 tmpfs 占内存：清缓存+删用不上的大文件，把内存还给下载引擎
+# （2026-12-16 实测 tmp 已用约 462MB，node RSS 再涨就 OOM 约 30 分钟重启一次）
+npm cache clean --force >/dev/null 2>&1; rm -rf /root/.npm /tmp/app.tgz
+# Prisma 其他数据库的 wasm 引擎用不上（本项目只用 Postgres），约 43MB
+rm -f /tmp/app/node_modules/@prisma/client/runtime/*cockroachdb* \
+      /tmp/app/node_modules/@prisma/client/runtime/*mysql* \
+      /tmp/app/node_modules/@prisma/client/runtime/*sqlite* \
+      /tmp/app/node_modules/@prisma/client/runtime/*sqlserver* 2>/dev/null
+find /tmp/app/node_modules -name '*.map' -delete 2>/dev/null
+# Node 头文件/文档/corepack 运行时用不上
+rm -rf /tmp/node/include /tmp/node/share /tmp/node/lib/node_modules/corepack 2>/dev/null
+df -h /tmp /data || true
 export DATA_DIR PORT="${PORT:-3000}" RESTART_ON_SETUP=1
 while true; do
   # 从 /setup 保存的配置里读 DATABASE_URL（环境变量优先）
@@ -45,7 +55,7 @@ while true; do
     echo "未配置 DATABASE_URL：打开 /setup 填 Prisma 连接串"
   fi
   # 限堆防 OOM 拖垮整实例；node 崩了原地重启（不退出实例，避免每次崩溃都重装 npm/apt 吃光 1GB 内存循环）
-  node --max-old-space-size=512 src/server.js
+  node --max-old-space-size=256 src/server.js
   code=$?
   if [ "$code" = "42" ]; then echo "配置已更新，重启生效"; continue; fi
   echo "node 退出 code=$code，5 秒后原地重启（任务在库里，重启后走排队恢复）"

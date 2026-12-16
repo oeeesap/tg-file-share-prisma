@@ -168,7 +168,9 @@ module.exports = function createOffline(deps) {
   // 排队机制：最多 2 个任务同时下载，第三个起 queued 等前面完成/失败/取消后自动开始。
   // 1GB 内存实例上电驴+磁力+大文件流式全并发会 OOM 崩溃循环（2026-12-16 实测），重启恢复也走队列。
   const MAX_CONCURRENT = 2;
+  const MAX_STREAM_CONCURRENT = 1; // 流式(WebTorrent)最吃内存，同时只跑 1 个，另一个名额留给电驴/aria2
   const activeTasks = new Set(); // 占着下载名额的任务 id（含电驴，电驴不在 running 里）
+  const activeStreamTasks = new Set(); // 其中走边下边转存的任务 id
   const pendingCtx = new Map(); // id -> {req, chatId} 排队任务的通知上下文
   let amuleProc = null;
   let amuleStarting = null;
@@ -181,8 +183,9 @@ module.exports = function createOffline(deps) {
   const RESERVE_BYTES = 16 * 1024 * 1024; // 留给配置/日志/控制文件的余量
   // 边下边转存阈值：文件大于它（或大于当时可用空间）就走流式，不再被卷大小卡死
   const STREAM_THRESHOLD = Number(process.env.STREAM_THRESHOLD_MB || 700) * 1024 * 1024;
-  const STREAM_STORE_CAP = 32 * 1024 * 1024; // 内存分片存储上限，超过就限速下载
-  const STREAM_STORE_LOW = 12 * 1024 * 1024; // 降到这里以下放开限速
+  const STREAM_STORE_CAP = 16 * 1024 * 1024; // 内存分片存储上限，超过就暂停下载等转存排空
+  const STREAM_STORE_LOW = 6 * 1024 * 1024; // 降到这里以下恢复下载
+  const STREAM_WINDOW_BYTES = 12 * 1024 * 1024; // 只选读指针前方这么多 piece，防冷门种子后面的片先下完囤在内存里把实例撑爆
   const fmtMB = n => (Math.max(0, Number(n) || 0) / 1048576).toFixed(1) + 'MB';
   function diskInfo(dir) {
     try {
@@ -511,6 +514,7 @@ module.exports = function createOffline(deps) {
       this.onProgress = null; // (uploader) => {} 外层写任务备注
     }
     async persist(note) {
+      this.task.uploadedBytes = this.uploaded; this.task.chunkCount = this.chunks.length;
       const pct = this.fileSize ? Math.min(99, Math.round(this.uploaded / this.fileSize * 100)) : 0;
       await taskStore.update(this.task.id, {
         mode: 'stream', uploadedBytes: this.uploaded, chunkCount: this.chunks.length,
@@ -720,7 +724,7 @@ module.exports = function createOffline(deps) {
         'udp://tracker.openbittorrent.com:6969/announce', 'https://tracker.tamersunion.org:443/announce',
         'http://tracker.dler.org:6969/announce',
       ];
-      client = new WebTorrent({ maxConns: 20, uploadLimit: 256 * 1024 });
+      client = new WebTorrent({ maxConns: 8, uploadLimit: 64 * 1024 }); // 连接越多 peer 缓冲越吃内存，1GB 实例收着点
       handle.client = client;
       client.on('error', e => console.error('webtorrent client error:', e.message));
       let input = task.link;
@@ -731,16 +735,21 @@ module.exports = function createOffline(deps) {
       const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore });
       await taskStore.update(task.id, { mode: 'stream',
         error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
-      // 找源状态 + 无进度超时（30 分钟没任何下载进展才判失败）
+      // 找源/下载状态常显：源数、已下、已转存每 15 秒写备注，别让用户只看到“链接中”。
+      // 之前只在没拿到元数据时写备注，带 .torrent 元数据重启的任务永远不更新源数（2026-12-16 实测）。
       let lastProgressAt = Date.now(); let lastDownloaded = 0;
       const noteTimer = setInterval(() => {
         if (handle.cancelled) return;
         const dl = torrent.downloaded || 0;
         if (dl > lastDownloaded) { lastDownloaded = dl; lastProgressAt = Date.now(); }
-        if (!torrent.metadata) {
-          taskStore.update(task.id, { error: `找源/获取文件信息中：已连接 ${torrent.numPeers || 0} 个源，还没拿到文件信息（无入站端口，冷门文件可能很久）` }).catch(() => {});
-        }
+        const peers = torrent.numPeers || 0;
+        const speed = fmtMB(torrent.downloadSpeed || 0) + '/s';
+        const note = !torrent.metadata
+          ? `找源/获取文件信息中：已连接 ${peers} 个源，还没拿到文件信息（无入站端口，冷门文件可能很久）`
+          : `边下边转存中：已连接 ${peers} 个源，速度 ${speed}，已下 ${fmtMB(dl)}${task.size ? ' / 共 ' + fmtMB(task.size) : ''}，已转存 ${fmtMB(task.uploadedBytes || 0)}（${task.chunkCount || 0} 片）`;
+        taskStore.update(task.id, { error: note }).catch(() => {});
       }, 15000);
+      handle.noteTimer = noteTimer;
       try {
         await new Promise((resolve, reject) => {
           const stall = setInterval(() => {
@@ -762,14 +771,17 @@ module.exports = function createOffline(deps) {
           torrent.on('metadata', () => { clearInterval(stall); resolve(); });
           torrent.on('error', e => { clearInterval(stall); reject(new Error('磁力下载出错：' + e.message)); });
         });
-      } finally { clearInterval(noteTimer); }
-      if (handle.cancelled) return;
+      } catch (e) { clearInterval(noteTimer); throw e; }
+      if (handle.cancelled) { clearInterval(noteTimer); return; }
       const store = EvictStore.last;
-      let throttled = false;
+      // 内存分片硬上限：超了直接暂停种子等转存排空（只限速 128K 仍会慢慢囤满，约 30 分钟 OOM 重启，2026-12-16 实测 RSS 每分钟涨约 30MB）
+      let pausedForStore = false;
       if (store) store.onBytes = bytes => {
-        if (bytes > STREAM_STORE_CAP && !throttled) { throttled = true; client.throttleDownload(128 * 1024); }
-        else if (bytes < STREAM_STORE_LOW && throttled) { throttled = false; client.throttleDownload(-1); }
+        if (bytes > STREAM_STORE_CAP && !pausedForStore) { pausedForStore = true; try { torrent.pause(); } catch {} }
+        else if (bytes < STREAM_STORE_LOW && pausedForStore) { pausedForStore = false; try { torrent.resume(); } catch {} }
       };
+      // 取消整种选择：默认全选会把读指针后面的片也下下来囤内存；下面按窗口逐段选
+      try { torrent.deselect(0, torrent.pieces.length - 1, false); } catch {}
       const total = torrent.length;
       if (total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
       task.size = total;
@@ -808,12 +820,47 @@ module.exports = function createOffline(deps) {
             `边下边转存中：${fileName} 已转存 ${fmtMB(up.uploaded)}（${up.chunks.length} 片）/ 共 ${fmtMB(file.length)}，已连接 ${torrent.numPeers || 0} 个源，速度 ${fmtMB(torrent.downloadSpeed || 0)}/s` }).catch(() => {});
         };
         await saveStreamState(task, st);
-        const rs = file.createReadStream({ start: uploader.uploaded });
-        for await (const data of rs) {
-          if (handle.cancelled) { rs.destroy(); return; }
-          await uploader.write(data);
-          if (store) store.evictBefore(Math.floor((file.offset + uploader.received) / torrent.pieceLength) - 2);
+        // 窗口选片顺序读：只选读指针前方约 12MB 的 piece。
+        // file.createReadStream 会整文件高优先全选，冷门种子前面片没源、后面片先下完，
+        // 全囤在内存分片存储里，RSS 约每分钟涨 30MB、半小时 OOM 重启、找源从头来（2026-12-16 实测）。
+        // 断点续传：从已转存偏移 uploader.uploaded 开始读，已转存分片不重下；
+        // 已下但未攒满 4MB 转存的部分重启后会重下这一小段（最多约一个窗口）。
+        const pieceLen = torrent.pieceLength;
+        const startPiece = Math.floor((file.offset + uploader.uploaded) / pieceLen);
+        const endPiece = Math.floor((file.offset + file.length - 1) / pieceLen);
+        const windowPieces = Math.max(2, Math.ceil(STREAM_WINDOW_BYTES / pieceLen));
+        let selFrom = -1, selTo = -1;
+        const selectWindow = cur => {
+          const from = Math.min(cur, endPiece);
+          const to = Math.min(endPiece, from + windowPieces - 1);
+          if (from === selFrom && to === selTo) return;
+          if (selFrom >= 0) { try { torrent.deselect(selFrom, selTo, true); } catch {} }
+          try { torrent.select(from, to, true); } catch {}
+          try { torrent.critical(from, Math.min(endPiece, from + 2)); } catch {}
+          selFrom = from; selTo = to;
+        };
+        let pos = uploader.uploaded; // 文件内偏移
+        while (pos < file.length) {
+          if (handle.cancelled) return;
+          const piece = Math.floor((file.offset + pos) / pieceLen);
+          selectWindow(piece);
+          if (!torrent.bitfield || !torrent.bitfield.get(piece)) {
+            // 等这一片：源数备注由 noteTimer 每 15 秒更新
+            await new Promise(r => setTimeout(r, 1000));
+            continue;
+          }
+          const buf = await new Promise((resolve, reject) =>
+            torrent.store.get(piece, {}, (err, b) => err ? reject(err) : resolve(b)));
+          const pieceStartInFile = piece * pieceLen - file.offset;
+          const from = Math.max(0, pos - pieceStartInFile);
+          const to = Math.min(buf.length, file.length - pieceStartInFile);
+          if (to > from) {
+            await uploader.write(buf.subarray(from, to));
+            pos += to - from;
+          } else pos = pieceStartInFile + buf.length;
+          if (store) store.evictBefore(piece); // 读过的片立刻淘汰，不囤内存
         }
+        if (selFrom >= 0) { try { torrent.deselect(selFrom, selTo, true); } catch {} }
         if (handle.cancelled) return;
         const row = await finishStreamFile(task, uploader, fileName, file.length, req);
         rows.push(row);
@@ -844,12 +891,14 @@ module.exports = function createOffline(deps) {
       }
       if (!handle.cancelled) failTask(task, e.message, chatId);
     } finally {
+      if (handle.noteTimer) clearInterval(handle.noteTimer);
       if (client) client.destroy(() => {});
       if (running.get(task.id) === handle) running.delete(task.id);
     }
   }
   function startStream(task, req, chatId) {
     task.mode = 'stream';
+    activeStreamTasks.add(task.id); // aria2 中途切流式也占流式名额
     const p = task.kind === 'http' ? runHttpStream(task, req, chatId) : runBtStream(task, req, chatId);
     p.catch(e => failTask(task, e.message, chatId));
   }
@@ -1074,6 +1123,9 @@ module.exports = function createOffline(deps) {
   }
 
   // ---------- 排队调度：最多 MAX_CONCURRENT 个同时下载 ----------
+  // 是否走边下边转存（流式同时只跑 1 个，防两个 WebTorrent 把内存挤爆）
+  const isStreamTask = t => streamable(t.kind) && (t.mode === 'stream' || shouldStream(t.size)
+    || (t.kind === 'http' && !t.size) || ((t.kind === 'magnet-bt' || t.kind === 'torrent') && !t.size));
   let scheduling = false;
   async function scheduleQueue() {
     if (scheduling) return;
@@ -1083,9 +1135,11 @@ module.exports = function createOffline(deps) {
         const tasks = await taskStore.list(50).catch(() => []);
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
-        if (!queued.length) break;
-        const next = queued[0];
+        // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
+        const next = queued.find(t => !(isStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT));
+        if (!next) break;
         activeTasks.add(next.id);
+        if (isStreamTask(next)) activeStreamTasks.add(next.id);
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading';
@@ -1119,6 +1173,7 @@ module.exports = function createOffline(deps) {
   }
   // 释放名额并让下一个排队任务开始（完成/失败/取消都走这里，重复调用无害）
   function releaseTask(id) {
+    activeStreamTasks.delete(id);
     if (activeTasks.delete(id)) console.log('离线任务释放名额', id, 'active=' + activeTasks.size);
     pendingCtx.delete(id);
     setTimeout(() => scheduleQueue().catch(() => {}), 500);
@@ -1183,7 +1238,8 @@ module.exports = function createOffline(deps) {
       if (!(await ensureAmule())) throw new Error(state.error || '电驴引擎没起来');
       const res = await njCmd(['--remote', 'add', task.link]);
       if (!res.ok) throw new Error('njMule 添加失败：' + res.out.slice(0, 200));
-      await taskStore.update(task.id, { status: 'downloading', error: '' });
+      await taskStore.update(task.id, { status: 'downloading',
+        error: '电驴找源中：已交给电驴引擎，正在连接服务器/Kad 找源（源数稍后显示）' });
     } else if (streamable(task.kind) && (task.mode === 'stream' || shouldStream(task.size)
       || (task.kind === 'http' && /^https?:/i.test(task.link) && !task.size)
       || ((task.kind === 'magnet-bt' || task.kind === 'torrent') && !hasBin('aria2c')))) {
@@ -1235,13 +1291,23 @@ module.exports = function createOffline(deps) {
           } catch (e) { await failTask(task, '转存电报失败：' + e.message); }
           continue;
         }
-        // 进度：从 show dl 输出里找含 hash 或文件名的段落
+        // 进度+源数：从 downloads 输出里找含 hash 或文件名的段落。
+        // njMule 源数格式是“正在发送/已知源”如 6/48；解析不到也要写备注，别只显示链接中。
         const lines = show.out.split('\n');
         const idx = lines.findIndex(l => (task.hash && l.toLowerCase().includes(task.hash)) || l.includes(task.name));
         if (idx >= 0) {
           const seg = lines.slice(idx, idx + 3).join(' ');
           const pct = seg.match(/(\d+(?:\.\d+)?)\s*%/);
-          if (pct) await taskStore.update(task.id, { progress: Math.min(99, Number(pct[1])) });
+          const src = seg.match(/(\d+)\s*\/\s*(\d+)(?!\s*%)/);
+          const speed = seg.match(/([\d.]+)\s*(KB|MB|KiB|MiB)\/s/i);
+          const patch = {};
+          if (pct) patch.progress = Math.min(99, Number(pct[1]));
+          patch.error = src
+            ? `电驴下载中：已连接 ${src[2]} 个源（${src[1]} 个正在发送）${speed ? '，速度 ' + speed[1] + speed[2] + '/s' : ''}${pct ? '，已下 ' + pct[1] + '%' : '，还没开始下文件'}（无入站端口是 LowID，冷门文件可能很久）`
+            : `电驴找源中：已连上电驴网络，正在找源${pct ? '，已下 ' + pct[1] + '%' : '，还没开始下文件'}（无入站端口是 LowID，冷门文件可能很久）`;
+          await taskStore.update(task.id, patch);
+        } else {
+          await taskStore.update(task.id, { error: '电驴找源中：任务已交给电驴引擎，正在连接服务器/Kad 找源（无入站端口是 LowID，冷门文件可能很久）' }).catch(() => {});
         }
       }
     } catch (e) { console.error('offline poll:', e.message); }
@@ -1311,7 +1377,7 @@ module.exports = function createOffline(deps) {
     }
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
-    setInterval(poll, 30000);
+    setInterval(poll, 20000);
     poll().catch(() => {});
   }
 
@@ -1387,6 +1453,8 @@ module.exports = function createOffline(deps) {
     health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
+      activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
+      streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
