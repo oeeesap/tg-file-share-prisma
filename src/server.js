@@ -13,6 +13,8 @@ const path = require('path');
 const express = require('express');
 const multer = require('multer');
 
+process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
+process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
 const PORT = Number(process.env.PORT || 3000);
 // 配置：环境变量优先，其次 /setup 页面保存到持久卷的 config.json（不回显、不进仓库）
 const DATA_DIR = process.env.DATA_DIR || '/data';
@@ -425,10 +427,10 @@ app.get('/', requireAuthPage, async (req, res) => {
       otaskerr.textContent='';
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间约 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
       otasks.innerHTML=j.tasks.map(t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
-      const searching=['downloading','queued','uploading'].includes(t.status)&&!(pct>0);
-      const bar='<div class="pbar"><div class="pfill '+(searching?'searching':t.status==='done'?'done':['failed','cancelled'].includes(t.status)?'failed':'')+'" style="width:'+pct+'%"></div></div>';
+      const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
+      const bar='<div class="pbar"><div class="pfill '+((searching||queued)?'searching':t.status==='done'?'done':['failed','cancelled'].includes(t.status)?'failed':'')+'" style="width:'+pct+'%"></div></div>';
       return '<div class="row"><div style="flex:1;min-width:0">'+escH(t.name)+'<br><small>'
-      +(searching?'🔎 找源/获取文件信息中（还没开始下文件）· 0%'
+      +(queued?'⏳ 排队中（前面完成自动开始）· '+Math.round(pct)+'%':searching?'🔎 找源/获取文件信息中（还没开始下文件）· 0%'
         :(stTxt[t.status]||t.status)+' · 已下 '+Math.round(pct)+'%')
       +(t.mode==='stream'?' · 边下边转存':'')
       +(t.uploadedBytes>0?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
@@ -459,7 +461,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       clearTimeout(timer);
       const j=await r.json().catch(()=>({}));
       // 不清空输入框：清掉看起来像“闪一下不见了”，留着方便核对/重试，重复提交服务端会提示已在下载
-      oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):j.retried?('✅ 之前失败的任务已重新开始：'+j.task.name+'，已下部分续传，看下面任务列表进度'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址'))
+      oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):j.retried?('✅ 之前失败的任务已重新开始：'+j.task.name+'，已下部分续传，看下面任务列表进度'):(j.task.status==='queued'?('⏳ 已排队：'+j.task.name+'，前面任务完成自动开始（最多2个同时下载），下好后机器人会回下载地址'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址')))
         :('❌ 提交失败：'+(j.error||'服务器返回 '+r.status)+'。地址还留在框里，可以再点一次。');
       }catch(err){oout.textContent='❌ 提交失败：'+(err.name==='AbortError'?'等太久没回应':err.message)+'。地址还留在框里，可以再点一次。';}
       btn.disabled=false;btn.textContent='开始离线下载';
@@ -755,7 +757,7 @@ app.post('/webhook', async (req, res) => {
     }
     if (text.startsWith('/offline')) {
       const tasks = await offline.listTasks().catch(() => []);
-      const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消' };
+      const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中（前面完成自动开始）', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消' };
       return void tgSend(chatId, tasks.length ? tasks.slice(0, 10).map(t =>
         `${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
@@ -767,6 +769,7 @@ app.post('/webhook', async (req, res) => {
           ? `⏳ 这个已经在离线下载了：${task.name}，下好我回你下载地址。`
           : retried
             ? `⚡ 之前失败的任务已重新开始：${task.name}，已下部分续传。/offline 看进度。`
+            : task.status === 'queued' ? `⏳ 已排队：${task.name}，前面任务完成自动开始（最多2个同时下载）。/offline 看进度。`
             : `⚡ 开始离线下载：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
       } catch (e) {
         return void tgSend(chatId, '❌ ' + e.message, msg.message_id);
@@ -779,7 +782,7 @@ app.post('/webhook', async (req, res) => {
         if (!up) throw new Error('种子文件取回失败');
         const buf = Buffer.from(await up.arrayBuffer());
         const { task } = await offline.createTorrentTask(buf, file.fileName, req, chatId);
-        return void tgSend(chatId, `⚡ 开始离线下载种子：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
+        return void tgSend(chatId, task.status === 'queued' ? `⏳ 种子已排队：${task.name}，前面任务完成自动开始（最多2个同时下载）。/offline 看进度。` : `⚡ 开始离线下载种子：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
       } catch (e) { return void tgSend(chatId, '❌ ' + e.message, msg.message_id); }
     }
     if (!file) return;

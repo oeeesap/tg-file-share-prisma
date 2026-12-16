@@ -165,6 +165,11 @@ module.exports = function createOffline(deps) {
   const state = { amule: false, amuleRunning: false, aria2: false, error: '' };
   const memTasks = new Map();
   const running = new Map(); // id -> child process (aria2/fetch)
+  // 排队机制：最多 2 个任务同时下载，第三个起 queued 等前面完成/失败/取消后自动开始。
+  // 1GB 内存实例上电驴+磁力+大文件流式全并发会 OOM 崩溃循环（2026-12-16 实测），重启恢复也走队列。
+  const MAX_CONCURRENT = 2;
+  const activeTasks = new Set(); // 占着下载名额的任务 id（含电驴，电驴不在 running 里）
+  const pendingCtx = new Map(); // id -> {req, chatId} 排队任务的通知上下文
   let amuleProc = null;
   let amuleStarting = null;
 
@@ -465,12 +470,14 @@ module.exports = function createOffline(deps) {
       try { fs.unlinkSync(f.path); } catch {}
     }
     await taskStore.update(task.id, { status: 'done', progress: 100, shareCode: first.shortCode, error: '' });
+    releaseTask(task.id);
     return first;
   }
   async function failTask(task, msg, chatId, progress) {
     const patch = { status: 'failed', error: String(msg).slice(0, 300) };
     if (progress != null) patch.progress = progress;
     await taskStore.update(task.id, patch);
+    releaseTask(task.id);
     if (chatId) tgSend(chatId, `❌ 离线下载失败：${task.name}\n${String(msg).slice(0, 200)}`).catch(() => {});
   }
 
@@ -566,6 +573,7 @@ module.exports = function createOffline(deps) {
   async function doneStreamTask(task, rows, req, chatId) {
     await taskStore.update(task.id, { status: 'done', progress: 100,
       shareCode: rows[0].shortCode, error: '' });
+    releaseTask(task.id);
     if (chatId) {
       const lines = rows.map(r =>
         `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`);
@@ -712,7 +720,7 @@ module.exports = function createOffline(deps) {
         'udp://tracker.openbittorrent.com:6969/announce', 'https://tracker.tamersunion.org:443/announce',
         'http://tracker.dler.org:6969/announce',
       ];
-      client = new WebTorrent({ maxConns: 60, uploadLimit: 256 * 1024 });
+      client = new WebTorrent({ maxConns: 30, uploadLimit: 256 * 1024 });
       handle.client = client;
       client.on('error', e => console.error('webtorrent client error:', e.message));
       let input = task.link;
@@ -819,6 +827,7 @@ module.exports = function createOffline(deps) {
       // 全部文件完成（重启续传时 rows 可能为空，分享码在 st.doneCodes 里）
       if (!rows.length && st.doneCodes.length) {
         await taskStore.update(task.id, { status: 'done', progress: 100, shareCode: st.doneCodes[0], error: '' });
+        releaseTask(task.id);
         fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
       } else {
         await doneStreamTask(task, rows, req, chatId);
@@ -868,7 +877,7 @@ module.exports = function createOffline(deps) {
     const args = ['--dir=' + dir, '--seed-time=0', '--max-connection-per-server=8', '--split=8',
       '--min-split-size=1M', '--continue=true', '--auto-file-renaming=false', '--follow-torrent=true',
       // 不预分配：aria2 默认 prealloc 会先把整个文件占满 1GB 持久卷，文件稍大就退出码 9 磁盘不足
-      '--file-allocation=none', '--disk-cache=16M', '--bt-save-metadata=true',
+      '--file-allocation=none', '--disk-cache=8M', '--bt-save-metadata=true',
       '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=3600'];
     if (task.kind === 'magnet-bt' || task.kind === 'torrent') {
       // 裸磁力（只有 xt、没 tr/dn）只能靠 DHT 找源，无入站端口时很慢：
@@ -889,7 +898,7 @@ module.exports = function createOffline(deps) {
         '--enable-dht=true', '--enable-peer-exchange=true', '--bt-enable-lpd=true',
         '--dht-entry-point=router.bittorrent.com:6881',
         '--dht-file-path=' + path.join(DIR, 'dht.dat'),
-        '--bt-max-peers=100', '--bt-request-peer-speed-limit=0');
+        '--bt-max-peers=50', '--bt-request-peer-speed-limit=0');
       taskStore.update(task.id, { progress: 0,
         error: '找源/获取文件信息中：还没开始下文件，拿到文件大小先查空间够不够' }).catch(() => {});
     }
@@ -1064,6 +1073,57 @@ module.exports = function createOffline(deps) {
     } catch (e) { failTask(task, e.message, chatId); }
   }
 
+  // ---------- 排队调度：最多 MAX_CONCURRENT 个同时下载 ----------
+  let scheduling = false;
+  async function scheduleQueue() {
+    if (scheduling) return;
+    scheduling = true;
+    try {
+      while (activeTasks.size < MAX_CONCURRENT) {
+        const tasks = await taskStore.list(50).catch(() => []);
+        const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id))
+          .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
+        if (!queued.length) break;
+        const next = queued[0];
+        activeTasks.add(next.id);
+        const ctx = pendingCtx.get(next.id) || {};
+        pendingCtx.delete(next.id);
+        next.status = 'downloading';
+        await taskStore.update(next.id, { status: 'downloading', error: '排队结束，开始下载…' }).catch(() => {});
+        console.log('离线任务出队开始', next.kind, next.name, 'active=' + activeTasks.size);
+        // 电驴 startTask 只是把任务加进 njMule 就返回，名额要等 poll 完成/失败才释放；
+        // 其他引擎的完成/失败走 finishTask/failTask/doneStreamTask 释放。
+        startTask(next, ctx.req || null, ctx.chatId || null)
+          .catch(e => failTask(next, e.message, ctx.chatId || null));
+      }
+      // 刷新排队备注，让面板/机器人看得出在等
+      const tasks = await taskStore.list(50).catch(() => []);
+      const queued = tasks.filter(t => t.status === 'queued')
+        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+      for (let i = 0; i < queued.length; i++)
+        await taskStore.update(queued[i].id,
+          { error: `排队中：第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
+    } catch (e) { console.error('scheduleQueue:', e.message); }
+    finally { scheduling = false; }
+  }
+  // 入队：先标 queued 再调度，有空位立刻开始，没空位排队等
+  async function enqueueTask(task, req, chatId) {
+    pendingCtx.set(task.id, { req, chatId });
+    task.status = 'queued';
+    await taskStore.update(task.id, { status: 'queued',
+      error: `排队中：前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
+    await scheduleQueue();
+    const now = (await taskStore.list(50).catch(() => [])).find(t => t.id === task.id);
+    if (now) task.status = now.status;
+    return task;
+  }
+  // 释放名额并让下一个排队任务开始（完成/失败/取消都走这里，重复调用无害）
+  function releaseTask(id) {
+    if (activeTasks.delete(id)) console.log('离线任务释放名额', id, 'active=' + activeTasks.size);
+    pendingCtx.delete(id);
+    setTimeout(() => scheduleQueue().catch(() => {}), 500);
+  }
+
   // ---------- 创建任务 ----------
   async function createTask(rawLink, req, chatId) {
     const parsed = parseLink(rawLink);
@@ -1102,7 +1162,7 @@ module.exports = function createOffline(deps) {
         : size ? Math.min(99, Math.round(dirDiskBytes(dir) / size * 100)) : 0;
       await taskStore.update(failed.id, { status: 'downloading', progress: pct,
         error: failed.mode === 'stream' ? '重试中：从已转存处续传…' : '重试中：续传已下部分…' });
-      startTask(failed, req, chatId).catch(e => failTask(failed, e.message, chatId));
+      await enqueueTask(failed, req, chatId);
       return { task: failed, retried: true };
     }
     if (!streamable(parsed.kind)) {
@@ -1113,7 +1173,7 @@ module.exports = function createOffline(deps) {
       name: cleanShareName(parsed.name), size: parsed.size, hash: parsed.hash || '', status: 'downloading' };
     await taskStore.create(task);
     console.log('离线任务已建', task.kind, task.hash || '', task.name);
-    startTask(task, req, chatId).catch(e => failTask(task, e.message, chatId));
+    await enqueueTask(task, req, chatId);
     return { task };
   }
   async function startTask(task, req, chatId) {
@@ -1153,7 +1213,7 @@ module.exports = function createOffline(deps) {
     if (polling) return;
     polling = true;
     try {
-      const tasks = (await taskStore.list(50)).filter(t => t.kind === 'ed2k' && ['downloading', 'queued'].includes(t.status));
+      const tasks = (await taskStore.list(50)).filter(t => t.kind === 'ed2k' && t.status === 'downloading' && activeTasks.has(t.id));
       if (!tasks.length) return;
       if (!(await ensureAmule())) return;
       const show = await njCmd(['--remote', 'downloads']);
@@ -1222,7 +1282,7 @@ module.exports = function createOffline(deps) {
   }
 
   async function init() {
-    setTimeout(() => installEngines().catch(() => {}), 20000);
+    setTimeout(() => installEngines().catch(() => {}), 60000); // 引擎安装(apt)吃内存，推迟到面板和任务稳定后
     state.amule = !!njBin();
     state.aria2 = hasBin('aria2c');
     fs.mkdirSync(INCOMING, { recursive: true });
@@ -1241,14 +1301,16 @@ module.exports = function createOffline(deps) {
         await taskStore.update(t.id, { progress: 0, error: msg }).catch(() => {});
       }
     }
-    // 恢复未完成任务；只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
+    // 恢复未完成任务：全部先入队，最多 2 个同时下（重启不能一股脑全拉起来把内存撑爆）。
+    // 只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
     const tasks = await taskStore.list(50).catch(() => []);
-    for (const t of tasks.filter(t => ['downloading', 'queued'].includes(t.status)
+    for (const t of tasks.filter(t => ['downloading', 'queued', 'uploading'].includes(t.status)
       || (t.status === 'failed' && /引擎安装|引擎启动|安装超时/.test(t.error || '')))) {
-      if (t.status === 'failed') await taskStore.update(t.id, { status: 'downloading', error: '引擎就绪后自动重试…' }).catch(() => {});
-      if (t.kind === 'ed2k') { if (await ensureAmule()) njCmd(['--remote', 'add', t.link]).catch(() => {}); }
-      else startTask(t, null, null).catch(e => failTask(t, e.message));
+      await taskStore.update(t.id, { status: 'queued',
+        error: `排队中：重启后恢复，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
     }
+    // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
+    setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 30000);
     poll().catch(() => {});
   }
@@ -1266,7 +1328,7 @@ module.exports = function createOffline(deps) {
     const task = { id: crypto.randomUUID(), link: 'torrent-file:' + buffer.toString('base64'),
       kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading' };
     await taskStore.create(task);
-    startTask(task, req, chatId).catch(e => failTask(task, e.message, chatId));
+    await enqueueTask(task, req, chatId);
     return { task };
   }
 
@@ -1294,7 +1356,7 @@ module.exports = function createOffline(deps) {
       : t.size ? Math.min(99, Math.round(dirDiskBytes(dir) / t.size * 100)) : 0;
     await taskStore.update(t.id, { status: 'downloading', progress: pct,
       error: t.mode === 'stream' ? '重试中：从已转存处续传…' : '重试中：续传已下部分…' });
-    startTask(t, req, chatId).catch(e => failTask(t, e.message, chatId));
+    await enqueueTask(t, req, chatId);
     return { ok: true, task: t };
   }
 
@@ -1317,13 +1379,16 @@ module.exports = function createOffline(deps) {
     } else {
       await taskStore.remove(id);
     }
+    releaseTask(id); // 取消后排队任务自动顶上
     return true;
   }
 
   return { parseLink, parseTorrent, createTask, createTorrentTask, listTasks: () => taskStore.list(30), cancelTask, retryTask, init,
     health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
+      active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
-      shouldStream, ChunkUploader, EvictStore, taskStore, runHttpStream, runBtStream, startStream } };
+      shouldStream, ChunkUploader, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
+      enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT } };
 };

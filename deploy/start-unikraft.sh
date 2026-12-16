@@ -42,8 +42,10 @@ while true; do
   else
     echo "未配置 DATABASE_URL：打开 /setup 填 Prisma 连接串"
   fi
-  node src/server.js
+  # 限堆防 OOM 拖垮整实例；node 崩了原地重启（不退出实例，避免每次崩溃都重装 npm/apt 吃光 1GB 内存循环）
+  node --max-old-space-size=512 src/server.js
   code=$?
   if [ "$code" = "42" ]; then echo "配置已更新，重启生效"; continue; fi
-  exit $code
+  echo "node 退出 code=$code，5 秒后原地重启（任务在库里，重启后走排队恢复）"
+  sleep 5
 done
