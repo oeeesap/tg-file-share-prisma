@@ -324,7 +324,12 @@ const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charse
 .wrap{max-width:760px;margin:0 auto;padding:28px 16px}.card{background:rgba(255,255,255,.06);border:1px solid rgba(140,190,255,.25);border-radius:16px;padding:20px;backdrop-filter:blur(8px)}
 a{color:#7cc4ff}button,.btn{background:linear-gradient(90deg,#0ea5e9,#2563eb);color:#fff;border:0;border-radius:10px;padding:10px 18px;cursor:pointer;text-decoration:none;display:inline-block}
 input,textarea{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid rgba(140,190,255,.35);background:rgba(0,0,0,.25);color:#fff;margin:8px 0;font-size:16px;font-family:inherit}textarea{word-break:break-all;resize:vertical}
-.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid rgba(140,190,255,.15)}small{color:#9db8d6}</style></head>
+.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid rgba(140,190,255,.15)}small{color:#9db8d6}
+.pbar{height:10px;border-radius:6px;background:rgba(140,190,255,.15);overflow:hidden;margin-top:6px;min-width:180px}
+.pfill{height:100%;border-radius:6px;background:linear-gradient(90deg,#0ea5e9,#38bdf8);transition:width .6s}
+.pfill.done{background:linear-gradient(90deg,#16a34a,#4ade80)}.pfill.failed{background:linear-gradient(90deg,#dc2626,#f87171)}
+.pfill.searching{width:35%!important;background:repeating-linear-gradient(45deg,#0ea5e9 0 12px,#38bdf8 12px 24px);animation:pslide 1.1s linear infinite}
+@keyframes pslide{from{transform:translateX(-60%)}to{transform:translateX(260%)}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
 app.get('/login', (req, res) => {
@@ -419,16 +424,19 @@ app.get('/', requireAuthPage, async (req, res) => {
       if(!r.ok||!j.ok||!Array.isArray(j.tasks))throw new Error(j.error||('服务器返回 '+r.status));
       otaskerr.textContent='';
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间约 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
-      otasks.innerHTML=j.tasks.map(t=>'<div class="row"><div>'+escH(t.name)+'<br><small>'
-      +(t.status==='downloading'&&!(t.progress>0)?'🔎 找源/获取文件信息中（还没开始下文件）'
-        :(stTxt[t.status]||t.status)+(t.progress>0?' · 已下 '+Math.round(t.progress)+'%':''))
+      otasks.innerHTML=j.tasks.map(t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
+      const searching=['downloading','queued','uploading'].includes(t.status)&&!(pct>0);
+      const bar='<div class="pbar"><div class="pfill '+(searching?'searching':t.status==='done'?'done':['failed','cancelled'].includes(t.status)?'failed':'')+'" style="width:'+pct+'%"></div></div>';
+      return '<div class="row"><div style="flex:1;min-width:0">'+escH(t.name)+'<br><small>'
+      +(searching?'🔎 找源/获取文件信息中（还没开始下文件）· 0%'
+        :(stTxt[t.status]||t.status)+' · 已下 '+Math.round(pct)+'%')
       +(t.mode==='stream'?' · 边下边转存':'')
       +(t.uploadedBytes>0?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
       +(t.size?' · 共 '+(Number(t.size)/1048576).toFixed(1)+'MB':'')
-      +(t.error?' · '+escH(t.error):'')+'</small></div>'
+      +(t.error?' · '+escH(t.error):'')+'</small>'+bar+'</div>'
       +(t.shareCode?'<a class="btn" href="/d/'+t.shareCode+'">下载</a>'
         :'<span>'+(['failed','cancelled'].includes(t.status)?'<button type="button" data-retry="'+escH(t.id)+'">重试</button> ':'')
-        +'<button type="button" data-cancel="'+escH(t.id)+'">取消</button></span>')+'</div>').join('')
+        +'<button type="button" data-cancel="'+escH(t.id)+'">取消</button></span>')+'</div>'}).join('')
       ||'<p><small>还没有离线任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」。</small></p>';
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
     otasks.addEventListener('click',async e=>{
