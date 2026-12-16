@@ -425,7 +425,9 @@ module.exports = function createTv(deps) {
       // 央视官方 CDN 对海外服务器 IP 有地区限制：经华盛顿服务器代理转发拉不到/极慢，
       // 播放器白屏；但清单/分片带 CORS 头，用户手机直连可播。故央视类频道默认直连，
       // 其余按勾选；任一方式失败/长时间不出画面，自动切换另一种方式重试一次。
-      const preferDirect=c=>/myalicdn\\.com|myqcloud\\.com/i.test(c.url);
+      // 河北卫视官方源单档 4K 约 7.2Mbps、无低档变体，经华盛顿代理绕一圈
+      // 高码率易卡音；清单/分片带 CORS 头（实测 ACAO:*），默认手机直连更快
+      const preferDirect=c=>/myalicdn\\.com|myqcloud\\.com|hebtv\\.com/i.test(c.url);
       let playSeq=0;
       function play(c,mode,tried){
         current=c;const seq=++playSeq;
@@ -464,9 +466,10 @@ module.exports = function createTv(deps) {
           v.src=src;v.play().catch(()=>{});
           v.addEventListener('loadedmetadata',()=>{if(seq===playSeq)$('now').textContent='▶️ 正在播放：'+c.name;},{once:true});
         }else if(window.Hls&&Hls.isSupported()){
-          hls=new Hls({maxBufferLength:20,capLevelToPlayerSize:true,
-            abrEwmaDefaultEstimate:800000,liveSyncDurationCount:2,
-            liveMaxLatencyDurationCount:5,
+          hls=new Hls({maxBufferLength:30,maxMaxBufferLength:60,
+            capLevelToPlayerSize:true,
+            abrEwmaDefaultEstimate:800000,liveSyncDurationCount:3,
+            liveMaxLatencyDurationCount:6,
             manifestLoadingTimeOut:10000,levelLoadingTimeOut:10000,
             fragLoadingTimeOut:15000,
             manifestLoadingMaxRetry:1,levelLoadingMaxRetry:1,fragLoadingMaxRetry:2});
