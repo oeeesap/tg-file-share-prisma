@@ -149,8 +149,19 @@ module.exports = function createTv(deps) {
   }
   async function addChannels(list) {
     const prisma = getPrisma();
-    const existing = new Set((await listChannels()).map(c => c.url));
-    const fresh = list.filter(c => c.url && !existing.has(c.url));
+    // 按名称+地址唯一（预置种子），同时保留原有按地址去重：已有/同批重复都只留一份
+    const key = c => String(c.name || '').trim() + '\n' + String(c.url || '').trim();
+    const rows = await listChannels();
+    const existingKeys = new Set(rows.map(key));
+    const existingUrls = new Set(rows.map(c => String(c.url || '').trim()));
+    const seen = new Set();
+    const fresh = list.filter(c => {
+      if (!c.url) return false;
+      const k = key(c), u = String(c.url).trim();
+      if (existingKeys.has(k) || existingUrls.has(u) || seen.has(k) || seen.has(u)) return false;
+      seen.add(k); seen.add(u);
+      return true;
+    });
     if (!prisma) {
       for (const c of fresh) mem.push({ id: crypto.randomUUID(), favorite: false, ...c });
       return fresh.length;
@@ -166,33 +177,65 @@ module.exports = function createTv(deps) {
     }
     return n;
   }
-  async function seedIfEmpty() {
-    try {
-      // 首次打开预置两个有效频道+测试流；用户删掉预置后不反复补回
-      const rows = await listChannels();
-      if (!rows.length) await addChannels(PRESET_CHANNELS);
-      else if (rows.length === 1 && rows[0].group === '测试') await addChannels(PRESET_CHANNELS.slice(0, 2));
-    } catch (e) { console.error('tv seed:', e.message); }
+  let seeding = null;
+  async function dedupePresets() {
+    // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
+    // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
+    const prisma = getPrisma();
+    const presetKeys = new Set(PRESET_CHANNELS.map(c => c.name + '\n' + c.url));
+    if (!prisma) {
+      const seen = new Set();
+      for (let i = mem.length - 1; i >= 0; i--) {
+        const k = mem[i].name + '\n' + mem[i].url;
+        if (!presetKeys.has(k)) continue;
+        if (seen.has(k)) mem.splice(i, 1); else seen.add(k);
+      }
+      return;
+    }
+    await ensureTable();
+    const rows = await prisma.$queryRawUnsafe(
+      'SELECT id,name,url,favorite,created_at FROM tv_channels ORDER BY favorite DESC, created_at ASC, id ASC');
+    const seen = new Set();
+    for (const r of rows) {
+      const k = r.name + '\n' + r.url;
+      if (!presetKeys.has(k)) continue;
+      if (!seen.has(k)) { seen.add(k); continue; }
+      await prisma.$executeRawUnsafe('DELETE FROM tv_channels WHERE id=$1', r.id);
+    }
+  }
+  function seedIfEmpty() {
+    // 并发打开页面时只跑一份种子，避免竞态插出重复预置
+    if (!seeding) seeding = (async () => {
+      try {
+        await dedupePresets();
+        // 首次打开预置两个有效频道+测试流；用户删掉预置后不反复补回
+        const rows = await listChannels();
+        if (!rows.length) await addChannels(PRESET_CHANNELS);
+        else if (rows.length === 1 && rows[0].group === '测试') await addChannels(PRESET_CHANNELS.slice(0, 2));
+      } catch (e) { console.error('tv seed:', e.message); }
+    })().finally(() => { seeding = null; });
+    return seeding;
   }
 
   function mount(app) {
     app.get('/tv', requireAuthPage, (req, res) => {
-      res.send(page('流媒体电视台', `<h1>📺 流媒体电视台 <small style="font-size:14px"><a href="/">回首页</a> · <a href="/logout">退出登录</a></small></h1>
+      res.send(page('流媒体电视台', `<div class="topbar"><div class="brand">📺 流媒体电视台<small>LIVE TV</small></div>
+      <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
       <div class="card">
-        <video id="player" controls playsinline style="width:100%;max-height:60vh;background:#000;border-radius:12px"></video>
-        <p id="now" style="font-weight:600;margin:8px 0 0">选一个频道开始播放</p>
+        <video id="player" controls playsinline style="max-height:60vh;margin-top:0"></video>
+        <p id="now" style="font-weight:700;margin:8px 0 0">选一个频道开始播放</p>
         <p id="perr" style="color:#fda4af;margin:4px 0 0"></p>
-        <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="useProxy" checked style="width:auto;margin:0"> 服务器代理转发（解决跨域/防盗链，费服务器流量；直连能播就关掉省流量）</label>
+        <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="useProxy" checked style="margin:0"> <small>服务器代理转发（解决跨域/防盗链，费服务器流量；直连能播就关掉省流量）</small></label>
       </div>
-      <div class="card" style="margin-top:16px">
+      <div class="card"><div class="sec"><span class="chip">📡</span>频道列表</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <input id="q" placeholder="搜索频道" style="flex:2;min-width:140px">
-          <select id="grp" style="flex:1;min-width:110px;padding:10px;border-radius:10px;background:rgba(0,0,0,.25);color:#fff;border:1px solid rgba(140,190,255,.35)"><option value="">全部分组</option></select>
-          <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="favOnly" style="width:auto;margin:0"> 只看收藏</label>
+          <select id="grp" style="flex:1;min-width:110px;width:auto"><option value="">全部分组</option></select>
+          <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="favOnly" style="margin:0"> 只看收藏</label>
         </div>
         <div id="list"><small>加载频道中…</small></div>
       </div>
-      <div class="card" style="margin-top:16px"><h3>➕ 加频道</h3>
+      <div class="card"><div class="sec"><span class="chip">➕</span>加频道</div>
         <form id="addF"><input name="name" placeholder="频道名称" required>
         <input name="url" placeholder="直播地址 https://…/xxx.m3u8" required>
         <input name="group" placeholder="分组（可不填）">

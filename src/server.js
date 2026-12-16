@@ -368,18 +368,44 @@ function passwordOk(input) {
 
 const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;color:#eaf2ff;background:radial-gradient(1000px 600px at 80% -10%,#1d4e89,transparent),linear-gradient(160deg,#06121f,#0a1f38 60%,#071527);min-height:100vh}
-.wrap{max-width:760px;margin:0 auto;padding:28px 16px}.card{background:rgba(255,255,255,.06);border:1px solid rgba(140,190,255,.25);border-radius:16px;padding:20px;backdrop-filter:blur(8px)}
-a{color:#7cc4ff}button,.btn{background:linear-gradient(90deg,#0ea5e9,#2563eb);color:#fff;border:0;border-radius:10px;padding:10px 18px;cursor:pointer;text-decoration:none;display:inline-block}
-input,textarea{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid rgba(140,190,255,.35);background:rgba(0,0,0,.25);color:#fff;margin:8px 0;font-size:16px;font-family:inherit}textarea{word-break:break-all;resize:vertical}
-.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid rgba(140,190,255,.15)}small{color:#9db8d6}
-.pbar{height:10px;border-radius:6px;background:rgba(140,190,255,.15);overflow:hidden;margin-top:6px;min-width:180px}
-.pfill{height:100%;border-radius:6px;background:linear-gradient(90deg,#0ea5e9,#38bdf8);transition:width .6s}
+<style>*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
+body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;line-height:1.55;min-height:100vh;background:radial-gradient(900px 520px at 85% -10%,rgba(29,78,137,.85),transparent 60%),radial-gradient(700px 480px at -10% 30%,rgba(14,116,144,.35),transparent 55%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
+.wrap{max-width:820px;margin:0 auto;padding:18px 14px 48px}
+.topbar{position:sticky;top:10px;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:16px;border-radius:16px;background:rgba(8,25,47,.72);border:1px solid rgba(140,190,255,.28);backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
+.brand{font-size:19px;font-weight:800;letter-spacing:.02em;white-space:nowrap}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
+.nav{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.nav a{color:#cfe6ff;text-decoration:none;font-size:13px;padding:7px 12px;border-radius:999px;border:1px solid rgba(140,190,255,.3);background:rgba(255,255,255,.05)}
+.nav a:active,.nav a:hover{background:rgba(56,189,248,.22);color:#fff}
+h1{font-size:24px;margin:6px 0 14px}h2{font-size:19px;margin:2px 0 8px;word-break:break-all}h3{font-size:16px;margin:2px 0 10px}
+.card{background:linear-gradient(160deg,rgba(255,255,255,.09),rgba(255,255,255,.04));border:1px solid rgba(140,190,255,.26);border-radius:18px;padding:18px;margin-top:14px;backdrop-filter:blur(10px);box-shadow:0 12px 32px rgba(0,0,0,.28)}
+.card:first-of-type{margin-top:0}
+.sec{display:flex;align-items:center;gap:9px;margin:0 0 12px;font-size:16px;font-weight:750}
+.sec .chip{width:30px;height:30px;flex:0 0 30px;display:grid;place-items:center;border-radius:10px;background:linear-gradient(145deg,rgba(56,189,248,.35),rgba(37,99,235,.35));border:1px solid rgba(140,190,255,.4);font-size:15px}
+.sec small{margin-left:auto;font-weight:500;text-align:right}
+.notice{border-color:rgba(250,204,21,.45);background:linear-gradient(160deg,rgba(250,204,21,.12),rgba(255,255,255,.04))}
+.storage{display:flex;gap:10px;align-items:flex-start}.storage .dot{width:9px;height:9px;flex:0 0 9px;margin-top:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 10px #4ade80}
+a{color:#7cc4ff;text-decoration:none}a:hover{text-decoration:underline}
+button,.btn{background:linear-gradient(92deg,#0284c7,#2563eb);color:#fff;border:1px solid rgba(186,230,253,.35);border-radius:12px;padding:11px 18px;min-height:44px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;font-size:15px;font-weight:650;font-family:inherit;box-shadow:0 6px 16px rgba(2,132,199,.3)}
+button:active,.btn:active{transform:translateY(1px)}button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
+.btn.ghost,button.ghost{background:rgba(255,255,255,.07);border-color:rgba(140,190,255,.35);box-shadow:none;color:#dbeafe}
+input,textarea,select{width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid rgba(140,190,255,.35);background:rgba(2,12,27,.55);color:#fff;margin:7px 0;font-size:16px;font-family:inherit;outline:none}
+input:focus,textarea:focus,select:focus{border-color:#38bdf8;box-shadow:0 0 0 3px rgba(56,189,248,.22)}
+input[type=file]{padding:14px;border-style:dashed;background:rgba(14,165,233,.07)}
+input[type=checkbox]{width:20px;height:20px;flex:0 0 20px;accent-color:#0ea5e9}
+textarea{word-break:break-all;resize:vertical}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 12px;margin:8px 0;border:1px solid rgba(140,190,255,.16);border-radius:14px;background:rgba(255,255,255,.045)}
+.row>div{min-width:0;word-break:break-all}.row .btn,.row button{padding:8px 14px;min-height:38px;font-size:14px;white-space:nowrap}
+small{color:#9db8d6}
+.pbar{height:9px;border-radius:99px;background:rgba(140,190,255,.16);overflow:hidden;margin-top:8px;min-width:160px}
+.pfill{height:100%;border-radius:99px;background:linear-gradient(90deg,#0284c7,#38bdf8);box-shadow:0 0 10px rgba(56,189,248,.55);transition:width .6s}
 .pfill.done{background:linear-gradient(90deg,#16a34a,#4ade80)}.pfill.failed{background:linear-gradient(90deg,#dc2626,#f87171)}
-.pfill.searching{width:35%!important;background:repeating-linear-gradient(45deg,#0ea5e9 0 12px,#38bdf8 12px 24px);animation:pslide 1.1s linear infinite}
+.pfill.searching{width:35%!important;background:repeating-linear-gradient(45deg,#0284c7 0 12px,#38bdf8 12px 24px);animation:pslide 1.1s linear infinite}
 @keyframes pslide{from{transform:translateX(-60%)}to{transform:translateX(260%)}}
-video,audio,img.preview{width:100%;max-height:70vh;border-radius:12px;background:#000;margin:10px 0}
-.btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.btnrow .btn,.btnrow button{padding:9px 14px;font-size:14px}</style></head>
+video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background:#000;margin:10px 0;border:1px solid rgba(140,190,255,.25)}
+.btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.btnrow .btn,.btnrow button{padding:9px 15px;min-height:40px;font-size:14px}
+.qbtn{background:rgba(255,255,255,.07);box-shadow:none}
+.meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
+@media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
 // ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
@@ -389,7 +415,7 @@ tv.mount(app);
 app.get('/login', (req, res) => {
   if (!ADMIN_PASSWORD) return res.redirect('/setup');
   if (isAuthed(req)) return res.redirect(safeNext(req.query.next));
-  res.send(page('登录', `<h1>🔒 文件分享</h1><div class="card">
+  res.send(page('登录', `<div class="topbar"><div class="brand">🔒 文件分享<small>TG FILE SHARE</small></div></div><div class="card">
     <p><small>这个页面设了密码，防止别人偷跑流量。输入管理密码（/setup 里设的那个）进入，30 天内不用再输。</small></p>
     <form id="f"><input type="password" name="password" placeholder="管理密码" required autocomplete="current-password" autofocus>
     <button style="width:100%">进入</button></form><p id="out"></p></div>
@@ -429,14 +455,15 @@ app.get('/', requireAuthPage, async (req, res) => {
   const needSetup = !prisma || !BOT_TOKEN;
   const needStart = !needSetup && !STORAGE_CHAT_ID;
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
-  res.send(page('文件分享', `<h1>📁 文件分享 <small style="font-size:14px"><a href="/tv">📺 电视台</a> · <a href="/logout">退出登录</a></small></h1>
-    ${needSetup ? '<div class="card" style="margin-bottom:16px">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
-    ${needStart ? `<div class="card" style="margin-bottom:16px">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
-    ${STORAGE_CHAT_ID ? `<div class="card" style="margin-bottom:16px">🗄️ 分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。</small>'}</div>` : ''}
-    <div class="card">
-    <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），上限 ${MAX_MB}MB，突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
+  res.send(page('文件分享', `<div class="topbar"><div class="brand">📁 文件分享<small>TG FILE SHARE</small></div>
+    <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a><a href="/logout">退出</a></nav></div>
+    ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
+    ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
+    ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。</small>'}</div></div></div>` : ''}
+    <div class="card"><div class="sec"><span class="chip">⬆️</span>上传文件<small>上限 ${MAX_MB}MB</small></div>
+    <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
-    <div class="card" style="margin-top:16px"><h3>⚡ 离线下载</h3>
+    <div class="card"><div class="sec"><span class="chip">⚡</span>离线下载<small>磁力 · 电驴 · 直链</small></div>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
@@ -444,8 +471,8 @@ app.get('/', requireAuthPage, async (req, res) => {
     <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
-    <div class="card" id="odoneWrap" style="margin-top:16px;display:none"><h3>✅ 已下载完成</h3><div id="odone"></div></div>
-    <div class="card" style="margin-top:16px"><h3>最近分享</h3><div id="recentList">${list}</div></div>
+    <div class="card" id="odoneWrap" style="display:none"><div class="sec"><span class="chip">✅</span>已下载完成</div><div id="odone"></div></div>
+    <div class="card"><div class="sec"><span class="chip">🕘</span>最近分享</div><div id="recentList">${list}</div></div>
     <script>const CHUNK=${CHUNK_BYTES};
     const $=id=>document.getElementById(id);
     const f=$('f'),out=$('out'),of=$('of'),tf=$('tf'),oout=$('oout'),otasks=$('otasks'),otaskerr=$('otaskerr'),linkInput=$('linkInput');
@@ -669,7 +696,7 @@ app.get('/s/:code', async (req, res) => {
     <a class="btn" href="/d/${row.shortCode}">⬇️ 下载文件</a>
     <button type="button" id="copyPlay">📋 复制播放地址</button>${thirdParty}
     </div>
-    <p><small>播放地址：${esc(pUrl)}<br>分享链接：${esc(shareUrl(row.shortCode, req))}</small></p></div>
+    <p class="meta"><small>播放地址：${esc(pUrl)}<br>分享链接：${esc(shareUrl(row.shortCode, req))}</small></p></div>
     <script>document.getElementById('copyPlay').onclick=async e=>{
       const url=${JSON.stringify(pUrl)};
       try{await navigator.clipboard.writeText(url);e.target.textContent='✅ 已复制播放地址';}
@@ -878,7 +905,7 @@ app.get('/health', async (req, res) => {
 // ---------- 配置页：Prisma 连接串 / 机器人 token 在这里填，存持久卷，不回显 ----------
 app.get('/setup', (req, res) => {
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
-  res.send(page('配置', `<h1>⚙️ 配置</h1><div class="card">
+  res.send(page('配置', `<div class="topbar"><div class="brand">⚙️ 配置<small>TG FILE SHARE</small></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
     ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
