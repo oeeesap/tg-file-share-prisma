@@ -60,12 +60,12 @@ function ffmpegArgs(inputUrl, quality) {
     '-maxrate', p.maxrate, '-bufsize', p.bufsize,
     '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', // 固定关键帧：拖进度/切档位定位准
     '-threads', '1', // 1GB/1vCPU 实例：单线程+nice，不和下载抢爆
-    // 响度标准化：dynaudnorm 动态拉升小声音（源片声音小），单遍、CPU 开销小，
-    // 不用 loudnorm（升采样 192k 太重，1vCPU 转码会被拖慢）；p=0.95 峰值留余量防爆音。
-    // 音画同步：aresample async 吸收源音频时间戳漂移/起始偏移，first_pts=0 对齐音视频起点，
-    // avoid_negative_ts 把 AAC priming 的负时间戳归零，防手机播放口型对不上
-    // m=4 限制最大增益、f=200 拉长分析窗：原 m=10 增益摆动过大，音量忽大忽小（实测源片 mean -30dB、峰值 -5dB）
-    '-af', 'dynaudnorm=f=200:g=15:p=0.92:m=4,aresample=async=1000:first_pts=0',
+    // 响度：去掉 dynaudnorm 动态增益——它按窗口实时拉音量，正是忽大忽小的来源。
+    // 改固定轻压缩（2:1 慢攻慢放）+ 固定 makeup 抬小声音 + limiter 防爆，
+    // 全程增益基本恒定，对白/音效比例保持原片。
+    // 音画同步：aresample async 吸收源音频时间戳漂移/起始偏移，first_pts=0 对齐起点，
+    // avoid_negative_ts 把 AAC priming 负时间戳归零，防口型对不上。
+    '-af', 'aresample=async=1000:first_pts=0,acompressor=threshold=0.14:ratio=2:attack=25:release=400:makeup=1.35,alimiter=limit=0.92:attack=5:release=100,aresample=48000',
     '-c:a', 'aac', '-b:a', p.audio, '-ac', '2', '-ar', '48000',
     '-fps_mode', 'cfr', '-avoid_negative_ts', 'make_zero',
     '-max_muxing_queue_size', '4096',
@@ -172,7 +172,17 @@ module.exports = function createTranscode(deps) {
     const out = [];
     for (const q of QUALITIES) {
       const exist = await vstore.get(row.shortCode, q).catch(() => null);
-      if (exist && ['done', 'skipped'].includes(exist.status)) { out.push(exist); continue; }
+      if (exist && exist.status === 'skipped') { out.push(exist); continue; }
+      if (exist && exist.status === 'done' && exist.error === 'audio-v2') { out.push(exist); continue; }
+      if (exist && exist.status === 'done' && (exist.attempts || 0) < 8) {
+        // 旧档位是 dynaudnorm 动态响度版：后台重转稳定版，旧档位保留可播直到新版完成
+        if (!queuedKeys.has(keyOf(row.shortCode, q)) && !(running && running.code === row.shortCode && running.quality === q)) {
+          const job = { code: row.shortCode, quality: q, row, regenerate: true };
+          if (priority) queue.unshift(job); else queue.push(job);
+          queuedKeys.add(keyOf(row.shortCode, q));
+        }
+        out.push(exist); continue;
+      }
       if (exist && exist.status === 'failed' && (exist.attempts || 0) >= 3 && !force) { out.push(exist); continue; }
       const v = exist || { shareCode: row.shortCode, quality: q, attempts: 0 };
       v.status = 'queued'; v.error = ''; v.progress = exist?.progress || 0;
@@ -212,7 +222,7 @@ module.exports = function createTranscode(deps) {
     finally { running = null; schedulePump(2000); }
   }
 
-  async function runJob({ code, quality, row }) {
+  async function runJob({ code, quality, row, regenerate = false }) {
     const exist = await vstore.get(code, quality).catch(() => null);
     const attempts = (exist?.attempts || 0) + 1;
     let bin = await ensureFfmpeg();
@@ -221,7 +231,7 @@ module.exports = function createTranscode(deps) {
       await vstore.upsert({ shareCode: code, quality, status: 'queued', progress: 0,
         error: 'ffmpeg 正在安装，装好自动开始', attempts: attempts - 1 }).catch(() => {});
       if (!queuedKeys.has(keyOf(code, quality))) {
-        queue.push({ code, quality, row }); queuedKeys.add(keyOf(code, quality));
+        queue.push({ code, quality, row, regenerate }); queuedKeys.add(keyOf(code, quality));
       }
       schedulePump(60000);
       return;
@@ -241,7 +251,7 @@ module.exports = function createTranscode(deps) {
         error: `原画只有 ${info.height}p，不用生成 ${quality}p`, attempts: 0 }).catch(() => {});
       return;
     }
-    await vstore.upsert({ shareCode: code, quality, status: 'running', progress: 0, error: '', attempts }).catch(() => {});
+    if (!regenerate) await vstore.upsert({ shareCode: code, quality, status: 'running', progress: 0, error: '', attempts }).catch(() => {});
     console.log(`转码开始 ${code} ${quality}p 原画 ${info.width}x${info.height} 时长 ${Math.round(info.durationS)}s`);
     const base = String(row.fileName || 'video').replace(/\.[a-z0-9]+$/i, '');
     const outName = quality === 1080 ? `${base}_兼容档.mp4` : `${base}_${quality}p.mp4`;
@@ -259,7 +269,7 @@ module.exports = function createTranscode(deps) {
         running.progress = Math.min(99, Math.round(t / info.durationS * 100));
         if (Date.now() - lastProgressAt > 30000) {
           lastProgressAt = Date.now();
-          vstore.upsert({ shareCode: code, quality, status: 'running', progress: running.progress, attempts }).catch(() => {});
+          if (!regenerate) vstore.upsert({ shareCode: code, quality, status: 'running', progress: running.progress, attempts }).catch(() => {});
         }
       }
     });
@@ -312,12 +322,17 @@ module.exports = function createTranscode(deps) {
       const msg = uploadError ? '转存电报失败：' + uploadError.message
         : `转码失败（ffmpeg 退出码 ${exitCode}）` + (stderrTail ? '：' + stderrTail.slice(-200).replace(/\s+/g, ' ') : '');
       console.error(`转码失败 ${code} ${quality}p:`, msg);
-      await vstore.upsert({ shareCode: code, quality, status: 'failed', progress: running?.progress || 0,
-        error: msg.slice(0, 300), attempts }).catch(() => {});
+      if (regenerate && exist && exist.status === 'done') {
+        // 重转失败不丢旧档位：恢复旧记录，下次打开分享页再试
+        await vstore.upsert({ ...exist, attempts }).catch(() => {});
+      } else {
+        await vstore.upsert({ shareCode: code, quality, status: 'failed', progress: running?.progress || 0,
+          error: msg.slice(0, 300), attempts }).catch(() => {});
+      }
       return;
     }
     await vstore.upsert({ shareCode: code, quality, status: 'done', progress: 100,
-      size: totalOut, chunksJson: JSON.stringify(chunks), error: '', attempts }).catch(() => {});
+      size: totalOut, chunksJson: JSON.stringify(chunks), error: 'audio-v2', attempts }).catch(() => {});
     console.log(`转码完成 ${code} ${quality}p ${Math.round(totalOut / 1048576)}MB ${chunks.length} 片`);
   }
 

@@ -853,9 +853,9 @@ app.get('/s/:code', async (req, res) => {
   // 播放设置（分辨率/音画同步/音量/家庭影院）折叠式：点标题展开，不占地方，记住开合状态
   const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（兼容档/分辨率 · 音画同步 · 音量 · 家庭影院）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
   const player = kind === 'video'
-    ? `<div class="vwrap"><video id="player" controls playsinline preload="metadata" src="/p/${row.shortCode}"></video><div class="vtap" id="vtap" title="点一下显示功能，双击暂停/播放"></div></div>`
+    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></video><div class="vtap" id="vtap" title="点一下显示功能，双击暂停/播放"></div></div>`
     : kind === 'audio'
-    ? `<audio id="player" controls preload="metadata" src="/p/${row.shortCode}"></audio>`
+    ? `<audio id="player" controls crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></audio>`
     : kind === 'image'
     ? `<img class="preview" alt="${esc(row.fileName)}" src="/p/${row.shortCode}">`
     : '';
@@ -1033,15 +1033,23 @@ app.get('/s/:code', async (req, res) => {
       const syncbar=document.getElementById('syncbar'),syncnow=document.getElementById('syncnow');
       let syncOff=parseFloat(localStorage.getItem('avsync:'+code)||'0')||0;
       let syncAudio=null;
-      const syncLabel=()=>{if(syncnow)syncnow.textContent='音画同步：'+(syncOff>0?'+':'')+syncOff.toFixed(1)+'s'+(syncOff?'（已微调）':'');};
+      let syncOn=false;
+      const syncLabel=()=>{if(syncnow)syncnow.textContent='音画同步：'+(syncOff>0?'+':'')+syncOff.toFixed(1)+'s'+(syncOff?(syncOn?'（已微调）':'（点提前/延后生效）'):'（原生）');};
+      // 柔和校正：小漂移只微调音轨速度（±2%，听不出）慢慢追回，不跳进度；
+      // 大漂移才 seek。旧版每2秒超0.35s就硬跳，听感就是声音一顿一顿/忽大忽小。
       const syncAlign=force=>{
         if(!syncAudio)return;
         const target=Math.max(0,(player.currentTime||0)+syncOff);
-        if(force||Math.abs(syncAudio.currentTime-target)>0.35){try{syncAudio.currentTime=target;}catch{}}
+        const drift=syncAudio.currentTime-target;
+        if(force||Math.abs(drift)>0.6){try{syncAudio.currentTime=target;}catch{}syncAudio.playbackRate=player.playbackRate;}
+        else if(Math.abs(drift)>0.08)syncAudio.playbackRate=player.playbackRate*(drift>0?0.98:1.02);
+        else syncAudio.playbackRate=player.playbackRate;
       };
       const syncEnable=()=>{
         if(syncAudio||!syncOff)return;
+        syncOn=true;syncLabel();
         syncAudio=document.createElement('audio');
+        syncAudio.crossOrigin='anonymous';
         syncAudio.preload='auto';syncAudio.src=player.currentSrc||player.src;
         syncAudio.style.display='none';document.body.appendChild(syncAudio);
         window.__syncAudioEl=syncAudio;
@@ -1050,14 +1058,17 @@ app.get('/s/:code', async (req, res) => {
         syncAudio.addEventListener('loadedmetadata',()=>{syncAlign(true);if(!player.paused)syncAudio.play().catch(()=>{});});
         player.addEventListener('play',()=>{syncAlign(true);syncAudio.play().catch(()=>{});});
         player.addEventListener('pause',()=>syncAudio.pause());
+        player.addEventListener('waiting',()=>syncAudio.pause());
+        player.addEventListener('stalled',()=>syncAudio.pause());
+        player.addEventListener('playing',()=>{syncAlign(true);syncAudio.play().catch(()=>{});});
         player.addEventListener('seeked',()=>syncAlign(true));
         player.addEventListener('ratechange',()=>{syncAudio.playbackRate=player.playbackRate;});
-        setInterval(()=>{if(syncAudio&&!player.paused&&!syncAudio.paused)syncAlign(false);},2000);
+        setInterval(()=>{if(syncAudio&&!player.paused&&!syncAudio.paused)syncAlign(false);},500);
       };
       const syncApply=()=>{
         syncLabel();
         localStorage.setItem('avsync:'+code,String(syncOff));
-        if(!syncOff){if(syncAudio){syncAudio.pause();syncAudio.remove();syncAudio=null;window.__syncAudioEl=null;}player.muted=false;return;}
+        if(!syncOff){syncOn=false;syncLabel();if(syncAudio){syncAudio.pause();syncAudio.remove();syncAudio=null;window.__syncAudioEl=null;}player.muted=false;return;}
         syncEnable();syncAlign(true);
         if(syncAudio&&!player.paused)syncAudio.play().catch(()=>{});
       };
@@ -1066,9 +1077,11 @@ app.get('/s/:code', async (req, res) => {
         syncOff=b.dataset.sync==='reset'?0:Math.max(-3,Math.min(3,Math.round((syncOff+parseFloat(b.dataset.sync))*10)/10));
         syncApply();
       });
-      syncLabel();if(syncOff)syncEnable();
+      syncLabel(); // 记住的偏移不自动启用独立音轨：默认原生音画一体，点提前/延后才启用
       // 切分辨率时独立音轨跟着换源
       qbar.addEventListener('click',()=>{if(syncAudio)setTimeout(()=>{syncAudio.src=player.src;syncAudio.load();},50);});
+      const linebarEl=document.getElementById('linebar');
+      if(linebarEl)linebarEl.addEventListener('click',()=>{if(syncAudio)setTimeout(()=>{syncAudio.src=player.src;syncAudio.load();},50);});
     }</script>`));
 });
 
@@ -1137,6 +1150,8 @@ app.all('/p/:code', async (req, res) => {
   res.setHeader('Content-Type', vs ? 'video/mp4' : contentTypeFor(row.fileName, row.mimeType));
   res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(cleanShareName(vs?.fileName || row.fileName))}`);
   res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Access-Control-Allow-Origin', '*'); // 跨线路播放+WebAudio 接管不被静音
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
   // 内容不变（分片不可变）：允许浏览器/播放器缓存，拖回已播位置不用重新取片
   res.setHeader('Cache-Control', 'public, max-age=3600');
   res.setHeader('ETag', `"${row.shortCode}-${vs?.quality || 'orig'}-${total}"`);
