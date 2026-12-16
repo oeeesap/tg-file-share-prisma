@@ -42,6 +42,22 @@ const deps = {
   ready: () => ({ ok: true }),
 };
 const offline = require('../src/offline')(deps);
+
+// 迅雷 thunder:// AA+ed2k(中文名+h=参数)+ZZ 解析（只测解析，不下载内容）
+{
+  const inner = 'ed2k://|file|中文剧集名.mp4|329068041|0123456789abcdef0123456789abcdef|h=ABCDEFGH234567|/';
+  const thunder = 'thunder://' + Buffer.from('AA' + inner + 'ZZ').toString('base64');
+  const p = offline.parseLink(thunder);
+  assert.strictEqual(p.kind, 'ed2k');
+  assert.strictEqual(p.name, '中文剧集名.mp4');
+  assert.strictEqual(p.size, 329068041);
+  assert.strictEqual(p.hash, '0123456789abcdef0123456789abcdef');
+  assert.strictEqual(p.url, inner);
+  // URL 编码的中文文件名也能解
+  const enc = 'ed2k://|file|' + encodeURIComponent('中文 名.mp4') + '|12345|0123456789abcdef0123456789abcdef|/';
+  assert.strictEqual(offline.parseLink(enc).name, '中文 名.mp4');
+  console.log('thunder/ed2k parse ok');
+}
 const sha = buf => crypto.createHash('sha256').update(buf).digest('hex');
 const waitTask = async (id, statuses, timeout = 60000) => {
   const t0 = Date.now();

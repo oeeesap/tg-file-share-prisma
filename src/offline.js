@@ -718,6 +718,8 @@ module.exports = function createOffline(deps) {
       let input = task.link;
       if (task.kind === 'torrent')
         input = Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64');
+      else if (st.torrentB64)
+        input = Buffer.from(st.torrentB64, 'base64'); // aria2 已拿到的元数据，不用再找源拿
       const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore });
       await taskStore.update(task.id, { mode: 'stream',
         error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
@@ -735,6 +737,15 @@ module.exports = function createOffline(deps) {
         await new Promise((resolve, reject) => {
           const stall = setInterval(() => {
             if (handle.cancelled) { clearInterval(stall); reject(new Error('已取消')); }
+            else if (!st.torrentB64 && task.kind === 'magnet-bt' && hasBin('aria2c')
+              && Date.now() - lastProgressAt > 180 * 1000) {
+              // WebTorrent 3 分钟拿不到元数据：切 aria2 拿元数据（它有持久化 DHT 路由表），
+              // 拿到后会带着 .torrent 切回边下边转存，不会循环
+              clearInterval(stall);
+              const err = new Error('__WT_METADATA_FALLBACK__');
+              err.fallbackAria2 = true;
+              reject(err);
+            }
             else if (Date.now() - lastProgressAt > 30 * 60 * 1000) {
               clearInterval(stall);
               reject(new Error('找源超时：30 分钟没找到可用源（已连接 ' + (torrent.numPeers || 0) + ' 个源）。冷门文件可能没源了，可以点重试再试'));
@@ -813,6 +824,15 @@ module.exports = function createOffline(deps) {
         await doneStreamTask(task, rows, req, chatId);
       }
     } catch (e) {
+      if (e.fallbackAria2 && !handle.cancelled) {
+        if (client) client.destroy(() => {});
+        client = null;
+        task.mode = '';
+        await taskStore.update(task.id, { mode: '',
+          error: '找源慢，换 aria2 先拿文件信息，拿到后自动边下边转存…' }).catch(() => {});
+        if (running.get(task.id) === handle) running.delete(task.id);
+        return runAria2(task, req, chatId);
+      }
       if (!handle.cancelled) failTask(task, e.message, chatId);
     } finally {
       if (client) client.destroy(() => {});
@@ -963,6 +983,18 @@ module.exports = function createOffline(deps) {
       running.delete(task.id);
       readMetadata(task, dir); // 失败也要把真实文件名/大小记下来，任务列表才看得懂
       if (switchingToStream) {
+        // aria2 拿到的 .torrent 元数据交给 WebTorrent，免得它再找源拿元数据（无入站端口时很慢）
+        try {
+          const tf = fs.readdirSync(dir).find(n => n.endsWith('.torrent') && n !== 'task.torrent');
+          if (tf) {
+            const buf = fs.readFileSync(path.join(dir, tf));
+            if (buf.length < 2 * 1024 * 1024) {
+              const st = parseJsonSafe(task.streamState, {});
+              st.torrentB64 = buf.toString('base64');
+              await saveStreamState(task, st);
+            }
+          }
+        } catch {}
         // 清掉 aria2 已下的部分文件（流式从头顺序下），保留任务记录和已转存状态
         fs.rmSync(dir, { recursive: true, force: true });
         return startStream(task, req, chatId);
