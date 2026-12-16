@@ -1205,6 +1205,13 @@ app.delete('/api/files/:code', async (req, res) => {
   res.json({ ok: !!row });
 });
 
+// 线路延迟实测 ping：轻量不查库，跨域可测（分享页/电视台测当前线路往返 ms）
+app.get('/ping', (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, t: Date.now() });
+});
+
 app.get('/health', async (req, res) => {
   // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
   const tasks = await offline.listTasks().catch(() => []);

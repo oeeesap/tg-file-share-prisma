@@ -686,6 +686,7 @@ module.exports = function createTv(deps) {
           const b=bar.querySelector('[data-line="'+id+'"]');
           if(!b||b.disabled)return false;
           lineBase=b.dataset.host?'https://'+b.dataset.host:'';
+          window.__lineBase=lineBase;
           lineName=names[id]||id;
           bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
             x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
