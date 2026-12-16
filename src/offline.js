@@ -732,7 +732,7 @@ module.exports = function createOffline(deps) {
         input = Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64');
       else if (st.torrentB64)
         input = Buffer.from(st.torrentB64, 'base64'); // aria2 已拿到的元数据，不用再找源拿
-      const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore });
+      const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore, storeCacheSlots: 0 });
       await taskStore.update(task.id, { mode: 'stream',
         error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
       // 找源/下载状态常显：源数、已下、已转存每 15 秒写备注，别让用户只看到“链接中”。
@@ -743,6 +743,8 @@ module.exports = function createOffline(deps) {
         const dl = torrent.downloaded || 0;
         if (dl > lastDownloaded) { lastDownloaded = dl; lastProgressAt = Date.now(); }
         const peers = torrent.numPeers || 0;
+        state.streamPeers = peers; state.streamDownloadedMB = Math.round(dl / 1048576);
+        state.streamSpeedKBs = Math.round((torrent.downloadSpeed || 0) / 1024);
         const speed = fmtMB(torrent.downloadSpeed || 0) + '/s';
         const note = !torrent.metadata
           ? `找源/获取文件信息中：已连接 ${peers} 个源，还没拿到文件信息（无入站端口，冷门文件可能很久）`
@@ -777,11 +779,15 @@ module.exports = function createOffline(deps) {
       // 内存分片硬上限：超了直接暂停种子等转存排空（只限速 128K 仍会慢慢囤满，约 30 分钟 OOM 重启，2026-12-16 实测 RSS 每分钟涨约 30MB）
       let pausedForStore = false;
       if (store) store.onBytes = bytes => {
-        if (bytes > STREAM_STORE_CAP && !pausedForStore) { pausedForStore = true; try { torrent.pause(); } catch {} }
-        else if (bytes < STREAM_STORE_LOW && pausedForStore) { pausedForStore = false; try { torrent.resume(); } catch {} }
+        // torrent.pause() 只挡新连接、已有 peer 照下（实测 store 仍涨到 59MB），必须用限速刹车
+        if (bytes > STREAM_STORE_CAP && !pausedForStore) { pausedForStore = true; try { client.throttleDownload(1024); } catch {} }
+        else if (bytes < STREAM_STORE_LOW && pausedForStore) { pausedForStore = false; try { client.throttleDownload(-1); } catch {} }
       };
       // 取消整种选择：默认全选会把读指针后面的片也下下来囤内存；下面按窗口逐段选
       try { torrent.deselect(0, torrent.pieces.length - 1, false); } catch {}
+      if (Array.isArray(torrent._selections))
+        torrent._selections = torrent._selections.filter(s => s.priority);
+      if (store && store.onBytes) store.onBytes(store.bytes);
       const total = torrent.length;
       if (total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
       task.size = total;
@@ -1455,6 +1461,8 @@ module.exports = function createOffline(deps) {
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
+      streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
+      streamSpeedKBs: state.streamSpeedKBs || 0,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
