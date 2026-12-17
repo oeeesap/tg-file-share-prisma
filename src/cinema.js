@@ -16,12 +16,15 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span>
   <style>@keyframes pingdot{0%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.72)}100%{opacity:1;transform:scale(1.18)}}
   #pingdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#94a3b8;box-shadow:0 0 8px #94a3b8;animation:pingdot 1s ease-in-out infinite;vertical-align:middle;margin-right:6px}
-  .vwrap:fullscreen,.vwrap:-webkit-full-screen{background:#000;display:flex;align-items:center;justify-content:center;width:100%;height:100%}
-  .vwrap:fullscreen video,.vwrap:-webkit-full-screen video{width:100%;height:100%;max-height:none!important;margin:0;border:none;border-radius:0;object-fit:contain;background:#000}
+  /* 全屏容器清掉卡片负边距/内边距（.sharecard .vwrap margin:-18/-10px 在全屏仍生效，
+     会把画面顶偏留黑边），强制贴满视口四边；配合 viewport-fit=cover 延伸进挖孔区 */
+  .vwrap:fullscreen,.vwrap:-webkit-full-screen{background:#000;display:flex;align-items:center;justify-content:center;position:fixed;inset:0;margin:0!important;padding:0!important;border:none;border-radius:0;width:100vw;width:100dvw;height:100vh;height:100dvh;max-width:none;max-height:none}
+  .vwrap:fullscreen video,.vwrap:-webkit-full-screen video{width:100%;height:100%;max-width:none;max-height:none!important;margin:0;padding:0;border:none;border-radius:0;object-fit:contain;background:#000}
   /* 填满按用户手机 3200×1440（20:9）比例做舞台：舞台居中、画面 cover 铺满舞台 */
   .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{width:min(100vw,calc(100vh*3200/1440));height:min(100vh,calc(100vw*1440/3200));aspect-ratio:3200/1440;object-fit:cover}
-  /* 宽屏填满：不留黑边，画面拉伸延伸到左右上下边缘（与填满的区别：填满裁切不变形，宽屏拉伸可能轻微变形） */
-  .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{width:100vw;height:100vh;object-fit:fill}
+  /* 宽屏填满：画面绝对定位 inset:0 贴满左右上下四边拉伸，不留黑边
+     （与填满的区别：填满裁切不变形，宽屏拉伸可能轻微变形） */
+  .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{position:absolute;inset:0;width:100vw;width:100dvw;height:100vh;height:100dvh;object-fit:fill}
   .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none;will-change:transform}
   /* 全屏性能：去掉 SVG 锐化滤镜和影院暗角叠层（逐帧合成最吃 GPU，是切换/操作卡顿主因），
      只留便宜的色彩层；退出全屏自动恢复原效果 */

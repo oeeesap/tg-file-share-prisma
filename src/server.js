@@ -881,7 +881,7 @@ function passwordOk(input) {
 
 const LOGO = require('./logo');
 const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title === '极速影音中心' ? title : title + ' · 极速影音中心')}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title === '极速影音中心' ? title : title + ' · 极速影音中心')}</title>
 <style>*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;line-height:1.55;min-height:100vh;background:radial-gradient(900px 520px at 85% -10%,rgba(29,78,137,.85),transparent 60%),radial-gradient(700px 480px at -10% 30%,rgba(14,116,144,.35),transparent 55%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
 .wrap{max-width:820px;margin:0 auto;padding:18px 14px 48px}

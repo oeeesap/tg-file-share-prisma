@@ -15,8 +15,11 @@ assert(cinemaBarHtml.includes('aspect-ratio:3200/1440'), 'missing 3200x1440 aspe
 assert(cinemaBarHtml.includes('calc(100vh*3200/1440)') && cinemaBarHtml.includes('calc(100vw*1440/3200)'), 'missing 20:9 stage sizing');
 // 横屏区小字+图标排版
 assert(cinemaBarHtml.includes('🖼️ 原屏') && cinemaBarHtml.includes('🔲 填满') && cinemaBarHtml.includes('↔️ 宽屏') && cinemaBarHtml.includes('✋ 手动'), 'missing mode icons');
-// 宽屏填满：拉伸延伸到左右上下边缘（object-fit:fill 100vw/100vh），区别于填满裁切
-assert(cinemaBarHtml.includes('.vwrap.fs-wide:fullscreen video') && cinemaBarHtml.includes('width:100vw;height:100vh;object-fit:fill'), 'wide mode css missing');
+// 宽屏填满：绝对定位 inset:0 贴满四边拉伸（object-fit:fill），区别于填满裁切；
+// 全屏容器清卡片负边距、页面 viewport-fit=cover 延伸进挖孔区，左边不再留黑边
+assert(cinemaBarHtml.includes('.vwrap.fs-wide:fullscreen video') && cinemaBarHtml.includes('position:absolute;inset:0') && cinemaBarHtml.includes('object-fit:fill'), 'wide mode css missing');
+assert(cinemaBarHtml.includes('margin:0!important;padding:0!important') && cinemaBarHtml.includes('100dvw') && cinemaBarHtml.includes('100dvh'), 'fullscreen margin reset missing');
+assert(require('fs').readFileSync(__dirname + '/../src/server.js', 'utf8').includes('viewport-fit=cover'), 'viewport-fit=cover missing');
 assert(cinemaScript.includes("wrap.classList.toggle('fs-wide',m==='wide')"), 'wide mode class toggle missing');
 // 详细统计：浮层按钮+面板+实测字段（分辨率/帧/缓冲/连接速度），测不到如实标注
 assert(cinemaScript.includes('id="fsstatsbtn"') && cinemaScript.includes('📊 详细'), 'stats button missing');
