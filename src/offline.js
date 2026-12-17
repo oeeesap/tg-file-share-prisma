@@ -426,12 +426,17 @@ module.exports = function createOffline(deps) {
           const n = await prisma.$executeRawUnsafe(
             `UPDATE offline_tasks SET ${sets}, updated_at=NOW() WHERE id=$${entries.length + 1}`,
             ...vals, id).catch(e => { console.error('taskStore.update 失败:', e.message); return 0; });
+          // 下载完成监测：任一任务刚完成，立刻扫一遍排队/下载中同地址重复任务并剔除
+          if (patch.status === 'done' && Number(n) > 0)
+            setTimeout(() => dedupeDoneDuplicates().catch(() => {}), 300);
           return Number(n) > 0;
         }
         return false;
       }
       const t = memTasks.get(id);
-      if (t) { Object.assign(t, patch); return true; }
+      if (t) { Object.assign(t, patch);
+        if (patch.status === 'done') setTimeout(() => dedupeDoneDuplicates().catch(() => {}), 300);
+        return true; }
       return false;
     },
     async remove(id) {
@@ -440,6 +445,59 @@ module.exports = function createOffline(deps) {
       memTasks.delete(id);
     },
   };
+
+  // ---------- 下载完成监测去重（用户定） ----------
+  // 已下载完成的地址，再出现在排队/下载中/暂停里，一律自动取消并剔除下载状态，
+  // 不重复下、不占名额。同一地址判定：hash 优先（磁力 btih/电驴 ed2k，迅雷等包装
+  // 地址 parseLink 已解包到同一 hash）；没 hash 的直链按规范化 URL；种子文件按内容哈希。
+  function taskKey(t) {
+    if (!t) return null;
+    if (t.hash) return 'hash:' + String(t.hash).toLowerCase();
+    const link = String(t.link || t.url || '').trim();
+    if (!link) return null;
+    if (link.startsWith('torrent-file:'))
+      return 'torrent:' + crypto.createHash('sha256').update(link.slice(13)).digest('hex');
+    try {
+      const p = parseLink(link);
+      if (p.hash) return 'hash:' + String(p.hash).toLowerCase();
+      const u = new URL(p.url);
+      u.protocol = u.protocol.toLowerCase(); u.hostname = u.hostname.toLowerCase();
+      if ((u.protocol === 'http:' && u.port === '80') || (u.protocol === 'https:' && u.port === '443')
+        || (u.protocol === 'ftp:' && u.port === '21')) u.port = '';
+      u.hash = '';
+      return 'url:' + u.toString();
+    } catch { return 'link:' + link.toLowerCase(); }
+  }
+  const sameTaskKey = (a, b) => { const ka = taskKey(a); return !!ka && ka === taskKey(b); };
+  let deduping = false;
+  async function dedupeDoneDuplicates() {
+    if (deduping) return 0;
+    deduping = true;
+    let removed = 0;
+    try {
+      const tasks = await taskStore.list(200).catch(() => []);
+      const doneByKey = new Map();
+      for (const t of tasks) if (t.status === 'done') {
+        const k = taskKey(t); if (k && !doneByKey.has(k)) doneByKey.set(k, t);
+      }
+      if (!doneByKey.size) return 0;
+      for (const t of tasks) {
+        if (!['queued', 'downloading', 'paused'].includes(t.status)) continue;
+        const done = doneByKey.get(taskKey(t));
+        if (!done || done.id === t.id) continue;
+        await stopTask(t).catch(() => {});
+        cooldownUntil.delete(t.id);
+        fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true });
+        await taskStore.remove(t.id);
+        releaseTask(t.id);
+        removed++;
+        console.log('下载完成监测去重：已自动取消剔除重复任务', t.name, '（已完成:', done.name, done.shareCode || '', '）');
+      }
+      if (removed) state.dedupedDone = (state.dedupedDone || 0) + removed;
+      return removed;
+    } catch (e) { console.error('下载完成监测去重失败:', e.message); return removed; }
+    finally { deduping = false; }
+  }
 
   // ---------- njMule（电驴引擎，headless 静态包） ----------
   function njPassword() {
@@ -1544,6 +1602,7 @@ module.exports = function createOffline(deps) {
     if (scheduling) return;
     scheduling = true;
     try {
+      await dedupeDoneDuplicates(); // 出队前先剔除与已完成同地址的排队任务，别让它开始下
       while (activeTasks.size < MAX_CONCURRENT) {
         const tasks = await taskStore.list(50).catch(() => []);
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id))
@@ -1616,12 +1675,16 @@ module.exports = function createOffline(deps) {
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
     // 电驴大文件走边下边转存（连续前缀满 4MB 转存+打洞释放），不被卷大小拦
-    const tasks = await taskStore.list(50);
+    const tasks = await taskStore.list(200);
+    // 下载完成监测：这个地址已经下好过，不再排队重复下，直接回已完成任务（含分享码）；
+    // 顺带把队列里同地址的旧重复任务一并取消剔除
+    const doneDup = tasks.find(t => t.status === 'done' && sameTaskKey(t, parsed));
+    if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
     const existing = tasks.find(t =>
-      t.hash && parsed.hash && t.hash === parsed.hash && ['downloading', 'uploading', 'queued'].includes(t.status));
+      sameTaskKey(t, parsed) && ['downloading', 'uploading', 'queued'].includes(t.status));
     if (existing) return { task: existing, duplicate: true };
     // 同一磁力之前失败/取消过：复活原任务续传（流式按已转存偏移，aria2 续传已下部分），不新建
-    const failed = tasks.find(t => t.hash && parsed.hash && t.hash === parsed.hash && ['failed', 'cancelled', 'paused'].includes(t.status));
+    const failed = tasks.find(t => sameTaskKey(t, parsed) && ['failed', 'cancelled', 'paused'].includes(t.status));
     if (failed) {
       const dir = path.join(INCOMING, failed.id);
       const size = failed.size || parsed.size;
@@ -1931,6 +1994,8 @@ module.exports = function createOffline(deps) {
         await taskStore.update(t.id, { progress: 0, error: msg }).catch(() => {});
       }
     }
+    // 下载完成监测：重启先扫一遍，与已完成同地址的排队/下载中任务自动取消剔除，不恢复重复下载
+    await dedupeDoneDuplicates().catch(() => {});
     // 恢复未完成任务：全部先入队，最多 2 个同时下（重启不能一股脑全拉起来把内存撑爆）。
     // 只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
     const tasks = await taskStore.list(50).catch(() => []);
@@ -1948,7 +2013,7 @@ module.exports = function createOffline(deps) {
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 20000);
-    setInterval(() => scheduleQueue().catch(() => {}), 60000); // 队列看门狗：名额释放漏了也能自愈
+    setInterval(() => scheduleQueue().catch(() => {}), 60000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
     poll().catch(() => {});
   }
 
@@ -1961,8 +2026,16 @@ module.exports = function createOffline(deps) {
     const r = ready();
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
+    // 下载完成监测：同一种子已下好/在下，不重复排队
+    const pseudo = { link: 'torrent-file:' + buffer.toString('base64') };
+    const tasks = await taskStore.list(200);
+    const doneDup = tasks.find(t => t.status === 'done' && sameTaskKey(t, pseudo));
+    if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
+    const existing = tasks.find(t => sameTaskKey(t, pseudo)
+      && ['downloading', 'uploading', 'queued'].includes(t.status));
+    if (existing) return { task: existing, duplicate: true };
     // 大种子走边下边转存，不再被卷大小拦
-    const task = { id: crypto.randomUUID(), link: 'torrent-file:' + buffer.toString('base64'),
+    const task = { id: crypto.randomUUID(), link: pseudo.link,
       kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading' };
     await taskStore.create(task);
     await enqueueTask(task, req, chatId);
@@ -1970,12 +2043,21 @@ module.exports = function createOffline(deps) {
   }
 
   async function retryTask(id, req, chatId) {
-    const tasks = await taskStore.list(50);
+    const tasks = await taskStore.list(200);
     const t = tasks.find(x => x.id === id);
     if (!t) return { ok: false, error: '任务不存在' };
     if (running.has(id) || ['downloading', 'uploading', 'queued'].includes(t.status))
       return { ok: false, error: '这个任务已经在下载了' };
     if (t.status === 'done') return { ok: false, error: '这个任务已经完成了' };
+    // 下载完成监测：同地址已有完成任务，这个重复任务自动取消剔除，不再继续下
+    const doneDup = tasks.find(x => x.id !== t.id && x.status === 'done' && sameTaskKey(x, t));
+    if (doneDup) {
+      await stopTask(t).catch(() => {});
+      fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true });
+      await taskStore.remove(t.id);
+      releaseTask(t.id);
+      return { ok: false, alreadyDone: true, error: '这个地址已经下载完成了，重复任务已自动取消剔除，看「已下载完成」里的播放/下载' };
+    }
     await cleanupStale();
     const dir = path.join(INCOMING, t.id);
     if (!streamable(t.kind) || !shouldStream(t.size)) {
@@ -2058,10 +2140,11 @@ module.exports = function createOffline(deps) {
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
-      streamTasks: state.taskDiag || [],
+      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
-      notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream } };
+      notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
+      taskKey, sameTaskKey, dedupeDoneDuplicates } };
 };

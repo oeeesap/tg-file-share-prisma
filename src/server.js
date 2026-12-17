@@ -816,7 +816,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       const j=await r.json().catch(()=>({}));
       // 提交成功清空输入框（用户要求）；失败保留地址方便改了再提交
       if(j.ok)linkInput.value='';
-      oout.textContent=j.ok?(j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):j.retried?('✅ 之前失败的任务已重新开始：'+j.task.name+'，已下部分续传，看下面任务列表进度'):(j.task.status==='queued'?('⏳ 已排队：'+j.task.name+'，前面任务完成自动开始（最多2个同时下载），下好后机器人会回下载地址'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址')))
+      oout.textContent=j.ok?(j.alreadyDone?('✅ 这个地址已经下载完成了，不重复下载：'+j.task.name+'，看下面「已下载完成」播放/下载'):j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):j.retried?('✅ 之前失败的任务已重新开始：'+j.task.name+'，已下部分续传，看下面任务列表进度'):(j.task.status==='queued'?('⏳ 已排队：'+j.task.name+'，前面任务完成自动开始（最多2个同时下载），下好后机器人会回下载地址'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址')))
         :('❌ 提交失败：'+(j.error||'服务器返回 '+r.status)+'。地址还留在框里，可以再点一次。');
       }catch(err){oout.textContent='❌ 提交失败：'+(err.name==='AbortError'?'等太久没回应':err.message)+'。地址还留在框里，可以再点一次。';}
       btn.disabled=false;btn.textContent='开始离线下载';
@@ -825,7 +825,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     tf.onsubmit=async e=>{e.preventDefault();oout.textContent='⏳ 提交种子中…';oout.scrollIntoView({block:'center',behavior:'smooth'});
       try{const r=await fetch('/api/offline/torrent',{method:'POST',body:new FormData(tf)});
       const j=await r.json().catch(()=>({}));
-      oout.textContent=j.ok?('✅ 已开始离线下载种子：'+j.task.name+'，看下面任务列表进度'):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));}
+      oout.textContent=j.ok?(j.alreadyDone?('✅ 这个种子已经下载完成了，不重复下载：'+j.task.name):j.duplicate?('ℹ️ 这个种子已经在下载了：'+j.task.name):('✅ 已开始离线下载种子：'+j.task.name+'，看下面任务列表进度')):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));}
       catch(err){oout.textContent='❌ 提交失败：'+err.message}
       loadTasks();};
     loadTasks();setInterval(loadTasks,5000);
@@ -905,16 +905,18 @@ app.post('/api/upload', requireAuthApi, upload.single('file'), async (req, res) 
 
 app.post('/api/offline', requireAuthApi, async (req, res) => {
   try {
-    const { task, duplicate, retried } = await offline.createTask(req.body?.link, req, notifyChatId());
-    res.json({ ok: true, duplicate: !!duplicate, retried: !!retried, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
+    const { task, duplicate, retried, alreadyDone } = await offline.createTask(req.body?.link, req, notifyChatId());
+    res.json({ ok: true, duplicate: !!duplicate, retried: !!retried, alreadyDone: !!alreadyDone,
+      task: { id: task.id, name: task.name, kind: task.kind, status: task.status, shareCode: task.shareCode || '' } });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 const uploadTorrent = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: '没收到种子文件' });
-    const { task } = await offline.createTorrentTask(req.file.buffer, decodeName(req.file.originalname), req, notifyChatId());
-    res.json({ ok: true, task: { id: task.id, name: task.name, kind: task.kind, status: task.status } });
+    const { task, duplicate, alreadyDone } = await offline.createTorrentTask(req.file.buffer, decodeName(req.file.originalname), req, notifyChatId());
+    res.json({ ok: true, duplicate: !!duplicate, alreadyDone: !!alreadyDone,
+      task: { id: task.id, name: task.name, kind: task.kind, status: task.status, shareCode: task.shareCode || '' } });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.get('/api/offline', requireAuthApi, async (req, res) => {
@@ -1690,8 +1692,10 @@ app.post('/webhook', async (req, res) => {
     }
     if (/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(text)) {
       try {
-        const { task, duplicate, retried } = await offline.createTask(text, req, chatId);
-        return void tgSend(chatId, duplicate
+        const { task, duplicate, retried, alreadyDone } = await offline.createTask(text, req, chatId);
+        return void tgSend(chatId, alreadyDone
+          ? `✅ 这个地址已经下载完成了，不重复下载，已自动剔除重复排队：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
+          : duplicate
           ? `⏳ 这个已经在离线下载了：${task.name}，下好我回你下载地址。`
           : retried
             ? `⚡ 之前失败的任务已重新开始：${task.name}，已下部分续传。/offline 看进度。`
@@ -1707,8 +1711,11 @@ app.post('/webhook', async (req, res) => {
         const up = await fetchTelegramFile({ telegramFileId: file.fileId, chatId, messageId: msg.message_id });
         if (!up) throw new Error('种子文件取回失败');
         const buf = Buffer.from(await up.arrayBuffer());
-        const { task } = await offline.createTorrentTask(buf, file.fileName, req, chatId);
-        return void tgSend(chatId, task.status === 'queued' ? `⏳ 种子已排队：${task.name}，前面任务完成自动开始（最多2个同时下载）。/offline 看进度。` : `⚡ 开始离线下载种子：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
+        const { task, duplicate, alreadyDone } = await offline.createTorrentTask(buf, file.fileName, req, chatId);
+        return void tgSend(chatId, alreadyDone
+          ? `✅ 这个种子已经下载完成了，不重复下载：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
+          : duplicate ? `⏳ 这个种子已经在离线下载了：${task.name}，下好我回你下载地址。`
+          : task.status === 'queued' ? `⏳ 种子已排队：${task.name}，前面任务完成自动开始（最多2个同时下载）。/offline 看进度。` : `⚡ 开始离线下载种子：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存电报，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
       } catch (e) { return void tgSend(chatId, '❌ ' + e.message, msg.message_id); }
     }
     if (!file) return;
