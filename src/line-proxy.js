@@ -11,6 +11,11 @@
  * 这里只负责转发字节，不带账号/cookies、不绕 DRM/付费/地区限制
  * （线路所在地区看不了的，站点照样拒绝，如实报错）。
  *
+ * 下载线路 dl-fetch：面板选了自带线路（新加坡等）下载直链时，源站生成
+ * 带线路密钥签名的 https://<线路域名>/dl-fetch?u=…，线路实例验签后
+ * 自己向源地址取流回源站（Range 透传），取源出口就是这条线路所在地区，
+ * 不是绕回华盛顿。签名公式与 src/server.js 的 dlFetchLineSig 一致。
+ *
  * 安全：没有 LINE_PROXY_SECRET 就不开转发（只做播放反代）；
  * 转发必须带 Proxy-Authorization（Basic tgfs:<密钥>，常数时间比较）；
  * 只允许 80/443 端口，目标解析到内网/localhost 一律拒绝（防 SSRF/开放代理）。
@@ -53,6 +58,43 @@ async function checkTarget(authority) {
   return { host, port };
 }
 
+const dlFetchSig = (secret, url, exp) => secret
+  ? crypto.createHmac('sha256', secret).update('dl-fetch:' + exp + ':' + url).digest('hex') : '';
+
+/** 线路 dl-fetch 取源：验签 + 公网校验后流式回传（Range 透传，断点续传不断） */
+async function handleDlFetch(req, res, secret) {
+  const q = new URL(req.url, 'http://line').searchParams;
+  const url = Buffer.from(String(q.get('u') || ''), 'base64url').toString('utf8');
+  const exp = Number(q.get('exp') || 0);
+  const sig = String(q.get('sig') || '');
+  const expect = dlFetchSig(secret, url, exp);
+  const sigOk = !!secret && !!url && exp > Date.now() && sig.length === expect.length &&
+    crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect));
+  if (!sigOk) { res.writeHead(403); return res.end('链接签名无效或已过期'); }
+  let u; try { u = new URL(url); } catch { res.writeHead(400); return res.end('地址格式不对'); }
+  if (!/^https?:$/.test(u.protocol)) { res.writeHead(400); return res.end('只支持 http/https 直链'); }
+  try { await checkTarget(u.host); } catch { res.writeHead(400); return res.end('不能取内网地址'); }
+  const headers = { 'User-Agent': 'Mozilla/5.0' };
+  if (req.headers.range) headers.Range = req.headers.range;
+  if (req.headers['if-range']) headers['If-Range'] = req.headers['if-range'];
+  let r;
+  try { r = await fetch(url, { method: req.method === 'HEAD' ? 'HEAD' : 'GET', headers, redirect: 'follow' }); }
+  catch (e) { res.writeHead(502); return res.end('取源失败：' + e.message); }
+  const h = {};
+  for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition', 'etag', 'last-modified']) {
+    const v = r.headers.get(k); if (v) h[k] = v;
+  }
+  res.writeHead(r.status, h);
+  if (req.method === 'HEAD' || !r.body) return res.end();
+  const reader = r.body.getReader();
+  req.on('close', () => reader.cancel().catch(() => {}));
+  try {
+    for (;;) { const { done, value } = await reader.read(); if (done) break;
+      if (!res.write(Buffer.from(value))) await new Promise(r2 => res.once('drain', r2)); }
+  } catch {}
+  res.end();
+}
+
 function proxyAuthOk(req, secret) {
   if (!secret) return false;
   const h = String((req.headers && req.headers['proxy-authorization']) || '');
@@ -92,6 +134,8 @@ function attachConnectProxy(server, secret) {
 function createLineServer({ target, secret }) {
   const TARGET = String(target || '').replace(/\/$/, '');
   const server = http.createServer((req, res) => {
+    // 下载线路取源：在本线路直接取，不反代回源站
+    if (String(req.url || '').startsWith('/dl-fetch')) return void handleDlFetch(req, res, secret);
     // 普通 http 转发请求（绝对地址）：带鉴权才转发到目标站（yt-dlp 拉 http 资源时用）
     if (/^http:\/\//i.test(req.url || '')) {
       if (!proxyAuthOk(req, secret)) { res.writeHead(407); return res.end('proxy auth required'); }
@@ -129,4 +173,4 @@ if (require.main === module) {
     .listen(port, () => console.log('line proxy', process.env.PROXY_TO || '', 'connectProxy=' + !!process.env.LINE_PROXY_SECRET));
 }
 
-module.exports = { createLineServer, attachConnectProxy, checkTarget, proxyAuthOk, isPrivateIp };
+module.exports = { createLineServer, attachConnectProxy, checkTarget, proxyAuthOk, isPrivateIp, dlFetchSig, handleDlFetch };

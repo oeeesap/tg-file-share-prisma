@@ -3,10 +3,11 @@ process.env.DATA_DIR = '/tmp/tgfs-dlline-test';
 process.env.SEED_CUSTOM_LINE_NAME = 'VPS线路';
 process.env.SEED_CUSTOM_LINE_HOST = 'seed-line.example.com';
 process.env.ADMIN_PASSWORD = 'testpass123';
+process.env.LINE_PROXY_SECRET = 'line-secret-test';
 const fs = require('fs'); fs.rmSync('/tmp/tgfs-dlline-test', { recursive: true, force: true });
 const assert = require('assert');
 const http = require('http');
-const { app, downloadLine, downloadFetchUrl, playLines } = require('../src/server');
+const { app, downloadLine, downloadLines, downloadFetchUrl, playLines, getLineProxy, dlFetchLineSig } = require('../src/server');
 // 本地源站（公网校验只拦内网主机名，签名地址指向 127.0.0.1 会被拦，所以源用 example 域名不可达；
 // 这里只测签名/改写逻辑和无签名拦截，Range 由线上真实直链验证）
 const srv = app.listen(0, async () => {
@@ -34,6 +35,28 @@ const srv = app.listen(0, async () => {
     // 签名对但源不可达/内网拦截如实报错（不假装成功）
     r = await fetch(base + '/dl-fetch' + u.search);
     assert.ok([200, 400, 404, 502].includes(r.status), 'status ' + r.status);
+    // 五条自带线路都在下载选择里：华盛顿=本机，其余四条可切换
+    assert.deepStrictEqual(downloadLines().filter(l => l.builtin).map(l => l.id), ['sfo', 'sin', 'dal', 'fra']);
+    for (const id of ['sfo', 'sin', 'dal', 'fra']) {
+      r = await fetch(base + '/api/download-line', { method: 'POST', headers: auth, body: JSON.stringify({ id }) });
+      j = await r.json(); assert.strictEqual(j.ok, true, id + ' ' + JSON.stringify(j));
+      assert.strictEqual(downloadLine().id, id);
+      const u2 = new URL(downloadFetchUrl('https://example.com/b.mp4'));
+      assert.ok(u2.hostname.endsWith('.unikraft.app') && u2.pathname === '/dl-fetch', u2.href);
+      assert.strictEqual(u2.searchParams.get('via'), id);
+      // 自带线路用线路密钥签名，线路实例能验签自己取源
+      assert.strictEqual(u2.searchParams.get('sig'),
+        dlFetchLineSig('https://example.com/b.mp4', Number(u2.searchParams.get('exp'))));
+    }
+    // 选新加坡后视频解析线路顺序新加坡排第一
+    r = await fetch(base + '/api/download-line', { method: 'POST', headers: auth, body: JSON.stringify({ id: 'sin' }) });
+    assert.strictEqual((await r.json()).name, '新加坡');
+    assert.strictEqual(getLineProxy().hosts[0].id, 'sin');
+    // 不存在的线路拒绝；was 等于本机
+    r = await fetch(base + '/api/download-line', { method: 'POST', headers: auth, body: JSON.stringify({ id: 'nope' }) });
+    assert.strictEqual(r.status, 400);
+    r = await fetch(base + '/api/download-line', { method: 'POST', headers: auth, body: JSON.stringify({ id: 'was' }) });
+    j = await r.json(); assert.strictEqual(j.ok, true); assert.strictEqual(downloadLine(), null);
     // 切回本机
     r = await fetch(base + '/api/download-line', { method: 'POST', headers: auth, body: JSON.stringify({ id: 'local' }) });
     assert.strictEqual((await r.json()).ok, true);

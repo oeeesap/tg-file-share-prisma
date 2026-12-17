@@ -3,7 +3,7 @@
 const http = require('http');
 const net = require('net');
 const assert = require('assert');
-const { createLineServer, checkTarget, proxyAuthOk } = require('../src/line-proxy');
+const { createLineServer, checkTarget, proxyAuthOk, dlFetchSig } = require('../src/line-proxy');
 const { attachTunnelServer, createTunnelClientProxy } = require('../src/ws-tunnel');
 
 const SECRET = 'test-secret-123';
@@ -86,6 +86,27 @@ async function main() {
   });
   assert.ok(tunneled.includes('hello-tunnel'), '隧道应透传字节');
   tp.close(); tunnelSrv.close();
+
+  // dl-fetch：带线路密钥签名在本线路直接取源（Range 透传），错签名 403，不反代回源站
+  const srcSrv = http.createServer((req, res) => {
+    if (req.headers.range === 'bytes=2-5') { res.writeHead(206, { 'content-range': 'bytes 2-5/10', 'content-length': 4 }); return res.end('cdef'); }
+    res.writeHead(200, { 'content-length': 10 }); res.end('0123456789');
+  });
+  await new Promise(r => srcSrv.listen(0, '127.0.0.1', r));
+  // checkTarget 会拦内网，本地源用 127.0.0.1 应被拦——先验证拦截，再用公网 IP 形状验证验签路径
+  const exp = Date.now() + 60000;
+  const innerUrl = 'http://127.0.0.1:' + srcSrv.address().port + '/a.mp4';
+  const mk = (url, sig) => '/dl-fetch?u=' + Buffer.from(url).toString('base64url') + '&exp=' + exp + '&sig=' + sig;
+  const getLine = path => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: linePort, path, headers: { Range: 'bytes=2-5' } }, r => {
+      let b = ''; r.on('data', d => b += d); r.on('end', () => resolve({ status: r.statusCode, body: b, headers: r.headers }));
+    }).on('error', reject);
+  });
+  let dl = await getLine(mk(innerUrl, 'deadbeef'));
+  assert.strictEqual(dl.status, 403, '错签名应 403');
+  dl = await getLine(mk(innerUrl, dlFetchSig(SECRET, innerUrl, exp)));
+  assert.strictEqual(dl.status, 400, '内网源应被拦: ' + dl.status + ' ' + dl.body);
+  srcSrv.close();
 
   line.close(); origin.close(); echo.close();
   console.log('LINE_PROXY_TEST_PASS');

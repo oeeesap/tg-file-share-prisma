@@ -226,12 +226,16 @@ async function playLinesWithIp() {
     return geo ? { ...l, ip, cc: geo.cc, country: geo.country || l.country, city: geo.city } : { ...l, ip };
   }));
 }
-// 下载线路选择：本机直连（默认）或经自定义/VPS 线路反代取源（只对 http/https 直链生效；
+// 下载线路选择：五条自带线路（华盛顿本机 + 旧金山/新加坡/达拉斯/法兰克福）
+// + 自定义/VPS 线路，全部可切换（只对 http/https 直链和视频网站解析生效；
 // 磁力/种子/电驴是 P2P 直连本机找源，线路不生效，面板上已注明）。选择存 cfg，重启不丢。
+// 自带线路取源真从该线路出口走：dl-fetch 带线路密钥签名，线路实例验签后自己向源站取流
+// （见 src/line-proxy.js 的 /dl-fetch），不是绕回华盛顿源站再取。
+const downloadLines = () => [...BUILTIN_LINES.filter(l => l.host).map(l => ({ ...l, builtin: true })), ...customLines()];
 function downloadLine() {
   const id = String(cfg.downloadLineId || 'local');
-  if (id === 'local') return null;
-  return customLines().find(l => l.id === id) || null;
+  if (id === 'local' || id === 'was') return null; // 华盛顿 = 本机直连
+  return downloadLines().find(l => l.id === id) || null;
 }
 // 线路出口解析：源站机房 IP 被 YouTube/TikTok 当机器人拦时，yt-dlp 经自带线路
 // （新加坡/法兰克福/达拉斯/旧金山）带鉴权转发换 IP 解析/下载公开视频。
@@ -240,11 +244,19 @@ function downloadLine() {
 const LINE_PROXY_SECRET = String(process.env.LINE_PROXY_SECRET || cfg.lineProxySecret || '');
 function getLineProxy() {
   if (!LINE_PROXY_SECRET) return null;
-  const hosts = BUILTIN_LINES.filter(l => l.host).map(l => ({ name: l.name, host: l.host }));
+  let hosts = BUILTIN_LINES.filter(l => l.host).map(l => ({ id: l.id, name: l.name, host: l.host }));
+  // 面板选了哪条自带下载线路，视频网站解析就先走哪条出口（选新加坡先新加坡），
+  // 其余线路仍依次兜底；选本机/外部 VPS 时保持原顺序自动轮换。
+  const sel = downloadLine();
+  if (sel && sel.builtin) hosts = [...hosts.filter(h => h.id === sel.id), ...hosts.filter(h => h.id !== sel.id)];
   return hosts.length ? { secret: LINE_PROXY_SECRET, hosts } : null;
 }
 const dlFetchSig = (url, exp) => crypto.createHmac('sha256', ADMIN_PASSWORD || 'tgfs-dl')
   .update('dl-fetch:' + exp + ':' + url).digest('hex');
+// 自带线路 dl-fetch 签名：用线路密钥签，线路实例（只有 LINE_PROXY_SECRET、
+// 没有管理密码）也能验签并自己取源；公式与 src/line-proxy.js 保持一致。
+const dlFetchLineSig = (url, exp) => LINE_PROXY_SECRET
+  ? crypto.createHmac('sha256', LINE_PROXY_SECRET).update('dl-fetch:' + exp + ':' + url).digest('hex') : '';
 // 直链取源地址：选了线路就改走 https://<线路域名>/dl-fetch?u=…（签名防被当开放代理偷流量，7 天有效）；
 // 没选/本机/非 http 原样返回，现有下载不受影响。
 function downloadFetchUrl(url) {
@@ -252,7 +264,8 @@ function downloadFetchUrl(url) {
   if (!line || !/^https?:\/\//i.test(String(url || ''))) return url;
   const exp = Date.now() + 7 * 24 * 3600 * 1000;
   const u = Buffer.from(String(url)).toString('base64url');
-  return `https://${line.host}/dl-fetch?u=${u}&exp=${exp}&sig=${dlFetchSig(String(url), exp)}&via=${encodeURIComponent(line.id)}`; // via=线路标记，流量识别区分外部VPS/当前服务器
+  const sig = (line.builtin && LINE_PROXY_SECRET) ? dlFetchLineSig(String(url), exp) : dlFetchSig(String(url), exp);
+  return `https://${line.host}/dl-fetch?u=${u}&exp=${exp}&sig=${sig}&via=${encodeURIComponent(line.id)}`; // via=线路标记，流量识别区分外部VPS/自带线路/当前服务器
 }
 const PROXY_TO = String(process.env.PROXY_TO || '').replace(/\/$/, '');
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 0); // 文件大小上限 MB：默认 0=无限制（边下边转存+排队，大文件不占卷）；设 MAX_UPLOAD_MB>0 才限
@@ -788,6 +801,13 @@ const app = express();
 app.use((req, res, next) => {
   const target = PROXY_TO || (hostOf(req) === OLD_HOST ? `https://${NEW_HOST}` : '');
   if (!target) return next();
+  // 自带线路 dl-fetch（旧金山跑全量代码）：带线路密钥签名的取源请求在本机线路直接取源，
+  // 不绕回华盛顿源站，这样选旧金山下载就真从旧金山出口走。验签在 /dl-fetch 路由里做。
+  if (req.path === '/dl-fetch' && LINE_PROXY_SECRET) {
+    const url = Buffer.from(String(req.query.u || ''), 'base64url').toString('utf8');
+    const exp = Number(req.query.exp || 0);
+    if (url && exp > Date.now() && String(req.query.sig || '') === dlFetchLineSig(url, exp)) return next();
+  }
   const u = new URL(target + (req.originalUrl || '/'));
   const headers = { ...req.headers, host: u.host, 'x-tgfs-via-host': hostOf(req) }; // 告诉源站这条流量经哪条自带线路进来（流量识别）
   delete headers['content-length'];
@@ -1121,9 +1141,9 @@ app.get('/', requireAuthPage, async (req, res) => {
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
     <div class="card"><div class="sec"><span class="chip">⚡</span>离线下载<small>磁力 · 电驴 · 直链 · 全球视频网站</small></div>
-    <label><small>下载线路（只对 http/https 直链生效；磁力/种子/电驴是 P2P 直连本机找源，选线路也不生效）</small></label>
-    <select id="dlLine"><option value="local"${downloadLine() ? '' : ' selected'}>本机直连（华盛顿源站）</option>${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</select>
-    <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链经这条线路反代取源' : '本机直连'}。切换只影响之后新开始/重试的直链任务，正在下的不断。</small></p>
+    <label><small>下载线路（五条自带 + 外部线路都可切换；只对 http/https 直链和视频网站解析生效，磁力/种子/电驴是 P2P 直连本机找源，选线路也不生效）</small></label>
+    <select id="dlLine"><optgroup label="自带线路"><option value="local"${downloadLine() ? '' : ' selected'}>华盛顿（本机直连 · 美国）</option>${BUILTIN_LINES.filter(l => l.host).map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}）</option>`).join('')}</optgroup>${customLines().length ? `<optgroup label="外部线路">${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</optgroup>` : ''}</select>
+    <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链从这条线路出口取源、视频解析先走这条' : '华盛顿本机直连'}。切换只影响之后新开始/重试的任务，正在下的不断。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
@@ -1144,7 +1164,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     const f=$('f'),out=$('out'),of=$('of'),tf=$('tf'),oout=$('oout'),otasks=$('otasks'),otaskerr=$('otaskerr'),linkInput=$('linkInput');
     const dlLine=$('dlLine');if(dlLine)dlLine.onchange=async()=>{const o=$('dlLineOut');o.textContent='保存下载线路…';
       try{const r=await fetch('/api/download-line',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:dlLine.value})});
-      const j=await r.json().catch(()=>({}));o.textContent=j.ok?('✅ 下载线路已切换：'+j.name+'（直链生效，磁力/电驴仍本机直连）'):('❌ '+(j.error||'保存失败'));}
+      const j=await r.json().catch(()=>({}));o.textContent=j.ok?('✅ 下载线路已切换：'+j.name+'（直链/视频解析生效，磁力/电驴仍本机直连）'):('❌ '+(j.error||'保存失败'));}
       catch(e){o.textContent='❌ '+e.message}};
     f.onsubmit=async e=>{e.preventDefault();const file=f.file.files[0];if(!file)return;
     const chunks=[];let done=0;
@@ -1938,12 +1958,12 @@ app.get('/ping', (req, res) => {
 // 下载线路选择保存（面板下拉，登录后可改）
 app.post('/api/download-line', requireAuthApi, (req, res) => {
   const id = String(req.body?.id || 'local');
-  if (id !== 'local' && !customLines().some(l => l.id === id))
-    return res.status(400).json({ error: '这条线路不存在，先在设置里添加自定义线路' });
-  cfg.downloadLineId = id;
+  if (id !== 'local' && id !== 'was' && !downloadLines().some(l => l.id === id))
+    return res.status(400).json({ error: '这条线路不存在' });
+  cfg.downloadLineId = (id === 'was' ? 'local' : id);
   try { saveCfg(); } catch {}
   backupConfigToDb().catch(() => {});
-  res.json({ ok: true, id, name: downloadLine() ? downloadLine().name : '本机直连' });
+  res.json({ ok: true, id: cfg.downloadLineId, name: downloadLine() ? downloadLine().name : '华盛顿（本机直连）' });
 });
 // 直链经线路反代取源：线路域名把 /dl-fetch 转发回源站，这里验签名后向源地址取流（Range 透传，断点续传不断）。
 // 签名绑定原地址+过期时间，防被当开放代理；只允许 http/https 公网地址（内网拦截，防 SSRF）。
@@ -1951,7 +1971,9 @@ app.all('/dl-fetch', async (req, res) => {
   try {
     const url = Buffer.from(String(req.query.u || ''), 'base64url').toString('utf8');
     const exp = Number(req.query.exp || 0);
-    if (!url || !exp || exp < Date.now() || String(req.query.sig || '') !== dlFetchSig(url, exp))
+    const sigOk = String(req.query.sig || '') === dlFetchSig(url, exp) ||
+      (!!LINE_PROXY_SECRET && String(req.query.sig || '') === dlFetchLineSig(url, exp));
+    if (!url || !exp || exp < Date.now() || !sigOk)
       return res.status(403).send('链接签名无效或已过期');
     const u = new URL(url);
     if (!/^https?:$/.test(u.protocol)) return res.status(400).send('只支持 http/https 直链');
@@ -2828,4 +2850,4 @@ if (require.main === module) {
       if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
     });
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadFetchUrl, dlFetchSig };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
