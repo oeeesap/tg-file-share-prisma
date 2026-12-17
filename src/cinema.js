@@ -12,7 +12,7 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   <button type="button" class="qbtn" id="hdbtn" aria-pressed="false">✨ HD 增强：关</button>
   <button type="button" class="qbtn" id="fsbtn" aria-pressed="false" title="全屏并自动转横屏，退出恢复">⛶ 横屏全屏</button>
   <span class="qnow" id="fsmodebar" title="全屏画面模式（点开折叠选择）"><button type="button" class="qbtn" id="fsmodeToggle" aria-expanded="false" title="画面模式，点开选择">🎞️ <span id="fsmodeNow">原屏</span> ▾</button><span id="fsmodeOpts">
-  <button type="button" class="qbtn fsmode" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button><button type="button" class="qbtn fsmode" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button><button type="button" class="qbtn fsmode" data-fsmode="wide" title="宽屏填满：左右上下延伸到边缘拉伸铺满（可能轻微变形）">↔️ 宽屏</button><button type="button" class="qbtn fsmode" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button></span></span>
+  <button type="button" class="qbtn fsmode" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button><button type="button" class="qbtn fsmode" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button><button type="button" class="qbtn fsmode" data-fsmode="wide" title="宽屏填满：左右上下延伸到边缘拉伸铺满（可能轻微变形）">↔️ 宽屏</button><button type="button" class="qbtn fsmode" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button><button type="button" class="qbtn fsmode" data-fsmode="custom" title="双手自定义满屏：双指横向拉宽、纵向拉高，单指拖动上下左右">🤲 自定义</button></span></span>
   <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span>
   <style>@keyframes pingdot{0%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.72)}100%{opacity:1;transform:scale(1.18)}}
   #pingdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#94a3b8;box-shadow:0 0 8px #94a3b8;animation:pingdot 1s ease-in-out infinite;vertical-align:middle;margin-right:6px}
@@ -30,6 +30,16 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
      右边保持贴边（left 负多少 width 就加多少）；JS 再按实测差值+8% 外扩内联覆盖 */
   .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{position:absolute;left:calc(-8dvw - env(safe-area-inset-left,0px));top:calc(-1*env(safe-area-inset-top,0px));width:calc(108dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));height:calc(100dvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));object-fit:fill}
   .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none;will-change:transform}
+  /* 双手自定义满屏：以宽屏铺满为底，双指横拉调左右宽、纵拉调上下高，单指拖动移位，
+     自己把四边拉到贴满（含摄像头侧）；transform-origin 居中，缩放+移位组合 */
+  .vwrap.fs-custom:fullscreen video,.vwrap.fs-custom:-webkit-full-screen video{position:absolute;left:calc(-8dvw - env(safe-area-inset-left,0px));top:calc(-1*env(safe-area-inset-top,0px));width:calc(108dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));height:calc(100dvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));object-fit:fill;touch-action:none;will-change:transform;transform-origin:center center}
+  /* 自定义调节条：全屏底部小条，宽/高滑杆精调（双指捏合为主、滑杆兜底），跟浮层一起显隐 */
+  #fscustombar{position:absolute;left:50%;transform:translateX(-50%);bottom:34px;z-index:5;display:none;gap:8px;align-items:center;background:rgba(4,18,38,.88);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:5px 12px;color:#dbeafe;font-size:10px;contain:layout paint;will-change:opacity;white-space:nowrap}
+  .vwrap.fs-custom:fullscreen #fscustombar,.vwrap.fs-custom:-webkit-full-screen #fscustombar{display:flex}
+  #fscustombar.hide{opacity:0;pointer-events:none}
+  .vwrap.fs-locked #fscustombar{display:none!important}
+  #fscustombar input[type=range]{width:86px;accent-color:#38bdf8;touch-action:manipulation}
+  #fscustombar button{border:1px solid rgba(140,190,255,.4);background:rgba(10,35,70,.92);color:#dbeafe;border-radius:999px;padding:3px 8px;min-height:24px;font-size:10px;cursor:pointer;touch-action:manipulation}
   /* 全屏性能：去掉 SVG 锐化滤镜和影院暗角叠层（逐帧合成最吃 GPU，是切换/操作卡顿主因），
      只留便宜的色彩层；退出全屏自动恢复原效果 */
   body.hd-sharp .vwrap:fullscreen video,body.hd-sharp .vwrap:-webkit-full-screen video{filter:contrast(1.03) saturate(1.05) brightness(1.01)}
@@ -228,18 +238,27 @@ const cinemaScript = `
           // 三档画面：原屏(contain完整不裁) / 填满(3200×1440=20:9舞台cover铺满) / 手动调试
           // (捏合缩放1~3倍+拖动移位，双击或点「自动」复位)。记住选择。
           let fsMode=localStorage.getItem('fs-mode')||'original';
-          if(!['original','fill','wide','manual'].includes(fsMode))fsMode='original';
+          if(!['original','fill','wide','manual','custom'].includes(fsMode))fsMode='original';
           let mScale=1,mX=0,mY=0,rafPending=false;
+          // 双手自定义：左右宽 cSX / 上下高 cSY 独立缩放 + 移位 cX/cY，记住设置下次直接满屏
+          let cSX=1,cSY=1,cX=0,cY=0;
+          try{const saved=JSON.parse(localStorage.getItem('fs-custom')||'null');
+            if(saved){cSX=Math.max(.5,Math.min(2.5,+saved.sx||1));cSY=Math.max(.5,Math.min(2.5,+saved.sy||1));
+              cX=Math.max(-500,Math.min(500,+saved.x||0));cY=Math.max(-500,Math.min(500,+saved.y||0));}}catch{}
+          const saveCustom=()=>{try{localStorage.setItem('fs-custom',JSON.stringify({sx:cSX,sy:cSY,x:cX,y:cY}));}catch{}};
           // 手势位移用 rAF 合并到一帧只写一次 transform（translate3d 走 GPU 合成），
           // 避免 pointermove 高频直写样式造成拖动卡顿/跟手迟钝
           const applyTransform=()=>{
             if(rafPending)return;rafPending=true;
             requestAnimationFrame(()=>{rafPending=false;
-              el.style.transform=(fsMode==='manual'&&(mScale!==1||mX||mY))
+              el.style.transform=fsMode==='custom'
+                ?'translate3d('+cX+'px,'+cY+'px,0) scale('+cSX+','+cSY+')'
+                :(fsMode==='manual'&&(mScale!==1||mX||mY))
                 ?'translate3d('+mX+'px,'+mY+'px,0) scale('+mScale+')':'';
             });
           };
-          const autoFit=()=>{mScale=1;mX=0;mY=0;applyTransform();}; // 手动档自动调试复位
+          const autoFit=()=>{if(fsMode==='custom'){cSX=1;cSY=1;cX=0;cY=0;saveCustom();syncCustomBar();}
+            mScale=1;mX=0;mY=0;applyTransform();}; // 手动/自定义自动复位
           // 挖孔超扫描（JS 兜底）：env(safe-area-inset-*) 读不到时，安卓仍可能把全屏
           // 视口缩进摄像头安全区、左边留黑边。按物理屏 screen 长短边与 innerWidth/Height
           // 的差值，把填满/宽屏画面向外扩到物理边缘；探针读到 insets 就按真实值分配，
@@ -260,7 +279,7 @@ const cinemaScript = `
           const clearOverscan=()=>{el.style.left='';el.style.top='';el.style.width='';el.style.height='';};
           const applyOverscan=()=>{
             const inFsNow=!!(document.fullscreenElement||document.webkitFullscreenElement);
-            if(!inFsNow||(fsMode!=='fill'&&fsMode!=='wide')){clearOverscan();return;}
+            if(!inFsNow||(fsMode!=='fill'&&fsMode!=='wide'&&fsMode!=='custom')){clearOverscan();return;}
             try{
               const iw=window.innerWidth||0,ih=window.innerHeight||0;
               if(!iw||!ih||iw<ih){clearOverscan();return;} // 只处理横屏
@@ -279,7 +298,7 @@ const cinemaScript = `
               // 宽屏再大量外扩：实测差值/env 在部分机型都报 0，黑边却还在（浏览器把
               // 全屏画面缩进安全区但不报告）。宽屏档无条件向摄像头侧多扩 8% 屏宽
               // （48~120px），硬贴进左边黑边；右边同步加宽保持贴边，拉伸多一点而已
-              if(fsMode==='wide'){
+              if(fsMode==='wide'||fsMode==='custom'){
                 const extra=Math.max(48,Math.min(120,Math.round(iw*0.08)));
                 const ang=(screen.orientation&&screen.orientation.angle);
                 if(ang===270)R+=extra;else L+=extra;
@@ -292,7 +311,7 @@ const cinemaScript = `
           const modeBar=document.getElementById('fsmodebar');
           const modeToggle=document.getElementById('fsmodeToggle');
           const modeNow=document.getElementById('fsmodeNow');
-          const modeNames={original:'🖼️ 原屏',fill:'🔲 填满',wide:'↔️ 宽屏',manual:'✋ 手动'};
+          const modeNames={original:'🖼️ 原屏',fill:'🔲 填满',wide:'↔️ 宽屏',manual:'✋ 手动',custom:'🤲 自定义'};
           if(modeToggle&&modeBar)modeToggle.addEventListener('click',()=>{
             const open=modeBar.classList.toggle('open');
             modeToggle.setAttribute('aria-expanded',open?'true':'false');
@@ -314,7 +333,9 @@ const cinemaScript = `
             wrap.classList.toggle('fs-fill',m==='fill');
             wrap.classList.toggle('fs-wide',m==='wide');
             wrap.classList.toggle('fs-manual',m==='manual');
-            if(m!=='manual')autoFit();else applyTransform();
+            wrap.classList.toggle('fs-custom',m==='custom');
+            if(m==='manual'||m==='custom')applyTransform();else autoFit();
+            if(m==='custom')syncCustomBar();
             applyOverscan();
             modeBtns.forEach(b=>{
               const on=b.dataset.fsmode===m;
@@ -329,10 +350,22 @@ const cinemaScript = `
             +'<button type="button" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button>'
             +'<button type="button" data-fsmode="wide" title="宽屏填满：左右上下延伸到边缘拉伸铺满">↔️ 宽屏</button>'
             +'<button type="button" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button>'
+            +'<button type="button" data-fsmode="custom" title="双手自定义满屏：双指横拉宽、纵拉高，单指拖动">🤲 自定义</button>'
             +'<button type="button" id="fsstatsbtn" title="查看详细统计：分辨率/帧/缓冲/连接速度">📊 详细</button>'
             +'<button type="button" id="fsauto" title="自动调试复位">✨ 自动</button>'
             +'<button type="button" id="fsexit">✕ 退出</button>';
           wrap.appendChild(overlay);
+          // 自定义调节条：宽/高滑杆精调 + 复位；双指捏合是主操作，滑杆兜底对齐四边
+          const customBar=document.createElement('div');customBar.id='fscustombar';
+          customBar.innerHTML='<span>🤲 双指横拉宽·纵拉高·单指拖</span><label>↔宽 <input type="range" id="fscustomw" min="50" max="250" step="1" aria-label="左右宽度"></label><label>↕高 <input type="range" id="fscustomh" min="50" max="250" step="1" aria-label="上下高度"></label><button type="button" id="fscustomreset">复位</button>';
+          wrap.appendChild(customBar);
+          const customW=customBar.querySelector('#fscustomw'),customH=customBar.querySelector('#fscustomh');
+          const syncCustomBar=()=>{if(customW)customW.value=Math.round(cSX*100);if(customH)customH.value=Math.round(cSY*100);};
+          if(customW)customW.addEventListener('input',e=>{e.stopPropagation();cSX=Math.max(.5,Math.min(2.5,(+customW.value||100)/100));saveCustom();applyTransform();pokeOverlay();});
+          if(customH)customH.addEventListener('input',e=>{e.stopPropagation();cSY=Math.max(.5,Math.min(2.5,(+customH.value||100)/100));saveCustom();applyTransform();pokeOverlay();});
+          const customReset=customBar.querySelector('#fscustomreset');
+          if(customReset)customReset.addEventListener('click',e=>{e.stopPropagation();autoFit();pokeOverlay();});
+          customBar.addEventListener('pointerdown',e=>e.stopPropagation());
           overlay.querySelectorAll('[data-fsmode]').forEach(b=>{modeBtns.push(b);
             b.addEventListener('click',e=>{e.stopPropagation();setMode(b.dataset.fsmode);pokeOverlay();});});
           overlay.querySelector('#fsauto').addEventListener('click',e=>{e.stopPropagation();autoFit();pokeOverlay();});
@@ -367,10 +400,10 @@ const cinemaScript = `
           const pokeOverlay=()=>{
             if(fsLocked)return;
             const now=Date.now();
-            overlay.classList.remove('hide');
+            overlay.classList.remove('hide');customBar.classList.remove('hide');
             if(now-lastPoke<400)return; // 节流：连点不反复清/设定时器
             lastPoke=now;clearTimeout(overlayTimer);
-            overlayTimer=setTimeout(()=>overlay.classList.add('hide'),2500);
+            overlayTimer=setTimeout(()=>{overlay.classList.add('hide');customBar.classList.add('hide');},2500);
           };
           wrap.addEventListener('pointerdown',pokeOverlay,{passive:true});
 
@@ -460,33 +493,50 @@ const cinemaScript = `
             e.stopPropagation();setStats(!statsOn);pokeOverlay();});
           setStats(statsOn);
           // 手动调试手势：单指拖动、双指捏合缩放、双击自动复位（仅全屏+手动档）
-          const pointers=new Map();let pinchDist=0,lastTap=0;
+          const pointers=new Map();let pinchDist=0,pinchDX=0,pinchDY=0,pinchMid=null,lastTap=0;
           el.addEventListener('pointerdown',e=>{
-            if(fsLocked||fsMode!=='manual'||!inFs())return;
+            if(fsLocked||(fsMode!=='manual'&&fsMode!=='custom')||!inFs())return;
             try{el.setPointerCapture(e.pointerId);}catch{}
             pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
             if(pointers.size===2){
               const p=[...pointers.values()];
               pinchDist=Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);
+              pinchDX=Math.abs(p[0].x-p[1].x);pinchDY=Math.abs(p[0].y-p[1].y);
+              pinchMid={x:(p[0].x+p[1].x)/2,y:(p[0].y+p[1].y)/2};
             }
             const now=Date.now();
             if(now-lastTap<350&&pointers.size===1)autoFit();
             lastTap=now;
           });
           el.addEventListener('pointermove',e=>{
-            if(fsLocked||fsMode!=='manual'||!inFs()||!pointers.has(e.pointerId))return;
+            if(fsLocked||(fsMode!=='manual'&&fsMode!=='custom')||!inFs()||!pointers.has(e.pointerId))return;
             const prev=pointers.get(e.pointerId);
             pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
-            if(pointers.size===1){mX+=e.clientX-prev.x;mY+=e.clientY-prev.y;}
+            if(pointers.size===1){
+              if(fsMode==='custom'){cX+=e.clientX-prev.x;cY+=e.clientY-prev.y;}
+              else{mX+=e.clientX-prev.x;mY+=e.clientY-prev.y;}
+            }
             else if(pointers.size===2){
               const p=[...pointers.values()];
-              const d=Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);
-              if(pinchDist>0)mScale=Math.max(1,Math.min(3,mScale*d/pinchDist));
-              pinchDist=d;
+              if(fsMode==='custom'){
+                // 双手自定义：两指横向距离变=调左右宽，纵向距离变=调上下高，
+                // 双指中点移动=整体拖动，四边自己拉到贴满
+                const dx=Math.abs(p[0].x-p[1].x),dy=Math.abs(p[0].y-p[1].y);
+                if(pinchDX>20&&dx>0)cSX=Math.max(.5,Math.min(2.5,cSX*dx/pinchDX));
+                if(pinchDY>20&&dy>0)cSY=Math.max(.5,Math.min(2.5,cSY*dy/pinchDY));
+                pinchDX=dx;pinchDY=dy;
+                const mid={x:(p[0].x+p[1].x)/2,y:(p[0].y+p[1].y)/2};
+                if(pinchMid){cX+=mid.x-pinchMid.x;cY+=mid.y-pinchMid.y;}
+                pinchMid=mid;syncCustomBar();
+              }else{
+                const d=Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);
+                if(pinchDist>0)mScale=Math.max(1,Math.min(3,mScale*d/pinchDist));
+                pinchDist=d;
+              }
             }
             applyTransform();
           });
-          const endPointer=e=>{pointers.delete(e.pointerId);pinchDist=0;};
+          const endPointer=e=>{pointers.delete(e.pointerId);pinchDist=0;pinchDX=0;pinchDY=0;pinchMid=null;if(fsMode==='custom')saveCustom();};
           el.addEventListener('pointerup',endPointer);
           el.addEventListener('pointercancel',endPointer);
           setMode(fsMode);
@@ -526,7 +576,7 @@ const cinemaScript = `
             else stopStats();
             if(!(document.fullscreenElement||document.webkitFullscreenElement)){
               if(fsLocked)setLocked(false);
-              pointers.clear();pinchDist=0;
+              pointers.clear();pinchDist=0;pinchDX=0;pinchDY=0;pinchMid=null;
               try{if(screen.orientation&&screen.orientation.unlock)screen.orientation.unlock();}catch{}
             }
           };

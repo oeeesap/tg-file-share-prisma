@@ -7,14 +7,19 @@ assert(cinemaBarHtml.includes('横屏全屏'), 'missing label');
 assert(cinemaBarHtml.includes('.vwrap:fullscreen'), 'missing fullscreen css');
 assert(cinemaBarHtml.includes('object-fit:contain'), 'missing contain');
 assert(cinemaBarHtml.includes('data-fsmode="original"') && cinemaBarHtml.includes('data-fsmode="fill"')
-  && cinemaBarHtml.includes('data-fsmode="wide"') && cinemaBarHtml.includes('data-fsmode="manual"'), 'missing four modes');
-assert(cinemaBarHtml.includes('原屏') && cinemaBarHtml.includes('填满') && cinemaBarHtml.includes('宽屏') && cinemaBarHtml.includes('手动'), 'missing mode labels');
+  && cinemaBarHtml.includes('data-fsmode="wide"') && cinemaBarHtml.includes('data-fsmode="manual"')
+  && cinemaBarHtml.includes('data-fsmode="custom"'), 'missing five modes');
+assert(cinemaBarHtml.includes('原屏') && cinemaBarHtml.includes('填满') && cinemaBarHtml.includes('宽屏') && cinemaBarHtml.includes('手动') && cinemaBarHtml.includes('自定义'), 'missing mode labels');
 assert(cinemaBarHtml.includes('object-fit:cover'), 'missing fill cover');
 // 填满按 3200×1440（20:9）横屏 cover 直接铺满实际屏幕四边，不用 min() 舞台（会留黑边）
 assert(cinemaBarHtml.includes('.vwrap.fs-fill:fullscreen video') && cinemaBarHtml.includes('3200×1440'), 'missing fill mode');
 assert(!cinemaBarHtml.includes('aspect-ratio:3200/1440') && !cinemaBarHtml.includes('calc(100vh*3200/1440)'), 'fill stage should be gone (black bars)');
 // 横屏区小字+图标排版
-assert(cinemaBarHtml.includes('🖼️ 原屏') && cinemaBarHtml.includes('🔲 填满') && cinemaBarHtml.includes('↔️ 宽屏') && cinemaBarHtml.includes('✋ 手动'), 'missing mode icons');
+assert(cinemaBarHtml.includes('🖼️ 原屏') && cinemaBarHtml.includes('🔲 填满') && cinemaBarHtml.includes('↔️ 宽屏') && cinemaBarHtml.includes('✋ 手动') && cinemaBarHtml.includes('🤲 自定义'), 'missing mode icons');
+ // 双手自定义满屏：横拉宽/纵拉高独立缩放+拖动+滑杆精调+记住设置
+ assert(cinemaBarHtml.includes('.vwrap.fs-custom:fullscreen video') && cinemaBarHtml.includes('#fscustombar'), 'custom mode css missing');
+ assert(cinemaScript.includes('pinchDX') && cinemaScript.includes('pinchDY') && cinemaScript.includes("localStorage.setItem('fs-custom'"), 'custom pinch/persist missing');
+ assert(cinemaScript.includes('双指横拉宽') && cinemaScript.includes('fscustomw') && cinemaScript.includes('fscustomh'), 'custom bar missing');
 // 宽屏填满：绝对定位 inset:0 贴满四边拉伸（object-fit:fill），区别于填满裁切；
 // 全屏容器清卡片负边距、页面 viewport-fit=cover 延伸进挖孔区，左边不再留黑边
 assert(cinemaBarHtml.includes('.vwrap.fs-wide:fullscreen video') && cinemaBarHtml.includes('object-fit:fill'), 'wide mode css missing');
@@ -67,10 +72,10 @@ const els = {};
 ['volslider','volnow','player','cinemabtn','cinemanow','hdbtn','pingnow','pingdot','pingtxt','fsbtn']
   .forEach(id => els[id] = mkEl(id));
 let fsReq = 0, locked = null, unlocked = 0;
-const modeBtns = ['original', 'fill', 'wide', 'manual'].map(m => {
+const modeBtns = ['original', 'fill', 'wide', 'manual', 'custom'].map(m => {
   const b = mkEl('mode-' + m); b.dataset = { fsmode: m }; return b;
 });
-const overlayBtns = ['original', 'fill', 'wide', 'manual'].map(m => {
+const overlayBtns = ['original', 'fill', 'wide', 'manual', 'custom'].map(m => {
   const b = mkEl('ov-' + m); b.dataset = { fsmode: m }; return b;
 });
 const wrapClasses = new Set();
@@ -100,7 +105,7 @@ global.document = {
 };
 global.window = global;
 global.location = { pathname: '/s/test', href: 'https://yss.xccde.nyc.mn/s/test', origin: 'https://yss.xccde.nyc.mn' };
-global.localStorage = { getItem: () => null, setItem() {} };
+const lsStore = {}; global.localStorage = { getItem: k => lsStore[k] ?? null, setItem(k, v) { lsStore[k] = v; } };
 global.navigator = { userAgent: 'Android' };
 global.screen = { width: 1600, height: 720, orientation: { angle: 90, lock: async o => { locked = o; }, unlock: () => { unlocked++; } } };
 global.innerWidth = 1560; global.innerHeight = 720; // 视口被挖孔安全区缩进 40px
@@ -153,8 +158,24 @@ eval(cinemaScript);
   pd({ pointerId: 1, clientX: 0, clientY: 0 });
   pm({ pointerId: 1, clientX: 30, clientY: 10 });
   assert(els.player.style.transform.includes('translate3d(30px,10px,0)'), 'manual drag transform: ' + els.player.style.transform);
+  // 双手自定义：单指拖动移位，双指横拉只加宽、纵拉只加高，松手记住设置
+  listeners['mode-custom:click'][0]();
+  assert(wrapClasses.has('fs-custom') && !wrapClasses.has('fs-manual'), 'custom mode class');
+  pd({ pointerId: 1, clientX: 100, clientY: 100 });
+  pm({ pointerId: 1, clientX: 120, clientY: 90 });
+  assert(els.player.style.transform.includes('translate3d(20px,-10px,0) scale(1,1)'), 'custom drag: ' + els.player.style.transform);
+  (listeners['player:pointerup'] || []).forEach(fn => fn({ pointerId: 1 }));
+  pd({ pointerId: 1, clientX: 100, clientY: 100 });
+  pd({ pointerId: 2, clientX: 300, clientY: 300 }); // 横距200 纵距200
+  pm({ pointerId: 2, clientX: 400, clientY: 300 }); // 横距300→宽x1.5，纵距不变，中点右移50
+  assert(els.player.style.transform.includes('scale(1.5,1)'), 'custom pinch width only: ' + els.player.style.transform);
+  pm({ pointerId: 2, clientX: 400, clientY: 500 }); // 纵距400→高x2，中点下移100
+  assert(els.player.style.transform.includes('scale(1.5,2)'), 'custom pinch height only: ' + els.player.style.transform);
+  (listeners['player:pointerup'] || []).forEach(fn => fn({ pointerId: 2 }));
+  const savedCustom = JSON.parse(lsStore['fs-custom'] || 'null');
+  assert(savedCustom && savedCustom.sx === 1.5 && savedCustom.sy === 2, 'custom not persisted: ' + lsStore['fs-custom']);
   listeners['mode-original:click'][0]();
-  assert(!wrapClasses.has('fs-fill') && !wrapClasses.has('fs-wide') && !wrapClasses.has('fs-manual'), 'original mode class');
+  assert(!wrapClasses.has('fs-fill') && !wrapClasses.has('fs-wide') && !wrapClasses.has('fs-manual') && !wrapClasses.has('fs-custom'), 'original mode class');
   assert.strictEqual(els.player.style.transform, '', 'transform reset on original');
   assert.strictEqual(els.player.style.left, '', 'overscan cleared on original');
   // 小锁：点锁→锁定观看（控制条隐藏、画面手势拦截），点锁→解锁恢复
