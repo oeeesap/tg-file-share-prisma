@@ -8,8 +8,15 @@ assert(cinemaBarHtml.includes('.vwrap:fullscreen'), 'missing fullscreen css');
 assert(cinemaBarHtml.includes('object-fit:contain'), 'missing contain');
 assert(cinemaBarHtml.includes('data-fsmode="original"') && cinemaBarHtml.includes('data-fsmode="fill"')
   && cinemaBarHtml.includes('data-fsmode="manual"'), 'missing three modes');
-assert(cinemaBarHtml.includes('原屏') && cinemaBarHtml.includes('填满') && cinemaBarHtml.includes('手动调试'), 'missing mode labels');
+assert(cinemaBarHtml.includes('原屏') && cinemaBarHtml.includes('填满') && cinemaBarHtml.includes('手动'), 'missing mode labels');
 assert(cinemaBarHtml.includes('object-fit:cover'), 'missing fill cover');
+// 填满按 3200×1440（20:9）比例舞台
+assert(cinemaBarHtml.includes('aspect-ratio:3200/1440'), 'missing 3200x1440 aspect');
+assert(cinemaBarHtml.includes('calc(100vh*3200/1440)') && cinemaBarHtml.includes('calc(100vw*1440/3200)'), 'missing 20:9 stage sizing');
+// 横屏区小字+图标排版
+assert(cinemaBarHtml.includes('🖼️ 原屏') && cinemaBarHtml.includes('🔲 填满') && cinemaBarHtml.includes('✋ 手动'), 'missing mode icons');
+assert(cinemaBarHtml.includes('#fsmodebar .fsmode{padding:4px 9px;min-height:28px;font-size:11.5px'), 'mode buttons not compact');
+assert(cinemaBarHtml.includes('#fsoverlay button{') && cinemaBarHtml.includes('font-size:11.5px'), 'overlay not compact');
 new Function(cinemaScript); // 语法检查
 
 // 模拟 DOM 跑脚本，只验证全屏按钮逻辑（其余模块容错跳过）

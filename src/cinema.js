@@ -11,19 +11,24 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   <button type="button" class="qbtn" id="cinemabtn" aria-pressed="false">🎬 家庭影院模式：关</button>
   <button type="button" class="qbtn" id="hdbtn" aria-pressed="false">✨ HD 增强：关</button>
   <button type="button" class="qbtn" id="fsbtn" aria-pressed="false" title="全屏并自动转横屏，退出恢复">⛶ 横屏全屏</button>
-  <span class="qnow" id="fsmodebar" title="全屏画面模式">画面：
-  <button type="button" class="qbtn fsmode" data-fsmode="original">原屏</button><button type="button" class="qbtn fsmode" data-fsmode="fill">填满</button><button type="button" class="qbtn fsmode" data-fsmode="manual">手动调试</button></span>
+  <span class="qnow" id="fsmodebar" title="全屏画面模式">🎞️
+  <button type="button" class="qbtn fsmode" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button><button type="button" class="qbtn fsmode" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button><button type="button" class="qbtn fsmode" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button></span>
   <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span>
   <style>@keyframes pingdot{0%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.72)}100%{opacity:1;transform:scale(1.18)}}
   #pingdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#94a3b8;box-shadow:0 0 8px #94a3b8;animation:pingdot 1s ease-in-out infinite;vertical-align:middle;margin-right:6px}
   .vwrap:fullscreen,.vwrap:-webkit-full-screen{background:#000;display:flex;align-items:center;justify-content:center;width:100%;height:100%}
   .vwrap:fullscreen video,.vwrap:-webkit-full-screen video{width:100%;height:100%;max-height:none!important;margin:0;border:none;border-radius:0;object-fit:contain;background:#000}
-  .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{object-fit:cover}
+  /* 填满按用户手机 3200×1440（20:9）比例做舞台：舞台居中、画面 cover 铺满舞台 */
+  .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{width:min(100vw,calc(100vh*3200/1440));height:min(100vh,calc(100vw*1440/3200));aspect-ratio:3200/1440;object-fit:cover}
   .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none}
-  #fsoverlay{position:absolute;top:10px;right:10px;z-index:5;display:none;gap:6px;align-items:center;background:rgba(4,18,38,.72);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:6px 8px;backdrop-filter:blur(6px);transition:opacity .3s}
+  /* 横屏区文字做小、图标点缀，排版紧凑不占地方 */
+  #cinemabar #fsbtn{padding:5px 11px;min-height:32px;font-size:12px;border-radius:999px}
+  #fsmodebar{display:inline-flex;align-items:center;gap:4px;padding:3px 4px 3px 9px;font-size:12px}
+  #fsmodebar .fsmode{padding:4px 9px;min-height:28px;font-size:11.5px;border-radius:999px;line-height:1.2}
+  #fsoverlay{position:absolute;top:8px;right:8px;z-index:5;display:none;gap:5px;align-items:center;background:rgba(4,18,38,.72);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:5px 6px;backdrop-filter:blur(6px);transition:opacity .3s}
   .vwrap:fullscreen #fsoverlay,.vwrap:-webkit-full-screen #fsoverlay{display:flex}
   #fsoverlay.hide{opacity:0;pointer-events:none}
-  #fsoverlay button{border:1px solid rgba(140,190,255,.4);background:rgba(10,35,70,.85);color:#dbeafe;border-radius:999px;padding:6px 12px;font-size:13px;cursor:pointer;touch-action:manipulation}
+  #fsoverlay button{border:1px solid rgba(140,190,255,.4);background:rgba(10,35,70,.85);color:#dbeafe;border-radius:999px;padding:5px 10px;font-size:11.5px;line-height:1.2;cursor:pointer;touch-action:manipulation}
   #fsoverlay button.on{background:#0284c7;color:#fff;border-color:#38bdf8;font-weight:700}
   .fsmode.on{background:#0284c7!important;color:#fff!important}</style>
   <span class="qnow" id="pingnow" title="当前线路延迟（实测 ping）" style="padding:4px 9px;font-size:12px"><span id="pingdot"></span><span id="pingtxt">-- ms</span></span></div>
@@ -188,7 +193,7 @@ const cinemaScript = `
         if(!el||el.tagName!=='VIDEO'){fsBtn.style.display='none';const mb=document.getElementById('fsmodebar');if(mb)mb.style.display='none';}
         else{
           const wrap=el.closest('.vwrap')||el;
-          // 三档画面：原屏(contain完整不裁) / 填满(cover铺满裁边) / 手动调试
+          // 三档画面：原屏(contain完整不裁) / 填满(3200×1440=20:9舞台cover铺满) / 手动调试
           // (捏合缩放1~3倍+拖动移位，双击或点「自动」复位)。记住选择。
           let fsMode=localStorage.getItem('fs-mode')||'original';
           if(!['original','fill','manual'].includes(fsMode))fsMode='original';
@@ -212,10 +217,10 @@ const cinemaScript = `
             b.addEventListener('click',()=>setMode(b.dataset.fsmode)));
           // 全屏内浮层：切三档+自动复位+退出，点画面显示、2.5秒自动隐藏
           const overlay=document.createElement('div');overlay.id='fsoverlay';
-          overlay.innerHTML='<button type="button" data-fsmode="original">原屏</button>'
-            +'<button type="button" data-fsmode="fill">填满</button>'
-            +'<button type="button" data-fsmode="manual">手动调试</button>'
-            +'<button type="button" id="fsauto">自动</button>'
+          overlay.innerHTML='<button type="button" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button>'
+            +'<button type="button" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button>'
+            +'<button type="button" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button>'
+            +'<button type="button" id="fsauto" title="自动调试复位">✨ 自动</button>'
             +'<button type="button" id="fsexit">✕ 退出</button>';
           wrap.appendChild(overlay);
           overlay.querySelectorAll('[data-fsmode]').forEach(b=>
