@@ -204,6 +204,9 @@ module.exports = function createOffline(deps) {
   const STREAM_STORE_LOW = 6 * 1024 * 1024; // 降到这里以下恢复下载
   const STREAM_WINDOW_BYTES = 12 * 1024 * 1024; // 只选读指针前方这么多 piece，防冷门种子后面的片先下完囤在内存里把实例撑爆
   const fmtMB = n => (Math.max(0, Number(n) || 0) / 1048576).toFixed(1) + 'MB';
+  const MAX_BYTES = MAX_MB > 0 ? MAX_MB * 1024 * 1024 : Infinity; // MAX_MB=0 无限制
+  const MAX_LABEL = MAX_MB > 0 ? (MAX_MB >= 1024 ? (MAX_MB / 1024) + 'GB' : MAX_MB + 'MB') : '无上限';
+  const overMax = n => Number(n) > MAX_BYTES;
   function diskInfo(dir) {
     try {
       const s = fs.statfsSync(dir);
@@ -671,8 +674,16 @@ module.exports = function createOffline(deps) {
       this.parts = []; this.partsLen = 0;
       this.onProgress = null; // (uploader) => {} 外层写任务备注
     }
-    async persist(note) {
+    async persist(note, force) {
       this.task.uploadedBytes = this.uploaded; this.task.chunkCount = this.chunks.length;
+      // 大文件片数多时落库节流：chunks_json 全量写，片数上千后每片写几百KB 太重。
+      // 512 片内每片落；之后每 16 片或 60 秒落一次，崩了最多重下最近 15 片（记录与偏移一致，不拼坏文件）。
+      const now = Date.now();
+      if (!force && this.chunks.length > 512 && this.chunks.length % 16 !== 0 && now - (this.lastPersistAt || 0) < 60000) {
+        if (this.onProgress) { try { this.onProgress(this); } catch {} }
+        return;
+      }
+      this.lastPersistAt = now;
       const pct = this.fileSize ? Math.min(99, Math.round(this.uploaded / this.fileSize * 100)) : 0;
       await taskStore.update(this.task.id, {
         mode: 'stream', uploadedBytes: this.uploaded, chunkCount: this.chunks.length,
@@ -687,6 +698,7 @@ module.exports = function createOffline(deps) {
       rec.sha256 = crypto.createHash('sha256').update(buf).digest('hex');
       this.chunks.push(rec);
       this.uploaded += buf.length;
+      this.task.uploadedBytes = this.uploaded; this.task.chunkCount = this.chunks.length;
       await this.persist(`边下边转存中：已转存 ${fmtMB(this.uploaded)}（${this.chunks.length} 片）${this.fileSize ? ' / 共 ' + fmtMB(this.fileSize) : ''}`);
     }
     async write(data) {
@@ -721,6 +733,7 @@ module.exports = function createOffline(deps) {
         throw new Error(`分片数对不上：${this.chunks.length} 片，应是 ${expectChunks} 片`);
       for (let i = 0; i < this.chunks.length - 1; i++)
         if (this.chunks[i].size !== CHUNK_BYTES) throw new Error(`第 ${i + 1} 片大小不对`);
+      await this.persist('边下边转存完成，正在生成分享', true);
       return this.chunks;
     }
     // 缺口补片：上传缺失段并插入正确位置（不是追加到末尾）
@@ -732,7 +745,7 @@ module.exports = function createOffline(deps) {
       this.uploaded += buf.length;
       this.received = this.uploaded;
       this.gapUnknown = false;
-      await this.persist(`已补上缺失的第 ${index + 1} 片（${fmtMB(buf.length)}），分片记录已对齐`);
+      await this.persist(`已补上缺失的第 ${index + 1} 片（${fmtMB(buf.length)}），分片记录已对齐`, true);
     }
   }
   // 定位丢失的整片：记录里每片有 sha256，二分比对文件段哈希，
@@ -944,7 +957,7 @@ module.exports = function createOffline(deps) {
           if (m) fileName = cleanShareName(safeDecode(m[1].trim()));
         } catch {}
       }
-      if (total && total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
+      if (total && overMax(total)) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_LABEL}`);
       if (total && uploaded === 0 && !shouldStream(total) && hasBin('aria2c')) {
         // 探明是小文件：走原 aria2 路径，不回归
         running.delete(task.id);
@@ -993,14 +1006,14 @@ module.exports = function createOffline(deps) {
                 uploader.fileSize = total; task.size = total;
                 await taskStore.update(task.id, { size: total }); }
             }
-            if (total && total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
+            if (total && overMax(total)) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_LABEL}`);
             const reader = r.body.getReader();
             for (;;) {
               const { done, value } = await reader.read();
               if (done) break;
               if (handle.cancelled) { try { await reader.cancel(); } catch {} return; }
               await uploader.write(Buffer.from(value));
-              if (uploader.received > MAX_MB * 1024 * 1024) throw new Error(`文件超过上限 ${MAX_MB}MB`);
+              if (overMax(uploader.received)) throw new Error(`文件超过上限 ${MAX_LABEL}`);
             }
           }
           break; // 流读完
@@ -1160,7 +1173,7 @@ module.exports = function createOffline(deps) {
       if (store && store.onBytes) store.onBytes(store.bytes);
       state.streamStage='metadata-ok';
       const total = torrent.length;
-      if (total > MAX_MB * 1024 * 1024) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_MB}MB`);
+      if (overMax(total)) throw new Error(`文件 ${fmtMB(total)} 超过上限 ${MAX_LABEL}`);
       task.size = total;
       if (task.name === 'magnet-download' && torrent.name) task.name = cleanShareName(torrent.name);
       await taskStore.update(task.id, { size: total, name: task.name });
@@ -1551,7 +1564,7 @@ module.exports = function createOffline(deps) {
         walk(dir);
         if (!files.length) throw new Error('下载完了但没找到文件');
         const total = files.reduce((a, f) => a + fs.statSync(f.path).size, 0);
-        if (total > MAX_MB * 1024 * 1024) throw new Error('文件超过上限 ' + MAX_MB + 'MB');
+        if (overMax(total)) throw new Error('文件超过上限 ' + MAX_LABEL);
         const row = await finishTask(task, files, req);
         await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`, chatId);
         fs.rmSync(dir, { recursive: true, force: true });
@@ -1577,7 +1590,7 @@ module.exports = function createOffline(deps) {
       const r = await fetch(fetchUrl(task.link), { redirect: 'follow' });
       if (!r.ok) throw new Error('直链返回 ' + r.status);
       const total = Number(r.headers.get('content-length')) || task.size || 0;
-      if (total > MAX_MB * 1024 * 1024) throw new Error('文件超过上限 ' + MAX_MB + 'MB');
+      if (overMax(total)) throw new Error('文件超过上限 ' + MAX_LABEL);
       const sErr = spaceError(total);
       if (sErr) throw new Error('下载失败：服务器磁盘空间不足。' + sErr);
       const ws = fs.createWriteStream(dest);
@@ -1587,7 +1600,7 @@ module.exports = function createOffline(deps) {
         const { done, value } = await reader.read();
         if (done) break;
         got += value.length;
-        if (got > MAX_MB * 1024 * 1024) { ws.destroy(); throw new Error('文件超过上限 ' + MAX_MB + 'MB'); }
+        if (overMax(got)) { ws.destroy(); throw new Error('文件超过上限 ' + MAX_LABEL); }
         if (!ws.write(Buffer.from(value))) await new Promise(r2 => ws.once('drain', r2));
         if (total) taskStore.update(task.id, { progress: Math.min(99, Math.round(got / total * 100)) }).catch(() => {});
       }
@@ -1676,8 +1689,8 @@ module.exports = function createOffline(deps) {
   // ---------- 创建任务 ----------
   async function createTask(rawLink, req, chatId) {
     const parsed = parseLink(rawLink);
-    if (parsed.size && parsed.size > MAX_MB * 1024 * 1024)
-      throw new Error(`文件 ${fmtSize(parsed.size)} 超过上限 ${MAX_MB}MB`);
+    if (parsed.size && overMax(parsed.size))
+      throw new Error(`文件 ${fmtSize(parsed.size)} 超过上限 ${MAX_LABEL}`);
     const r = ready();
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
@@ -2028,8 +2041,8 @@ module.exports = function createOffline(deps) {
     if (!buffer || buffer.length < 10) throw new Error('种子文件是空的');
     if (buffer.length > 5 * 1024 * 1024) throw new Error('种子文件太大了（上限 5MB）');
     const meta = parseTorrent(buffer);
-    if (meta.size && meta.size > MAX_MB * 1024 * 1024)
-      throw new Error(`种子内容 ${fmtSize(meta.size)} 超过上限 ${MAX_MB}MB`);
+    if (meta.size && overMax(meta.size))
+      throw new Error(`种子内容 ${fmtSize(meta.size)} 超过上限 ${MAX_LABEL}`);
     const r = ready();
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
@@ -2147,11 +2160,11 @@ module.exports = function createOffline(deps) {
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
-      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0,
+      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, maxMB: MAX_MB, maxLabel: MAX_LABEL,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, dedupeDoneDuplicates } };
+      taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL } };
 };

@@ -238,7 +238,8 @@ function downloadFetchUrl(url) {
   return `https://${line.host}/dl-fetch?u=${u}&exp=${exp}&sig=${dlFetchSig(String(url), exp)}`;
 }
 const PROXY_TO = String(process.env.PROXY_TO || '').replace(/\/$/, '');
-const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
+const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 0); // 文件大小上限 MB：默认 0=无限制（边下边转存+排队，大文件不占卷）；设 MAX_UPLOAD_MB>0 才限
+const MAX_LABEL = MAX_MB > 0 ? (MAX_MB >= 1024 ? (MAX_MB / 1024) + 'GB' : MAX_MB + 'MB') : '无上限';
 const CHUNK_MB = 4; // 每片 4MB：Unikraft 网关 openresty 请求体上限约 8MB，8MB 分片加 multipart 开销必 413（2026-12-16 实测 7.5MB 通、8MB 413）；4MB 手机也更稳，前端遇 413 还会自动对半切
 const CHUNK_BYTES = CHUNK_MB * 1024 * 1024;
 
@@ -686,8 +687,9 @@ app.use((req, res, next) => {
   up.on('error', e => { if (!res.headersSent) res.status(502).send('线路暂时连不上源站，请换一条线路'); else res.end(); });
   req.pipe(up);
 });
-app.use(express.json({ limit: '2mb' }));
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_MB * 1024 * 1024 } });
+const jsonSmall = express.json({ limit: '2mb' });
+app.use((req, res, next) => req.path === '/api/upload-complete' ? next() : jsonSmall(req, res, next)); // 分片记录随文件变大，complete 单独放大
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 256 * 1024 * 1024 } }); // 整文件接口进内存，封顶 256MB 防 OOM；大文件走分片上传（无上限）
 const uploadChunk = multer({ storage: multer.memoryStorage(), limits: { fileSize: (CHUNK_MB + 1) * 1024 * 1024 } });
 
 // ---------- 页面密码：首页/上传/文件列表要登录，防止别人偷跑流量 ----------
@@ -913,7 +915,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
     ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : dualChannel() ? `<br><small>🪞 双频道备份已接通：${esc(backupLabel())}。每片两边都存，任一频道出事另一个自动顶上${mirrorState.running ? `（旧分片镜像回填中 ${mirrorState.done}/${mirrorState.total} 片）` : ''}。两个频道都别删、别清消息、自动删除保持关闭。</small>` : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。想防频道被封：再建一个私密频道、把机器人加为管理员（给发消息权限），会自动接为第二备份频道，旧分片后台自动镜像过去。</small>'}${addressChannel() ? `<br><small>🔗 地址频道：${esc(addressLabel())}，完成地址同步发那里（只地址不分片）。</small>` : '<br><small>🔗 想另收一份完成地址：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）把机器人' + (BOT_USERNAME ? ' @' + esc(BOT_USERNAME) : '') + '（认准这个用户名，别加同名的其他机器人）加为管理员，自动接为地址频道，只收地址不存分片、不抢主/备份。</small>'}</div></div></div>` : ''}
-    <div class="card"><div class="sec"><span class="chip">⬆️</span>上传文件<small>上限 ${MAX_MB}MB</small></div>
+    <div class="card"><div class="sec"><span class="chip">⬆️</span>上传文件<small>${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '无上限 · 分片转存'}</small></div>
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
     <div class="card"><div class="sec"><span class="chip">⚡</span>离线下载<small>磁力 · 电驴 · 直链</small></div>
@@ -921,7 +923,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <select id="dlLine"><option value="local"${downloadLine() ? '' : ' selected'}>本机直连（华盛顿源站）</option>${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</select>
     <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链经这条线路反代取源' : '本机直连'}。切换只影响之后新开始/重试的直链任务，正在下的不断。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required></textarea>
-    <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
+    <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
     <p><small id="odisk"></small></p>
     <div class="traffic" id="otraffic"><div class="traffic-head"><span class="ticon">📊</span>服务器流量<small>华盛顿源站 · 网卡实测</small></div><small>统计中…</small></div>
@@ -1078,13 +1080,14 @@ app.post('/api/upload-chunk', requireAuthApi, uploadChunk.single('chunk'), async
     res.json({ ok: true, chunk });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
-app.post('/api/upload-complete', requireAuthApi, async (req, res) => {
+app.post('/api/upload-complete', requireAuthApi, express.json({ limit: '64mb' }), async (req, res) => {
   try {
     if (!requireUploadReady(res)) return;
     const b = req.body || {};
     const chunks = Array.isArray(b.chunks) ? b.chunks.filter(c => c && c.fileId) : [];
     if (!chunks.length) return res.status(400).json({ error: '没有分片记录' });
-    if (chunks.length > MAX_MB * 4 + 16) return res.status(400).json({ error: '文件超过上限 ' + MAX_MB + 'MB' }); // 413 对半切后片数会变多，按最小片估
+    const totalChunkBytes = chunks.reduce((a, c) => a + Number(c.size || 0), 0);
+    if (MAX_MB > 0 && totalChunkBytes > MAX_MB * 1024 * 1024) return res.status(400).json({ error: '文件超过上限 ' + MAX_LABEL });
     const fileName = cleanShareName(b.fileName, EXT_BY_MIME[b.mimeType] || 'bin');
     const size = b.sizeBytes != null ? BigInt(b.sizeBytes) : BigInt(chunks.reduce((a, c) => a + Number(c.size || 0), 0));
     const row = await saveShare({
