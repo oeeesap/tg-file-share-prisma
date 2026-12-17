@@ -626,7 +626,8 @@ module.exports = function createOffline(deps) {
     if (progress != null) patch.progress = progress;
     await taskStore.update(task.id, patch);
     releaseTask(task.id);
-    if (notifyId(chatId)) tgSend(notifyId(chatId), `❌ 离线下载失败：${task.name}\n${String(msg).slice(0, 200)}`).catch(() => {});
+    const ft = chatId || persistedNotify(task) || notifyId(null);
+    if (ft) tgSend(ft, `❌ 离线下载失败：${task.name}\n${String(msg).slice(0, 200)}`).catch(() => {});
   }
 
   // ---------- 边下边转存：顺序下载 + 4MB 分片转存电报 + 删已转存部分 ----------
@@ -634,6 +635,23 @@ module.exports = function createOffline(deps) {
   // 已转存分片记录落 Prisma（chunks_json/uploaded_bytes/stream_state），重启/重试按已转存偏移续传，
   // 不重复上传已转存分片。取消时已转存分片保留在电报会话（不删用户文件），任务标记 cancelled 可重试续传。
   const parseJsonSafe = (s, dflt) => { try { return JSON.parse(s || '') ?? dflt; } catch { return dflt; } };
+  // 完成/失败通知目标落库（streamState.notifyChatId，含 bot2: 前缀）：
+  // 旧版只存内存 pendingCtx，排队期间一重启/部署就丢，完成地址回落主机器人，
+  // xlooop 私聊收不到（2026-12-18 实测：前面收到了、后面排队的没收到）。
+  const persistedNotify = task => {
+    const v = parseJsonSafe(task && task.streamState, {}).notifyChatId;
+    return v != null && v !== '' ? v : null;
+  };
+  async function rememberNotify(task, chatId) {
+    if (!task || !task.id || chatId == null || chatId === '') return;
+    if (String(persistedNotify(task)) === String(chatId)) return;
+    // 用 CAS 合并写（不用 saveStreamState，它会把 mode 标 stream，小文件会被误判流式）
+    const r = await transitionNotifyState(task, st => {
+      if (String(st.notifyChatId) === String(chatId)) return 'skip';
+      st.notifyChatId = chatId;
+    }).catch(e => { console.error('通知目标落库失败', task.name, e.message); return null; });
+    if (r && !r.ok && !r.skipped) console.error('通知目标落库失败（CAS 多次冲突）', task.name);
+  }
   async function uploadChunkRetry(buf, name) {
     let lastErr;
     for (let a = 0; a < 4; a++) {
@@ -832,7 +850,7 @@ module.exports = function createOffline(deps) {
     delete st.notifyState; delete st.notifyClaimAt;
   });
   async function notifyDoneOnce(task, text, chatId, attempt = 0) {
-    const target = notifyId(chatId) || addressChatId();
+    const target = chatId || persistedNotify(task) || notifyId(null) || addressChatId();
     if (!target || !task || !task.id) return false; // 没配置通知对象就不抢占，留待补发
     if (notifySentLocal.has(task.id) || notifyInFlight.has(task.id)) return false;
     notifyInFlight.add(task.id);
@@ -888,7 +906,7 @@ module.exports = function createOffline(deps) {
       const recent = Date.now() - new Date(t.updatedAt || t.createdAt).getTime() < 3 * 3600 * 1000;
       if (i === 0 && recent) {
         const ok = await notifyDoneOnce(t,
-          `✅ 离线下载完成：${t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`, null);
+          `✅ 离线下载完成：${t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`, persistedNotify(t));
         console.log('补发完成通知', t.name, ok ? '成功' : '未发（已通知过或发送失败待重试）');
       } else {
         await confirmDoneNotify(t); // 更早的标记已通知，不重复刷屏
@@ -903,7 +921,7 @@ module.exports = function createOffline(deps) {
     await taskStore.update(task.id, { status: 'done', progress: 100,
       shareCode: rows[0].shortCode, error: '' });
     releaseTask(task.id);
-    if (notifyId(chatId)) {
+    if (chatId || persistedNotify(task) || notifyId(null)) {
       const lines = rows.map(r =>
         `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n▶️ 播放地址：${playUrl(r.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`);
       await notifyDoneOnce(task, lines.join('\n\n'), chatId);
@@ -924,6 +942,7 @@ module.exports = function createOffline(deps) {
       const curSt = parseJsonSafe(cur.streamState, {});
       const merged = { ...curSt, ...st };
       for (const k of NOTIFY_KEYS) { if (k in curSt) merged[k] = curSt[k]; else delete merged[k]; }
+      if (!('notifyChatId' in st) && 'notifyChatId' in curSt) merged.notifyChatId = curSt.notifyChatId;
       const newState = JSON.stringify(merged);
       if (await taskStore.casStreamState(task.id, cur.streamState || '', newState)) {
         task.streamState = newState;
@@ -1649,8 +1668,9 @@ module.exports = function createOffline(deps) {
         console.log('离线任务出队开始', next.kind, next.name, 'active=' + activeTasks.size);
         // 电驴 startTask 只是把任务加进 njMule 就返回，名额要等 poll 完成/失败才释放；
         // 其他引擎的完成/失败走 finishTask/failTask/doneStreamTask 释放。
-        startTask(next, ctx.req || null, ctx.chatId || null)
-          .catch(e => failTask(next, e.message, ctx.chatId || null));
+        const nChat = ctx.chatId || persistedNotify(next);
+        startTask(next, ctx.req || null, nChat)
+          .catch(e => failTask(next, e.message, nChat));
       }
       // 刷新排队备注，让面板/机器人看得出在等
       const tasks = await taskStore.list(200).catch(() => []);
@@ -1674,6 +1694,7 @@ module.exports = function createOffline(deps) {
   // 入队：先标 queued 再调度，有空位立刻开始，没空位排队等
   async function enqueueTask(task, req, chatId) {
     pendingCtx.set(task.id, { req, chatId });
+    await rememberNotify(task, chatId);
     task.status = 'queued';
     await taskStore.update(task.id, { status: 'queued',
       error: `排队中：前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
@@ -1716,7 +1737,7 @@ module.exports = function createOffline(deps) {
     if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
     const existing = tasks.find(t =>
       sameTaskKey(t, parsed) && ['downloading', 'uploading', 'queued'].includes(t.status));
-    if (existing) return { task: existing, duplicate: true };
+    if (existing) { await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
     // 同一磁力之前失败/取消过：复活原任务续传（流式按已转存偏移，aria2 续传已下部分），不新建
     const failed = tasks.find(t => sameTaskKey(t, parsed) && ['failed', 'cancelled', 'paused'].includes(t.status));
     if (failed) {
@@ -1931,7 +1952,7 @@ module.exports = function createOffline(deps) {
             } else {
               row = await finishTask(task, [{ path: dest, name: task.name }], null);
             }
-            await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, null)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, null)}\n🔗 分享页：${shareUrl(row.shortCode, null)}`, null);
+            await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, null)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, null)}\n🔗 分享页：${shareUrl(row.shortCode, null)}`, persistedNotify(task));
             njCmd(['--remote', 'cancel', task.hash]).catch(() => {}); // 移除共享，省磁盘/流量
             console.log('离线完成', task.name, row.shortCode);
           } catch (e) { await failTask(task, '转存电报失败：' + e.message); }
@@ -2067,7 +2088,7 @@ module.exports = function createOffline(deps) {
     if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
     const existing = tasks.find(t => sameTaskKey(t, pseudo)
       && ['downloading', 'uploading', 'queued'].includes(t.status));
-    if (existing) return { task: existing, duplicate: true };
+    if (existing) { await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
     // 大种子走边下边转存，不再被卷大小拦
     const task = { id: crypto.randomUUID(), link: pseudo.link,
       kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading' };

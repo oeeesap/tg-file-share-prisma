@@ -44,4 +44,14 @@ for (const needle of ["app.post('/webhook2'", 'name="botToken2"', 'bindWebhook2'
 const seg = src.slice(src.indexOf("app.post('/webhook2'"), src.indexOf("app.post('/webhook',"));
 assert.ok(!/STORAGE_CHAT_ID\s*=|BACKUP_CHAT_ID\s*=|ADDRESS_CHAT_ID\s*=/.test(seg), 'webhook2 不许改存档角色');
 
+
+// 通知目标落库断言：排队重启不丢 bot2 来源（2026-12-18 xlooop 后面没收到地址）
+const off = fs.readFileSync(path.join(__dirname, '..', 'src', 'offline.js'), 'utf8');
+for (const needle of ['persistedNotify', 'rememberNotify', 'notifyChatId',
+  'const target = chatId || persistedNotify(task)',
+  'const nChat = ctx.chatId || persistedNotify(next)',
+  'await rememberNotify(task, chatId)',
+  'await rememberNotify(existing, chatId)'])
+  assert.ok(off.includes(needle), 'offline.js 缺通知落库接线: ' + needle);
+
 console.log('MULTIBOT_TEST_PASS');

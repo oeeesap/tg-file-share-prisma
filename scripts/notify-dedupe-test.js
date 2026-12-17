@@ -123,5 +123,13 @@ const stateOf = async id => JSON.parse((await taskStore.get(id)).streamState || 
   assert.strictEqual(sent.length, 5);
   console.log('6. 只补最近一条 ok');
 
+  // 7. 通知目标落库：排队期间重启 chatId 丢了（传 null），仍发回来源 bot2 私聊，不回落主机器人
+  const t7 = await makeDoneTask({ notifyChatId: 'bot2:999' });
+  assert.strictEqual(await notifyDoneOnce(t7, '✅ 完成7', null), true);
+  assert.strictEqual(sent.length, 6);
+  assert.strictEqual(sent[5].chatId, 'bot2:999', '应发回 xlooop 私聊');
+  assert.strictEqual((await stateOf(t7.id)).notifyChatId, 'bot2:999', '标记合并不能冲掉通知目标');
+  console.log('7. bot2 通知目标落库 ok');
+
   console.log('notify-dedupe-test 全部通过，共发送', sent.length, '条');
 })().catch(e => { console.error(e); process.exit(1); });
