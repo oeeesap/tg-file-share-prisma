@@ -329,10 +329,39 @@ async function tgSend(chatId, text, replyTo) {
 // webhook 必须绑到当前实例域名：换实例/重启恢复配置后若不重绑，机器人消息还会发到旧实例
 // （2026-12-16 实测：新实例 setup 保存时 BOT_TOKEN 还没从 Prisma 恢复，webhook 没绑，机器人一直回旧实例的错）
 let webhookBoundHost = '';
+// webhook 诊断（2026-12-18 地址频道没反应深查）：health 里能直接看到
+// 电报侧 allowed_updates/待投递/最近错误，和本机最近收到的 update 类型。
+// 只记类型/会话类型/标题，不记消息正文和地址。
+const webhookDiag = { info: null, infoAt: null, lastUpdates: [] };
+async function refreshWebhookInfo() {
+  if (!BOT_TOKEN) return;
+  const j = await tg('getWebhookInfo', {}).catch(() => null);
+  if (j?.ok && j.result) {
+    let host = null; try { host = new URL(j.result.url || '').host; } catch {}
+    webhookDiag.info = { host, allowedUpdates: j.result.allowed_updates || null,
+      pending: j.result.pending_update_count ?? null,
+      lastErrorAt: j.result.last_error_date ? new Date(j.result.last_error_date * 1000).toISOString() : null,
+      lastError: j.result.last_error_message || null };
+    webhookDiag.infoAt = new Date().toISOString();
+  }
+}
+function recordUpdate(body) {
+  const kind = body?.my_chat_member ? 'my_chat_member'
+    : body?.channel_post ? 'channel_post'
+    : body?.edited_channel_post ? 'edited_channel_post'
+    : body?.message ? 'message' : 'other';
+  const chat = body?.my_chat_member?.chat || body?.channel_post?.chat
+    || body?.edited_channel_post?.chat || body?.message?.chat || {};
+  webhookDiag.lastUpdates.unshift({ at: new Date().toISOString(), kind,
+    chatType: chat.type || null, title: chat.title || null,
+    status: body?.my_chat_member?.new_chat_member?.status || null,
+    canPost: body?.my_chat_member?.new_chat_member?.can_post_messages ?? null });
+  webhookDiag.lastUpdates = webhookDiag.lastUpdates.slice(0, 10);
+}
 async function bindWebhook(host) {
   if (!BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // webhook 只绑 unikraft 原域名，yss 等链接域名不绑
   const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined, allowed_updates: ['message', 'channel_post', 'edited_channel_post', 'my_chat_member'] }).catch(() => null);
-  if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); }
+  if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); refreshWebhookInfo().catch(() => {}); }
   else console.error('webhook 绑定失败:', j?.description || '无响应');
   return j;
 }
@@ -1598,7 +1627,9 @@ app.get('/health', async (req, res) => {
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     traffic: traffic.sample(),
     transcode: transcode.health(),
-    webhookHost: webhookBoundHost || cfg.publicHost || null, customLines: customLines().length,
+    webhookHost: webhookBoundHost || cfg.publicHost || null,
+    webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
+    lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
     downloadLine: downloadLine() ? downloadLine().name : 'local',
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
@@ -1825,6 +1856,7 @@ app.post('/webhook', async (req, res) => {
   if (WEBHOOK_SECRET && req.headers['x-telegram-bot-api-secret-token'] !== WEBHOOK_SECRET)
     return res.status(401).send('unauthorized');
   res.send('ok'); // 先回 200，避免电报重试
+  recordUpdate(req.body);
   try {
     // 机器人被加为频道管理员：第一个频道当主存档，第二个自动当备份频道
     // （旧逻辑新频道会抢占主存档，加第二频道反而顶掉主频道，必须按角色分）
@@ -2179,7 +2211,9 @@ if (require.main === module) {
   const hasConfig = !!(cfg.databaseUrl || process.env.DATABASE_URL || BOT_TOKEN);
   const boot = REDIRECT_ONLY ? Promise.resolve()
     : ensureTables().then(syncConfigWithDb)
-      .then(() => bindWebhook(cfg.publicHost)); // 配置恢复后把 webhook 绑回本域名，旧实例不再收到机器人消息
+      .then(() => bindWebhook(cfg.publicHost)) // 配置恢复后把 webhook 绑回本域名，旧实例不再收到机器人消息
+      .then(() => { refreshWebhookInfo().catch(() => {});
+        setInterval(() => refreshWebhookInfo().catch(() => {}), 5 * 60 * 1000).unref?.(); });
   boot.then(() => (REDIRECT_ONLY || !hasConfig)
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
       : Promise.all([
