@@ -20,8 +20,9 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
      会把画面顶偏留黑边），强制贴满视口四边；配合 viewport-fit=cover 延伸进挖孔区 */
   .vwrap:fullscreen,.vwrap:-webkit-full-screen{background:#000;display:flex;align-items:center;justify-content:center;position:fixed;inset:0;margin:0!important;padding:0!important;border:none;border-radius:0;width:100vw;width:100dvw;height:100vh;height:100dvh;max-width:none;max-height:none}
   .vwrap:fullscreen video,.vwrap:-webkit-full-screen video{width:100%;height:100%;max-width:none;max-height:none!important;margin:0;padding:0;border:none;border-radius:0;object-fit:contain;background:#000}
-  /* 填满按用户手机 3200×1440（20:9）比例做舞台：舞台居中、画面 cover 铺满舞台 */
-  .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{width:min(100vw,calc(100vh*3200/1440));height:min(100vh,calc(100vw*1440/3200));aspect-ratio:3200/1440;object-fit:cover}
+  /* 填满：按用户手机 3200×1440（20:9）横屏比例，画面 cover 直接铺满实际屏幕四边裁切不变形。
+     不再用 min() 舞台居中——视口因挖孔/导航栏略偏离 20:9 时舞台会缩一圈留黑边 */
+  .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{position:absolute;inset:0;width:100vw;width:100dvw;height:100vh;height:100dvh;object-fit:cover}
   /* 宽屏填满：画面绝对定位 inset:0 贴满左右上下四边拉伸，不留黑边
      （与填满的区别：填满裁切不变形，宽屏拉伸可能轻微变形） */
   .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{position:absolute;inset:0;width:100vw;width:100dvw;height:100vh;height:100dvh;object-fit:fill}

@@ -10,9 +10,9 @@ assert(cinemaBarHtml.includes('data-fsmode="original"') && cinemaBarHtml.include
   && cinemaBarHtml.includes('data-fsmode="wide"') && cinemaBarHtml.includes('data-fsmode="manual"'), 'missing four modes');
 assert(cinemaBarHtml.includes('原屏') && cinemaBarHtml.includes('填满') && cinemaBarHtml.includes('宽屏') && cinemaBarHtml.includes('手动'), 'missing mode labels');
 assert(cinemaBarHtml.includes('object-fit:cover'), 'missing fill cover');
-// 填满按 3200×1440（20:9）比例舞台
-assert(cinemaBarHtml.includes('aspect-ratio:3200/1440'), 'missing 3200x1440 aspect');
-assert(cinemaBarHtml.includes('calc(100vh*3200/1440)') && cinemaBarHtml.includes('calc(100vw*1440/3200)'), 'missing 20:9 stage sizing');
+// 填满按 3200×1440（20:9）横屏 cover 直接铺满实际屏幕四边，不用 min() 舞台（会留黑边）
+assert(cinemaBarHtml.includes('.vwrap.fs-fill:fullscreen video') && cinemaBarHtml.includes('3200×1440'), 'missing fill mode');
+assert(!cinemaBarHtml.includes('aspect-ratio:3200/1440') && !cinemaBarHtml.includes('calc(100vh*3200/1440)'), 'fill stage should be gone (black bars)');
 // 横屏区小字+图标排版
 assert(cinemaBarHtml.includes('🖼️ 原屏') && cinemaBarHtml.includes('🔲 填满') && cinemaBarHtml.includes('↔️ 宽屏') && cinemaBarHtml.includes('✋ 手动'), 'missing mode icons');
 // 宽屏填满：绝对定位 inset:0 贴满四边拉伸（object-fit:fill），区别于填满裁切；
