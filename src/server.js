@@ -16,6 +16,7 @@ const multer = require('multer');
 const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks } = require('./media');
 const { createTraffic } = require('./traffic');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('./dual');
+const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -78,6 +79,13 @@ let BASE_URL = (process.env.BASE_URL || cfg.baseUrl || '').replace(/\/$/, '');
 let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
 let BOT_USERNAME = cfg.botUsername || '';
+// 第二入口机器人（如 @xlooop_bot）：只收下载地址/种子，完成回它私聊；
+// 分片存档/镜像/取片仍归主机器人（file_id 按机器人隔离，不能混用）。
+// 在 /setup 填它的 BOT_TOKEN 接入；注意每个机器人只能有一个 webhook，
+// 绑到本服务 /webhook2 会顶掉它原来绑的服务（见 src/multibot.js）。
+let BOT_TOKEN_2 = process.env.BOT_TOKEN_2 || cfg.botToken2 || '';
+let BOT2_USERNAME = cfg.bot2Username || '';
+let WEBHOOK_SECRET_2 = process.env.WEBHOOK_SECRET_2 || cfg.webhookSecret2 || '';
 // 旧金山旧域名已停用：旧实例只做 302 跳转到华盛顿新域名（保留 path+query），
 // 这样电报里旧的 /s/、/d/ 链接自动变成新链接；旧实例不绑 webhook、不装离线引擎、不抢机器人。
 const OLD_HOST = 'late-glitter-u7cam392.sfo.unikraft.app';
@@ -309,17 +317,22 @@ const shareUrl = (code, req) => `${baseUrl(req)}/s/${code}`;
 const downloadUrl = (code, req) => `${baseUrl(req)}/d/${code}`;
 const playUrl = (code, req) => `${baseUrl(req)}/p/${code}`; // 播放直链：Range+inline，第三方播放器可直接打开
 
-async function tg(method, body) {
-  const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+async function tgWith(token, method, body) {
+  const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   return r.json().catch(() => null);
 }
+const tg = (method, body) => tgWith(BOT_TOKEN, method, body);
+const tg2 = (method, body) => tgWith(BOT_TOKEN_2, method, body);
 async function tgSend(chatId, text, replyTo) {
   // 完成通知不能发了不管：失败重试并打日志（之前 fire-and-forget+吞错，
   // 重启/网络抖动时完成消息悄悄丢了，用户私聊收不到完整版链接）
+  // bot2:<id> 是第二入口机器人私聊：完成/失败通知用它的 token 发回去
+  const viaBot2 = isBot2ChatId(chatId);
+  const realChatId = stripBot2ChatId(chatId);
   for (let a = 0; a < 3; a++) {
-    const j = await tg('sendMessage', { chat_id: chatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(e => ({ ok: false, description: e.message }));
+    const j = await (viaBot2 ? tg2 : tg)('sendMessage', { chat_id: realChatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(e => ({ ok: false, description: e.message }));
     if (j?.ok) return j;
     console.error('tgSend 失败', a + 1, j?.description || '无响应');
     await new Promise(r => setTimeout(r, 2000 * (a + 1)));
@@ -347,14 +360,14 @@ async function refreshWebhookInfo() {
     webhookDiag.infoAt = new Date().toISOString();
   }
 }
-function recordUpdate(body, unauthorized = false) {
+function recordUpdate(body, unauthorized = false, bot = 'main') {
   const kind = body?.my_chat_member ? 'my_chat_member'
     : body?.channel_post ? 'channel_post'
     : body?.edited_channel_post ? 'edited_channel_post'
     : body?.message ? 'message' : 'other';
   const chat = body?.my_chat_member?.chat || body?.channel_post?.chat
     || body?.edited_channel_post?.chat || body?.message?.chat || {};
-  webhookDiag.lastUpdates.unshift({ at: new Date().toISOString(), kind,
+  webhookDiag.lastUpdates.unshift({ at: new Date().toISOString(), bot, kind,
     chatType: chat.type || null, title: chat.title || null,
     status: body?.my_chat_member?.new_chat_member?.status || null,
     canPost: body?.my_chat_member?.new_chat_member?.can_post_messages ?? null,
@@ -371,11 +384,34 @@ async function bindWebhook(host) {
   return j;
 }
 // 记住本机域名（存持久卷 cfg，不进 Prisma 备份，免得换实例恢复出旧域名）；域名变了就重绑
+let webhook2BoundHost = '';
+const webhook2Diag = { info: null, infoAt: null };
+async function refreshWebhook2Info() {
+  if (!BOT_TOKEN_2) return;
+  const j = await tg2('getWebhookInfo', {}).catch(() => null);
+  if (j?.ok && j.result) {
+    let host = null, pathName = null;
+    try { const u = new URL(j.result.url || ''); host = u.host; pathName = u.pathname; } catch {}
+    webhook2Diag.info = { host, path: pathName, allowedUpdates: j.result.allowed_updates || null,
+      pending: j.result.pending_update_count ?? null,
+      lastErrorAt: j.result.last_error_date ? new Date(j.result.last_error_date * 1000).toISOString() : null,
+      lastError: j.result.last_error_message || null };
+    webhook2Diag.infoAt = new Date().toISOString();
+  }
+}
+async function bindWebhook2(host) {
+  if (!BOT_TOKEN_2 || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null;
+  const j = await tg2('setWebhook', { url: `https://${host}/webhook2`, secret_token: WEBHOOK_SECRET_2 || undefined, allowed_updates: ['message'] }).catch(() => null);
+  if (j?.ok) { webhook2BoundHost = host; console.log('第二机器人 webhook 已绑到', host); refreshWebhook2Info().catch(() => {}); }
+  else console.error('第二机器人 webhook 绑定失败:', j?.description || '无响应');
+  return j;
+}
 function noteHost(req) {
   const host = req?.headers?.host;
   if (!host || host.includes('localhost') || hostOf(req) === OLD_HOST || REDIRECT_ONLY || !hostOf(req).endsWith('.unikraft.app')) return; // 只记 unikraft 原域名，yss 访问不改 publicHost/webhook
   if (cfg.publicHost !== host) { cfg.publicHost = host; try { saveCfg(); } catch {} }
   if (BOT_TOKEN && webhookBoundHost !== host) bindWebhook(host).catch(() => {});
+  if (BOT_TOKEN_2 && webhook2BoundHost !== host) bindWebhook2(host).catch(() => {});
 }
 
 /** 完成地址另发一份到地址频道（只地址不分片）。失败只记日志：
@@ -1614,6 +1650,8 @@ app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
   if (!webhookDiag.infoAt || Date.now() - Date.parse(webhookDiag.infoAt) > 60000)
     refreshWebhookInfo().catch(() => {});
+  if (BOT_TOKEN_2 && (!webhook2Diag.infoAt || Date.now() - Date.parse(webhook2Diag.infoAt) > 60000))
+    refreshWebhook2Info().catch(() => {});
   // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
   const tasks = await offline.listTasks().catch(() => []);
   const byStatus = {};
@@ -1625,6 +1663,7 @@ app.get('/health', async (req, res) => {
     createdAt: tasks[0].createdAt } : null;
   res.json({
     ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
+    bot2: !!BOT_TOKEN_2, bot2Username: BOT2_USERNAME || null, webhook2Info: webhook2Diag.info,
     storageChat: !!STORAGE_CHAT_ID, storageKind: storageKind(), storageTitle: STORAGE_CHAT_TITLE || null, ownerChat: !!OWNER_CHAT_ID,
     dualChannel: dualChannel(), backupChat: !!BACKUP_CHAT_ID, backupTitle: BACKUP_CHAT_TITLE || null,
     addressChat: addressChannel(), addressTitle: ADDRESS_CHAT_TITLE || null,
@@ -1702,7 +1741,7 @@ app.get('/setup', async (req, res) => {
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
-    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
@@ -1711,6 +1750,8 @@ app.get('/setup', async (req, res) => {
       <input type="password" name="databaseUrl" placeholder="postgres://…@db.prisma.io:5432/postgres?sslmode=require" autocomplete="off">
       <label><small>机器人 BOT_TOKEN（@BotFather 给的，留空=不改）</small></label>
       <input type="password" name="botToken" placeholder="123456:ABC…" autocomplete="off">
+      <label><small>第二入口机器人 BOT_TOKEN（可选，如 @xlooop_bot 在 @BotFather 里的 token；填了它也能私聊发磁力/电驴/迅雷/http 地址和种子排队下载，完成地址回它私聊；分片仍存主机器人频道。注意：每个机器人只能有一个 webhook，保存后它的 webhook 会改绑到这里，原来绑在别处的服务就收不到它的消息了，确认它没在别处用再填。留空=不改，填 clear=解除接入）</small></label>
+      <input type="password" name="botToken2" placeholder="123456:ABC… 或 clear" autocomplete="off">
       <label><small>分片存档频道/群 chat id（负数 id，留空=不改；更简单：建频道后把机器人加为管理员，会自动切换，不用填这里）</small></label>
       <input name="storageChatId" placeholder="-1001234567890" autocomplete="off">
       <label><small>第二备份频道 chat id（防一个频道被封；留空=不改。更简单：再建一个私密频道把机器人加为管理员，会自动接为备份频道并后台镜像旧分片，不用填这里。两个频道自动删除都要关闭）</small></label>
@@ -1793,6 +1834,32 @@ app.post('/setup', async (req, res) => {
       cfg.botToken = t; BOT_TOKEN = t;
       cfg.botUsername = me.result.username; BOT_USERNAME = me.result.username;
     }
+    let bot2Msg = '';
+    if (b.botToken2) {
+      const t2 = String(b.botToken2).trim();
+      if (t2.toLowerCase() === 'clear') {
+        if (BOT_TOKEN_2) await tg2('deleteWebhook', {}).catch(() => null);
+        BOT_TOKEN_2 = ''; BOT2_USERNAME = ''; webhook2BoundHost = ''; webhook2Diag.info = null;
+        cfg.botToken2 = ''; cfg.bot2Username = '';
+        bot2Msg = '第二入口机器人已解除接入，它的 webhook 已删。';
+      } else {
+        const me2 = await fetch(`https://api.telegram.org/bot${t2}/getMe`).then(r => r.json()).catch(() => null);
+        if (!me2?.ok) return res.status(400).json({ error: '第二机器人 BOT_TOKEN 验证失败，检查是否复制完整（@BotFather 里对应机器人的 token）' });
+        const conflict = bot2Conflict(BOT_TOKEN, BOT_USERNAME, t2, me2.result.username);
+        if (conflict) return res.status(400).json({ error: conflict });
+        // 接入前先看它现在绑在哪：绑在别处说明可能还在别的服务上用，保存会顶掉，明确报出来
+        const prevHook = await tgWith(t2, 'getWebhookInfo', {}).catch(() => null);
+        let prevHost = '';
+        try { prevHost = new URL(prevHook?.result?.url || '').host; } catch {}
+        BOT_TOKEN_2 = t2; BOT2_USERNAME = me2.result.username;
+        cfg.botToken2 = t2; cfg.bot2Username = BOT2_USERNAME;
+        if (!cfg.webhookSecret2 && !process.env.WEBHOOK_SECRET_2) cfg.webhookSecret2 = crypto.randomBytes(24).toString('hex');
+        WEBHOOK_SECRET_2 = process.env.WEBHOOK_SECRET_2 || cfg.webhookSecret2;
+        bot2Msg = `第二入口机器人 @${BOT2_USERNAME} 已接入：私聊它发下载地址/种子即可排队，完成地址回它私聊。`
+          + (prevHost && prevHost !== (cfg.publicHost || req.headers.host)
+            ? `注意：它原来 webhook 绑在 ${prevHost}，现在已改绑到这里，那边以后收不到它的消息。` : '');
+      }
+    }
     let storageMsg = '';
     if (b.storageChatId) {
       const id = String(b.storageChatId).trim();
@@ -1853,10 +1920,72 @@ app.post('/setup', async (req, res) => {
       const j = await bindWebhook(cfg.publicHost);
       hookMsg = j?.ok ? 'webhook 已绑定。' : 'webhook 绑定失败：' + (j?.description || '');
     }
+    if (BOT_TOKEN_2 && cfg.publicHost) {
+      const j2 = await bindWebhook2(cfg.publicHost);
+      hookMsg += j2?.ok ? '第二机器人 webhook 已绑定。' : '第二机器人 webhook 绑定失败：' + (j2?.description || '');
+    }
+    hookMsg += bot2Msg;
     setAuthCookie(req, res);
     res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${storageMsg}${hookMsg}重启后刷新首页，配置状态应全绿。` });
     if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+
+// ---------- 第二入口机器人 webhook（如 @xlooop_bot） ----------
+// 只接私聊发地址/种子排队下载，完成/失败回它私聊（chatId 带 bot2: 前缀路由）。
+// 不接频道/群、不碰存档角色：分片存档/双频道/地址频道只归主机器人管。
+app.post('/webhook2', async (req, res) => {
+  const unauthorized = !!(WEBHOOK_SECRET_2 && req.headers['x-telegram-bot-api-secret-token'] !== WEBHOOK_SECRET_2);
+  recordUpdate(req.body, unauthorized, 'bot2');
+  if (unauthorized) return res.status(401).send('unauthorized');
+  res.send('ok');
+  const msg = req.body?.message;
+  if (!msg || !BOT_TOKEN_2) return;
+  const chatId = msg.chat.id, text = (msg.text || '').trim();
+  const send2 = (t, replyTo) => tgSend(bot2ChatId(chatId), t, replyTo);
+  try {
+    const action = decideBot2Action(msg);
+    if (action === 'start') {
+      return void send2(`⚡ 极速影音中心（第二入口 @${BOT2_USERNAME || 'bot2'}）\n直接把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好在这里回你播放/下载地址。\n也可以发 .torrent 种子文件。\n/offline 看离线任务\n文件/图片请发主机器人${BOT_USERNAME ? ' @' + BOT_USERNAME : ''}或用网页上传：${baseUrl(req)}`, msg.message_id);
+    }
+    if (action === 'offline') {
+      const tasks = await offline.listTasks().catch(() => []);
+      const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消', paused: '⏸️ 已暂停' };
+      return void send2(tasks.length ? tasks.slice(0, 10).map(t =>
+        `${t.name}\n${st[t.status] || t.status}${t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}`).join('\n\n')
+        : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
+    }
+    if (action === 'link') {
+      const { task, duplicate, retried, alreadyDone } = await offline.createTask(text, req, bot2ChatId(chatId));
+      return void send2(alreadyDone
+        ? `✅ 这个地址已经下载完成了，不重复下载：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
+        : duplicate ? `⏳ 这个已经在离线下载了：${task.name}，下好我回你下载地址。`
+        : retried ? `⚡ 之前失败的任务已重新开始：${task.name}，已下部分续传。/offline 看进度。`
+        : task.status === 'queued' ? `⏳ 已排队：${task.name}，前面任务完成自动开始（最多2个同时下载）。/offline 看进度。`
+        : `⚡ 开始离线下载：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后自动转存，我在这里回你下载地址。/offline 看进度。`, msg.message_id);
+    }
+    if (action === 'torrent') {
+      // 种子文件 file_id 属于第二机器人，必须用它的 token 取回
+      const gf = await tg2('getFile', { file_id: msg.document.file_id }).catch(() => null);
+      if (!gf?.ok || !gf.result.file_path) throw new Error('种子文件取回失败');
+      const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN_2}/${gf.result.file_path}`);
+      if (!r.ok) throw new Error('种子文件取回失败');
+      const buf = Buffer.from(await r.arrayBuffer());
+      const { task, duplicate, alreadyDone } = await offline.createTorrentTask(buf, msg.document.file_name, req, bot2ChatId(chatId));
+      return void send2(alreadyDone
+        ? `✅ 这个种子已经下载完成了，不重复下载：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
+        : duplicate ? `⏳ 这个种子已经在离线下载了：${task.name}，下好我回你下载地址。`
+        : task.status === 'queued' ? `⏳ 种子已排队：${task.name}，前面任务完成自动开始（最多2个同时下载）。/offline 看进度。`
+        : `⚡ 开始离线下载种子：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}\n下好后我在这里回你下载地址。/offline 看进度。`, msg.message_id);
+    }
+    if (action === 'file-guide') {
+      return void send2(`文件/图片请发主机器人${BOT_USERNAME ? ' @' + BOT_USERNAME : ''}，或用网页分片上传：${baseUrl(req)}\n我这里只收下载地址（磁力/电驴/迅雷/http）和 .torrent 种子。`, msg.message_id);
+    }
+  } catch (e) {
+    console.error('webhook2 error:', e);
+    send2('❌ ' + sanitizeDbError(e.message, process.env.DATABASE_URL), msg.message_id).catch(() => {});
+  }
 });
 
 // ---------- Telegram webhook ----------
@@ -2148,7 +2277,8 @@ async function backupConfigToDb() {
   const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
     backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
     addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
-    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
+    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
+    botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] });
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
@@ -2187,6 +2317,12 @@ async function syncConfigWithDb() {
         cfg.addressChatId = ADDRESS_CHAT_ID; cfg.addressChatTitle = ADDRESS_CHAT_TITLE; cfg.addressChatType = ADDRESS_CHAT_TYPE;
         try { saveCfg(); } catch {}
       }
+      if (!BOT_TOKEN_2 && saved?.botToken2 && saved.botToken2 !== BOT_TOKEN) {
+        BOT_TOKEN_2 = saved.botToken2; BOT2_USERNAME = saved.bot2Username || '';
+        WEBHOOK_SECRET_2 = WEBHOOK_SECRET_2 || saved.webhookSecret2 || '';
+        cfg.botToken2 = BOT_TOKEN_2; cfg.bot2Username = BOT2_USERNAME; cfg.webhookSecret2 = WEBHOOK_SECRET_2;
+        try { saveCfg(); } catch {}
+      }
       ensureSeedCustomLine();
       await backupConfigToDb();
     } else {
@@ -2205,6 +2341,10 @@ async function syncConfigWithDb() {
         ADDRESS_CHAT_TITLE = saved.addressChatTitle || ADDRESS_CHAT_TITLE;
         ADDRESS_CHAT_TYPE = saved.addressChatType || ADDRESS_CHAT_TYPE;
         BOT_USERNAME = saved.botUsername || BOT_USERNAME;
+        if (saved.botToken2 && saved.botToken2 !== BOT_TOKEN) {
+          BOT_TOKEN_2 = saved.botToken2; BOT2_USERNAME = saved.bot2Username || '';
+          WEBHOOK_SECRET_2 = saved.webhookSecret2 || WEBHOOK_SECRET_2;
+        }
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
         ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
         Object.assign(cfg, saved); ensureSeedCustomLine(); try { saveCfg(); } catch {}
@@ -2221,6 +2361,7 @@ if (require.main === module) {
   const boot = REDIRECT_ONLY ? Promise.resolve()
     : ensureTables().then(syncConfigWithDb)
       .then(() => bindWebhook(cfg.publicHost)) // 配置恢复后把 webhook 绑回本域名，旧实例不再收到机器人消息
+      .then(() => bindWebhook2(cfg.publicHost))
       .then(() => { refreshWebhookInfo().catch(() => {});
         setInterval(() => refreshWebhookInfo().catch(() => {}), 5 * 60 * 1000).unref?.(); });
   boot.then(() => (REDIRECT_ONLY || !hasConfig)
