@@ -94,6 +94,22 @@ function customLines() {
   return list.filter(l => l && l.id && l.name && l.host)
     .map(l => ({ id: String(l.id), name: String(l.name), cc: '', country: '外部线路', host: String(l.host), custom: true }));
 }
+// 部署时可用环境变量预置一条自定义线路（域名不写进公开仓库）；
+// 写入 cfg 后与手动添加的线路一样可删除，删除后记下 host，重启不再自动加回。
+function ensureSeedCustomLine() {
+  const rawName = process.env.SEED_CUSTOM_LINE_NAME, rawHost = process.env.SEED_CUSTOM_LINE_HOST;
+  if (!rawName || !rawHost) return false;
+  let seed; try { seed = normalizeCustomLine(rawName, rawHost); } catch { return false; }
+  const deleted = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
+  if (deleted.some(h => String(h).toLowerCase() === seed.host.toLowerCase())) return false;
+  const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+  if (list.some(l => String(l.host).toLowerCase() === seed.host.toLowerCase())) return false;
+  if (list.length >= 10) return false;
+  cfg.customLines = [...list, { id: 'custom-seed-' + crypto.createHash('sha256').update(seed.host).digest('hex').slice(0, 8), ...seed }];
+  try { saveCfg(); } catch {}
+  return true;
+}
+ensureSeedCustomLine();
 const playLines = () => [...BUILTIN_LINES, ...customLines()];
 // 国旗用图片（emoji 国旗用户手机不显示）；自定义线路国家未知，用 🌐 占位不编造
 const flagImg = cc => cc
@@ -491,7 +507,7 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background
 .qnow{align-self:center;font-weight:800;color:#7dd3fc;background:rgba(14,165,233,.14);border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:7px 13px;font-size:14px}
 input[type=range].vol{flex:1 1 160px;width:auto;min-width:140px;margin:0;padding:0;border:none;background:transparent;accent-color:#38bdf8;height:40px}
 .fold-head{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}.fold-head .cnt{margin-left:2px;padding:1px 9px;border-radius:999px;background:rgba(56,189,248,.2);border:1px solid rgba(140,190,255,.4);font-size:12px;font-weight:700}.fold-head .arrow{margin-left:auto;color:#9db8d6;transition:transform .25s;font-size:14px}.fold-head.open .arrow{transform:rotate(180deg)}.fold-body{display:none}.fold-body.open{display:block}
-.vwrap{position:relative}.vwrap video{display:block;margin-bottom:0}.seekbar{position:absolute;left:8px;right:8px;bottom:52px;z-index:3;display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;background:rgba(2,12,27,.72);backdrop-filter:blur(6px);opacity:1;transition:opacity .35s}.seekbar input{flex:1;margin:0;padding:0;height:28px;accent-color:#38bdf8}.seekbar span{font-size:12px;color:#dbeafe;white-space:nowrap;font-variant-numeric:tabular-nums}body.ui-hidden .seekbar{opacity:0;pointer-events:none}.qbtn{touch-action:manipulation;-webkit-tap-highlight-color:transparent}.qbtn.switching{outline:2px solid #f59e0b}
+.vwrap{position:relative}.vwrap video{display:block;margin-bottom:0}.qbtn{touch-action:manipulation;-webkit-tap-highlight-color:transparent}.qbtn.switching{outline:2px solid #f59e0b}
 .playui,.playhead{max-height:900px;overflow:hidden;opacity:1;visibility:visible;transition:opacity .45s ease,max-height .45s ease,visibility .45s,padding .45s ease,margin .45s ease}
 body.ui-hidden .playui,body.ui-hidden .playhead{opacity:0;visibility:hidden;pointer-events:none;max-height:0}
 body.ui-hidden .topbar.playhead{padding-top:0;padding-bottom:0;margin-bottom:0;border-width:0}
@@ -881,7 +897,7 @@ app.get('/s/:code', async (req, res) => {
   // 播放设置（分辨率/音画同步/音量/家庭影院）折叠式：点标题展开，不占地方，记住开合状态
   const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（兼容档/分辨率 · 音画同步 · 音量 · 家庭影院）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
   const player = kind === 'video'
-    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></video><div class="seekbar" id="seekbar"><span id="seekcur">0:00</span><input type="range" id="seekrange" min="0" max="1000" value="0" aria-label="播放进度"><span id="seekdur">0:00</span></div></div>`
+    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></video></div>`
     : kind === 'audio'
     ? `<audio id="player" controls crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></audio>`
     : kind === 'image'
@@ -919,7 +935,7 @@ app.get('/s/:code', async (req, res) => {
           const body=document.getElementById('ctlbody');
           if(body&&body.classList.contains('open')){schedule();return;} // 设置展开中不打扰，关了再隐藏
           if(!el.paused&&!el.ended)document.body.classList.add('ui-hidden');
-        },3500);
+        },2500);
       };
       const poke=()=>{show();schedule();};
       const np=document.getElementById('nowplay'),npt=document.getElementById('nowplaytxt');
@@ -940,25 +956,8 @@ app.get('/s/:code', async (req, res) => {
       let lastMove=0;
       document.addEventListener('mousemove',()=>{const n=Date.now();if(n-lastMove>800){lastMove=n;poke();}});
       // 不再用透明点击层盖画面（它会挡住原生 controls，点屏幕不显示进度条）；
-      // 点画面由原生播放器处理并显示进度条，下方自有进度条同步显示可拖动。
+      // 只保留原生进度条一条，点画面显示，2.5秒无操作自动隐藏功能区。
       el.addEventListener('click',poke);
-      const sr=document.getElementById('seekrange'),sc=document.getElementById('seekcur'),sd=document.getElementById('seekdur');
-      const fmt=t=>{if(!isFinite(t)||t<0)t=0;const m=Math.floor(t/60),x=Math.floor(t%60);return m+':'+String(x).padStart(2,'0');};
-      let seeking=false;
-      const seekSync=()=>{if(!sr||seeking)return;const d=el.duration||0;
-        sr.value=d?Math.round(el.currentTime/d*1000):0;
-        if(sc)sc.textContent=fmt(el.currentTime);if(sd)sd.textContent=fmt(d);};
-      el.addEventListener('timeupdate',seekSync);
-      el.addEventListener('loadedmetadata',seekSync);
-      el.addEventListener('durationchange',seekSync);
-      if(sr){
-        sr.addEventListener('pointerdown',()=>{seeking=true;poke();});
-        sr.addEventListener('input',()=>{const d=el.duration||0;if(sc)sc.textContent=fmt(d*sr.value/1000);});
-        sr.addEventListener('change',()=>{const d=el.duration||0;
-          if(d)try{el.currentTime=d*sr.value/1000;}catch{}
-          seeking=false;poke();});
-        sr.addEventListener('pointerup',()=>{seeking=false;});
-      }
     })();
     // 播放设置折叠：点标题展开/收起，记住状态
     (function(){
@@ -1358,9 +1357,15 @@ app.post('/api/lines', async (req, res) => {
 app.delete('/api/lines/:id', (req, res) => {
   if (!lineAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再删除）' });
   const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+  const removed = list.find(l => String(l.id) === req.params.id);
   const next = list.filter(l => String(l.id) !== req.params.id);
   if (next.length === list.length) return res.status(404).json({ error: '这条线路不存在' });
   cfg.customLines = next;
+  if (removed && String(removed.id).startsWith('custom-seed-')) {
+    const deleted = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
+    if (!deleted.some(h => String(h).toLowerCase() === String(removed.host).toLowerCase()))
+      cfg.deletedSeedCustomLineHosts = [...deleted, String(removed.host)];
+  }
   saveCfg(); backupConfigToDb().catch(() => {});
   res.json({ ok: true });
 });
@@ -1639,7 +1644,8 @@ async function backupConfigToDb() {
   if (!prisma || !BOT_TOKEN) return;
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
   const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
-    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '', customLines: cfg.customLines || [] });
+    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '', customLines: cfg.customLines || [],
+    deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] });
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
 }
@@ -1648,14 +1654,21 @@ async function syncConfigWithDb() {
   try {
     await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
     if (BOT_TOKEN) {
-      // 卷丢了但 token 在环境变量时，先把 Prisma 备份里的自定义线路捞回来再备份，别覆盖没了
-      if (!Array.isArray(cfg.customLines) || !cfg.customLines.length) {
-        const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'").catch(() => []);
-        const saved = rows?.[0]?.value ? JSON.parse(rows[0].value) : null;
-        if (Array.isArray(saved?.customLines) && saved.customLines.length) {
-          cfg.customLines = saved.customLines; try { saveCfg(); } catch {}
-        }
+      // 卷丢了但 token 在环境变量时，先把 Prisma 备份里的自定义线路合并回来再备份，别覆盖没了
+      const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'").catch(() => []);
+      const saved = rows?.[0]?.value ? JSON.parse(rows[0].value) : null;
+      if (Array.isArray(saved?.deletedSeedCustomLineHosts)) {
+        const cur = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
+        cfg.deletedSeedCustomLineHosts = [...new Set([...cur, ...saved.deletedSeedCustomLineHosts])];
       }
+      if (Array.isArray(saved?.customLines) && saved.customLines.length) {
+        const cur = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+        const hosts = new Set(cur.map(l => String(l.host).toLowerCase()));
+        const deletedHosts = new Set((cfg.deletedSeedCustomLineHosts || []).map(h => String(h).toLowerCase()));
+        cfg.customLines = [...cur, ...saved.customLines.filter(l => !hosts.has(String(l.host).toLowerCase()) && !deletedHosts.has(String(l.host).toLowerCase()))].slice(0, 10);
+        try { saveCfg(); } catch {}
+      }
+      ensureSeedCustomLine();
       await backupConfigToDb();
     } else {
       const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
@@ -1669,7 +1682,7 @@ async function syncConfigWithDb() {
         BOT_USERNAME = saved.botUsername || BOT_USERNAME;
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
         ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
-        Object.assign(cfg, saved); try { saveCfg(); } catch {}
+        Object.assign(cfg, saved); ensureSeedCustomLine(); try { saveCfg(); } catch {}
         console.log('已从 Prisma 恢复机器人配置');
       }
     }
@@ -1692,4 +1705,4 @@ if (require.main === module) {
     .finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine };
