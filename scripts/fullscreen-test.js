@@ -15,11 +15,11 @@ assert(cinemaBarHtml.includes('aspect-ratio:3200/1440'), 'missing 3200x1440 aspe
 assert(cinemaBarHtml.includes('calc(100vh*3200/1440)') && cinemaBarHtml.includes('calc(100vw*1440/3200)'), 'missing 20:9 stage sizing');
 // 横屏区小字+图标排版
 assert(cinemaBarHtml.includes('🖼️ 原屏') && cinemaBarHtml.includes('🔲 填满') && cinemaBarHtml.includes('✋ 手动'), 'missing mode icons');
-assert(cinemaBarHtml.includes('#fsmodebar .fsmode,#fsmodeToggle{padding:4px 9px;min-height:28px;font-size:11.5px'), 'mode buttons not compact');
+assert(cinemaBarHtml.includes('#fsmodebar .fsmode,#fsmodeToggle{padding:3px 7px;min-height:24px;font-size:10px'), 'mode buttons not compact');
 // 折叠式：默认收起、点开展开、选完收起
 assert(cinemaBarHtml.includes('id="fsmodeToggle"') && cinemaBarHtml.includes('id="fsmodeOpts"'), 'missing fold toggle');
 assert(cinemaBarHtml.includes('#fsmodeOpts{display:none') && cinemaBarHtml.includes('#fsmodebar.open #fsmodeOpts{display:inline-flex}'), 'fold css missing');
-assert(cinemaBarHtml.includes('#fsoverlay button{') && cinemaBarHtml.includes('font-size:11.5px'), 'overlay not compact');
+assert(cinemaBarHtml.includes('#fsoverlay button{') && cinemaBarHtml.includes('font-size:10px'), 'overlay not compact');
 assert(cinemaScript.includes("modeBar.classList.remove('open')"), 'select should collapse fold');
 // 卡顿优化：浮层无毛玻璃、全屏去 SVG 滤镜/暗角、rAF 合并 transform、全屏不测延迟、防连点
 assert(!cinemaBarHtml.includes('backdrop-filter:blur(6px)'), 'overlay backdrop blur should be gone');
@@ -30,7 +30,7 @@ assert(cinemaScript.includes('document.fullscreenElement||document.webkitFullscr
 assert(cinemaScript.includes('if(fsBusy)return'), 'fs double-tap guard missing');
 // 小锁：左上角、很小、锁定时只剩小锁
 assert(cinemaBarHtml.includes('#fslock{position:absolute;top:8px;left:8px'), 'lock should be top-left');
-assert(cinemaBarHtml.includes('width:30px;height:30px'), 'lock should be small');
+assert(cinemaBarHtml.includes('width:26px;height:26px'), 'lock should be small');
 assert(cinemaBarHtml.includes('.vwrap.fs-locked #fsoverlay'), 'locked should hide overlay');
 assert(cinemaScript.includes("lockBtn.id='fslock'") && cinemaScript.includes('锁定屏幕观看'), 'lock button missing');
 new Function(cinemaScript); // 语法检查

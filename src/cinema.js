@@ -28,20 +28,20 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   body.cinema .vwrap:fullscreen::after,body.cinema .vwrap:-webkit-full-screen::after{display:none}
   .vwrap:fullscreen,.vwrap:-webkit-full-screen{contain:layout paint}
   /* 横屏区文字做小、图标点缀，排版紧凑不占地方 */
-  #cinemabar #fsbtn{padding:5px 11px;min-height:32px;font-size:12px;border-radius:999px}
-  #fsmodebar{display:inline-flex;align-items:center;gap:4px;padding:3px 4px;font-size:12px}
-  #fsmodebar .fsmode,#fsmodeToggle{padding:4px 9px;min-height:28px;font-size:11.5px;border-radius:999px;line-height:1.2}
+  #cinemabar #fsbtn{padding:3px 8px;min-height:26px;font-size:10.5px;border-radius:999px}
+  #fsmodebar{display:inline-flex;align-items:center;gap:3px;padding:2px 3px;font-size:10.5px}
+  #fsmodebar .fsmode,#fsmodeToggle{padding:3px 7px;min-height:24px;font-size:10px;border-radius:999px;line-height:1.2}
   /* 折叠式：默认只露当前档，点开才展开三档，选完自动收起 */
   #fsmodeOpts{display:none;align-items:center;gap:4px}
   #fsmodebar.open #fsmodeOpts{display:inline-flex}
   /* 浮层不用毛玻璃 backdrop-filter（盖在视频上逐帧模糊，卡顿+点按迟钝），改实底色；
      contain 隔离重绘，opacity 只走合成层 */
-  #fsoverlay{position:absolute;top:8px;right:8px;z-index:5;display:none;gap:5px;align-items:center;background:rgba(4,18,38,.88);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:5px 6px;contain:layout paint;will-change:opacity}
+  #fsoverlay{position:absolute;top:8px;right:8px;z-index:5;display:none;gap:5px;align-items:center;background:rgba(4,18,38,.88);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:3px 4px;contain:layout paint;will-change:opacity}
   .vwrap:fullscreen #fsoverlay,.vwrap:-webkit-full-screen #fsoverlay{display:flex}
   #fsoverlay.hide{opacity:0;pointer-events:none}
-  #fsoverlay button{border:1px solid rgba(140,190,255,.4);background:rgba(10,35,70,.92);color:#dbeafe;border-radius:999px;padding:6px 10px;min-height:32px;font-size:11.5px;line-height:1.2;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+  #fsoverlay button{border:1px solid rgba(140,190,255,.4);background:rgba(10,35,70,.92);color:#dbeafe;border-radius:999px;padding:4px 8px;min-height:28px;font-size:10px;line-height:1.2;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
   /* 小锁：很小一个，横屏全屏时左上角半透明常驻；锁定时只剩它，点它解锁 */
-  #fslock{position:absolute;top:8px;left:8px;z-index:6;display:none;width:30px;height:30px;padding:0;border-radius:50%;border:1px solid rgba(140,190,255,.35);background:rgba(4,18,38,.55);color:#dbeafe;font-size:13px;line-height:1;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;opacity:.75;contain:layout paint}
+  #fslock{position:absolute;top:8px;left:8px;z-index:6;display:none;width:26px;height:26px;padding:0;border-radius:50%;border:1px solid rgba(140,190,255,.35);background:rgba(4,18,38,.55);color:#dbeafe;font-size:11px;line-height:1;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;opacity:.75;contain:layout paint}
   .vwrap:fullscreen #fslock,.vwrap:-webkit-full-screen #fslock{display:block}
   .vwrap.fs-locked #fslock{opacity:1;background:rgba(2,132,199,.85);border-color:#38bdf8}
   .vwrap.fs-locked #fsoverlay{opacity:0!important;pointer-events:none!important}
