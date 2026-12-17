@@ -92,7 +92,7 @@ function normalizeCustomLine(name, rawHost) {
 function customLines() {
   const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
   return list.filter(l => l && l.id && l.name && l.host)
-    .map(l => ({ id: String(l.id), name: String(l.name), cc: '', country: '外部线路', host: String(l.host), custom: true }));
+    .map(l => ({ id: String(l.id), name: String(l.name), cc: '', country: '外部线路', city: '', host: String(l.host), custom: true }));
 }
 // 部署时可用环境变量预置一条自定义线路（域名不写进公开仓库）；
 // 写入 cfg 后与手动添加的线路一样可删除，删除后记下 host，重启不再自动加回。
@@ -111,7 +111,7 @@ function ensureSeedCustomLine() {
 }
 ensureSeedCustomLine();
 const playLines = () => [...BUILTIN_LINES, ...customLines()];
-// 国旗用图片（emoji 国旗用户手机不显示）；自定义线路国家未知，用 🌐 占位不编造
+// 国旗用图片（emoji 国旗用户手机不显示）；自定义线路按域名解析 IP 自动识别国家/城市，查不到才用 🌐 占位不编造
 const flagImg = cc => cc
   ? `<img src="https://flagcdn.com/w40/${cc}.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">`
   : '<span style="margin-right:4px">🌐</span>';
@@ -125,8 +125,36 @@ async function lineIp(host) {
   lineIpCache.set(h, { ip, at: Date.now() });
   return ip;
 }
+// 自定义/VPS 线路自动识别：域名→IP→国家/城市（真实查询，缓存 6 小时，失败 10 分钟后重试）
+const lineGeoCache = new Map();
+function parseLineGeo(j) {
+  if (!j) return null;
+  const cc = String(j.countryCode || j.country_code || '').toLowerCase();
+  if (!/^[a-z]{2}$/.test(cc)) return null;
+  return { cc, country: String(j.country || '').trim(), city: String(j.city || '').trim() };
+}
+async function fetchJsonTimeout(url, ms = 2500) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
+  try { const r = await fetch(url, { signal: ctl.signal }); return r.ok ? await r.json().catch(() => null) : null; }
+  catch { return null; } finally { clearTimeout(t); }
+}
+async function lineGeo(ip) {
+  if (!ip || /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return null;
+  const c = lineGeoCache.get(ip);
+  if (c && Date.now() - c.at < (c.geo ? 6 * 3600000 : 600000)) return c.geo;
+  // ip-api 中文国家/城市优先，ipwho.is 兜底；都查不到如实返回 null 显示 🌐
+  let geo = parseLineGeo(await fetchJsonTimeout(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,countryCode,city&lang=zh-CN`));
+  if (!geo) geo = parseLineGeo(await fetchJsonTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`));
+  lineGeoCache.set(ip, { geo, at: Date.now() });
+  return geo;
+}
 async function playLinesWithIp() {
-  return Promise.all(playLines().map(async l => ({ ...l, ip: (l.id === 'was' || l.host) ? await lineIp(l.host) : '' })));
+  return Promise.all(playLines().map(async l => {
+    const ip = (l.id === 'was' || l.host) ? await lineIp(l.host) : '';
+    if (!l.custom || !ip) return { ...l, ip };
+    const geo = await lineGeo(ip).catch(() => null);
+    return geo ? { ...l, ip, cc: geo.cc, country: geo.country || l.country, city: geo.city } : { ...l, ip };
+  }));
 }
 const PROXY_TO = String(process.env.PROXY_TO || '').replace(/\/$/, '');
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
@@ -619,7 +647,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
   const homeLines = await playLinesWithIp();
   const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
-  const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${curLine.country} · ${curLine.name}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join(' ')}</small></div></div></div>`;
+  const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join(' ')}</small></div></div></div>`;
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a><a href="/logout">退出</a></nav></div>
     ${lineCard}
@@ -892,8 +920,8 @@ app.get('/s/:code', async (req, res) => {
     </div>` : '';
   const playLines = (kind === 'video' || kind === 'audio') ? await playLinesWithIp() : [];
   const lineBar = playLines.length ? `<div class="btnrow region-panel" id="linebar">
-    <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${playLines[0].country} · ${playLines[0].name}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
-    ${playLines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
+    <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${esc(playLines[0].country)}${playLines[0].city ? ' · ' + esc(playLines[0].city) : ''} · ${esc(playLines[0].name)}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
+    ${playLines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
     </div>` : '';
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
     <span class="qnow" id="syncnow">音画同步：0.0s</span>
@@ -994,7 +1022,7 @@ app.get('/s/:code', async (req, res) => {
           x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
           x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
         const ln=document.getElementById('linenow');
-        if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+escH(b.dataset.country)+' · '+escH(b.dataset.name||id)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
+        if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+escH(b.dataset.country)+(b.dataset.city?' · '+escH(b.dataset.city):'')+' · '+escH(b.dataset.name||id)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
         localStorage.setItem('play-line',id);
         if(reload){
           const t=el.currentTime||0,wasPlaying=!el.paused;
@@ -1330,9 +1358,10 @@ app.get('/health', async (req, res) => {
 
 // ---------- 自定义外部线路：/setup 填名称+反代域名，分享页/电视台可切换 ----------
 const lineAdminOk = req => isAuthed(req) || passwordOk(req.body?.adminPassword);
-app.get('/api/lines', (req, res) => {
+app.get('/api/lines', async (req, res) => {
   if (!lineAdminOk(req)) return res.status(401).json({ error: '需要先登录或填管理密码' });
-  res.json({ ok: true, lines: customLines() });
+  const lines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
+  res.json({ ok: true, lines });
 });
 app.post('/api/lines', async (req, res) => {
   try {
@@ -1358,7 +1387,8 @@ app.post('/api/lines', async (req, res) => {
       test = (r.ok && j?.ok) ? { ok: true, ms: Date.now() - t0 }
         : { ok: false, error: `外部域名返回 HTTP ${r.status}，反代可能没转发到源站` };
     } catch (e) { test = { ok: false, error: e.name === 'AbortError' ? '连接超时（8秒）' : e.message }; }
-    res.json({ ok: true, line: { ...line, country: '外部线路' }, test });
+    const enriched = (await playLinesWithIp().catch(() => [])).find(l => l.id === line.id) || { ...line, country: '外部线路' };
+    res.json({ ok: true, line: enriched, test });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.delete('/api/lines/:id', (req, res) => {
@@ -1378,7 +1408,8 @@ app.delete('/api/lines/:id', (req, res) => {
 });
 
 // ---------- 配置页：Prisma 连接串 / 机器人 token 在这里填，存持久卷，不回显 ----------
-app.get('/setup', (req, res) => {
+app.get('/setup', async (req, res) => {
+  const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
     ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}
@@ -1397,7 +1428,7 @@ app.get('/setup', (req, res) => {
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
     <div class="card"><div class="sec"><span class="chip">🌐</span>自定义外部线路</div>
     <p><small>把外部节点（比如 VPN 服务器上跑的反代）的域名加进来，保存后分享页和电视台的线路列表里就能切换，延迟真实实测。外部节点要先做好 HTTP 反代转发到源站 https://${LINK_HOST}（保留 Range 和路径，/ping、/p/、/tv/proxy 都要能通）；只有 VPN 没有反代是接不进来的。</small></p>
-    <div id="clines">${customLines().map(l => `<div class="row"><div>🌐 <b>${esc(l.name)}</b><br><small>https://${esc(l.host)}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
+    <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
     <form id="lf">
       <label><small>线路名称（如：香港VPN、日本节点）</small></label>
       <input name="lineName" placeholder="香港VPN" maxlength="20" required>
@@ -1712,4 +1743,4 @@ if (require.main === module) {
     .finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, parseLineGeo, lineGeo, playLinesWithIp };

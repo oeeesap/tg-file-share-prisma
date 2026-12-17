@@ -519,8 +519,8 @@ module.exports = function createTv(deps) {
     app.get('/tv', requireAuthPage, async (req, res) => {
       const lines = playLinesWithIp ? await playLinesWithIp().catch(() => []) : [];
       const lineBar = lines.length ? `<div class="btnrow region-panel" id="tvlinebar">
-        <span class="qnow" id="tvlinenow">当前线路：${flagImg(lines[0].cc)}${lines[0].country} · ${lines[0].name}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}</span>
-        ${lines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
+        <span class="qnow" id="tvlinenow">当前线路：${flagImg(lines[0].cc)}${esc(lines[0].country)}${lines[0].city ? ' · ' + esc(lines[0].city) : ''} · ${esc(lines[0].name)}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}</span>
+        ${lines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
         </div>` : '';
       res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span><span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span></div>
       <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
@@ -691,7 +691,7 @@ module.exports = function createTv(deps) {
             x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
             x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
           const ln=$('tvlinenow');
-          if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+escH(b.dataset.country)+' · '+escH(lineName)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
+          if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+escH(b.dataset.country)+(b.dataset.city?' · '+escH(b.dataset.city):'')+' · '+escH(lineName)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
           localStorage.setItem('play-line',id);
           if(replay&&current&&$('useProxy').checked&&!preferDirect(current))play(current,'proxy');
           return true;
