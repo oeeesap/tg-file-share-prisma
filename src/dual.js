@@ -115,4 +115,18 @@ function queueLinkFromText(text, ownHosts = []) {
   return link;
 }
 
-module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText };
+/** 地址频道自动认领（2026-12-18 实测坑）：用户在地址功能部署前就把机器人
+ *  加进了地址频道，my_chat_member 事件被旧版当第三个频道忽略，接通永远
+ *  不触发，之后在频道发地址也没反应。补救：地址位空着时，收到未知频道
+ *  （非主/非备份）的 channel_post——能收到说明机器人已是该频道管理员——
+ *  只要频道名带「地址/链接」，或帖子本身是下载地址/种子，就自动认领为
+ *  地址频道并处理这条帖子，不用用户移出再重新加。 */
+function shouldAdoptAddressChannel({ primaryId, backupId, addressId }, chatId, title, hasQueueLink) {
+  const id = String(chatId);
+  if (addressId) return false;
+  if (primaryId && String(primaryId) === id) return false;
+  if (backupId && String(backupId) === id) return false;
+  return isAddressTitle(title) || !!hasQueueLink;
+}
+
+module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel };

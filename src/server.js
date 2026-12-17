@@ -15,7 +15,7 @@ const express = require('express');
 const multer = require('multer');
 const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks } = require('./media');
 const { createTraffic } = require('./traffic');
-const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText } = require('./dual');
+const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('./dual');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -331,7 +331,7 @@ async function tgSend(chatId, text, replyTo) {
 let webhookBoundHost = '';
 async function bindWebhook(host) {
   if (!BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // webhook 只绑 unikraft 原域名，yss 等链接域名不绑
-  const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined, allowed_updates: ['message', 'channel_post', 'my_chat_member'] }).catch(() => null);
+  const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined, allowed_updates: ['message', 'channel_post', 'edited_channel_post', 'my_chat_member'] }).catch(() => null);
   if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); }
   else console.error('webhook 绑定失败:', j?.description || '无响应');
   return j;
@@ -1870,6 +1870,13 @@ app.post('/webhook', async (req, res) => {
         } else if (notifyChatId()) {
           await tgSend(notifyChatId(), `ℹ️ 新频道《${mcm.chat.title || '未命名'}》没有接入，不会抢占现有存档（主：${storageLabel()}；${backupLabel()}；${addressLabel()}）。想接地址频道：频道名要带「地址」（如 ℡xlkkcccc机器人-地址），改名后把机器人移出再重新加为管理员即可。`);
         }
+      } else if (['administrator', 'creator'].includes(status) && !canPost) {
+        // 是管理员但没给发消息/发布权限：以前静默忽略，用户只看到没反应
+        if (notifyChatId()) await tgSend(notifyChatId(),
+          `⚠️ 频道《${mcm.chat.title || '未命名'}》把机器人加为管理员了，但没给「发消息/发布」权限，接不通。请在频道管理员设置里给机器人打开发布权限，改完把机器人移出再重新加为管理员。`);
+      } else if (['member', 'restricted'].includes(status) && isAddressTitle(mcm.chat.title)) {
+        if (notifyChatId()) await tgSend(notifyChatId(),
+          `⚠️ 地址频道《${mcm.chat.title || '未命名'}》只把机器人加成了普通成员，接不通。请把机器人设为管理员并给「发消息/发布」权限。`);
       } else if (['left', 'kicked'].includes(status)) {
         const action = removalAction({ primaryId: STORAGE_CHAT_ID, backupId: BACKUP_CHAT_ID, addressId: ADDRESS_CHAT_ID }, mcm.chat.id);
         if (action === 'promote-backup') {
@@ -1897,11 +1904,31 @@ app.post('/webhook', async (req, res) => {
       }
       return;
     }
-    const msg = req.body?.message || req.body?.channel_post;
+    const msg = req.body?.message || req.body?.channel_post || req.body?.edited_channel_post;
     if (!msg) return;
+    const isChannelPost = !!(req.body?.channel_post || req.body?.edited_channel_post);
+    // 地址频道自动认领：频道在地址功能上线前就加好了机器人时，接通事件
+    // 已被旧版吞掉。地址位空着时，未知频道（非主/非备份）发帖进来
+    // （能收到 channel_post 说明机器人已是管理员），频道名带地址或帖子
+    // 是下载地址/种子，就认领为地址频道并接着处理这条帖子。
+    if (isChannelPost && !addressChannel()) {
+      const adoptLink = queueLinkFromText(msg.text || msg.caption || '', [LINK_HOST, NEW_HOST, cfg.publicHost]);
+      const adoptFile = extractFile(msg);
+      const hasQueue = !!adoptLink || !!(adoptFile && /\.torrent$/i.test(adoptFile.fileName));
+      if (shouldAdoptAddressChannel(
+        { primaryId: STORAGE_CHAT_ID, backupId: BACKUP_CHAT_ID, addressId: ADDRESS_CHAT_ID },
+        msg.chat.id, msg.chat.title, hasQueue)) {
+        ADDRESS_CHAT_ID = String(msg.chat.id);
+        ADDRESS_CHAT_TITLE = msg.chat.title || ''; ADDRESS_CHAT_TYPE = msg.chat.type;
+        persistChatCfg();
+        await tgSend(ADDRESS_CHAT_ID, '🔗 地址频道已接通：以后下载/上传完成，播放/下载/分享地址会发到这里，只收地址、不存分片。在这里直接发下载地址（磁力/电驴/迅雷/http 直链）或种子文件，也会自动排队离线下载，完成地址回这里。');
+        if (notifyChatId() && String(notifyChatId()) !== String(ADDRESS_CHAT_ID))
+          await tgSend(notifyChatId(), `🔗 地址频道已接通：${addressLabel()}。\n完成地址除了发这里私聊，还会同步一份到地址频道（只地址不分片）。主频道和备份频道不受影响。`);
+      }
+    }
     // 地址频道也能发地址排队下载：在频道里发下载地址/种子文件，自动进离线队列，
     // 完成地址回地址频道（同时照常发私聊）。机器人自己发的完成消息不算指令，防循环。
-    if (req.body?.channel_post && addressChannel() && String(msg.chat.id) === String(ADDRESS_CHAT_ID)) {
+    if (isChannelPost && addressChannel() && String(msg.chat.id) === String(ADDRESS_CHAT_ID)) {
       const link = queueLinkFromText(msg.text || msg.caption || '', [LINK_HOST, NEW_HOST, cfg.publicHost]);
       const chanFile = extractFile(msg);
       try {
@@ -1931,7 +1958,7 @@ app.post('/webhook', async (req, res) => {
       return;
     }
     // 存档频道里的分片帖子不要当新文件处理（防重复入库/频道刷屏）
-    if (req.body?.channel_post && [String(STORAGE_CHAT_ID), String(BACKUP_CHAT_ID), String(ADDRESS_CHAT_ID)].includes(String(msg.chat.id))) return;
+    if (isChannelPost && [String(STORAGE_CHAT_ID), String(BACKUP_CHAT_ID), String(ADDRESS_CHAT_ID)].includes(String(msg.chat.id))) return;
     const chatId = msg.chat.id, text = (msg.text || '').trim();
     if (msg.chat.type === 'private' && (OWNER_CHAT_ID !== String(chatId) || !STORAGE_CHAT_ID)) {
       OWNER_CHAT_ID = String(chatId);

@@ -3,7 +3,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { decideChannelRole, removalAction, isAddressTitle, queueLinkFromText } = require('../src/dual');
+const { decideChannelRole, removalAction, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('../src/dual');
 
 const dual = { primaryId: '-1001', primaryKind: 'channel', backupId: '-1002', addressId: '' };
 // 双频道已满，第三个名字带地址 -> 地址频道（不被忽略、不抢位）
@@ -71,5 +71,16 @@ assert.ok(src.includes('offline.createTorrentTask(buf, chanFile.fileName, req, n
 const chunkFns = src.slice(src.indexOf('async function copyChunkTo'), src.indexOf('// ---------- 离线下载'));
 assert.ok(chunkFns.includes('sendChunkToTelegram') && !chunkFns.includes('ADDRESS_CHAT_ID'),
   'chunks never go to address channel');
+
+// 自动认领：功能上线前加好的频道，接通事件被吞，靠 channel_post 认领
+assert.strictEqual(shouldAdoptAddressChannel(dual, '-1003', '℡xlkkcccc机器人-地址', false), true);
+assert.strictEqual(shouldAdoptAddressChannel(dual, '-1003', '随便名字', true), true); // 发下载地址也认
+assert.strictEqual(shouldAdoptAddressChannel(dual, '-1003', '随便名字', false), false);
+assert.strictEqual(shouldAdoptAddressChannel(dual, '-1001', '地址', true), false); // 主频道不认
+assert.strictEqual(shouldAdoptAddressChannel(dual, '-1002', '地址', true), false); // 备份不认
+assert.strictEqual(shouldAdoptAddressChannel({ ...dual, addressId: '-1003' }, '-1004', '地址', true), false); // 已有地址位不顶替
+assert.ok(src.includes('shouldAdoptAddressChannel('), 'webhook auto-adopts address channel');
+assert.ok(src.includes('edited_channel_post'), 'edited channel post also handled');
+assert.ok(src.includes('没给「发消息/发布」权限'), 'no-post-permission notifies owner');
 
 console.log('ADDRESS_CHANNEL_TEST_PASS');
