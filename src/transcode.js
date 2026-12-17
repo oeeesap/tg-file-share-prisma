@@ -25,6 +25,9 @@ function parseProbe(text) {
   const vid = s.match(/Video:[^\n]*?(\d{2,5})x(\d{2,5})/);
   const vcodec = (s.match(/Video:\s*([a-z0-9_]+)/i) || [])[1]?.toLowerCase() || '';
   const acodec = (s.match(/Audio:\s*([a-z0-9_]+)/i) || [])[1]?.toLowerCase() || '';
+  const ach = (s.match(/Audio:[^\n]*?,\s*(\d+(?:\.\d+)?)\s*(?:Hz|kHz)[^\n]*?,\s*([^,\n]+)/i) || [])[2]?.trim().toLowerCase() || '';
+  const achannels = ach === 'mono' ? 1 : ach === 'stereo' ? 2
+    : ach ? (parseInt(ach, 10) || 0) + (ach.includes('.1') ? 1 : 0) : 0;
   const pixFmt = (s.match(/Video:[^\n]*?,\s*([a-z0-9_]+)(?:\([^)]*\))?,\s*\d{2,5}x\d{2,5}/i) || [])[1]?.toLowerCase() || '';
   const container = (s.match(/Input #0,\s*([^,]+),/) || [])[1]?.toLowerCase() || '';
   // 浏览器普遍能播：H.264 8bit yuv420p + AAC/MP3/无音轨 + MP4/MOV 容器。
@@ -33,12 +36,15 @@ function parseProbe(text) {
   if (vcodec && vcodec !== 'h264') reasons.push('视频编码 ' + vcodec);
   if (pixFmt && pixFmt !== 'yuv420p') reasons.push('像素格式 ' + pixFmt);
   if (acodec && !['aac', 'mp3'].includes(acodec)) reasons.push('音频编码 ' + acodec);
+  // 5.1 AAC：Chrome 能下混，Firefox 报 file is corrupt、Edge 显示 0:00 播不了，
+  // 必须生成双声道兼容档，不能再判原画已兼容。
+  if (achannels > 2) reasons.push('音频声道 ' + ach);
   if (container && !/(mp4|mov|m4a)/.test(container)) reasons.push('容器 ' + container);
   return {
     durationS: dur ? Number(dur[1]) * 3600 + Number(dur[2]) * 60 + Number(dur[3]) : 0,
     width: vid ? Number(vid[1]) : 0,
     height: vid ? Number(vid[2]) : 0,
-    vcodec, acodec, pixFmt, container,
+    vcodec, acodec, achannels, pixFmt, container,
     compatible: reasons.length === 0,
     incompatReasons: reasons,
   };
@@ -172,7 +178,10 @@ module.exports = function createTranscode(deps) {
     const out = [];
     for (const q of QUALITIES) {
       const exist = await vstore.get(row.shortCode, q).catch(() => null);
-      if (exist && exist.status === 'skipped') { out.push(exist); continue; }
+      // 旧版把 5.1 AAC 误判已兼容并 skipped：兼容档旧 skipped 重新探测一次，
+      // 新版 skipped 带 compat-v2 标记才长期跳过。
+      if (exist && exist.status === 'skipped'
+        && !(q === 1080 && !String(exist.error || '').startsWith('compat-v2'))) { out.push(exist); continue; }
       if (exist && exist.status === 'done' && exist.error === 'audio-v2') { out.push(exist); continue; }
       if (exist && exist.status === 'done' && (exist.attempts || 0) < 8) {
         // 旧档位是 dynaudnorm 动态响度版：后台重转稳定版，旧档位保留可播直到新版完成
@@ -187,11 +196,18 @@ module.exports = function createTranscode(deps) {
       const v = exist || { shareCode: row.shortCode, quality: q, attempts: 0 };
       v.status = 'queued'; v.error = ''; v.progress = exist?.progress || 0;
       await vstore.upsert(v).catch(() => {});
-      if (!queuedKeys.has(keyOf(row.shortCode, q)) && !(running && running.code === row.shortCode && running.quality === q)) {
-        // 用户打开分享页的档位插队到前面，别让后台补生成的旧文件挡住正在看的
-        if (priority) queue.unshift({ code: row.shortCode, quality: q, row });
-        else queue.push({ code: row.shortCode, quality: q, row });
-        queuedKeys.add(keyOf(row.shortCode, q));
+      if (!(running && running.code === row.shortCode && running.quality === q)) {
+        if (queuedKeys.has(keyOf(row.shortCode, q))) {
+          // 已排队时用户打开分享页也要插队（旧版 priority 被忽略，兼容档一直等）
+          if (priority) {
+            const i = queue.findIndex(j => j.code === row.shortCode && j.quality === q);
+            if (i > 0) queue.unshift(queue.splice(i, 1)[0]);
+          }
+        } else {
+          if (priority) queue.unshift({ code: row.shortCode, quality: q, row });
+          else queue.push({ code: row.shortCode, quality: q, row });
+          queuedKeys.add(keyOf(row.shortCode, q));
+        }
       }
       out.push(v);
     }
@@ -214,7 +230,9 @@ module.exports = function createTranscode(deps) {
     const active = typeof busy === 'object' ? (busy.active || 0) : busy;
     if (streaming > 0 || active >= 2) { schedulePump(30000); return; }
     if (process.memoryUsage().rss > 620 * 1048576) { schedulePump(30000); return; }
-    const job = queue.shift();
+    // 兼容档优先于 720/480：播不了时先有能播的档，分辨率档慢慢来
+    const ci = queue.findIndex(j => j.quality === 1080);
+    const job = ci > 0 ? queue.splice(ci, 1)[0] : queue.shift();
     queuedKeys.delete(keyOf(job.code, job.quality));
     running = { code: job.code, quality: job.quality, progress: 0, startedAt: Date.now() };
     try { await runJob(job); }
@@ -242,7 +260,7 @@ module.exports = function createTranscode(deps) {
       // 兼容档：原画已是 H.264+AAC 且不超 1080p 就不用转；否则生成上限 1080p 兼容版
       if (info.compatible && info.height && info.height <= 1080) {
         await vstore.upsert({ shareCode: code, quality, status: 'skipped', progress: 100,
-          error: '原画已兼容（H.264+AAC），不用兼容档', attempts: 0 }).catch(() => {});
+          error: 'compat-v2:原画已兼容（H.264+双声道AAC），不用兼容档', attempts: 0 }).catch(() => {});
         return;
       }
       console.log(`兼容档需要生成 ${code}:`, info.incompatReasons.join('、') || ('原画 ' + info.height + 'p 超 1080'));

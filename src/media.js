@@ -27,6 +27,11 @@ function mediaKind(fileName, mimeType) {
 }
 /** 解析 Range 头。返回 null=无 Range（整文件）；'invalid'=416；{start,end}=闭区间。
  *  只取第一个 range（多段 range 播放器基本不用，取第一段合法）。 */
+const MAX_RANGE_BYTES = 8 * 1024 * 1024; // 单次 Range 最多回 8MB：Firefox/Edge 常发 bytes=0- 开放区间，
+/** 若按全长回 1GB+，moov 在文件尾时浏览器要顺序拉完整文件才有总时长，
+ * 中途连接被 Cloudflare/源站断开就报 file is corrupt / 0:00；Chrome 发有界
+ * Range 所以没事。封顶后 Content-Range 仍带总长，浏览器会自己续发下一段
+ * 并能直接跳尾部读 moov。 */
 function parseRange(header, total) {
   if (!header || !/^bytes=/i.test(header)) return null;
   if (!Number.isFinite(total) || total <= 0) return 'invalid';
@@ -36,11 +41,12 @@ function parseRange(header, total) {
   if (m[1] === '') { // suffix：最后 N 字节
     const n = Number(m[2]);
     if (!n) return 'invalid';
-    return { start: Math.max(0, total - n), end: total - 1 };
+    const start = Math.max(0, total - n);
+    return { start, end: Math.min(total - 1, start + MAX_RANGE_BYTES - 1) };
   }
   const start = Number(m[1]);
   if (start >= total) return 'invalid';
-  const end = m[2] === '' ? total - 1 : Math.min(Number(m[2]), total - 1);
+  const end = Math.min(m[2] === '' ? total - 1 : Number(m[2]), total - 1, start + MAX_RANGE_BYTES - 1);
   if (end < start) return 'invalid';
   return { start, end };
 }
@@ -88,4 +94,4 @@ async function pipeSlice(reader, offset, length, write) {
   }
   return written;
 }
-module.exports = { MIME_BY_EXT, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice };
+module.exports = { MAX_RANGE_BYTES, MIME_BY_EXT, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice };

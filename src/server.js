@@ -13,7 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const multer = require('multer');
-const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
+const { MAX_RANGE_BYTES, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
 const { createTraffic, classifyRoute } = require('./traffic');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('./dual');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
@@ -1568,21 +1568,39 @@ app.get('/s/:code', async (req, res) => {
             b.textContent=(String(v.quality)===curQ?'✓ ':'')+label(v);b.disabled=v.status!=='done';
             if(['queued','running','none'].includes(v.status))pending=true;
           }
+          const cv=j.variants.find(v=>v.quality===1080);
+          if(cv&&cv.status==='done'&&window.__origStuck&&!curQ){
+            const cb=qbar.querySelector('[data-q="1080"]');
+            if(cb&&!cb.disabled){const qn=document.getElementById('qnow');
+              if(qn)qn.textContent='兼容档已生成好，自动切换播放';cb.click();return;}
+          }
           if(pending)setTimeout(poll,10000);
         }catch{setTimeout(poll,15000);}
       };
-      if(qbar.querySelector('.qbtn[disabled]'))setTimeout(poll,8000);
+      setTimeout(poll,8000); // 兼容档生成好且原画卡住时要能自动切，不只更新按钮
       // 解码失败自动切兼容档：原画编码手机解不了时，不用用户自己找按钮
       let autoCompatTried=false;
       player.addEventListener('error',()=>{
         const err=player.error;if(!err||autoCompatTried||curQ)return;
         if(err.code!==3&&err.code!==4)return; // 3=解码错误 4=格式不支持
-        autoCompatTried=true;
+        autoCompatTried=true;window.__origStuck=true;
         const cb=qbar.querySelector('[data-q="1080"]');
         const qn=document.getElementById('qnow');
         if(cb&&!cb.disabled){if(qn)qn.textContent='原画解码不支持，已自动切兼容档';cb.click();}
         else if(qn)qn.textContent='原画解码不支持，兼容档生成中，好了点兼容档';
       });
+      // Edge 显示 0:00/0:00、Firefox file is corrupt 有时不发 error 事件：
+      // 10 秒还没拿到时长/可播，就判原画卡住，有兼容档自动切、没好等轮询切。
+      setTimeout(()=>{
+        if(curQ||player.ended)return;
+        const ok=isFinite(player.duration)&&player.duration>0&&player.readyState>=1;
+        if(ok)return;
+        window.__origStuck=true;
+        const cb=qbar.querySelector('[data-q="1080"]');
+        const qn=document.getElementById('qnow');
+        if(cb&&!cb.disabled){if(qn)qn.textContent='原画在此浏览器播不了，已自动切兼容档';cb.click();}
+        else if(qn)qn.textContent='原画在此浏览器播不了，兼容档生成中，好了自动切换';
+      },10000);
       // 音画同步微调：原文件时间戳正常时不用动；手机解码漂移/源片固定偏移时，
       // 启用独立音轨（同地址）按偏移播放，视频静音，漂移超 0.35s 自动校正。
       // 正偏移=声音延后，负偏移=声音提前；按文件记住，下次打开自动生效。
@@ -1775,7 +1793,12 @@ app.all('/p/:code', async (req, res) => {
     } catch (e) { console.error('play error:', e.message); res.end(); }
     return;
   }
-  const range = parseRange(req.headers.range, total);
+  // 无 Range 的 GET 也封顶回第一段 206（总长在 Content-Range 里）：
+  // Firefox/Edge 读 moov 在尾部的大文件时，整文件顺序流中途断开会报
+  // file is corrupt / 0:00；分段回浏览器能直接跳尾部。HEAD 保持全长。
+  const range = parseRange(req.headers.range, total)
+    || (req.method === 'GET' && total > MAX_RANGE_BYTES
+      ? { start: 0, end: MAX_RANGE_BYTES - 1 } : null);
   if (range === 'invalid') {
     res.setHeader('Content-Range', `bytes */${total}`);
     return res.status(416).send('range not satisfiable');
