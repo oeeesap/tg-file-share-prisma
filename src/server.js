@@ -92,22 +92,49 @@ function normalizeCustomLine(name, rawHost) {
 function customLines() {
   const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
   return list.filter(l => l && l.id && l.name && l.host)
-    .map(l => ({ id: String(l.id), name: String(l.name), cc: '', country: '外部线路', city: '', host: String(l.host), custom: true }));
+    .map(l => ({ id: String(l.id), name: String(l.name),
+      cc: /^[a-z]{2}$/.test(String(l.cc || '').toLowerCase()) ? String(l.cc).toLowerCase() : '',
+      country: String(l.country || '外部线路').slice(0, 30), city: String(l.city || '').slice(0, 30),
+      note: String(l.note || '').slice(0, 80), host: String(l.host), custom: true }));
 }
-// 部署时可用环境变量预置一条自定义线路（域名不写进公开仓库）；
+// 部署时可用环境变量预置自定义线路（域名不写进公开仓库）：
+// SEED_CUSTOM_LINE_NAME/HOST 一条，或 SEED_CUSTOM_LINES JSON 数组多条
+// [{name,host,cc,country,city,note}]（隧道类线路 IP 是 Cloudflare 边缘地址，
+// 自动识别会认错国家，可用 cc/country 标注真实节点位置）。
 // 写入 cfg 后与手动添加的线路一样可删除，删除后记下 host，重启不再自动加回。
+function seedCustomLineSpecs() {
+  const specs = [];
+  if (process.env.SEED_CUSTOM_LINE_NAME && process.env.SEED_CUSTOM_LINE_HOST)
+    specs.push({ name: process.env.SEED_CUSTOM_LINE_NAME, host: process.env.SEED_CUSTOM_LINE_HOST });
+  try {
+    const arr = JSON.parse(process.env.SEED_CUSTOM_LINES || '[]');
+    if (Array.isArray(arr)) for (const s of arr) if (s && s.name && s.host) specs.push(s);
+  } catch {}
+  return specs;
+}
 function ensureSeedCustomLine() {
-  const rawName = process.env.SEED_CUSTOM_LINE_NAME, rawHost = process.env.SEED_CUSTOM_LINE_HOST;
-  if (!rawName || !rawHost) return false;
-  let seed; try { seed = normalizeCustomLine(rawName, rawHost); } catch { return false; }
-  const deleted = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
-  if (deleted.some(h => String(h).toLowerCase() === seed.host.toLowerCase())) return false;
-  const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
-  if (list.some(l => String(l.host).toLowerCase() === seed.host.toLowerCase())) return false;
-  if (list.length >= 10) return false;
-  cfg.customLines = [...list, { id: 'custom-seed-' + crypto.createHash('sha256').update(seed.host).digest('hex').slice(0, 8), ...seed }];
-  try { saveCfg(); } catch {}
-  return true;
+  let added = false;
+  for (const spec of seedCustomLineSpecs()) {
+    let seed; try { seed = normalizeCustomLine(spec.name, spec.host); } catch { continue; }
+    const deleted = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
+    if (deleted.some(h => String(h).toLowerCase() === seed.host.toLowerCase())) continue;
+    const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+    const exist = list.find(l => String(l.host).toLowerCase() === seed.host.toLowerCase());
+    if (exist) { // 已存在则补齐国旗/说明标注（不改名称域名）
+      let changed = false;
+      for (const k of ['cc', 'country', 'city', 'note'])
+        if (spec[k] && exist[k] !== spec[k]) { exist[k] = String(spec[k]).slice(0, 80); changed = true; }
+      if (changed) { try { saveCfg(); } catch {} added = true; }
+      continue;
+    }
+    if (list.length >= 10) continue;
+    const extra = {};
+    for (const k of ['cc', 'country', 'city', 'note']) if (spec[k]) extra[k] = String(spec[k]).slice(0, 80);
+    cfg.customLines = [...list, { id: 'custom-seed-' + crypto.createHash('sha256').update(seed.host).digest('hex').slice(0, 8), ...seed, ...extra }];
+    try { saveCfg(); } catch {}
+    added = true;
+  }
+  return added;
 }
 ensureSeedCustomLine();
 const playLines = () => [...BUILTIN_LINES, ...customLines()];
@@ -151,7 +178,7 @@ async function lineGeo(ip) {
 async function playLinesWithIp() {
   return Promise.all(playLines().map(async l => {
     const ip = (l.id === 'was' || l.host) ? await lineIp(l.host) : '';
-    if (!l.custom || !ip) return { ...l, ip };
+    if (!l.custom || !ip || l.cc) return { ...l, ip }; // 已标注真实位置的（如隧道线路）不拿边缘 IP 覆盖
     const geo = await lineGeo(ip).catch(() => null);
     return geo ? { ...l, ip, cc: geo.cc, country: geo.country || l.country, city: geo.city } : { ...l, ip };
   }));
@@ -1428,7 +1455,7 @@ app.get('/setup', async (req, res) => {
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
     <div class="card"><div class="sec"><span class="chip">🌐</span>自定义外部线路</div>
     <p><small>把外部节点（比如 VPN 服务器上跑的反代）的域名加进来，保存后分享页和电视台的线路列表里就能切换，延迟真实实测。外部节点要先做好 HTTP 反代转发到源站 https://${LINK_HOST}（保留 Range 和路径，/ping、/p/、/tv/proxy 都要能通）；只有 VPN 没有反代是接不进来的。</small></p>
-    <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
+    <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}${l.note ? ' · ' + esc(l.note) : ''}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
     <form id="lf">
       <label><small>线路名称（如：香港VPN、日本节点）</small></label>
       <input name="lineName" placeholder="香港VPN" maxlength="20" required>
