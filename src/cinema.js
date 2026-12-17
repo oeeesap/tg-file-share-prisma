@@ -15,9 +15,9 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   #pingdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#94a3b8;box-shadow:0 0 8px #94a3b8;animation:pingdot 1s ease-in-out infinite;vertical-align:middle;margin-right:6px}</style>
   <span class="qnow" id="pingnow" title="当前线路延迟（实测 ping）" style="padding:4px 9px;font-size:12px"><span id="pingdot"></span><span id="pingtxt">-- ms</span></span></div>
   <div class="btnrow" id="volbar"><span class="qnow" id="volnow">🔊 音量：100%</span>
-  <input type="range" class="vol" id="volslider" min="0" max="130" step="5" value="100" aria-label="音量增益"></div>`;
+  <input type="range" class="vol" id="volslider" min="0" max="160" step="5" value="100" aria-label="音量增益"></div>`;
 const cinemaScript = `
-    // 音量增益：WebAudio GainNode 放大到 200%（+压缩防爆音），默认 100%，记住设置。
+    // 音量增益：WebAudio GainNode 放大到 160%（+limiter 防削波），默认 100%，记住设置。
     // 懒初始化：没动过滑杆且记住的是 100% 时不接管音频，零影响；动了/记住非 100% 才接管。
     // 音画同步的独立音轨也走同一个增益（window.__gainConnect 由同步代码创建音轨时调用）。
     (function(){
@@ -28,7 +28,7 @@ const cinemaScript = `
       // 之前记住的增益/影院一打开就接管，压缩抽吸+展宽混响正是忽大忽小、口型漂移的主因；
       // 需要时用户在本页手动开，关回 100%/影院关即回到直通路。
       const isShare=location.pathname.startsWith('/s/');
-      let vol=isShare?100:Math.max(0,Math.min(130,parseInt(localStorage.getItem('volgain')||'100',10)||100));
+      let vol=isShare?100:Math.max(0,Math.min(160,parseInt(localStorage.getItem('volgain')||'100',10)||100));
       let cinema=isShare?false:localStorage.getItem('cinema-mode')==='1';
       const cinemaBtn=document.getElementById('cinemabtn'),cinemaNow=document.getElementById('cinemanow');
       let actx=null,gainNode=null,cinemaIn=null,bypassGain=null;const connected=new WeakSet();
@@ -108,7 +108,7 @@ const cinemaScript = `
         if(ensure())gainNode.gain.setTargetAtTime(vol/100,actx.currentTime,0.08);
         else el.volume=Math.min(1,vol/100); // WebAudio 不可用兜底（最高 100%）
       };
-      if(slider)slider.addEventListener('input',()=>{vol=parseInt(slider.value,10)||100;apply();});
+      if(slider)slider.addEventListener('input',()=>{vol=Math.max(0,Math.min(160,parseInt(slider.value,10)||100));apply();});
       if(cinemaBtn)cinemaBtn.addEventListener('click',()=>{
         cinema=!cinema;localStorage.setItem('cinema-mode',cinema?'1':'0');
         cinemaLabel();
