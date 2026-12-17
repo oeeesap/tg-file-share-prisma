@@ -14,6 +14,7 @@ const path = require('path');
 const express = require('express');
 const multer = require('multer');
 const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks } = require('./media');
+const { createTraffic } = require('./traffic');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -27,6 +28,9 @@ function saveCfg() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
 }
+const traffic = createTraffic({ dataDir: DATA_DIR });
+traffic.sample();
+setInterval(() => traffic.sample(), 60000).unref?.();
 if (!process.env.DATABASE_URL && cfg.databaseUrl) process.env.DATABASE_URL = cfg.databaseUrl;
 let BOT_TOKEN = process.env.BOT_TOKEN || cfg.botToken || '';
 let STORAGE_CHAT_ID = process.env.TG_STORAGE_CHAT_ID || cfg.storageChatId || '';
@@ -639,6 +643,20 @@ body.cinema.hd-sharp video{filter:url(#hdsharpen) contrast(1.05) saturate(1.08) 
 .sharecard .vwrap video,.tvcard .vwrap video{border-radius:0;border-left:none;border-right:none;margin:0}
 body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .tvcard .vwrap,body.cinema .tvcard .vwrap::after{border-radius:0}
 @media(max-width:560px){.wrap:has(.sharecard),.wrap:has(.tvcard){padding:6px 0 40px}.wrap:has(.sharecard) .topbar,.wrap:has(.tvcard) .topbar{margin:0 8px 8px}.sharecard,.tvcard{border-left:none;border-right:none;border-radius:0;padding:12px 10px}.sharecard h2{font-size:16px}.sharecard .vwrap,.tvcard .vwrap{margin:8px -10px 0}.sharecard audio,.sharecard img.preview{width:calc(100% + 20px);margin-left:-10px;margin-right:-10px;border-radius:0;border-left:none;border-right:none}.wrap:has(.tvcard) .card:not(.tvcard){margin-left:8px;margin-right:8px}}
+.traffic .eq{display:inline-flex;gap:6px;margin-left:2px}.traffic .eq i{width:7px;height:7px;border-radius:50%;animation:dotpulse 1.1s ease-in-out infinite}.traffic .eq i:nth-child(1){background:#f43f5e;box-shadow:0 0 10px 2px rgba(244,63,94,.9)}.traffic .eq i:nth-child(2){background:#f59e0b;box-shadow:0 0 10px 2px rgba(245,158,11,.9);animation-delay:.18s}.traffic .eq i:nth-child(3){background:#10b981;box-shadow:0 0 10px 2px rgba(16,185,129,.9);animation-delay:.36s}.traffic .eq i:nth-child(4){background:#8b5cf6;box-shadow:0 0 10px 2px rgba(139,92,246,.9);animation-delay:.54s}
+.traffic{margin:10px 0 2px}.traffic-head{display:flex;align-items:center;gap:8px;font-weight:750;margin-bottom:8px}
+.traffic-head .ticon{width:30px;height:30px;display:grid;place-items:center;border-radius:10px;font-size:16px;background:linear-gradient(145deg,#0ea5e9,#6366f1 55%,#a855f7);box-shadow:0 0 14px rgba(56,189,248,.75),0 0 26px rgba(168,85,247,.45);animation:tshine 1.8s ease-in-out infinite}
+.traffic-head small{margin-left:auto;font-weight:500;opacity:.75;text-align:right}
+.traffic-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.tcard{position:relative;overflow:hidden;border-radius:14px;padding:10px;border:1px solid rgba(125,211,252,.45);background:linear-gradient(150deg,rgba(2,32,71,.85),rgba(8,74,140,.55) 55%,rgba(76,29,149,.55));box-shadow:inset 0 1px 0 rgba(186,230,253,.4),0 6px 18px rgba(2,132,199,.28)}
+.tcard::after{content:"";position:absolute;inset:0;background:linear-gradient(115deg,transparent 30%,rgba(255,255,255,.22) 48%,transparent 62%);background-size:220% 100%;animation:tsweep 3.2s linear infinite;pointer-events:none}
+.tcard .tico{font-size:20px;filter:drop-shadow(0 0 6px rgba(125,211,252,.95)) drop-shadow(0 0 14px rgba(168,85,247,.7));animation:tshine 1.8s ease-in-out infinite}
+.tcard b{display:block;font-size:15px;margin:2px 0}.tcard small{display:block;line-height:1.55;opacity:.92}
+.tcard .dn{color:#38bdf8;font-weight:700;text-shadow:0 0 8px rgba(56,189,248,.8)}
+.tcard .up{color:#c084fc;font-weight:700;text-shadow:0 0 8px rgba(192,132,252,.8)}
+@keyframes tshine{0%,100%{filter:brightness(1)}50%{filter:brightness(1.45) saturate(1.3)}}
+@keyframes tsweep{from{background-position:180% 0}to{background-position:-80% 0}}
+@media(max-width:560px){.traffic-grid{gap:6px}.tcard{padding:8px}.tcard b{font-size:13px}.tcard small{font-size:11px}}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
@@ -711,6 +729,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
     <p><small id="odisk"></small></p>
+    <div class="traffic" id="otraffic"><div class="traffic-head"><span class="ticon">📊</span>服务器流量<small>华盛顿源站 · 网卡实测</small></div><small>统计中…</small></div>
     <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
@@ -756,13 +775,14 @@ app.get('/', requireAuthPage, async (req, res) => {
       if(!Array.isArray(rows))return;
       $('recentCnt').textContent=rows.length;
       $('recentList').innerHTML=rows.slice(0,30).map(x=>'<div class="row"><div><a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
-        +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads+' · '+new Date(x.createdAt).toLocaleString('zh-CN')
-        +'</small></div><a class="btn" href="/d/'+x.code+'">下载</a></div>').join('')
-        ||'<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';}catch{}}
-    async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>({}));
-      if(!r.ok||!j.ok||!Array.isArray(j.tasks))throw new Error(j.error||('服务器返回 '+r.status));
-      otaskerr.textContent='';
-      if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间约 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
+        +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads+      if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
+        const card=(ico,label,x)=>'<div class="tcard"><span class="tico">'+ico+'</span><b>'+label+' '+fm(x.total)+'</b><small><span class="dn">⬇ 下载 '+fm(x.rx)+'</span><br><span class="up">⬆ 上传 '+fm(x.tx)+'</span></small></div>';
+        $('otraffic').innerHTML='<div class="traffic-head"><span class="ticon">📊</span>服务器流量<span class="eq"><i></i><i></i><i></i><i></i></span><small>华盛顿源站 · 网卡实测<br>从 '+(j.traffic.since?new Date(j.traffic.since).toLocaleDateString('zh-CN'):'今天')+' 开始统计</small></div><div class="traffic-grid">'
+          +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>';}
++j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
+      if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
+        const seg=(label,x)=>label+' ↓'+fm(x.rx)+' ↑'+fm(x.tx)+' 合计 '+fm(x.total);
+        $('otraffic').textContent='📊 服务器流量（华盛顿源站，网卡实测）：'+seg('今日',j.traffic.today)+' · '+seg('本周',j.traffic.week)+' · '+seg('本月',j.traffic.month)+'（从 '+(j.traffic.since?new Date(j.traffic.since).toLocaleDateString('zh-CN'):'今天')+' 开始统计）';}
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
       const bar='<div class="pbar"><div class="pfill '+((searching||queued)?'searching':t.status==='done'?'done':['failed','cancelled'].includes(t.status)?'failed':'')+'" style="width:'+pct+'%"></div></div>';
@@ -922,7 +942,7 @@ app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent')
 app.get('/api/offline', requireAuthApi, async (req, res) => {
   const tasks = await offline.listTasks().catch(() => []);
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
-  res.json({ ok: true, engine: offline.health(), tasks: tasks.map(t => ({
+  res.json({ ok: true, engine: offline.health(), traffic: traffic.sample(), tasks: tasks.map(t => ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     error: t.error, shareCode: t.shareCode, mode: t.mode,
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
@@ -1442,6 +1462,7 @@ app.get('/health', async (req, res) => {
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
+    traffic: traffic.sample(),
     transcode: transcode.health(),
     webhookHost: webhookBoundHost || cfg.publicHost || null, customLines: customLines().length,
     downloadLine: downloadLine() ? downloadLine().name : 'local',
