@@ -2551,7 +2551,7 @@ module.exports = function createOffline(deps) {
   }
 
   return { parseLink, parseTorrent, createTask, createTorrentTask,
-    listTasks: async () => { const ts = await taskStore.list(30);
+    listTasks: async () => { const ts = await taskStore.list(200); // 200条：只取30条时新任务会把旧的已完成挤出面板，看着像地址丢了
       state.taskDiag = ts.filter(t => t.mode === 'stream').map(t => {
         const cs = parseJsonSafe(t.chunksJson, []);
         return { status: t.status, size: t.size, uploadedBytes: t.uploadedBytes,

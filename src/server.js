@@ -1937,7 +1937,7 @@ app.all('/p/:code', async (req, res) => {
 });
 
 app.get('/api/files', requireAuthApi, async (req, res) => {
-  const rows = await store.list(50).catch(() => []);
+  const rows = await store.list(200).catch(() => []);
   res.json(rows.map(r => ({ code: r.shortCode, name: r.fileName, size: r.sizeBytes?.toString() ?? null, downloads: r.downloads, url: shareUrl(r.shortCode, req), createdAt: r.createdAt })));
 });
 
