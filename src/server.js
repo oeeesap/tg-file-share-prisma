@@ -15,6 +15,7 @@ const express = require('express');
 const multer = require('multer');
 const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks } = require('./media');
 const { createTraffic } = require('./traffic');
+const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord } = require('./dual');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -39,14 +40,24 @@ let STORAGE_CHAT_ID = process.env.TG_STORAGE_CHAT_ID || cfg.storageChatId || '';
 let OWNER_CHAT_ID = cfg.ownerChatId || (STORAGE_CHAT_ID && !String(STORAGE_CHAT_ID).startsWith('-') ? STORAGE_CHAT_ID : '');
 let STORAGE_CHAT_TITLE = cfg.storageChatTitle || '';
 let STORAGE_CHAT_TYPE = cfg.storageChatType || (STORAGE_CHAT_ID ? (String(STORAGE_CHAT_ID).startsWith('-') ? 'channel' : 'private') : '');
+// 双频道备份：第二频道镜像主频道全部分片，防一个频道被封/删就全丢。
+// 用户再建一个私密频道、把机器人加为管理员（给发消息权限），自动接为备份频道，
+// 不用填 id；旧分片后台自动回填镜像。两个频道自动删除都要保持关闭。
+let BACKUP_CHAT_ID = process.env.TG_BACKUP_CHAT_ID || cfg.backupChatId || '';
+let BACKUP_CHAT_TITLE = cfg.backupChatTitle || '';
+let BACKUP_CHAT_TYPE = cfg.backupChatType || (BACKUP_CHAT_ID ? 'channel' : '');
 const notifyChatId = () => OWNER_CHAT_ID || STORAGE_CHAT_ID || null;
 const storageKind = () => !STORAGE_CHAT_ID ? 'none' : STORAGE_CHAT_TYPE === 'private' || !String(STORAGE_CHAT_ID).startsWith('-') ? 'private' : 'channel';
 const storageLabel = () => storageKind() === 'channel'
   ? `频道${STORAGE_CHAT_TITLE ? '《' + STORAGE_CHAT_TITLE + '》' : ''}（id …${String(STORAGE_CHAT_ID).slice(-4)}）`
   : storageKind() === 'private' ? '机器人私聊' : '未设置';
+const dualChannel = () => storageKind() === 'channel' && !!BACKUP_CHAT_ID && String(BACKUP_CHAT_ID) !== String(STORAGE_CHAT_ID);
+const backupLabel = () => BACKUP_CHAT_ID
+  ? `备份频道${BACKUP_CHAT_TITLE ? '《' + BACKUP_CHAT_TITLE + '》' : ''}（id …${String(BACKUP_CHAT_ID).slice(-4)}）` : '未接第二频道';
 function persistChatCfg() {
   cfg.storageChatId = STORAGE_CHAT_ID; cfg.ownerChatId = OWNER_CHAT_ID;
   cfg.storageChatTitle = STORAGE_CHAT_TITLE; cfg.storageChatType = STORAGE_CHAT_TYPE;
+  cfg.backupChatId = BACKUP_CHAT_ID; cfg.backupChatTitle = BACKUP_CHAT_TITLE; cfg.backupChatType = BACKUP_CHAT_TYPE;
   try { saveCfg(); } catch {}
   backupConfigToDb().catch(() => {});
 }
@@ -399,7 +410,7 @@ async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks 
  *  getFile 下载地址短时缓存 45 分钟：播放器每次 Range/拖进度都来取片，
  *  不缓存的话每片都要多一趟 getFile 往返，首帧和拖动都慢半拍。 */
 const filePathCache = new Map(); // fileId -> {path, exp}
-async function fetchTelegramChunk(fileId, chatIdRaw, messageId) {
+async function fetchTelegramChunk(fileId, chatIdRaw, messageId, backup) {
   const tryGet = async id => {
     const cached = filePathCache.get(id);
     if (cached && cached.exp > Date.now()) {
@@ -414,23 +425,53 @@ async function fetchTelegramChunk(fileId, chatIdRaw, messageId) {
     const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${j.result.file_path}`);
     return r.ok ? r : null;
   };
-  let r = await tryGet(fileId);
-  if (r) return r;
-  const chatId = Number(chatIdRaw);
-  if (chatId < 0 && messageId) {
-    const copy = await tg('copyMessage', { chat_id: chatId, from_chat_id: chatId, message_id: messageId });
-    const m = copy?.result;
-    if (m) {
-      const f = extractFile(m);
-      if (f) r = await tryGet(f.fileId);
-      await tg('deleteMessage', { chat_id: chatId, message_id: m.message_id }).catch(() => {});
-    }
+  // 双频道：主位置和备份位置都试。先用现成 file_id（便宜），
+  // 都不行再逐个用原消息 copyMessage 恢复（换 bot 后 file_id 全失效、
+  // 或主频道被封时靠备份频道原消息恢复）。
+  const locs = locationsFor({ fileId, chatId: chatIdRaw, messageId, backup });
+  for (const loc of locs) {
+    if (!loc.fileId) continue;
+    const r = await tryGet(loc.fileId).catch(() => null);
+    if (r) return r;
   }
-  return r;
+  for (const loc of locs) {
+    const chatId = Number(loc.chatId);
+    if (!(chatId < 0) || !loc.messageId) continue;
+    const copy = await tg('copyMessage', { chat_id: chatId, from_chat_id: chatId, message_id: loc.messageId }).catch(() => null);
+    const m = copy?.result;
+    if (!m) continue;
+    const f = extractFile(m);
+    const r = f ? await tryGet(f.fileId).catch(() => null) : null;
+    await tg('deleteMessage', { chat_id: chatId, message_id: m.message_id }).catch(() => {});
+    if (r) return r;
+  }
+  return null;
 }
 const fetchTelegramFile = row => fetchTelegramChunk(row.telegramFileId, row.chatId, row.messageId);
 
-/** 把一片发到电报存档会话，返回片信息 */
+/** copyMessage 镜像一片到目标频道（电报服务端复制，不占源站流量） */
+async function copyChunkTo(fromChatId, messageId, toChatId) {
+  const j = await tg('copyMessage', { chat_id: toChatId, from_chat_id: fromChatId,
+    message_id: messageId, disable_notification: true }).catch(e => ({ ok: false, description: e.message }));
+  if (!j?.ok) {
+    const err = new Error(j?.description || 'copyMessage 失败');
+    err.retryAfter = j?.parameters?.retry_after || 0;
+    throw err;
+  }
+  const m = j.result;
+  const f = extractFile(m) || {};
+  return { fileId: f.fileId || null, fileUniqueId: f.fileUniqueId || null,
+    chatId: String(m.chat?.id ?? toChatId), messageId: m.message_id };
+}
+/** 双频道镜像：主分片存好后镜像一份到第二频道；失败不拖垮下载，后台回填补齐 */
+async function mirrorToBackup(rec) {
+  if (!BACKUP_CHAT_ID || !needsMirror(rec, BACKUP_CHAT_ID)) return rec;
+  const ok = await mirrorRecord(rec, BACKUP_CHAT_ID, copyChunkTo);
+  if (!ok) console.error('分片镜像到备份频道失败（后台回填会补）:', rec.backupError);
+  return rec;
+}
+
+/** 把一片发到电报存档会话，返回片信息（双频道时含 backup 镜像位置） */
 async function sendChunkToTelegram(buffer, name, mimeType) {
   const fd = new FormData();
   fd.append('chat_id', STORAGE_CHAT_ID);
@@ -444,10 +485,70 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
   const msg = j.result;
   const f = extractFile(msg) || {};
   if (!f.fileId) throw new Error('电报没返回文件 id');
-  return { fileId: f.fileId, fileUniqueId: f.fileUniqueId || null,
+  const rec = { fileId: f.fileId, fileUniqueId: f.fileUniqueId || null,
     chatId: String(msg.chat.id), messageId: msg.message_id, size: buffer.length };
+  return mirrorToBackup(rec);
 }
 
+
+// ---------- 双频道回填镜像：旧分片/镜像失败的分片后台补齐到第二频道 ----------
+// 接上第二频道时跑一轮，之后每 30 分钟扫一轮（补下载间隙/失败的片）；
+// 全部齐了就静默。逐片 copyMessage + 间隔防电报限流，断了重启会接着扫（已镜像的跳过）。
+const mirrorState = { running: false, total: 0, done: 0, failed: 0, startedAt: null, finishedAt: null, lastError: '' };
+async function backfillMirror(reason = '') {
+  if (mirrorState.running || !prisma || !BOT_TOKEN || !BACKUP_CHAT_ID) return mirrorState;
+  mirrorState.running = true; mirrorState.total = 0; mirrorState.done = 0; mirrorState.failed = 0;
+  mirrorState.startedAt = new Date().toISOString(); mirrorState.lastError = '';
+  const pace = () => new Promise(r => setTimeout(r, 700));
+  try {
+    const rows = await prisma.fileShare.findMany({
+      select: { shortCode: true, telegramFileId: true, chatId: true, messageId: true, sizeBytes: true, chunks: true } });
+    for (const row of rows) {
+      if (!BACKUP_CHAT_ID) break; // 中途备份频道被移出就停
+      const chunks = parseChunks(row) || (row.messageId && row.chatId
+        ? [{ fileId: row.telegramFileId, chatId: row.chatId, messageId: row.messageId, size: Number(row.sizeBytes || 0) }] : null);
+      if (!chunks) continue;
+      const missing = chunks.filter(c => needsMirror(c, BACKUP_CHAT_ID));
+      if (!missing.length) continue;
+      mirrorState.total += missing.length;
+      for (const c of missing) {
+        const ok = await mirrorRecord(c, BACKUP_CHAT_ID, copyChunkTo);
+        if (ok) mirrorState.done++; else { mirrorState.failed++; mirrorState.lastError = c.backupError || ''; }
+        await pace();
+      }
+      await prisma.fileShare.update({ where: { shortCode: row.shortCode },
+        data: { chunks: JSON.stringify(chunks) } }).catch(e => console.error('回填镜像落库失败', row.shortCode, e.message));
+    }
+    const variants = await prisma.$queryRawUnsafe(
+      "SELECT id, chunks_json FROM file_variants WHERE status='done' AND chunks_json <> ''").catch(() => []);
+    for (const v of variants) {
+      if (!BACKUP_CHAT_ID) break;
+      let chunks = null; try { chunks = JSON.parse(v.chunks_json || 'null'); } catch {}
+      if (!Array.isArray(chunks)) continue;
+      const missing = chunks.filter(c => needsMirror(c, BACKUP_CHAT_ID));
+      if (!missing.length) continue;
+      mirrorState.total += missing.length;
+      for (const c of missing) {
+        const ok = await mirrorRecord(c, BACKUP_CHAT_ID, copyChunkTo);
+        if (ok) mirrorState.done++; else { mirrorState.failed++; mirrorState.lastError = c.backupError || ''; }
+        await pace();
+      }
+      await prisma.$executeRawUnsafe('UPDATE file_variants SET chunks_json=$1 WHERE id=$2',
+        JSON.stringify(chunks), v.id).catch(() => {});
+    }
+  } catch (e) {
+    mirrorState.lastError = e.message;
+    console.error('回填镜像出错:', e.message);
+  } finally {
+    mirrorState.running = false; mirrorState.finishedAt = new Date().toISOString();
+    if ((mirrorState.done || mirrorState.failed) && notifyChatId())
+      tgSend(notifyChatId(), mirrorState.failed
+        ? `🪞 双频道镜像回填：已补 ${mirrorState.done} 片，还有 ${mirrorState.failed} 片没镜像上（${mirrorState.lastError || '电报限流'}），后台会继续自动补，不用管。`
+        : `🪞 双频道镜像回填完成：${mirrorState.done} 片已镜像到${backupLabel()}。现在任一频道出事，另一个都能继续播/下。`).catch(() => {});
+    console.log(`回填镜像(${reason}) done=${mirrorState.done} failed=${mirrorState.failed} total=${mirrorState.total}`);
+  }
+  return mirrorState;
+}
 
 // ---------- 离线下载（电驴/磁力/直链/迅雷等，见 src/offline.js） ----------
 const offline = require('./offline')({
@@ -717,7 +818,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     ${lineCard}
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
-    ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。</small>'}</div></div></div>` : ''}
+    ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : dualChannel() ? `<br><small>🪞 双频道备份已接通：${esc(backupLabel())}。每片两边都存，任一频道出事另一个自动顶上${mirrorState.running ? `（旧分片镜像回填中 ${mirrorState.done}/${mirrorState.total} 片）` : ''}。两个频道都别删、别清消息、自动删除保持关闭。</small>` : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。想防频道被封：再建一个私密频道、把机器人加为管理员（给发消息权限），会自动接为第二备份频道，旧分片后台自动镜像过去。</small>'}</div></div></div>` : ''}
     <div class="card"><div class="sec"><span class="chip">⬆️</span>上传文件<small>上限 ${MAX_MB}MB</small></div>
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
@@ -1299,7 +1400,7 @@ app.get('/d/:code', async (req, res) => {
   if (vs?.error) return res.status(404).send(vs.error);
   const chunks = vs?.chunks || parseChunks(row) || [{ fileId: row.telegramFileId, chatId: row.chatId, messageId: row.messageId }];
   // 先取第一片确认能下，再发响应头
-  const first = await fetchTelegramChunk(chunks[0].fileId, chunks[0].chatId ?? row.chatId, chunks[0].messageId ?? row.messageId).catch(() => null);
+  const first = await fetchTelegramChunk(chunks[0].fileId, chunks[0].chatId ?? row.chatId, chunks[0].messageId ?? row.messageId, chunks[0].backup).catch(() => null);
   if (!first) return res.status(502).send('文件取回失败（机器人直发超过 20MB 的文件电报不让 bot 下载，请改用网页分片上传；或原文件已删除）');
   await store.incDownloads(row.shortCode);
   res.setHeader('Content-Type', vs ? 'video/mp4' : row.mimeType || 'application/octet-stream');
@@ -1309,7 +1410,7 @@ app.get('/d/:code', async (req, res) => {
   try {
     for (let i = 0; i < chunks.length; i++) {
       const up = i === 0 ? first
-        : await fetchTelegramChunk(chunks[i].fileId, chunks[i].chatId ?? row.chatId, chunks[i].messageId).catch(() => null);
+        : await fetchTelegramChunk(chunks[i].fileId, chunks[i].chatId ?? row.chatId, chunks[i].messageId, chunks[i].backup).catch(() => null);
       if (!up) throw new Error('chunk ' + (i + 1) + ' fetch failed');
       const reader = up.body.getReader();
       for (;;) { const { done, value } = await reader.read(); if (done) break; res.write(Buffer.from(value)); }
@@ -1343,7 +1444,7 @@ app.all('/p/:code', async (req, res) => {
     if (req.method === 'HEAD') return res.end();
     try {
       for (const c of chunks) {
-        const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId).catch(() => null);
+        const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId, c.backup).catch(() => null);
         if (!up) throw new Error('chunk fetch failed');
         const reader = up.body.getReader();
         for (;;) { const { done, value } = await reader.read(); if (done) break; if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r)); }
@@ -1370,7 +1471,7 @@ app.all('/p/:code', async (req, res) => {
     // 多片并行拉取叠加带宽，按序写出；缓冲上限约 3 片 12MB，内存可控。
     const fetchPartBuf = async part => {
       const c = chunks[part.index];
-      const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId ?? row.messageId).catch(() => null);
+      const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId ?? row.messageId, c.backup).catch(() => null);
       if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
       const buf = Buffer.from(await up.arrayBuffer());
       const out = buf.subarray(part.offset, part.offset + part.length);
@@ -1464,6 +1565,9 @@ app.get('/health', async (req, res) => {
   res.json({
     ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
     storageChat: !!STORAGE_CHAT_ID, storageKind: storageKind(), storageTitle: STORAGE_CHAT_TITLE || null, ownerChat: !!OWNER_CHAT_ID,
+    dualChannel: dualChannel(), backupChat: !!BACKUP_CHAT_ID, backupTitle: BACKUP_CHAT_TITLE || null,
+    mirror: { running: mirrorState.running, total: mirrorState.total, done: mirrorState.done,
+      failed: mirrorState.failed, finishedAt: mirrorState.finishedAt },
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
@@ -1534,7 +1638,7 @@ app.get('/setup', async (req, res) => {
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
-    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
@@ -1545,6 +1649,8 @@ app.get('/setup', async (req, res) => {
       <input type="password" name="botToken" placeholder="123456:ABC…" autocomplete="off">
       <label><small>分片存档频道/群 chat id（负数 id，留空=不改；更简单：建频道后把机器人加为管理员，会自动切换，不用填这里）</small></label>
       <input name="storageChatId" placeholder="-1001234567890" autocomplete="off">
+      <label><small>第二备份频道 chat id（防一个频道被封；留空=不改。更简单：再建一个私密频道把机器人加为管理员，会自动接为备份频道并后台镜像旧分片，不用填这里。两个频道自动删除都要关闭）</small></label>
+      <input name="backupChatId" placeholder="-1001234567890" autocomplete="off">
       <button>保存并重启生效</button>
     </form><p id="out"></p>
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
@@ -1637,6 +1743,22 @@ app.post('/setup', async (req, res) => {
       STORAGE_CHAT_ID = id; persistChatCfg();
       storageMsg = `分片存档已切换到${storageLabel()}。`;
     }
+    if (b.backupChatId) {
+      const id = String(b.backupChatId).trim();
+      if (!/^-\d+$/.test(id)) return res.status(400).json({ error: '备份频道 chat id 应为负数（如 -1001234567890）' });
+      if (id === String(STORAGE_CHAT_ID)) return res.status(400).json({ error: '备份频道不能和主存档频道是同一个，要建另一个频道' });
+      if (!BOT_TOKEN) return res.status(400).json({ error: '先配置机器人，再填备份频道' });
+      const chat = await tg('getChat', { chat_id: id }).catch(() => null);
+      if (!chat?.ok) return res.status(400).json({ error: '这个备份频道 id 查不到：先把机器人加为该频道管理员，再回来填' });
+      const me = await tg('getMe', {}).catch(() => null);
+      const member = me?.ok ? await tg('getChatMember', { chat_id: id, user_id: me.result.id }).catch(() => null) : null;
+      if (!member?.ok || !['administrator', 'creator'].includes(member.result.status))
+        return res.status(400).json({ error: '机器人还不是备份频道的管理员，先在频道里把机器人加为管理员（给发消息权限）' });
+      BACKUP_CHAT_ID = id; BACKUP_CHAT_TITLE = chat.result.title || ''; BACKUP_CHAT_TYPE = chat.result.type || 'channel';
+      persistChatCfg();
+      storageMsg += `双频道备份已接通${backupLabel()}，旧分片后台自动镜像。`;
+      setTimeout(() => backfillMirror('setup').catch(() => {}), 3000);
+    }
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
     WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
     // 本机域名先记住：这次 BOT_TOKEN 可能还没从 Prisma 恢复绑不了，重启恢复后靠它自动绑
@@ -1660,31 +1782,64 @@ app.post('/webhook', async (req, res) => {
     return res.status(401).send('unauthorized');
   res.send('ok'); // 先回 200，避免电报重试
   try {
-    // 机器人被加为频道管理员 -> 分片自动改存该频道，私聊只留完整版链接
+    // 机器人被加为频道管理员：第一个频道当主存档，第二个自动当备份频道
+    // （旧逻辑新频道会抢占主存档，加第二频道反而顶掉主频道，必须按角色分）
     const mcm = req.body?.my_chat_member;
     if (mcm?.chat && ['channel', 'supergroup', 'group'].includes(mcm.chat.type)) {
       const status = mcm.new_chat_member?.status;
       const canPost = mcm.new_chat_member?.can_post_messages !== false;
       if (!OWNER_CHAT_ID && mcm.from?.id) OWNER_CHAT_ID = String(mcm.from.id);
       if (['administrator', 'creator'].includes(status) && canPost) {
-        const changed = String(STORAGE_CHAT_ID) !== String(mcm.chat.id);
-        STORAGE_CHAT_ID = String(mcm.chat.id);
-        STORAGE_CHAT_TITLE = mcm.chat.title || ''; STORAGE_CHAT_TYPE = mcm.chat.type;
-        persistChatCfg();
-        if (changed && notifyChatId())
-          await tgSend(notifyChatId(), `✅ 分片存档已切换到频道《${STORAGE_CHAT_TITLE || '未命名'}》。\n以后分片只进频道，不再刷这里；这里只收到完整版的播放/下载链接。旧文件不受影响。`);
-      } else if (['left', 'kicked'].includes(status) && String(STORAGE_CHAT_ID) === String(mcm.chat.id)) {
-        STORAGE_CHAT_ID = OWNER_CHAT_ID || ''; STORAGE_CHAT_TITLE = ''; STORAGE_CHAT_TYPE = STORAGE_CHAT_ID ? 'private' : '';
-        persistChatCfg();
-        if (notifyChatId())
-          await tgSend(notifyChatId(), '⚠️ 机器人已不在存档频道里，分片暂时改回存私聊。把机器人重新加为频道管理员即可自动切回。');
+        const role = decideChannelRole(
+          { primaryId: STORAGE_CHAT_ID, primaryKind: storageKind(), backupId: BACKUP_CHAT_ID }, mcm.chat.id);
+        if (role === 'primary') {
+          STORAGE_CHAT_TITLE = mcm.chat.title || STORAGE_CHAT_TITLE; STORAGE_CHAT_TYPE = mcm.chat.type;
+          persistChatCfg();
+        } else if (role === 'backup') {
+          BACKUP_CHAT_TITLE = mcm.chat.title || BACKUP_CHAT_TITLE; BACKUP_CHAT_TYPE = mcm.chat.type;
+          persistChatCfg();
+        } else if (role === 'new-primary') {
+          STORAGE_CHAT_ID = String(mcm.chat.id);
+          STORAGE_CHAT_TITLE = mcm.chat.title || ''; STORAGE_CHAT_TYPE = mcm.chat.type;
+          persistChatCfg();
+          if (notifyChatId())
+            await tgSend(notifyChatId(), `✅ 分片存档已切换到频道《${STORAGE_CHAT_TITLE || '未命名'}》。\n以后分片只进频道，不再刷这里；这里只收到完整版的播放/下载链接。旧文件不受影响。\n想防频道被封，再建一个私密频道把我加为管理员，我会自动接为第二备份频道。`);
+        } else if (role === 'new-backup') {
+          BACKUP_CHAT_ID = String(mcm.chat.id);
+          BACKUP_CHAT_TITLE = mcm.chat.title || ''; BACKUP_CHAT_TYPE = mcm.chat.type;
+          persistChatCfg();
+          if (notifyChatId())
+            await tgSend(notifyChatId(), `🪞 双频道备份已接通：${backupLabel()}。\n以后每片分片主频道和备份频道各存一份，任一频道被封/删，另一个自动顶上继续播/下。旧分片正在后台自动镜像过去，补齐了我再告诉你。\n两个频道都别删、别清消息、自动删除保持关闭。`);
+          setTimeout(() => backfillMirror('new-backup').catch(() => {}), 3000);
+        } else if (notifyChatId()) {
+          await tgSend(notifyChatId(), `ℹ️ 已经有双频道了（主：${storageLabel()}；${backupLabel()}），新频道《${mcm.chat.title || '未命名'}》没有接入，不会抢占现有存档。`);
+        }
+      } else if (['left', 'kicked'].includes(status)) {
+        const action = removalAction({ primaryId: STORAGE_CHAT_ID, backupId: BACKUP_CHAT_ID }, mcm.chat.id);
+        if (action === 'promote-backup') {
+          STORAGE_CHAT_ID = BACKUP_CHAT_ID; STORAGE_CHAT_TITLE = BACKUP_CHAT_TITLE; STORAGE_CHAT_TYPE = BACKUP_CHAT_TYPE || 'channel';
+          BACKUP_CHAT_ID = ''; BACKUP_CHAT_TITLE = ''; BACKUP_CHAT_TYPE = '';
+          persistChatCfg();
+          if (notifyChatId())
+            await tgSend(notifyChatId(), `⚠️ 机器人已不在主存档频道里，已自动切换到${storageLabel()}继续存分片，旧文件靠备份分片照样能播/下。\n现在只剩一个频道了：尽快再建一个私密频道把我加为管理员，补回双频道备份。`);
+        } else if (action === 'clear-backup') {
+          BACKUP_CHAT_ID = ''; BACKUP_CHAT_TITLE = ''; BACKUP_CHAT_TYPE = '';
+          persistChatCfg();
+          if (notifyChatId())
+            await tgSend(notifyChatId(), '⚠️ 机器人已不在备份频道里，双频道备份暂停，主频道照常存分片。再建一个私密频道把我加为管理员即可恢复双写，缺的镜像后台会自动补齐。');
+        } else if (action === 'clear-primary') {
+          STORAGE_CHAT_ID = OWNER_CHAT_ID || ''; STORAGE_CHAT_TITLE = ''; STORAGE_CHAT_TYPE = STORAGE_CHAT_ID ? 'private' : '';
+          persistChatCfg();
+          if (notifyChatId())
+            await tgSend(notifyChatId(), '⚠️ 机器人已不在存档频道里，分片暂时改回存私聊。把机器人重新加为频道管理员即可自动切回。');
+        }
       }
       return;
     }
     const msg = req.body?.message || req.body?.channel_post;
     if (!msg) return;
     // 存档频道里的分片帖子不要当新文件处理（防重复入库/频道刷屏）
-    if (req.body?.channel_post && String(msg.chat.id) === String(STORAGE_CHAT_ID)) return;
+    if (req.body?.channel_post && [String(STORAGE_CHAT_ID), String(BACKUP_CHAT_ID)].includes(String(msg.chat.id))) return;
     const chatId = msg.chat.id, text = (msg.text || '').trim();
     if (msg.chat.type === 'private' && (OWNER_CHAT_ID !== String(chatId) || !STORAGE_CHAT_ID)) {
       OWNER_CHAT_ID = String(chatId);
@@ -1692,7 +1847,7 @@ app.post('/webhook', async (req, res) => {
       persistChatCfg();
     }
     if (text.startsWith('/start') || text.startsWith('/help')) {
-      return void tgSend(chatId, `⚡ 极速影音中心\n离线下载 · 高清播放 · 电视直播\n✅ 存档会话已记下，网页上传也开通了。\n🗄️ 分片存档位置：${storageLabel()}${storageKind() === 'private' ? '（建个频道把我加为管理员，分片就改存频道，这里只留完整版链接）' : ''}` + '\n\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
+      return void tgSend(chatId, `⚡ 极速影音中心\n离线下载 · 高清播放 · 电视直播\n✅ 存档会话已记下，网页上传也开通了。\n🗄️ 分片存档位置：${storageLabel()}${storageKind() === 'private' ? '（建个频道把我加为管理员，分片就改存频道，这里只留完整版链接）' : dualChannel() ? `\n🪞 双频道备份：${backupLabel()}，任一频道出事另一个自动顶上` : '\n🪞 还没接第二频道：再建一个私密频道把我加为管理员，自动双写防封'}` + '\n\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
     }
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
@@ -1745,9 +1900,29 @@ app.post('/webhook', async (req, res) => {
       } catch (e) { return void tgSend(chatId, '❌ ' + e.message, msg.message_id); }
     }
     if (!file) return;
+    // 直发文件也进双频道：原消息在私聊，复制一份到主频道、再镜像到备份频道，
+    // 私聊删了/机器人换了也能靠频道原消息恢复；复制失败就退回旧的私聊记录。
+    let botChunks = null;
+    if (storageKind() === 'channel' && String(chatId) !== String(STORAGE_CHAT_ID)) {
+      try {
+        const primary = await copyChunkTo(chatId, msg.message_id, STORAGE_CHAT_ID);
+        const rec = { fileId: primary.fileId || file.fileId, fileUniqueId: primary.fileUniqueId || file.fileUniqueId,
+          chatId: primary.chatId, messageId: primary.messageId,
+          size: file.sizeBytes != null ? Number(file.sizeBytes) : 0 };
+        await mirrorToBackup(rec);
+        botChunks = [rec];
+      } catch (e) { console.error('直发文件复制到存档频道失败，退回私聊记录:', e.message); }
+    } else if (BACKUP_CHAT_ID && String(chatId) !== String(BACKUP_CHAT_ID)) {
+      const rec = { fileId: file.fileId, fileUniqueId: file.fileUniqueId,
+        chatId: String(chatId), messageId: msg.message_id,
+        size: file.sizeBytes != null ? Number(file.sizeBytes) : 0 };
+      await mirrorToBackup(rec);
+      if (rec.backup) botChunks = [rec];
+    }
     const row = await saveShare({
-      file, chatId, messageId: msg.message_id,
-      uploaderId: msg.from?.id ?? chatId, caption: msg.caption,
+      file, chatId: botChunks ? botChunks[0].chatId : chatId,
+      messageId: botChunks ? botChunks[0].messageId : msg.message_id,
+      uploaderId: msg.from?.id ?? chatId, caption: msg.caption, chunks: botChunks,
     });
     const tooBig = row.sizeBytes != null && Number(row.sizeBytes) > 20 * 1024 * 1024;
     await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}${tooBig ? '\n⚠️ 超过 20MB：电报不让 bot 下载这么大的直发文件，下载地址可能打不开。大文件请用网页分片上传：' + baseUrl(req) : ''}`, msg.message_id);
@@ -1809,6 +1984,7 @@ async function backupConfigToDb() {
   if (!prisma || !BOT_TOKEN) return;
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
   const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
+    backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
     webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] });
   await prisma.$executeRawUnsafe(
@@ -1834,6 +2010,12 @@ async function syncConfigWithDb() {
         try { saveCfg(); } catch {}
       }
       if (!cfg.downloadLineId && saved?.downloadLineId) cfg.downloadLineId = saved.downloadLineId;
+      if (!BACKUP_CHAT_ID && saved?.backupChatId && String(saved.backupChatId) !== String(STORAGE_CHAT_ID)) {
+        BACKUP_CHAT_ID = saved.backupChatId; BACKUP_CHAT_TITLE = saved.backupChatTitle || '';
+        BACKUP_CHAT_TYPE = saved.backupChatType || 'channel';
+        cfg.backupChatId = BACKUP_CHAT_ID; cfg.backupChatTitle = BACKUP_CHAT_TITLE; cfg.backupChatType = BACKUP_CHAT_TYPE;
+        try { saveCfg(); } catch {}
+      }
       ensureSeedCustomLine();
       await backupConfigToDb();
     } else {
@@ -1845,6 +2027,9 @@ async function syncConfigWithDb() {
         OWNER_CHAT_ID = saved.ownerChatId || OWNER_CHAT_ID;
         STORAGE_CHAT_TITLE = saved.storageChatTitle || STORAGE_CHAT_TITLE;
         STORAGE_CHAT_TYPE = saved.storageChatType || STORAGE_CHAT_TYPE;
+        BACKUP_CHAT_ID = saved.backupChatId || BACKUP_CHAT_ID;
+        BACKUP_CHAT_TITLE = saved.backupChatTitle || BACKUP_CHAT_TITLE;
+        BACKUP_CHAT_TYPE = saved.backupChatType || BACKUP_CHAT_TYPE;
         BOT_USERNAME = saved.botUsername || BOT_USERNAME;
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
         ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
@@ -1867,6 +2052,11 @@ if (require.main === module) {
       : Promise.all([
           offline.init().catch(e => console.error('offline init:', e.message)),
           transcode.init().catch(e => console.error('transcode init:', e.message)),
+          // 双频道回填：开机 90 秒后扫一轮，之后每 30 分钟补一轮缺的镜像
+          Promise.resolve().then(() => {
+            setTimeout(() => backfillMirror('boot').catch(() => {}), 90000).unref?.();
+            setInterval(() => backfillMirror('periodic').catch(() => {}), 30 * 60 * 1000).unref?.();
+          }),
         ]))
     .finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
