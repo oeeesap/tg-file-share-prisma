@@ -1850,8 +1850,9 @@ module.exports = function createOffline(deps) {
   const BIG_BYTES = 5 * 1024 * 1024 * 1024;
   const isBigTask = t => Number(t && t.size) > BIG_BYTES;
   let scheduling = false;
+  let bulkPausing = false; // 一键全部暂停期间禁止出队，免得停一个顶上一个
   async function scheduleQueue() {
-    if (scheduling) return;
+    if (scheduling || bulkPausing) return;
     scheduling = true;
     try {
       await dedupeDoneDuplicates(); // 出队前先剔除与已完成同地址的排队任务，别让它开始下
@@ -2366,6 +2367,38 @@ module.exports = function createOffline(deps) {
     releaseTask(id); // 让排队任务顶上
     return { ok: true };
   }
+  // 一键全部暂停：排队/下载/转存中的全停，地址和已下部分保留，之后一键继续
+  async function pauseAll() {
+    bulkPausing = true;
+    let paused = 0;
+    try {
+      const tasks = await taskStore.list(200).catch(() => []);
+      for (const t of tasks) {
+        if (!['downloading', 'queued', 'uploading'].includes(t.status)) continue;
+        await stopTask(t).catch(() => {});
+        cooldownUntil.delete(t.id);
+        await taskStore.update(t.id, { status: 'paused',
+          error: '已一键全部暂停。原始地址和已下/已转存部分都保留，点「一键全部下载」接着下' }).catch(() => {});
+        activeStreamTasks.delete(t.id); activeTasks.delete(t.id); pendingCtx.delete(t.id);
+        paused++;
+      }
+    } finally { bulkPausing = false; }
+    return { ok: true, paused };
+  }
+  // 一键全部下载/继续：已暂停/已取消/失败的全重新排队（先来先下、最多2个同时、
+  // 流式1个、超5GB独占等规矩照旧由 scheduleQueue 把关），已完成/在下的不动
+  async function resumeAll(req, chatId) {
+    const tasks = (await taskStore.list(200).catch(() => []))
+      .filter(t => ['paused', 'cancelled', 'failed'].includes(t.status))
+      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+    let resumed = 0, skipped = 0;
+    for (const t of tasks) {
+      cooldownUntil.delete(t.id); // 手动一键继续就不等卡住轮换的冷却了
+      const r = await retryTask(t.id, req, chatId).catch(e => ({ ok: false, error: e.message }));
+      if (r.ok) resumed++; else skipped++;
+    }
+    return { ok: true, resumed, skipped, total: tasks.length };
+  }
   async function cancelTask(id) {
     const t = (await taskStore.list(50)).find(x => x.id === id);
     if (!t) return false;
@@ -2399,7 +2432,7 @@ module.exports = function createOffline(deps) {
           lastChunkSize: cs.length ? Number(cs[cs.length - 1].size) || null : null };
       });
       return ts; },
-    cancelTask, retryTask, pauseTask, deleteTask, init,
+    cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
     health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,

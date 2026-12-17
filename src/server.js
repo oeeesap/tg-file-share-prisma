@@ -1117,7 +1117,12 @@ app.get('/', requireAuthPage, async (req, res) => {
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
     <p><small id="odisk"></small></p>
     <div class="traffic" id="otraffic"><div class="traffic-head"><span class="ticon">📊</span>服务器流量<small>华盛顿源站 · 网卡实测</small></div><small>统计中…</small></div>
-    <p id="otaskerr" style="margin:4px 0 0"></p><div id="otasks"></div>
+    <p id="otaskerr" style="margin:4px 0 0"></p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
+    <button id="resumeAllBtn" type="button">▶️ 一键全部下载</button>
+    <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停</button>
+    <small>全部下载 = 已暂停/已取消/失败的都重新排队（最多2个同时下，其余排队）；全部暂停 = 排队和下载中的全停，地址保留。</small></div>
+    <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
     <div class="card" id="odoneWrap" style="display:none"><div class="sec fold-head" id="odoneHead"><span class="chip">✅</span>已下载完成<span class="cnt" id="odoneCnt">0</span><span class="arrow">▾</span></div><div id="odone" class="fold-body"></div></div>
@@ -1207,6 +1212,11 @@ app.get('/', requireAuthPage, async (req, res) => {
       +(t.link?'<option value="copy">📋 复制原始地址</option>':'')
       +'<option value="delete">🗑️ 删除任务</option></select></span></div>'};
       const active=j.tasks.filter(t=>t.status!=='done'),done=j.tasks.filter(t=>t.status==='done');
+      if(!window.__bulkBusy){const rn=j.tasks.filter(t=>['paused','cancelled','failed'].includes(t.status)).length;
+      const pn=j.tasks.filter(t=>['downloading','queued','uploading'].includes(t.status)).length;
+      const rb=$('resumeAllBtn'),pb=$('pauseAllBtn');
+      if(rb){rb.textContent='▶️ 一键全部下载（'+rn+'）';rb.disabled=!rn;}
+      if(pb){pb.textContent='⏸️ 一键全部暂停（'+pn+'）';pb.disabled=!pn;}}
       otasks.innerHTML=active.map(taskRow).join('')
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
       $('odoneWrap').style.display=done.length?'':'none';
@@ -1227,6 +1237,18 @@ app.get('/', requireAuthPage, async (req, res) => {
         oout.textContent=j.ok?('✅ 已'+label+'：'+name):('❌ '+(j.error||label+'失败，服务器返回 '+r.status));
       }catch(err){oout.textContent='❌ '+label+'失败：'+err.message}
       loadTasks();};
+    const bulkOps=async act=>{if(window.__bulkBusy)return;window.__bulkBusy=true;
+      const rb=$('resumeAllBtn'),pb=$('pauseAllBtn');if(rb)rb.disabled=true;if(pb)pb.disabled=true;
+      oout.textContent=act==='resume-all'?'⏳ 一键全部下载：重新排队中…':'⏳ 一键全部暂停中…';
+      try{const r=await fetch('/api/offline/'+act,{method:'POST'});const j=await r.json().catch(()=>({}));
+        oout.textContent=j.ok?(act==='resume-all'
+          ?('✅ 已一键全部下载：'+j.resumed+' 个重新排队'+(j.skipped?'，'+j.skipped+' 个跳过（已完成同地址/空间不足等）':'')+'，最多2个同时下、其余排队')
+          :('✅ 已一键全部暂停：'+j.paused+' 个任务停下，地址都保留，点「一键全部下载」接着下'))
+          :('❌ '+(j.error||'操作失败，服务器返回 '+r.status));
+      }catch(err){oout.textContent='❌ 操作失败：'+err.message}
+      window.__bulkBusy=false;loadTasks();};
+    if($('resumeAllBtn'))$('resumeAllBtn').onclick=()=>bulkOps('resume-all');
+    if($('pauseAllBtn'))$('pauseAllBtn').onclick=()=>bulkOps('pause-all');
     otasks.addEventListener('change',taskOps);
     $('odone').addEventListener('change',taskOps);
     async function submitOffline(link){
@@ -1357,6 +1379,12 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     size: t.size != null ? String(t.size) : null,
     link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',
   })) });
+});
+app.post('/api/offline/pause-all', requireAuthApi, async (req, res) => {
+  res.json(await offline.pauseAll());
+});
+app.post('/api/offline/resume-all', requireAuthApi, async (req, res) => {
+  res.json(await offline.resumeAll(req, notifyChatId()));
 });
 app.delete('/api/offline/:id', requireAuthApi, async (req, res) => {
   res.json({ ok: await offline.cancelTask(req.params.id) });

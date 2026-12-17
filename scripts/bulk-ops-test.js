@@ -1,0 +1,48 @@
+// 一键全部下载/暂停测试：暂停全停且不顶上、继续全排队且最多2个同时、已完成不动
+const fs = require('fs'); fs.rmSync('/tmp/tgfs-bulk-test', { recursive: true, force: true });
+const assert = require('assert');
+const createOffline = require('../src/offline');
+const offline = createOffline({
+  DATA_DIR: '/tmp/tgfs-bulk-test', MAX_MB: 0, CHUNK_BYTES: 4 * 1024 * 1024,
+  fmtSize: n => (n / 1048576).toFixed(1) + 'MB', cleanShareName: n => n, saveShare: async () => ({}),
+  sendChunkToTelegram: async buf => ({ fileId: 'f' + Math.random(), chatId: '-1', messageId: 1, size: buf.length }),
+  notifyStorageAddress: async () => {}, tgSend: async () => {},
+  downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
+  cfg: {}, saveCfg: () => {}, getNotifyChatId: () => null,
+  getPrisma: () => null, ready: () => ({ ok: true }),
+});
+const { taskStore, activeTasks } = offline._test;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  // 造任务：2 下载中 + 3 排队 + 1 已暂停 + 1 失败 + 1 已完成（直链小文件，引擎真跑会失败也无妨，只看状态流转）
+  const mk = async (id, status) => taskStore.create({ id, link: 'https://example.com/' + id + '.mp4',
+    kind: 'http', name: id + '.mp4', size: 1024, hash: '', status });
+  await mk('d1', 'downloading'); await mk('d2', 'downloading');
+  await mk('q1', 'queued'); await mk('q2', 'queued'); await mk('q3', 'queued');
+  await mk('p1', 'paused'); await mk('f1', 'failed'); await mk('done1', 'done');
+  activeTasks.add('d1'); activeTasks.add('d2');
+
+  const r1 = await offline.pauseAll();
+  assert.strictEqual(r1.paused, 5, '应暂停5个: ' + JSON.stringify(r1));
+  await sleep(900); // 等 release 的调度定时器，确认没有排队任务被顶上开始
+  let tasks = await taskStore.list(50);
+  assert.ok(tasks.filter(t => ['downloading', 'queued', 'uploading'].includes(t.status)).length === 0,
+    '全部暂停后不应有在下/排队: ' + tasks.map(t => t.id + ':' + t.status).join(','));
+  assert.strictEqual(tasks.find(t => t.id === 'done1').status, 'done', '已完成不动');
+  assert.strictEqual(activeTasks.size, 0, '名额全释放');
+
+  const r2 = await offline.resumeAll(null, null);
+  assert.strictEqual(r2.total, 7, '暂停6+失败1共7个待继续: ' + JSON.stringify(r2));
+  assert.strictEqual(r2.resumed, 7, '应全部重新排队: ' + JSON.stringify(r2));
+  tasks = await taskStore.list(50);
+  const running = tasks.filter(t => ['downloading', 'uploading'].includes(t.status)).length;
+  const queued = tasks.filter(t => t.status === 'queued').length;
+  assert.ok(running <= 2, '最多2个同时下载, got ' + running);
+  assert.ok(running + queued === 7, '7个都在下载/排队: ' + running + '+' + queued);
+  assert.strictEqual(tasks.find(t => t.id === 'done1').status, 'done', '已完成仍不动');
+
+  const r3 = await offline.pauseAll();
+  assert.strictEqual(r3.paused, 7, '再全部暂停应停7个: ' + JSON.stringify(r3));
+  console.log('BULK_OPS_TEST_PASS');
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
