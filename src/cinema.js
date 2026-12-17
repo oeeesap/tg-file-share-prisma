@@ -12,7 +12,7 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   <button type="button" class="qbtn" id="hdbtn" aria-pressed="false">✨ HD 增强：关</button>
   <button type="button" class="qbtn" id="fsbtn" aria-pressed="false" title="全屏并自动转横屏，退出恢复">⛶ 横屏全屏</button>
   <span class="qnow" id="fsmodebar" title="全屏画面模式（点开折叠选择）"><button type="button" class="qbtn" id="fsmodeToggle" aria-expanded="false" title="画面模式，点开选择">🎞️ <span id="fsmodeNow">原屏</span> ▾</button><span id="fsmodeOpts">
-  <button type="button" class="qbtn fsmode" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button><button type="button" class="qbtn fsmode" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button><button type="button" class="qbtn fsmode" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button></span></span>
+  <button type="button" class="qbtn fsmode" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button><button type="button" class="qbtn fsmode" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button><button type="button" class="qbtn fsmode" data-fsmode="wide" title="宽屏填满：左右上下延伸到边缘拉伸铺满（可能轻微变形）">↔️ 宽屏</button><button type="button" class="qbtn fsmode" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button></span></span>
   <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span>
   <style>@keyframes pingdot{0%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.72)}100%{opacity:1;transform:scale(1.18)}}
   #pingdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#94a3b8;box-shadow:0 0 8px #94a3b8;animation:pingdot 1s ease-in-out infinite;vertical-align:middle;margin-right:6px}
@@ -20,6 +20,8 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   .vwrap:fullscreen video,.vwrap:-webkit-full-screen video{width:100%;height:100%;max-height:none!important;margin:0;border:none;border-radius:0;object-fit:contain;background:#000}
   /* 填满按用户手机 3200×1440（20:9）比例做舞台：舞台居中、画面 cover 铺满舞台 */
   .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{width:min(100vw,calc(100vh*3200/1440));height:min(100vh,calc(100vw*1440/3200));aspect-ratio:3200/1440;object-fit:cover}
+  /* 宽屏填满：不留黑边，画面拉伸延伸到左右上下边缘（与填满的区别：填满裁切不变形，宽屏拉伸可能轻微变形） */
+  .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{width:100vw;height:100vh;object-fit:fill}
   .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none;will-change:transform}
   /* 全屏性能：去掉 SVG 锐化滤镜和影院暗角叠层（逐帧合成最吃 GPU，是切换/操作卡顿主因），
      只留便宜的色彩层；退出全屏自动恢复原效果 */
@@ -36,17 +38,21 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   #fsmodebar.open #fsmodeOpts{display:inline-flex}
   /* 浮层不用毛玻璃 backdrop-filter（盖在视频上逐帧模糊，卡顿+点按迟钝），改实底色；
      contain 隔离重绘，opacity 只走合成层 */
-  #fsoverlay{position:absolute;top:8px;right:8px;z-index:5;display:none;gap:5px;align-items:center;background:rgba(4,18,38,.88);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:3px 4px;contain:layout paint;will-change:opacity}
+  #fsoverlay{position:absolute;top:8px;right:8px;z-index:5;display:none;gap:5px;align-items:center;flex-wrap:wrap;justify-content:flex-end;max-width:calc(100vw - 44px);background:rgba(4,18,38,.88);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:3px 4px;contain:layout paint;will-change:opacity}
   .vwrap:fullscreen #fsoverlay,.vwrap:-webkit-full-screen #fsoverlay{display:flex}
   #fsoverlay.hide{opacity:0;pointer-events:none}
   #fsoverlay button{border:1px solid rgba(140,190,255,.4);background:rgba(10,35,70,.92);color:#dbeafe;border-radius:999px;padding:4px 8px;min-height:28px;font-size:10px;line-height:1.2;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
   /* 小锁：很小一个，横屏全屏时左上角半透明常驻；锁定时只剩它，点它解锁 */
-  #fslock{position:absolute;top:8px;left:8px;z-index:6;display:none;width:26px;height:26px;padding:0;border-radius:50%;border:1px solid rgba(140,190,255,.35);background:rgba(4,18,38,.55);color:#dbeafe;font-size:11px;line-height:1;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;opacity:.75;contain:layout paint}
+  #fslock{position:absolute;top:8px;left:8px;z-index:6;display:none;width:20px;height:20px;padding:0;border-radius:50%;border:1px solid rgba(140,190,255,.35);background:rgba(4,18,38,.55);color:#dbeafe;font-size:9px;line-height:1;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;opacity:.75;contain:layout paint}
   .vwrap:fullscreen #fslock,.vwrap:-webkit-full-screen #fslock{display:block}
   .vwrap.fs-locked #fslock{opacity:1;background:rgba(2,132,199,.85);border-color:#38bdf8}
   .vwrap.fs-locked #fsoverlay{opacity:0!important;pointer-events:none!important}
   #fsoverlay button.on{background:#0284c7;color:#fff;border-color:#38bdf8;font-weight:700}
-  .fsmode.on{background:#0284c7!important;color:#fff!important}</style>
+  .fsmode.on{background:#0284c7!important;color:#fff!important}
+  /* 详细统计（YouTube 式）：横屏全屏左上小面板，实测数据、每秒刷新，不挡手势 */
+  #fsstats{position:absolute;top:36px;left:8px;z-index:4;display:none;max-width:min(80vw,370px);background:rgba(0,0,0,.74);color:#f1f5f9;border:1px solid rgba(125,211,252,.35);border-radius:8px;padding:8px 10px;font-size:11px;line-height:1.6;pointer-events:none;white-space:pre-line;contain:layout paint}
+  .vwrap:fullscreen #fsstats.show,.vwrap:-webkit-full-screen #fsstats.show{display:block}
+  .vwrap.fs-locked #fsstats{display:none!important}</style>
   <span class="qnow" id="pingnow" title="当前线路延迟（实测 ping）" style="padding:4px 9px;font-size:12px"><span id="pingdot"></span><span id="pingtxt">-- ms</span></span></div>
   <div class="btnrow" id="volbar"><span class="qnow" id="volnow">🔊 音量：100%</span>
   <input type="range" class="vol" id="volslider" min="0" max="160" step="5" value="100" aria-label="音量增益"></div>`;
@@ -213,7 +219,7 @@ const cinemaScript = `
           // 三档画面：原屏(contain完整不裁) / 填满(3200×1440=20:9舞台cover铺满) / 手动调试
           // (捏合缩放1~3倍+拖动移位，双击或点「自动」复位)。记住选择。
           let fsMode=localStorage.getItem('fs-mode')||'original';
-          if(!['original','fill','manual'].includes(fsMode))fsMode='original';
+          if(!['original','fill','wide','manual'].includes(fsMode))fsMode='original';
           let mScale=1,mX=0,mY=0,rafPending=false;
           // 手势位移用 rAF 合并到一帧只写一次 transform（translate3d 走 GPU 合成），
           // 避免 pointermove 高频直写样式造成拖动卡顿/跟手迟钝
@@ -228,7 +234,7 @@ const cinemaScript = `
           const modeBar=document.getElementById('fsmodebar');
           const modeToggle=document.getElementById('fsmodeToggle');
           const modeNow=document.getElementById('fsmodeNow');
-          const modeNames={original:'🖼️ 原屏',fill:'🔲 填满',manual:'✋ 手动'};
+          const modeNames={original:'🖼️ 原屏',fill:'🔲 填满',wide:'↔️ 宽屏',manual:'✋ 手动'};
           if(modeToggle&&modeBar)modeToggle.addEventListener('click',()=>{
             const open=modeBar.classList.toggle('open');
             modeToggle.setAttribute('aria-expanded',open?'true':'false');
@@ -248,6 +254,7 @@ const cinemaScript = `
             if(modeBar)modeBar.classList.remove('open'); // 选完自动折叠收起
             if(modeToggle)modeToggle.setAttribute('aria-expanded','false');
             wrap.classList.toggle('fs-fill',m==='fill');
+            wrap.classList.toggle('fs-wide',m==='wide');
             wrap.classList.toggle('fs-manual',m==='manual');
             if(m!=='manual')autoFit();else applyTransform();
             modeBtns.forEach(b=>{
@@ -261,7 +268,9 @@ const cinemaScript = `
           const overlay=document.createElement('div');overlay.id='fsoverlay';
           overlay.innerHTML='<button type="button" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button>'
             +'<button type="button" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button>'
+            +'<button type="button" data-fsmode="wide" title="宽屏填满：左右上下延伸到边缘拉伸铺满">↔️ 宽屏</button>'
             +'<button type="button" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button>'
+            +'<button type="button" id="fsstatsbtn" title="查看详细统计：分辨率/帧/缓冲/连接速度">📊 详细</button>'
             +'<button type="button" id="fsauto" title="自动调试复位">✨ 自动</button>'
             +'<button type="button" id="fsexit">✕ 退出</button>';
           wrap.appendChild(overlay);
@@ -305,9 +314,94 @@ const cinemaScript = `
             overlayTimer=setTimeout(()=>overlay.classList.add('hide'),2500);
           };
           wrap.addEventListener('pointerdown',pokeOverlay,{passive:true});
+
+          // 详细统计（参考 YouTube「统计信息」）：横屏全屏浮层点「📊 详细」开关，
+          // 分辨率/帧/丢帧/缓冲/连接速度全是浏览器实测，测不到的如实写测不到，不编数。
+          const inFs=()=>!!(document.fullscreenElement||document.webkitFullscreenElement);
+          const statsEl=document.createElement('div');statsEl.id='fsstats';
+          wrap.appendChild(statsEl);
+          const statsBtn=overlay.querySelector('#fsstatsbtn');
+          let statsOn=false;try{statsOn=localStorage.getItem('fs-stats')==='1';}catch{}
+          let statsTimer=null,prevFrames=null,prevFrameAt=0,prevResBytes=null,prevResAt=0,lastFps=null,lastSpeed=null;
+          try{if(performance.setResourceTimingBufferSize)performance.setResourceTimingBufferSize(500);}catch{}
+          const fmtT=t=>{if(!isFinite(t)||t<0)return '--:--';t=Math.floor(t);
+            const h=Math.floor(t/3600),m=Math.floor(t%3600/60),ss=t%60;
+            return (h?h+':':'')+String(m).padStart(2,'0')+':'+String(ss).padStart(2,'0');};
+          const resBytes=()=>{
+            try{let sum=0,any=false;
+              for(const e of performance.getEntriesByType('resource')){
+                if(!(e.name.includes('/p/')||e.name.includes('/tv/proxy')||e.name.includes('.m3u8')||e.name.includes('.ts')||e.name.includes('.m4s')))continue;
+                const b=e.transferSize||e.encodedBodySize||0;if(b>0){sum+=b;any=true;}
+              }
+              return any?sum:null;
+            }catch{return null;}
+          };
+          const updateStats=()=>{
+            if(!statsOn||fsLocked)return;
+            const now=performance.now();
+            let fps=lastFps;
+            try{const q=el.getVideoPlaybackQuality&&el.getVideoPlaybackQuality();
+              if(q){if(prevFrames!==null&&now>prevFrameAt&&!el.paused){
+                  const f=(q.totalVideoFrames-prevFrames)/((now-prevFrameAt)/1000);
+                  if(f>=0&&f<240)fps=Math.round(f);}
+                prevFrames=q.totalVideoFrames;prevFrameAt=now;lastFps=fps;
+                var totalFrames=q.totalVideoFrames,droppedFrames=q.droppedVideoFrames;
+              }}catch{}
+            const rb=resBytes();
+            if(rb!==null&&prevResBytes!==null&&now>prevResAt){
+              const d=rb-prevResBytes;
+              lastSpeed=d>=0?d*8/((now-prevResAt)/1000):null; // 条目被淘汰时本秒不报假数
+            }
+            if(rb!==null){prevResBytes=rb;prevResAt=now;}
+            let ahead=0;try{for(let i=0;i<el.buffered.length;i++){
+              if(el.buffered.start(i)<=el.currentTime+0.5&&el.buffered.end(i)>el.currentTime)
+                ahead=Math.max(ahead,el.buffered.end(i)-el.currentTime);}}catch{}
+            const rect=el.getBoundingClientRect(),dpr=window.devicePixelRatio||1;
+            const qnow=document.getElementById('qnow');
+            const lineBtn=document.querySelector('[data-line].on');
+            const src=el.currentSrc||el.src||'';
+            const fmt=(src.includes('.m3u8')||src.includes('/tv/proxy'))?'HLS 直播':src.includes('/p/')?'MP4 直链':'--';
+            const conn=navigator.connection||{};
+            const state=el.ended?'已结束':el.paused?'暂停':el.readyState<3?'缓冲中':'播放中';
+            const lines=[
+              '📊 详细统计',
+              '分辨率 '+(el.videoWidth?el.videoWidth+'×'+el.videoHeight:'测不到')
+                +(qnow?' · '+qnow.textContent.replace('当前：','档位 '):'')
+                +' · 画面 '+(modeNames[fsMode]||fsMode),
+              '显示 '+Math.round(rect.width*dpr)+'×'+Math.round(rect.height*dpr)
+                +'（视口 '+Math.round(rect.width)+'×'+Math.round(rect.height)+' ×'+dpr+'）',
+              '帧率 '+(fps===null||fps===undefined?'测不到':fps+' fps')
+                +(typeof totalFrames==='number'?' · 总帧 '+totalFrames+' / 丢帧 '+(droppedFrames||0):''),
+              '缓冲 '+ahead.toFixed(1)+'s · 进度 '+fmtT(el.currentTime)
+                +(isFinite(el.duration)&&el.duration?' / '+fmtT(el.duration):'（直播）')
+                +' · 倍速 '+el.playbackRate+'x',
+              '连接速度 '+(lastSpeed===null?'测不到（浏览器未提供下载量）'
+                :(lastSpeed>=1e6?(lastSpeed/1e6).toFixed(2)+' Mbps':Math.round(lastSpeed/1e3)+' Kbps')+'（实测下载）'),
+              '网络 '+(conn.effectiveType||'测不到')
+                +(conn.downlink?' · 下行估计 '+conn.downlink+' Mbps':'')
+                +(conn.rtt?' · RTT '+conn.rtt+'ms':''),
+              '格式 '+fmt+' · 音量 '+Math.round((el.muted?0:el.volume)*100)+'% · '+state
+                +(lineBtn&&lineBtn.dataset.name?' · 线路 '+lineBtn.dataset.name:''),
+              '时间 '+new Date().toLocaleString('zh-CN',{hour12:false}),
+            ];
+            statsEl.textContent=lines.join('\\n');
+          };
+          const startStats=()=>{if(statsTimer||!statsOn)return;
+            prevFrames=null;prevResBytes=null;lastFps=null;lastSpeed=null;
+            updateStats();statsTimer=setInterval(updateStats,1000);};
+          const stopStats=()=>{if(statsTimer){clearInterval(statsTimer);statsTimer=null;}};
+          const setStats=on=>{
+            statsOn=on;try{localStorage.setItem('fs-stats',on?'1':'0');}catch{}
+            statsEl.classList.toggle('show',on);
+            if(statsBtn){statsBtn.classList.toggle('on',on);
+              statsBtn.setAttribute('aria-pressed',on?'true':'false');}
+            if(on&&inFs())startStats();else stopStats();
+          };
+          if(statsBtn)statsBtn.addEventListener('click',e=>{
+            e.stopPropagation();setStats(!statsOn);pokeOverlay();});
+          setStats(statsOn);
           // 手动调试手势：单指拖动、双指捏合缩放、双击自动复位（仅全屏+手动档）
           const pointers=new Map();let pinchDist=0,lastTap=0;
-          const inFs=()=>!!(document.fullscreenElement||document.webkitFullscreenElement);
           el.addEventListener('pointerdown',e=>{
             if(fsLocked||fsMode!=='manual'||!inFs())return;
             try{el.setPointerCapture(e.pointerId);}catch{}
@@ -368,6 +462,8 @@ const cinemaScript = `
           const onFsChange=()=>{
             // 延到下一帧再更新 UI，避开全屏切换动画期间的主线程抢占，减少卡顿
             requestAnimationFrame(()=>{fsLabel();pokeOverlay();});
+            if(document.fullscreenElement||document.webkitFullscreenElement)startStats();
+            else stopStats();
             if(!(document.fullscreenElement||document.webkitFullscreenElement)){
               if(fsLocked)setLocked(false);
               pointers.clear();pinchDist=0;

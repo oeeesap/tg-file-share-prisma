@@ -1691,6 +1691,7 @@ app.all('/p/:code', async (req, res) => {
   res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(cleanShareName(vs?.fileName || row.fileName))}`);
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Access-Control-Allow-Origin', '*'); // 跨线路播放+WebAudio 接管不被静音
+  res.setHeader('Timing-Allow-Origin', '*'); // 详细统计实测连接速度（资源计时）
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
   // 内容不变（分片不可变）：允许浏览器/播放器缓存，拖回已播位置不用重新取片。
   // 原画永不变可长缓存；转码档可能重转，保守 1 小时。

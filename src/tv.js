@@ -757,6 +757,7 @@ module.exports = function createTv(deps) {
       validProxyToken(req.query.t) ? next() : requireAuthApi(req, res, next);
     app.get('/tv/proxy', proxyAuth, async (req, res) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Timing-Allow-Origin', '*'); // 详细统计实测连接速度（资源计时）
       res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
       try {
         const target = String(req.query.u || '');
