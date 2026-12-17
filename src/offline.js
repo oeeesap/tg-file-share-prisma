@@ -1270,6 +1270,16 @@ module.exports = function createOffline(deps) {
     }
   }
   function startStream(task, req, chatId) {
+    if ([...activeStreamTasks].some(id => id !== task.id)) {
+      // 流式名额被占：回队列等，不两个 WebTorrent 一起挤内存；任务不删
+      task.mode = 'stream';
+      pendingCtx.set(task.id, { req, chatId });
+      activeTasks.delete(task.id);
+      taskStore.update(task.id, { status: 'queued', mode: 'stream',
+        error: '排队中：等当前边下边转存任务完成后再开始' }).catch(() => {});
+      setTimeout(() => scheduleQueue().catch(() => {}), 500);
+      return;
+    }
     task.mode = 'stream';
     activeStreamTasks.add(task.id); // aria2 中途切流式也占流式名额
     const p = task.kind === 'http' ? runHttpStream(task, req, chatId) : runBtStream(task, req, chatId);
@@ -1300,7 +1310,7 @@ module.exports = function createOffline(deps) {
       '--min-split-size=1M', '--continue=true', '--auto-file-renaming=false', '--follow-torrent=true',
       // 不预分配：aria2 默认 prealloc 会先把整个文件占满 1GB 持久卷，文件稍大就退出码 9 磁盘不足
       '--file-allocation=none', '--disk-cache=8M', '--bt-save-metadata=true',
-      '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=3600'];
+      '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=600'];
     if (task.kind === 'magnet-bt' || task.kind === 'torrent') {
       // 裸磁力（只有 xt、没 tr/dn）只能靠 DHT 找源，无入站端口时很慢：
       // 补公共 tracker + DHT 入口 + 持久化 DHT 路由表，提高找到源的概率
@@ -1331,10 +1341,21 @@ module.exports = function createOffline(deps) {
     // 拿到种子信息就回写真实文件名/大小；文件比可用空间大立刻停，别下满磁盘才失败。
     // 检查要密（1 秒 + 每批输出）：aria2 拿到元数据后几秒内就能把盘写满/退出
     let spaceFailMsg = '';
+    let stallFailMsg = '';
+    const ariaStartedAt = Date.now();
     let switchingToStream = false;
     let tail = '';
     const checkSpace = () => {
-      if (spaceFailMsg || switchingToStream) return true;
+      if (spaceFailMsg || stallFailMsg || switchingToStream) return true;
+      // 磁力 10 分钟拿不到元数据（0 源/冷门）：判失败释放名额让排队任务先下，
+      // 任务保留可点重试，不再无限卡住整条队列
+      if ((task.kind === 'magnet-bt' || task.kind === 'torrent') && !task.size
+        && Date.now() - ariaStartedAt > 10 * 60 * 1000 && !readMetadata(task, dir)) {
+        stallFailMsg = '找源超时：10 分钟没连上源、拿不到文件信息（无入站端口，冷门文件常见）。任务保留，点重试可再试，或换个源多的地址';
+        clearInterval(metaTimer);
+        try { child.kill('SIGTERM'); } catch {}
+        return true;
+      }
       const meta = readMetadata(task, dir);
       const size = (meta && meta.size) || task.size;
       if (size && streamable(task.kind) && shouldStream(size)) {
@@ -1431,6 +1452,7 @@ module.exports = function createOffline(deps) {
         return startStream(task, req, chatId);
       }
       try {
+        if (stallFailMsg) throw new Error(stallFailMsg);
         if (spaceFailMsg) throw new Error(spaceFailMsg);
         if (code !== 0) {
           console.error('aria2 退出', code, task.kind, tail.slice(-300));
@@ -1497,8 +1519,10 @@ module.exports = function createOffline(deps) {
 
   // ---------- 排队调度：最多 MAX_CONCURRENT 个同时下载 ----------
   // 是否走边下边转存（流式同时只跑 1 个，防两个 WebTorrent 把内存挤爆）
-  const isStreamTask = t => streamable(t.kind) && (t.mode === 'stream' || shouldStream(t.size)
-    || (t.kind === 'http' && !t.size) || ((t.kind === 'magnet-bt' || t.kind === 'torrent') && !t.size));
+  // 未知大小的磁力先走 aria2 拿元数据，不占流式名额：否则 0 源卡在找源阶段
+  // 会堵住后面所有大文件排队（2026-12-17 实测 downloading1/queued2 全停）。
+  // 真正切流式时 startStream 再占名额，名额满则回队列等。
+  const isStreamTask = t => streamable(t.kind) && (t.mode === 'stream' || shouldStream(t.size));
   let scheduling = false;
   async function scheduleQueue() {
     if (scheduling) return;
@@ -1893,6 +1917,7 @@ module.exports = function createOffline(deps) {
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 20000);
+    setInterval(() => scheduleQueue().catch(() => {}), 60000); // 队列看门狗：名额释放漏了也能自愈
     poll().catch(() => {});
   }
 
