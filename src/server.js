@@ -20,6 +20,7 @@ const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflic
 const ledgerBackup = require('./backup');
 const panelLock = require('./panel-lock');
 const videoSite = require('./video-site');
+const lineProxyMod = require('./line-proxy');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -231,6 +232,16 @@ function downloadLine() {
   const id = String(cfg.downloadLineId || 'local');
   if (id === 'local') return null;
   return customLines().find(l => l.id === id) || null;
+}
+// 线路出口解析：源站机房 IP 被 YouTube/TikTok 当机器人拦时，yt-dlp 经自带线路
+// （新加坡/法兰克福/达拉斯/旧金山）带鉴权转发换 IP 解析/下载公开视频。
+// 密钥只放环境变量/cfg（部署时给源站和各线路实例设同一个 LINE_PROXY_SECRET），
+// 不进仓库、不回显；没配密钥就不走线路，行为与旧版一致。
+const LINE_PROXY_SECRET = String(process.env.LINE_PROXY_SECRET || cfg.lineProxySecret || '');
+function getLineProxy() {
+  if (!LINE_PROXY_SECRET) return null;
+  const hosts = BUILTIN_LINES.filter(l => l.host).map(l => ({ name: l.name, host: l.host }));
+  return hosts.length ? { secret: LINE_PROXY_SECRET, hosts } : null;
 }
 const dlFetchSig = (url, exp) => crypto.createHmac('sha256', ADMIN_PASSWORD || 'tgfs-dl')
   .update('dl-fetch:' + exp + ':' + url).digest('hex');
@@ -676,6 +687,7 @@ const offline = require('./offline')({
   notifyAddressChannel, getAddressChatId: () => (addressChannel() ? ADDRESS_CHAT_ID : null),
   getBot2NotifyChatId: () => (BOT_TOKEN_2 && BOT2_OWNER_CHAT_ID ? bot2ChatId(BOT2_OWNER_CHAT_ID) : null),
   downloadFetchUrl, getDownloadLineName: () => (downloadLine() ? downloadLine().name : '本机'),
+  getLineProxy,
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -2809,7 +2821,11 @@ if (require.main === module) {
             scheduleLedgerBackup();
           }),
         ]))
-    .finally(() =>
-    app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
+    .finally(() => {
+      const server = app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY} lineProxy=${!!LINE_PROXY_SECRET}`));
+      // 旧金山线路实例跑的是这份全量代码：挂带鉴权 CONNECT 转发，
+      // 源站 yt-dlp 经它换 IP 解析公开视频（没配密钥不开转发）
+      if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
+    });
 }
 module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadFetchUrl, dlFetchSig };

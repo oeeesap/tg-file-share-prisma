@@ -1827,7 +1827,8 @@ module.exports = function createOffline(deps) {
       // 依次换公开策略重试（node JS 运行时、YouTube 公开客户端、浏览器指纹、
       // 西瓜/抖音匿名会话），哪种探通下载就用哪种；硬拒绝不重试。
       const resolved = await resolveShortLink(task.link);
-      const attempts = videoSite.probeAttempts(resolved, { impersonate: !!cmd.impersonate });
+      const attempts = videoSite.probeAttempts(resolved, { impersonate: !!cmd.impersonate,
+        lineProxy: deps.getLineProxy ? deps.getLineProxy() : null });
       let meta = null, win = null, lastErr = '';
       for (const att of attempts) {
         const extra = [...att.extra];
@@ -2534,7 +2535,8 @@ module.exports = function createOffline(deps) {
       });
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
-    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate), error: state.error || undefined,
+    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate),
+      lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,

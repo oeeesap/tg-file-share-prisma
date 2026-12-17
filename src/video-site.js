@@ -160,7 +160,7 @@ function mapYtDlpError(stderr) {
   if (/private video|this video is private|unlisted/.test(low)) return REFUSE.private;
   // 机房 IP 被当机器人：不是视频要登录，换公开客户端重试过仍拦才报这个
   if (/not a bot|confirm you.?re not a bot|bot check|unusual traffic|captcha/.test(low))
-    return '站点把当前服务器 IP 当机器人拦了（公开视频本身不用登录，是机房 IP 被风控）。已换几种公开客户端重试仍被拦，稍后再试或换一条线路/地址';
+    return '站点把服务器 IP 当机器人拦了（公开视频本身不用登录，是机房 IP 被风控）。本机和几条线路出口都试过仍被拦，稍后再试或换一条地址';
   // 西瓜/抖音：要匿名会话 cookie 且海外 IP 不给数据，不是用户账号问题
   if (/cookies \(not necessarily logged in\)|fresh cookies|failed to get ssr_hydrated_data|system_item_not_exist|is_oversea/.test(low))
     return '西瓜/抖音对海外服务器不给公开数据（要匿名会话、且海外 IP 返回空数据），不是你的账号问题。当前服务器在华盛顿，这类国内站公开视频也解析不了；换 B站/YouTube/TikTok 等地址，或用直链/磁力';
@@ -227,16 +227,32 @@ function normalizeVideoUrl(raw) {
 /**
  * 解析尝试策略（全是公开方式：不带账号/登录 cookies、不绕 DRM/付费/地区）：
  * 1) 默认 + node JS 运行时（YouTube JS 挑战必需，缺了只剩故事板/被判机器人）
- * 2) YouTube 换公开 player_client（android_vr/visionos/tv_embedded）
- * 3) 浏览器指纹 impersonate（独立版引擎才有 curl_cffi，TikTok/IG/X 常需要）
+ * 2) 线路出口解析：源站机房 IP 被 YouTube/TikTok 当机器人拦时，
+ *    经自带线路（新加坡/法兰克福/达拉斯/旧金山）带鉴权转发换 IP 解析，
+ *    探通哪条下载就走哪条。lineProxy={secret,hosts:[{name,host}]}，
+ *    没配密钥就没有这步。线路地区看不了的照样被站点拒绝，不硬绕。
+ * 3) YouTube 换公开 player_client（android_vr/visionos/tv_embedded）
+ * 4) 浏览器指纹 impersonate（独立版引擎才有 curl_cffi，TikTok/IG/X 常需要）
  * 西瓜/抖音额外带匿名会话 cookie 尝试（上层现取，不含登录信息）。
+ * 易被机房 IP 拦的站（YouTube/TikTok/抖音/西瓜）线路尝试排前面，
+ * 免得先在本机白等几轮；其他站排后面，本机能通就不走线路。
  */
-function probeAttempts(raw, { impersonate = false } = {}) {
+function probeAttempts(raw, { impersonate = false, lineProxy = null } = {}) {
   const url = normalizeVideoUrl(raw);
   const host = (() => { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } })();
   const isYt = hostMatches(host, 'youtube.com') || host === 'youtu.be';
   const isCn = hostMatches(host, 'ixigua.com') || hostMatches(host, 'douyin.com') || hostMatches(host, 'iesdouyin.com');
+  const ipBlocked = isYt || isCn || hostMatches(host, 'tiktok.com');
+  const lineAttempts = [];
+  if (lineProxy && lineProxy.secret && Array.isArray(lineProxy.hosts)) {
+    for (const l of lineProxy.hosts) {
+      if (!l || !l.host) continue;
+      lineAttempts.push({ label: '线路解析·' + (l.name || l.host), url,
+        extra: ['--proxy', `https://tgfs:${encodeURIComponent(lineProxy.secret)}@${l.host}`] });
+    }
+  }
   const attempts = [{ label: '默认解析', url, extra: [] }];
+  if (ipBlocked) attempts.push(...lineAttempts);
   if (isYt) {
     for (const c of ['android_vr', 'visionos', 'tv_embedded'])
       attempts.push({ label: 'YouTube ' + c + ' 客户端', url,
@@ -244,6 +260,7 @@ function probeAttempts(raw, { impersonate = false } = {}) {
   }
   if (isCn) attempts.push({ label: '匿名会话', url, extra: [], anonCookie: true });
   if (impersonate) attempts.push({ label: '浏览器指纹', url, extra: ['--impersonate', 'chrome'] });
+  if (!ipBlocked) attempts.push(...lineAttempts);
   return attempts;
 }
 
