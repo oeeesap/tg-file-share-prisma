@@ -92,6 +92,15 @@ function attachConnectProxy(server, secret) {
 function createLineServer({ target, secret }) {
   const TARGET = String(target || '').replace(/\/$/, '');
   const server = http.createServer((req, res) => {
+    if (req.url === '/line-stream-test') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+      let i = 0;
+      const t = setInterval(() => {
+        res.write('chunk' + i + ' ' + Date.now() + '\n');
+        if (++i >= 4) { clearInterval(t); res.end(); }
+      }, 500);
+      return;
+    }
     // 普通 http 转发请求（绝对地址）：带鉴权才转发到目标站（yt-dlp 拉 http 资源时用）
     if (/^http:\/\//i.test(req.url || '')) {
       if (!proxyAuthOk(req, secret)) { res.writeHead(407); return res.end('proxy auth required'); }
