@@ -613,13 +613,13 @@ body.hd-sharp video{filter:url(#hdsharpen) contrast(1.12) saturate(1.2) brightne
 body.cinema.hd video{filter:contrast(1.16) saturate(1.26) brightness(1.03)}
 body.cinema.hd-sharp video{filter:url(#hdsharpen) contrast(1.16) saturate(1.26) brightness(1.03)}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
-/* 分享页播放器横向贴边：页面加宽、播放器冲出卡片内边距，两边延伸到边、尽量靠上 */
-.wrap:has(.sharecard){max-width:1180px;padding-top:10px}
-.sharecard{padding-top:14px}
-.sharecard .vwrap{margin:10px -18px 0}
-.sharecard .vwrap video{border-radius:0;border-left:none;border-right:none;margin:0}
-body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after{border-radius:0}
-@media(max-width:560px){.wrap:has(.sharecard){padding:6px 0 40px}.wrap:has(.sharecard) .topbar{margin:0 8px 8px}.sharecard{border-left:none;border-right:none;border-radius:0;padding:12px 10px}.sharecard h2{font-size:16px}.sharecard .vwrap{margin:8px -10px 0}.sharecard audio,.sharecard img.preview{width:calc(100% + 20px);margin-left:-10px;margin-right:-10px;border-radius:0;border-left:none;border-right:none}}
+/* 分享页/电视台播放器横向贴边：页面加宽、播放器冲出卡片内边距，两边延伸到边、尽量靠上 */
+.wrap:has(.sharecard),.wrap:has(.tvcard){max-width:1180px;padding-top:10px}
+.sharecard,.tvcard{padding-top:14px}
+.sharecard .vwrap,.tvcard .vwrap{margin:10px -18px 0}
+.sharecard .vwrap video,.tvcard .vwrap video{border-radius:0;border-left:none;border-right:none;margin:0}
+body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .tvcard .vwrap,body.cinema .tvcard .vwrap::after{border-radius:0}
+@media(max-width:560px){.wrap:has(.sharecard),.wrap:has(.tvcard){padding:6px 0 40px}.wrap:has(.sharecard) .topbar,.wrap:has(.tvcard) .topbar{margin:0 8px 8px}.sharecard,.tvcard{border-left:none;border-right:none;border-radius:0;padding:12px 10px}.sharecard h2{font-size:16px}.sharecard .vwrap,.tvcard .vwrap{margin:8px -10px 0}.sharecard audio,.sharecard img.preview{width:calc(100% + 20px);margin-left:-10px;margin-right:-10px;border-radius:0;border-left:none;border-right:none}.wrap:has(.tvcard) .card:not(.tvcard){margin-left:8px;margin-right:8px}}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 

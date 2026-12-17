@@ -524,7 +524,7 @@ module.exports = function createTv(deps) {
         </div>` : '';
       res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span><span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span></div>
       <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
-      <div class="card">
+      <div class="card tvcard">
         <div class="vwrap"><video id="player" controls playsinline style="max-height:60vh;margin-top:0"></video></div>
         ${cinemaBarHtml}
         <p id="now" style="font-weight:700;margin:8px 0 0">选一个频道开始播放</p>
