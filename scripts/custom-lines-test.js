@@ -1,9 +1,11 @@
 // 自定义外部线路本地测试：域名校验 + 添加/删除 API + 分享页/电视台出现
 process.env.DATA_DIR = '/tmp/tgfs-lines-test';
+process.env.SEED_CUSTOM_LINE_NAME='VPS线路';
+process.env.SEED_CUSTOM_LINE_HOST='seed-line.example.com';
 process.env.ADMIN_PASSWORD = 'testpass123';
 const fs = require('fs'); fs.rmSync('/tmp/tgfs-lines-test', { recursive: true, force: true });
 const assert = require('assert');
-const { app, normalizeCustomLine } = require('../src/server');
+const { app, normalizeCustomLine, playLines, ensureSeedCustomLine } = require('../src/server');
 assert.deepStrictEqual(normalizeCustomLine('香港VPN', 'line.example.com'), { name: '香港VPN', host: 'line.example.com' });
 assert.strictEqual(normalizeCustomLine('x', 'https://a.b.com:8443/proxy/').host, 'a.b.com:8443/proxy');
 for (const bad of ['http://a.b.com', '127.0.0.1', '192.168.1.1', 'localhost', 'nodot', 'https://u:p@a.b.com', 'a.b.com?x=1'])
@@ -25,14 +27,22 @@ const srv = app.listen(0, async () => {
     // setup 页出现入口和已加线路
     let html = await (await fetch(base + '/setup')).text();
     assert.ok(html.includes('自定义外部线路') && html.includes('香港VPN') && html.includes('line-test.invalid.example.com'));
+    assert.ok(html.includes('VPS线路') && html.includes('seed-line.example.com'));
+    assert.ok(playLines().some(l => l.name === 'VPS线路' && l.host === 'seed-line.example.com' && l.custom));
     // 配置落盘
     const cfg = JSON.parse(fs.readFileSync('/tmp/tgfs-lines-test/tg-file-share-config.json', 'utf8'));
-    assert.strictEqual(cfg.customLines.length, 1);
+    assert.strictEqual(cfg.customLines.length, 2);
     // 删除要二次确认在前端；API 删除后列表空
     r = await fetch(base + '/api/lines/' + id, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adminPassword: 'testpass123' }) });
     j = await r.json(); assert.strictEqual(j.ok, true);
     html = await (await fetch(base + '/setup')).text();
     assert.ok(!html.includes('line-test.invalid.example.com'));
+    // 预置线路删除后重启 ensure 不再自动加回
+    const seedId = playLines().find(l => l.host === 'seed-line.example.com').id;
+    r = await fetch(base + '/api/lines/' + seedId, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adminPassword: 'testpass123' }) });
+    assert.strictEqual((await r.json()).ok, true);
+    assert.strictEqual(ensureSeedCustomLine(), false);
+    assert.ok(!playLines().some(l => l.host === 'seed-line.example.com'));
     console.log('CUSTOM_LINES_TEST_PASS');
   } catch (e) { console.error(e); process.exitCode = 1; }
   srv.close();
