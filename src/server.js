@@ -1949,9 +1949,13 @@ app.delete('/api/files/:code', async (req, res) => {
 });
 
 // 线路延迟实测 ping：轻量不查库，跨域可测（分享页/电视台测当前线路往返 ms）
-app.get('/ping', (req, res) => {
+app.all('/ping', (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Timing-Allow-Origin', '*');
   res.setHeader('Cache-Control', 'no-store');
+  if (req.method === 'OPTIONS') return res.status(204).end();
   res.json({ ok: true, t: Date.now() });
 });
 

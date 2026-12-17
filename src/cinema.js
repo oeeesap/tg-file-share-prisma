@@ -205,10 +205,20 @@ const cinemaScript = `
           const base=window.__lineBase||'';
           const id=localStorage.getItem('play-line')||'was';
           let best=null;
+          // 外部线路（如 IDX 预览域名）的 /ping 可能不带 CORS 头，普通跨域
+          // fetch 会被浏览器拦下报测不到；失败后改 no-cors 不透明请求再测
+          // 一次真实往返（读不到响应内容，但往返时间是实测的）。
+          let opaque=false;
           for(let i=0;i<3;i++){
-            const t0=performance.now();
-            try{await fetch(base+'/ping?via='+encodeURIComponent(id)+'&r='+Date.now()+'_'+i,{cache:'no-store'});}
-            catch{break;}
+            const url=base+'/ping?via='+encodeURIComponent(id)+'&r='+Date.now()+'_'+i;
+            let t0=performance.now();
+            try{await fetch(url,{cache:'no-store',mode:opaque?'no-cors':'cors'});}
+            catch{
+              if(opaque)break;
+              opaque=true;t0=performance.now();
+              try{await fetch(url+'_nc',{cache:'no-store',mode:'no-cors'});}
+              catch{break;}
+            }
             const ms=Math.round(performance.now()-t0);
             if(best===null||ms<best)best=ms;
           }
