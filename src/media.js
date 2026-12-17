@@ -27,11 +27,13 @@ function mediaKind(fileName, mimeType) {
 }
 /** 解析 Range 头。返回 null=无 Range（整文件）；'invalid'=416；{start,end}=闭区间。
  *  只取第一个 range（多段 range 播放器基本不用，取第一段合法）。 */
-const MAX_RANGE_BYTES = 8 * 1024 * 1024; // 单次 Range 最多回 8MB：Firefox/Edge 常发 bytes=0- 开放区间，
+const MAX_RANGE_BYTES = 16 * 1024 * 1024; // 单次 Range 最多回 16MB：Firefox/Edge 常发 bytes=0- 开放区间，
 /** 若按全长回 1GB+，moov 在文件尾时浏览器要顺序拉完整文件才有总时长，
  * 中途连接被 Cloudflare/源站断开就报 file is corrupt / 0:00；Chrome 发有界
  * Range 所以没事。封顶后 Content-Range 仍带总长，浏览器会自己续发下一段
- * 并能直接跳尾部读 moov。 */
+ * 并能直接跳尾部读 moov。2026-12-18 由 8MB 放到 16MB：IDX 等外部线路
+ * 每次续发 Range 首字节要多绕一跳网关（实测约 0.7s），段太短播放器缓冲
+ * 刚攒起来就断段重请求，延迟低却卡；16MB 仍是有限段，尾部 moov 直达不变。 */
 function parseRange(header, total) {
   if (!header || !/^bytes=/i.test(header)) return null;
   if (!Number.isFinite(total) || total <= 0) return 'invalid';

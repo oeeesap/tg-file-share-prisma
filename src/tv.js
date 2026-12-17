@@ -622,12 +622,13 @@ module.exports = function createTv(deps) {
           v.addEventListener('loadedmetadata',()=>{if(seq===playSeq)$('now').textContent='▶️ 正在播放：'+c.name;},{once:true});
         }else if(window.Hls&&Hls.isSupported()){
           hls=new Hls({maxBufferLength:60,maxMaxBufferLength:120,backBufferLength:30,
+            maxBufferSize:60*1000*1000,startFragPrefetch:true,
             capLevelToPlayerSize:true,
-            abrEwmaDefaultEstimate:800000,liveSyncDurationCount:4,
+            abrEwmaDefaultEstimate:1500000,liveSyncDurationCount:4,
             liveMaxLatencyDurationCount:10,
             manifestLoadingTimeOut:10000,levelLoadingTimeOut:10000,
             fragLoadingTimeOut:15000,
-            manifestLoadingMaxRetry:1,levelLoadingMaxRetry:1,fragLoadingMaxRetry:2});
+            manifestLoadingMaxRetry:1,levelLoadingMaxRetry:1,fragLoadingMaxRetry:3});
           hls.loadSource(src);hls.attachMedia(v);
           hls.on(Hls.Events.MANIFEST_PARSED,()=>{v.play().catch(()=>{});});
           hls.on(Hls.Events.ERROR,(e,d)=>{
@@ -786,6 +787,12 @@ module.exports = function createTv(deps) {
         }
         res.status(up.status);
         res.setHeader('Content-Type', ct || 'application/octet-stream');
+        // 直播分片文件名唯一、内容不变：允许浏览器/线路网关短缓存，
+        // 切台切回来/重试不用重拉；清单仍 no-cache 不受影响。
+        // X-Accel-Buffering:no 让 IDX 等外部线路网关别攒包，边到边送。
+        res.setHeader('Cache-Control', 'public, max-age=120, immutable');
+        res.setHeader('X-Accel-Buffering', 'no');
+        try { res.socket?.setNoDelay(true); } catch {}
         for (const h of ['content-length', 'content-range', 'accept-ranges']) {
           const v = up.headers.get(h); if (v) res.setHeader(h, v);
         }

@@ -1838,6 +1838,7 @@ app.all('/p/:code', async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*'); // 跨线路播放+WebAudio 接管不被静音
   res.setHeader('Timing-Allow-Origin', '*'); // 详细统计实测连接速度（资源计时）
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+  res.setHeader('X-Accel-Buffering', 'no'); // 外部线路网关（IDX 预览等）别攒包缓冲，边到边送
   // 内容不变（分片不可变）：允许浏览器/播放器缓存，拖回已播位置不用重新取片。
   // 原画永不变可长缓存；转码档可能重转，保守 1 小时。
   res.setHeader('Cache-Control', vs ? 'public, max-age=3600' : 'public, max-age=86400, immutable');
@@ -1902,7 +1903,14 @@ app.all('/p/:code', async (req, res) => {
     };
     const writeBuf = async buf => {
       if (res.destroyed) throw new Error('client gone');
-      if (!res.write(buf)) await new Promise(r => res.once('drain', r));
+      // 预取好的整片 4MB 一次 res.write 会在外部线路网关（IDX 预览）里攒成
+      // 一大包再慢慢吐，播放器看到的是一阵一阵的；切 256KB 小块流式写，
+      // 背压照旧，网关和播放器都平滑。
+      for (let off = 0; off < buf.length; off += 256 * 1024) {
+        if (res.destroyed) throw new Error('client gone');
+        if (!res.write(buf.subarray(off, off + 256 * 1024)))
+          await new Promise(r => res.once('drain', r));
+      }
     };
     const PREFETCH = 3;
     const pending = new Map();
