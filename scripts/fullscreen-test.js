@@ -21,6 +21,11 @@ assert(cinemaBarHtml.includes('.vwrap.fs-wide:fullscreen video') && cinemaBarHtm
 // 挖孔超扫描：env(safe-area-inset-*) 外扩 + JS 按 screen/inner 差值兜底，左边摄像头黑边贴满
 assert(cinemaBarHtml.includes('env(safe-area-inset-left,0px)') && cinemaBarHtml.includes('calc(100dvw + env(safe-area-inset-left,0px)'), 'safe-area overscan css missing');
 assert(cinemaScript.includes('applyOverscan') && cinemaScript.includes('readInsets') && cinemaScript.includes('fullW-iw'), 'overscan js missing');
+// 全屏容器不能 contain:paint 裁切（外扩画面会被裁掉、左边黑边修不掉）；宽屏大量向左外扩 8dvw/8%
+assert(!cinemaBarHtml.includes('{contain:layout paint}'), 'fullscreen contain paint clips overscan');
+assert(cinemaBarHtml.includes('overflow:visible!important'), 'fullscreen overflow visible missing');
+assert(cinemaBarHtml.includes('left:calc(-8dvw - env(safe-area-inset-left,0px))') && cinemaBarHtml.includes('width:calc(108dvw'), 'wide aggressive left overscan css missing');
+assert(cinemaScript.includes("Math.round(iw*0.08)"), 'wide aggressive overscan js missing');
 assert(cinemaBarHtml.includes('margin:0!important;padding:0!important') && cinemaBarHtml.includes('100dvw') && cinemaBarHtml.includes('100dvh'), 'fullscreen margin reset missing');
 assert(require('fs').readFileSync(__dirname + '/../src/server.js', 'utf8').includes('viewport-fit=cover'), 'viewport-fit=cover missing');
 assert(cinemaScript.includes("wrap.classList.toggle('fs-wide',m==='wide')"), 'wide mode class toggle missing');
@@ -128,8 +133,9 @@ eval(cinemaScript);
   assert(wrapClasses.has('fs-fill') && !wrapClasses.has('fs-manual'), 'fill mode class');
   listeners['mode-wide:click'][0]();
   assert(wrapClasses.has('fs-wide') && !wrapClasses.has('fs-fill'), 'wide mode class');
-  assert.strictEqual(els.player.style.left, '-40px', 'overscan should extend into camera cutout: ' + els.player.style.left);
-  assert.strictEqual(els.player.style.width, '1600px', 'overscan width should reach physical edge: ' + els.player.style.width);
+  // 宽屏：实测差值 40 + 大量外扩 8%（1560*0.08=125→封顶120）= 左扩 160，硬贴进摄像头黑边
+  assert.strictEqual(els.player.style.left, '-160px', 'wide overscan should push far into camera cutout: ' + els.player.style.left);
+  assert.strictEqual(els.player.style.width, '1720px', 'wide overscan width should reach physical edge: ' + els.player.style.width);
   // 详细统计：点浮层「📊 详细」打开，面板应含实测分辨率/缓冲
   const statsClick = listeners['#fsstatsbtn:click'][0];
   assert(statsClick, 'no stats click handler');

@@ -18,7 +18,7 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   #pingdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#94a3b8;box-shadow:0 0 8px #94a3b8;animation:pingdot 1s ease-in-out infinite;vertical-align:middle;margin-right:6px}
   /* 全屏容器清掉卡片负边距/内边距（.sharecard .vwrap margin:-18/-10px 在全屏仍生效，
      会把画面顶偏留黑边），强制贴满视口四边；配合 viewport-fit=cover 延伸进挖孔区 */
-  .vwrap:fullscreen,.vwrap:-webkit-full-screen{background:#000;display:flex;align-items:center;justify-content:center;position:fixed;inset:0;margin:0!important;padding:0!important;border:none;border-radius:0;width:100vw;width:100dvw;height:100vh;height:100dvh;max-width:none;max-height:none}
+  .vwrap:fullscreen,.vwrap:-webkit-full-screen{background:#000;display:flex;align-items:center;justify-content:center;position:fixed;inset:0;margin:0!important;padding:0!important;border:none;border-radius:0;width:100vw;width:100dvw;height:100vh;height:100dvh;max-width:none;max-height:none;overflow:visible!important}
   .vwrap:fullscreen video,.vwrap:-webkit-full-screen video{width:100%;height:100%;max-width:none;max-height:none!important;margin:0;padding:0;border:none;border-radius:0;object-fit:contain;background:#000}
   /* 填满：按用户手机 3200×1440（20:9）横屏比例，画面 cover 直接铺满实际屏幕四边裁切不变形。
      不再用 min() 舞台居中——视口因挖孔/导航栏略偏离 20:9 时舞台会缩一圈留黑边 */
@@ -26,16 +26,18 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
      viewport-fit=cover 在部分机型/浏览器不生效。用 env(safe-area-inset-*) 把画面
      向四边各外扩安全区宽度贴到物理边缘；env 读不到时 JS 再按 screen 与 inner 差值外扩 */
   .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{position:absolute;left:calc(-1*env(safe-area-inset-left,0px));top:calc(-1*env(safe-area-inset-top,0px));width:calc(100dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));height:calc(100dvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));object-fit:cover}
-  /* 宽屏填满：画面贴满左右上下四边拉伸+挖孔超扫描，不留黑边
-     （与填满的区别：填满裁切不变形，宽屏拉伸可能轻微变形） */
-  .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{position:absolute;left:calc(-1*env(safe-area-inset-left,0px));top:calc(-1*env(safe-area-inset-top,0px));width:calc(100dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));height:calc(100dvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));object-fit:fill}
+  /* 宽屏填满：画面大量向左外扩（8dvw）+挖孔超扫描，硬贴进前置摄像头那侧黑边，
+     右边保持贴边（left 负多少 width 就加多少）；JS 再按实测差值+8% 外扩内联覆盖 */
+  .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{position:absolute;left:calc(-8dvw - env(safe-area-inset-left,0px));top:calc(-1*env(safe-area-inset-top,0px));width:calc(108dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));height:calc(100dvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));object-fit:fill}
   .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none;will-change:transform}
   /* 全屏性能：去掉 SVG 锐化滤镜和影院暗角叠层（逐帧合成最吃 GPU，是切换/操作卡顿主因），
      只留便宜的色彩层；退出全屏自动恢复原效果 */
   body.hd-sharp .vwrap:fullscreen video,body.hd-sharp .vwrap:-webkit-full-screen video{filter:contrast(1.03) saturate(1.05) brightness(1.01)}
   body.cinema.hd-sharp .vwrap:fullscreen video,body.cinema.hd-sharp .vwrap:-webkit-full-screen video{filter:contrast(1.05) saturate(1.08) brightness(1.01)}
   body.cinema .vwrap:fullscreen::after,body.cinema .vwrap:-webkit-full-screen::after{display:none}
-  .vwrap:fullscreen,.vwrap:-webkit-full-screen{contain:layout paint}
+  /* 不能给全屏容器 contain:paint / overflow:hidden：会把向左外扩进挖孔区的画面裁掉，
+     左边黑边就永远修不掉（上一版正是被它裁的）。只留 layout 隔离 */
+  .vwrap:fullscreen,.vwrap:-webkit-full-screen{contain:layout;overflow:visible!important}
   /* 横屏区文字做小、图标点缀，排版紧凑不占地方 */
   #cinemabar #fsbtn{padding:3px 8px;min-height:26px;font-size:10.5px;border-radius:999px}
   #fsmodebar{display:inline-flex;align-items:center;gap:3px;padding:2px 3px;font-size:10.5px}
@@ -274,6 +276,14 @@ const cinemaScript = `
                 if(angle===270)R+=rest;else L+=rest;
               }
               if(diffH>T+B)B+=diffH-(T+B);
+              // 宽屏再大量外扩：实测差值/env 在部分机型都报 0，黑边却还在（浏览器把
+              // 全屏画面缩进安全区但不报告）。宽屏档无条件向摄像头侧多扩 8% 屏宽
+              // （48~120px），硬贴进左边黑边；右边同步加宽保持贴边，拉伸多一点而已
+              if(fsMode==='wide'){
+                const extra=Math.max(48,Math.min(120,Math.round(iw*0.08)));
+                const ang=(screen.orientation&&screen.orientation.angle);
+                if(ang===270)R+=extra;else L+=extra;
+              }
               if(!L&&!R&&!T&&!B){clearOverscan();return;}
               el.style.left=(-L)+'px';el.style.top=(-T)+'px';
               el.style.width=(iw+L+R)+'px';el.style.height=(ih+T+B)+'px';
