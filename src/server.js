@@ -89,6 +89,7 @@ let BOT_USERNAME = cfg.botUsername || '';
 // 绑到本服务 /webhook2 会顶掉它原来绑的服务（见 src/multibot.js）。
 let BOT_TOKEN_2 = process.env.BOT_TOKEN_2 || cfg.botToken2 || '';
 let BOT2_USERNAME = cfg.bot2Username || '';
+let BOT2_OWNER_CHAT_ID = cfg.bot2OwnerChatId || ''; // xlooop 私聊 id，完成地址双发备份到这里
 let WEBHOOK_SECRET_2 = process.env.WEBHOOK_SECRET_2 || cfg.webhookSecret2 || '';
 // 旧金山旧域名已停用：旧实例只做 302 跳转到华盛顿新域名（保留 path+query），
 // 这样电报里旧的 /s/、/d/ 链接自动变成新链接；旧实例不绑 webhook、不装离线引擎、不抢机器人。
@@ -672,6 +673,7 @@ const offline = require('./offline')({
   DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare, sendChunkToTelegram,
   notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg, getNotifyChatId: notifyChatId,
   notifyAddressChannel, getAddressChatId: () => (addressChannel() ? ADDRESS_CHAT_ID : null),
+  getBot2NotifyChatId: () => (BOT_TOKEN_2 && BOT2_OWNER_CHAT_ID ? bot2ChatId(BOT2_OWNER_CHAT_ID) : null),
   downloadFetchUrl, getDownloadLineName: () => (downloadLine() ? downloadLine().name : '本机'),
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
@@ -726,7 +728,7 @@ async function runLedgerBackup(reason = 'manual') {
       backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
       addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
       webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
-      botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', webhookSecret2: WEBHOOK_SECRET_2 || '',
+      botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '',
       customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
       deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] } });
     const name = ledgerBackup.backupFileName();
@@ -1922,7 +1924,7 @@ app.get('/health', async (req, res) => {
     createdAt: tasks[0].createdAt } : null;
   res.json({
     ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
-    bot2: !!BOT_TOKEN_2, bot2Username: BOT2_USERNAME || null, webhook2Info: webhook2Diag.info,
+    bot2: !!BOT_TOKEN_2, bot2Username: BOT2_USERNAME || null, bot2Owner: !!BOT2_OWNER_CHAT_ID, webhook2Info: webhook2Diag.info,
     storageChat: !!STORAGE_CHAT_ID, storageKind: storageKind(), storageTitle: STORAGE_CHAT_TITLE || null, ownerChat: !!OWNER_CHAT_ID,
     dualChannel: dualChannel(), backupChat: !!BACKUP_CHAT_ID, backupTitle: BACKUP_CHAT_TITLE || null,
     addressChat: addressChannel(), addressTitle: ADDRESS_CHAT_TITLE || null,
@@ -2306,6 +2308,11 @@ app.post('/webhook2', async (req, res) => {
   const msg = req.body?.message;
   if (!msg || !BOT_TOKEN_2) return;
   const chatId = msg.chat.id, text = (msg.text || '').trim();
+  if (msg.chat.type === 'private' && String(BOT2_OWNER_CHAT_ID) !== String(chatId)) {
+    BOT2_OWNER_CHAT_ID = chatId; cfg.bot2OwnerChatId = chatId;
+    try { saveCfg(); } catch {}
+    backupConfigToDb().catch(() => {});
+  }
   const send2 = (t, replyTo) => tgSend(bot2ChatId(chatId), t, replyTo);
   try {
     const action = decideBot2Action(msg);
@@ -2641,7 +2648,7 @@ async function backupConfigToDb() {
     backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
     addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
     webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
-    botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
+    botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '' });
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
@@ -2686,8 +2693,9 @@ async function syncConfigWithDb() {
       }
       if (!BOT_TOKEN_2 && saved?.botToken2 && saved.botToken2 !== BOT_TOKEN) {
         BOT_TOKEN_2 = saved.botToken2; BOT2_USERNAME = saved.bot2Username || '';
+        BOT2_OWNER_CHAT_ID = BOT2_OWNER_CHAT_ID || saved.bot2OwnerChatId || '';
         WEBHOOK_SECRET_2 = WEBHOOK_SECRET_2 || saved.webhookSecret2 || '';
-        cfg.botToken2 = BOT_TOKEN_2; cfg.bot2Username = BOT2_USERNAME; cfg.webhookSecret2 = WEBHOOK_SECRET_2;
+        cfg.botToken2 = BOT_TOKEN_2; cfg.bot2Username = BOT2_USERNAME; cfg.bot2OwnerChatId = BOT2_OWNER_CHAT_ID; cfg.webhookSecret2 = WEBHOOK_SECRET_2;
         try { saveCfg(); } catch {}
       }
       ensureSeedCustomLine();

@@ -16,6 +16,7 @@ const path = require('path');
 const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'tgfs-notify-'));
 const sent = [];
 let sendOk = true;
+let bot2Target = null;
 const deps = {
   DATA_DIR, MAX_MB: 2048, CHUNK_BYTES: 4 * 1024 * 1024,
   fmtSize: n => (Number(n) / 1048576).toFixed(1) + 'MB',
@@ -34,6 +35,7 @@ const deps = {
   cfg: {}, saveCfg: () => {},
   getPrisma: () => null,
   getNotifyChatId: () => 'owner-chat',
+  getBot2NotifyChatId: () => bot2Target,
   ready: () => ({ ok: true }),
 };
 const offline = require('../src/offline')(deps);
@@ -126,10 +128,23 @@ const stateOf = async id => JSON.parse((await taskStore.get(id)).streamState || 
   // 7. 通知目标落库：排队期间重启 chatId 丢了（传 null），仍发回来源 bot2 私聊，不回落主机器人
   const t7 = await makeDoneTask({ notifyChatId: 'bot2:999' });
   assert.strictEqual(await notifyDoneOnce(t7, '✅ 完成7', null), true);
-  assert.strictEqual(sent.length, 6);
+  await new Promise(r => setTimeout(r, 50));
+  assert.strictEqual(sent.length, 7, 'xlooop 主发 + 主机器人副本');
   assert.strictEqual(sent[5].chatId, 'bot2:999', '应发回 xlooop 私聊');
   assert.strictEqual((await stateOf(t7.id)).notifyChatId, 'bot2:999', '标记合并不能冲掉通知目标');
   console.log('7. bot2 通知目标落库 ok');
+
+  // 8. 双发备份：主机器人发的任务完成，主+xlooop 都收；xlooop 发的也双收
+  bot2Target = 'bot2:999';
+  const t8 = await makeDoneTask({});
+  assert.strictEqual(await notifyDoneOnce(t8, '✅ 完成8', 'owner-chat'), true);
+  await new Promise(r => setTimeout(r, 50));
+  assert.deepStrictEqual(sent.slice(7).map(x => x.chatId), ['owner-chat', 'bot2:999']);
+  const t9 = await makeDoneTask({ notifyChatId: 'bot2:999' });
+  assert.strictEqual(await notifyDoneOnce(t9, '✅ 完成9', null), true);
+  await new Promise(r => setTimeout(r, 50));
+  assert.deepStrictEqual(sent.slice(9).map(x => x.chatId), ['bot2:999', 'owner-chat']);
+  console.log('8. 主+xlooop 双发 ok');
 
   console.log('notify-dedupe-test 全部通过，共发送', sent.length, '条');
 })().catch(e => { console.error(e); process.exit(1); });

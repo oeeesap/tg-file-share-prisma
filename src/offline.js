@@ -868,6 +868,12 @@ module.exports = function createOffline(deps) {
         // 同步一份到地址频道：不 await 阻塞确认落库，失败不重试整条
         // （私聊已发成功，重试会让私聊重复；地址频道漏一条可看私聊补）
         notifyAddress(text, target).catch(() => {});
+        // 双发备份：主机器人和第二入口(xlooop)都收一份完成地址，哪个入口发的都一样
+        // （2026-12-18 用户：主机器人收到、xlooop 没收到）。副本失败不重试整条，防主发重复。
+        const bot2Target = deps.getBot2NotifyChatId ? deps.getBot2NotifyChatId() : null;
+        const copyTo = String(target).startsWith('bot2:') ? notifyId(null)
+          : (bot2Target && String(bot2Target) !== String(target) ? bot2Target : null);
+        if (copyTo) tgSend(copyTo, text).catch(() => {});
         notifySentLocal.add(task.id);
         const confirmed = await confirmDoneNotify(task);
         if (!confirmed.ok && !confirmed.skipped)
