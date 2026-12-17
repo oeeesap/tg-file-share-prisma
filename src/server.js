@@ -332,7 +332,9 @@ let webhookBoundHost = '';
 // webhook 诊断（2026-12-18 地址频道没反应深查）：health 里能直接看到
 // 电报侧 allowed_updates/待投递/最近错误，和本机最近收到的 update 类型。
 // 只记类型/会话类型/标题，不记消息正文和地址。
-const webhookDiag = { info: null, infoAt: null, lastUpdates: [] };
+// lastUpdates 存持久卷：重启不丢，不然每次部署诊断清零，看不出帖子到底到没到
+const webhookDiag = { info: null, infoAt: null,
+  lastUpdates: Array.isArray(cfg.lastUpdates) ? cfg.lastUpdates.slice(0, 10) : [] };
 async function refreshWebhookInfo() {
   if (!BOT_TOKEN) return;
   const j = await tg('getWebhookInfo', {}).catch(() => null);
@@ -345,7 +347,7 @@ async function refreshWebhookInfo() {
     webhookDiag.infoAt = new Date().toISOString();
   }
 }
-function recordUpdate(body) {
+function recordUpdate(body, unauthorized = false) {
   const kind = body?.my_chat_member ? 'my_chat_member'
     : body?.channel_post ? 'channel_post'
     : body?.edited_channel_post ? 'edited_channel_post'
@@ -355,8 +357,11 @@ function recordUpdate(body) {
   webhookDiag.lastUpdates.unshift({ at: new Date().toISOString(), kind,
     chatType: chat.type || null, title: chat.title || null,
     status: body?.my_chat_member?.new_chat_member?.status || null,
-    canPost: body?.my_chat_member?.new_chat_member?.can_post_messages ?? null });
+    canPost: body?.my_chat_member?.new_chat_member?.can_post_messages ?? null,
+    ...(unauthorized ? { unauthorized: true } : {}) });
   webhookDiag.lastUpdates = webhookDiag.lastUpdates.slice(0, 10);
+  cfg.lastUpdates = webhookDiag.lastUpdates;
+  try { saveCfg(); } catch {}
 }
 async function bindWebhook(host) {
   if (!BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // webhook 只绑 unikraft 原域名，yss 等链接域名不绑
@@ -871,7 +876,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     ${lineCard}
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
-    ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : dualChannel() ? `<br><small>🪞 双频道备份已接通：${esc(backupLabel())}。每片两边都存，任一频道出事另一个自动顶上${mirrorState.running ? `（旧分片镜像回填中 ${mirrorState.done}/${mirrorState.total} 片）` : ''}。两个频道都别删、别清消息、自动删除保持关闭。</small>` : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。想防频道被封：再建一个私密频道、把机器人加为管理员（给发消息权限），会自动接为第二备份频道，旧分片后台自动镜像过去。</small>'}${addressChannel() ? `<br><small>🔗 地址频道：${esc(addressLabel())}，完成地址同步发那里（只地址不分片）。</small>` : '<br><small>🔗 想另收一份完成地址：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）把机器人加为管理员，自动接为地址频道，只收地址不存分片、不抢主/备份。</small>'}</div></div></div>` : ''}
+    ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : dualChannel() ? `<br><small>🪞 双频道备份已接通：${esc(backupLabel())}。每片两边都存，任一频道出事另一个自动顶上${mirrorState.running ? `（旧分片镜像回填中 ${mirrorState.done}/${mirrorState.total} 片）` : ''}。两个频道都别删、别清消息、自动删除保持关闭。</small>` : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。想防频道被封：再建一个私密频道、把机器人加为管理员（给发消息权限），会自动接为第二备份频道，旧分片后台自动镜像过去。</small>'}${addressChannel() ? `<br><small>🔗 地址频道：${esc(addressLabel())}，完成地址同步发那里（只地址不分片）。</small>` : '<br><small>🔗 想另收一份完成地址：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）把机器人' + (BOT_USERNAME ? ' @' + esc(BOT_USERNAME) : '') + '（认准这个用户名，别加同名的其他机器人）加为管理员，自动接为地址频道，只收地址不存分片、不抢主/备份。</small>'}</div></div></div>` : ''}
     <div class="card"><div class="sec"><span class="chip">⬆️</span>上传文件<small>上限 ${MAX_MB}MB</small></div>
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
@@ -1606,6 +1611,9 @@ app.all('/dl-fetch', async (req, res) => {
 });
 
 app.get('/health', async (req, res) => {
+  // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
+  if (!webhookDiag.infoAt || Date.now() - Date.parse(webhookDiag.infoAt) > 60000)
+    refreshWebhookInfo().catch(() => {});
   // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
   const tasks = await offline.listTasks().catch(() => []);
   const byStatus = {};
@@ -1707,7 +1715,7 @@ app.get('/setup', async (req, res) => {
       <input name="storageChatId" placeholder="-1001234567890" autocomplete="off">
       <label><small>第二备份频道 chat id（防一个频道被封；留空=不改。更简单：再建一个私密频道把机器人加为管理员，会自动接为备份频道并后台镜像旧分片，不用填这里。两个频道自动删除都要关闭）</small></label>
       <input name="backupChatId" placeholder="-1001234567890" autocomplete="off">
-      <label><small>地址频道 chat id（只收完成地址、不存分片；留空=不改。更简单：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）、把机器人加为管理员给发消息权限，会自动接通，不用填这里，也不会抢主/备份频道）</small></label>
+      <label><small>地址频道 chat id（只收完成地址、不存分片；留空=不改。更简单：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）、把机器人${BOT_USERNAME ? ' @' + esc(BOT_USERNAME) : ''}（认准这个用户名，别加同名的其他机器人）加为管理员给发消息权限，会自动接通，不用填这里，也不会抢主/备份频道）</small></label>
       <input name="addressChatId" placeholder="-1001234567890" autocomplete="off">
       <button>保存并重启生效</button>
     </form><p id="out"></p>
@@ -1853,10 +1861,11 @@ app.post('/setup', async (req, res) => {
 
 // ---------- Telegram webhook ----------
 app.post('/webhook', async (req, res) => {
-  if (WEBHOOK_SECRET && req.headers['x-telegram-bot-api-secret-token'] !== WEBHOOK_SECRET)
-    return res.status(401).send('unauthorized');
+  // 先记诊断再验 secret：secret 不对被 401 吞掉时 health 里也能看见，不会误判成帖子没到
+  const unauthorized = !!(WEBHOOK_SECRET && req.headers['x-telegram-bot-api-secret-token'] !== WEBHOOK_SECRET);
+  recordUpdate(req.body, unauthorized);
+  if (unauthorized) return res.status(401).send('unauthorized');
   res.send('ok'); // 先回 200，避免电报重试
-  recordUpdate(req.body);
   try {
     // 机器人被加为频道管理员：第一个频道当主存档，第二个自动当备份频道
     // （旧逻辑新频道会抢占主存档，加第二频道反而顶掉主频道，必须按角色分）
