@@ -11,8 +11,8 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   <button type="button" class="qbtn" id="cinemabtn" aria-pressed="false">🎬 家庭影院模式：关</button>
   <button type="button" class="qbtn" id="hdbtn" aria-pressed="false">✨ HD 增强：关</button>
   <button type="button" class="qbtn" id="fsbtn" aria-pressed="false" title="全屏并自动转横屏，退出恢复">⛶ 横屏全屏</button>
-  <span class="qnow" id="fsmodebar" title="全屏画面模式">🎞️
-  <button type="button" class="qbtn fsmode" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button><button type="button" class="qbtn fsmode" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button><button type="button" class="qbtn fsmode" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button></span>
+  <span class="qnow" id="fsmodebar" title="全屏画面模式（点开折叠选择）"><button type="button" class="qbtn" id="fsmodeToggle" aria-expanded="false" title="画面模式，点开选择">🎞️ <span id="fsmodeNow">原屏</span> ▾</button><span id="fsmodeOpts">
+  <button type="button" class="qbtn fsmode" data-fsmode="original" title="原屏：完整画面不裁切">🖼️ 原屏</button><button type="button" class="qbtn fsmode" data-fsmode="fill" title="填满：按 3200×1440（20:9）比例铺满">🔲 填满</button><button type="button" class="qbtn fsmode" data-fsmode="manual" title="手动调试：拖动移位、双指缩放">✋ 手动</button></span></span>
   <span class="qnow" id="cinemanow">虚拟环绕 · 低音增强 · 人声清晰</span>
   <style>@keyframes pingdot{0%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.72)}100%{opacity:1;transform:scale(1.18)}}
   #pingdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#94a3b8;box-shadow:0 0 8px #94a3b8;animation:pingdot 1s ease-in-out infinite;vertical-align:middle;margin-right:6px}
@@ -23,8 +23,11 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none}
   /* 横屏区文字做小、图标点缀，排版紧凑不占地方 */
   #cinemabar #fsbtn{padding:5px 11px;min-height:32px;font-size:12px;border-radius:999px}
-  #fsmodebar{display:inline-flex;align-items:center;gap:4px;padding:3px 4px 3px 9px;font-size:12px}
-  #fsmodebar .fsmode{padding:4px 9px;min-height:28px;font-size:11.5px;border-radius:999px;line-height:1.2}
+  #fsmodebar{display:inline-flex;align-items:center;gap:4px;padding:3px 4px;font-size:12px}
+  #fsmodebar .fsmode,#fsmodeToggle{padding:4px 9px;min-height:28px;font-size:11.5px;border-radius:999px;line-height:1.2}
+  /* 折叠式：默认只露当前档，点开才展开三档，选完自动收起 */
+  #fsmodeOpts{display:none;align-items:center;gap:4px}
+  #fsmodebar.open #fsmodeOpts{display:inline-flex}
   #fsoverlay{position:absolute;top:8px;right:8px;z-index:5;display:none;gap:5px;align-items:center;background:rgba(4,18,38,.72);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:5px 6px;backdrop-filter:blur(6px);transition:opacity .3s}
   .vwrap:fullscreen #fsoverlay,.vwrap:-webkit-full-screen #fsoverlay{display:flex}
   #fsoverlay.hide{opacity:0;pointer-events:none}
@@ -203,8 +206,19 @@ const cinemaScript = `
               ?'translate('+mX+'px,'+mY+'px) scale('+mScale+')':'';
           };
           const autoFit=()=>{mScale=1;mX=0;mY=0;applyTransform();}; // 手动档自动调试复位
+          const modeBar=document.getElementById('fsmodebar');
+          const modeToggle=document.getElementById('fsmodeToggle');
+          const modeNow=document.getElementById('fsmodeNow');
+          const modeNames={original:'🖼️ 原屏',fill:'🔲 填满',manual:'✋ 手动'};
+          if(modeToggle&&modeBar)modeToggle.addEventListener('click',()=>{
+            const open=modeBar.classList.toggle('open');
+            modeToggle.setAttribute('aria-expanded',open?'true':'false');
+          });
           const setMode=m=>{
             fsMode=m;localStorage.setItem('fs-mode',m);
+            if(modeNow)modeNow.textContent=modeNames[m]||m;
+            if(modeBar)modeBar.classList.remove('open'); // 选完自动折叠收起
+            if(modeToggle)modeToggle.setAttribute('aria-expanded','false');
             wrap.classList.toggle('fs-fill',m==='fill');
             wrap.classList.toggle('fs-manual',m==='manual');
             if(m!=='manual')autoFit();else applyTransform();

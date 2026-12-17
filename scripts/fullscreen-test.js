@@ -15,8 +15,12 @@ assert(cinemaBarHtml.includes('aspect-ratio:3200/1440'), 'missing 3200x1440 aspe
 assert(cinemaBarHtml.includes('calc(100vh*3200/1440)') && cinemaBarHtml.includes('calc(100vw*1440/3200)'), 'missing 20:9 stage sizing');
 // 横屏区小字+图标排版
 assert(cinemaBarHtml.includes('🖼️ 原屏') && cinemaBarHtml.includes('🔲 填满') && cinemaBarHtml.includes('✋ 手动'), 'missing mode icons');
-assert(cinemaBarHtml.includes('#fsmodebar .fsmode{padding:4px 9px;min-height:28px;font-size:11.5px'), 'mode buttons not compact');
+assert(cinemaBarHtml.includes('#fsmodebar .fsmode,#fsmodeToggle{padding:4px 9px;min-height:28px;font-size:11.5px'), 'mode buttons not compact');
+// 折叠式：默认收起、点开展开、选完收起
+assert(cinemaBarHtml.includes('id="fsmodeToggle"') && cinemaBarHtml.includes('id="fsmodeOpts"'), 'missing fold toggle');
+assert(cinemaBarHtml.includes('#fsmodeOpts{display:none') && cinemaBarHtml.includes('#fsmodebar.open #fsmodeOpts{display:inline-flex}'), 'fold css missing');
 assert(cinemaBarHtml.includes('#fsoverlay button{') && cinemaBarHtml.includes('font-size:11.5px'), 'overlay not compact');
+assert(cinemaScript.includes("modeBar.classList.remove('open')"), 'select should collapse fold');
 new Function(cinemaScript); // 语法检查
 
 // 模拟 DOM 跑脚本，只验证全屏按钮逻辑（其余模块容错跳过）
