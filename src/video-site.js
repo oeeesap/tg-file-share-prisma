@@ -158,18 +158,93 @@ function mapYtDlpError(stderr) {
   if (/drm|widevine|fairplay|playready|license.*(protected|required)/.test(low)) return REFUSE.drm;
   if (/members[- ]only|premium|paid|purchase|rent|subscription|subscriber/.test(low)) return REFUSE.paid;
   if (/private video|this video is private|unlisted/.test(low)) return REFUSE.private;
+  // 机房 IP 被当机器人：不是视频要登录，换公开客户端重试过仍拦才报这个
+  if (/not a bot|confirm you.?re not a bot|bot check|unusual traffic|captcha/.test(low))
+    return '站点把当前服务器 IP 当机器人拦了（公开视频本身不用登录，是机房 IP 被风控）。已换几种公开客户端重试仍被拦，稍后再试或换一条线路/地址';
+  // 西瓜/抖音：要匿名会话 cookie 且海外 IP 不给数据，不是用户账号问题
+  if (/cookies \(not necessarily logged in\)|fresh cookies|failed to get ssr_hydrated_data|system_item_not_exist|is_oversea/.test(low))
+    return '西瓜/抖音对海外服务器不给公开数据（要匿名会话、且海外 IP 返回空数据），不是你的账号问题。当前服务器在华盛顿，这类国内站公开视频也解析不了；换 B站/YouTube/TikTok 等地址，或用直链/磁力';
   if (/sign in|log ?in|cookies|authentication|account.*required|please.*login/.test(low)) return REFUSE.login;
   if (/age|confirm your age|inappropriate for some users/.test(low)) return REFUSE.age;
   if (/not available in your country|geo|blocked it in your country|region/.test(low)) return REFUSE.geo;
   if (/live event|is live|livestream|live stream/.test(low)) return REFUSE.live;
+  if (/requested format is not available|no video formats|only images are available/.test(low))
+    return '站点只给了封面/故事板、没给可下载的公开格式（常见于机房 IP 被限或缺 JS 挑战运行时）。已换客户端重试，稍后再试';
+  if (/http error 429|too many requests|rate.?limit/.test(low))
+    return '站点限流了（请求太频繁），等一会儿再重试这个任务';
+  if (/http error 403|forbidden/.test(low))
+    return '站点拒绝了服务器请求（403，机房 IP 被拦的常见表现）。已换公开客户端/浏览器指纹重试仍被拦，稍后再试';
   if (/unsupported url|no suitable extractor|unable to extract/.test(low))
-    return '这个站点/地址解析不了（yt-dlp 不支持或页面结构变了）。换单个视频的播放页地址，或用直链/磁力';
+    return '这个站点/地址解析不了（yt-dlp 不支持或页面结构变了）。换单个视频的播放页地址（TikTok 请发 @作者/video/数字 这种完整地址，不要主页/合集），或用直链/磁力';
   if (/video unavailable|removed|deleted|404|not found/.test(low))
     return '视频不存在或已下架，检查地址是否复制完整';
-  if (/timed out|timeout|connection|network|temporary failure|eof occurred/.test(low))
+  if (/timed out|timeout|connection|network|temporary failure|eof occurred|operation too slow/.test(low))
     return '解析时网络超时，站点可能慢或服务器连不上，稍后重试';
   const tail = s.split('\n').filter(l => /error/i.test(l)).pop() || s.trim().split('\n').pop() || '';
   return '视频解析失败' + (tail ? '：' + tail.replace(/^ERROR:\s*/i, '').slice(0, 180) : '，稍后重试');
+}
+
+/** 是否值得换一种公开策略重试（机器人拦截/格式缺失/不支持/403/超时才换；
+ *  DRM/付费/私密/年龄/地区是硬拒绝，换策略也不会变、也不该绕） */
+function isRetryableProbeError(stderr) {
+  const low = String(stderr || '').toLowerCase();
+  if (/drm|widevine|members[- ]only|premium_only|private video|confirm your age|not available in your country/.test(low))
+    return false;
+  return /not a bot|sign in|log ?in|cookies|requested format|no video formats|unsupported url|unable to extract|http error 403|http error 429|timed out|timeout|failed to get ssr/.test(low);
+}
+
+/** 地址规范化：短s/直播/嵌入转标准播放页，西瓜转抖音分享页形状，抖音分享转标准 */
+function normalizeVideoUrl(raw) {
+  const s = String(raw || '').trim();
+  try {
+    const u = new URL(s);
+    const host = u.hostname.toLowerCase();
+    // YouTube shorts/live/embed/v -> watch?v=
+    if (hostMatches(host, 'youtube.com') || hostMatches(host, 'youtube-nocookie.com')) {
+      const m = u.pathname.match(/^\/(?:shorts|live|embed|v)\/([\w-]{6,})/);
+      if (m) return 'https://www.youtube.com/watch?v=' + m[1];
+    }
+    if (host === 'youtu.be') {
+      const id = u.pathname.replace(/^\//, '').split('/')[0];
+      if (id) return 'https://www.youtube.com/watch?v=' + id;
+    }
+    // TikTok 移动/分享域名统一 www（vm/vt 短链由上层跟跳转还原）
+    if (host === 'm.tiktok.com') { u.hostname = 'www.tiktok.com'; return u.toString(); }
+    // 西瓜：www/m.ixigua.com/<id> 或 /video/<id> -> 抖音分享页形状（同一 aweme_id）
+    if (hostMatches(host, 'ixigua.com')) {
+      const m = u.pathname.match(/(?:^|\/)(\d{15,})(?:\/|$)/);
+      if (m) return 'https://www.iesdouyin.com/share/video/' + m[1] + '/';
+    }
+    // 抖音分享页 -> 标准视频页
+    if (hostMatches(host, 'iesdouyin.com')) {
+      const m = u.pathname.match(/\/share\/video\/(\d{15,})/);
+      if (m) return 'https://www.iesdouyin.com/share/video/' + m[1] + '/';
+    }
+    return s;
+  } catch { return s; }
+}
+
+/**
+ * 解析尝试策略（全是公开方式：不带账号/登录 cookies、不绕 DRM/付费/地区）：
+ * 1) 默认 + node JS 运行时（YouTube JS 挑战必需，缺了只剩故事板/被判机器人）
+ * 2) YouTube 换公开 player_client（android_vr/visionos/tv_embedded）
+ * 3) 浏览器指纹 impersonate（独立版引擎才有 curl_cffi，TikTok/IG/X 常需要）
+ * 西瓜/抖音额外带匿名会话 cookie 尝试（上层现取，不含登录信息）。
+ */
+function probeAttempts(raw, { impersonate = false } = {}) {
+  const url = normalizeVideoUrl(raw);
+  const host = (() => { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } })();
+  const isYt = hostMatches(host, 'youtube.com') || host === 'youtu.be';
+  const isCn = hostMatches(host, 'ixigua.com') || hostMatches(host, 'douyin.com') || hostMatches(host, 'iesdouyin.com');
+  const attempts = [{ label: '默认解析', url, extra: [] }];
+  if (isYt) {
+    for (const c of ['android_vr', 'visionos', 'tv_embedded'])
+      attempts.push({ label: 'YouTube ' + c + ' 客户端', url,
+        extra: ['--extractor-args', 'youtube:player_client=' + c] });
+  }
+  if (isCn) attempts.push({ label: '匿名会话', url, extra: [], anonCookie: true });
+  if (impersonate) attempts.push({ label: '浏览器指纹', url, extra: ['--impersonate', 'chrome'] });
+  return attempts;
 }
 
 /**
@@ -222,13 +297,18 @@ function parseProgressLine(line) {
     speed: m[2].trim(), eta: m[3].trim() };
 }
 
-/** yt-dlp 基础参数：单个视频、不带账号/cookies、不绕过任何限制 */
-function baseArgs(url) {
-  return ['--no-playlist', '--no-warnings', '--socket-timeout', '20',
-    '--retries', '3', '--fragment-retries', '3',
-    '--', String(url)];
+/** yt-dlp 基础参数：单个视频、不带账号/登录 cookies、不绕过任何限制。
+ *  nodePath 给了就启用 node JS 运行时（YouTube JS 挑战必需；yt-dlp 默认只认
+ *  deno，服务器上只有 node，不显式指定会缺格式/被判机器人）。 */
+function baseArgs(url, { nodePath = null, extra = [] } = {}) {
+  const args = ['--no-playlist', '--no-warnings', '--socket-timeout', '20',
+    '--retries', '3', '--fragment-retries', '3'];
+  if (nodePath) args.push('--js-runtimes', 'node:' + nodePath);
+  args.push(...extra, '--', String(url));
+  return args;
 }
 
 module.exports = { classifyVideoUrl, canonicalVideoUrl, videoHash, sourceOf, assertPublicMeta,
-  mapYtDlpError, formatSelector, estimateSize, videoFileName, parseProgressLine,
+  mapYtDlpError, isRetryableProbeError, normalizeVideoUrl, probeAttempts,
+  formatSelector, estimateSize, videoFileName, parseProgressLine,
   baseArgs, REFUSE, VIDEO_HOST_SUFFIXES };

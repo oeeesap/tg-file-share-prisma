@@ -74,6 +74,24 @@ assert.ok(vs.mapYtDlpError('ERROR: Join this channel to get access to members-on
 assert.ok(vs.mapYtDlpError('ERROR: Sign in to confirm your age').includes('登录') ||
   vs.mapYtDlpError('ERROR: Sign in to confirm your age').includes('年龄'));
 assert.ok(vs.mapYtDlpError('ERROR: Unsupported URL: https://x/').includes('解析不了'));
+// 机房 IP 机器人拦截 / 西瓜匿名 cookie：说清真实原因，不误报成视频要登录
+assert.ok(vs.mapYtDlpError("ERROR: Sign in to confirm you're not a bot").includes('机器人'));
+assert.ok(vs.mapYtDlpError('ERROR: [Ixigua] 123: Cookies (not necessarily logged in) are needed').includes('海外'));
+assert.ok(vs.mapYtDlpError('ERROR: Requested format is not available').includes('故事板'));
+assert.ok(vs.isRetryableProbeError("Sign in to confirm you're not a bot"));
+assert.ok(!vs.isRetryableProbeError('This video is DRM protected'));
+assert.ok(!vs.isRetryableProbeError('members-only content'));
+// 地址规范化 + 多策略尝试
+assert.strictEqual(vs.normalizeVideoUrl('https://www.youtube.com/shorts/abc123XYZ'), 'https://www.youtube.com/watch?v=abc123XYZ');
+assert.strictEqual(vs.normalizeVideoUrl('https://www.ixigua.com/7377697832482013734'),
+  'https://www.iesdouyin.com/share/video/7377697832482013734/');
+const ytAtt = vs.probeAttempts('https://www.youtube.com/watch?v=x', { impersonate: true });
+assert.ok(ytAtt.length >= 4 && ytAtt.some(a => a.extra.join(' ').includes('android_vr')), 'YouTube 应换公开客户端重试');
+assert.ok(ytAtt.some(a => a.extra.includes('--impersonate')), '应有浏览器指纹尝试');
+const cnAtt = vs.probeAttempts('https://www.ixigua.com/7377697832482013734', { impersonate: true });
+assert.ok(cnAtt.some(a => a.anonCookie), '西瓜应有匿名会话尝试');
+assert.ok(vs.baseArgs('https://x/', { nodePath: '/usr/bin/node' }).join(' ').includes('--js-runtimes node:/usr/bin/node'),
+  '应启用 node JS 运行时');
 
 // ---- 画质/大小/文件名/进度 ----
 assert.ok(vs.formatSelector({ hasFfmpeg: true }).includes('height<=1080'), '优选 HD ≤1080');

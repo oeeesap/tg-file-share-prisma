@@ -536,9 +536,9 @@ module.exports = function createOffline(deps) {
         (err, stdout, stderr) => resolve({ ok: !err, out: String(stdout || '') + String(stderr || '') }));
     });
   }
-  async function fetchToFile(url, dest) {
+  async function fetchToFile(url, dest, timeoutMs = 20000) {
     try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
       if (!r.ok) return false;
       fs.writeFileSync(dest, Buffer.from(await r.arrayBuffer()));
       return fs.statSync(dest).size > 0;
@@ -1657,22 +1657,52 @@ module.exports = function createOffline(deps) {
 
 
   // ---------- 全球视频网站解析下载（yt-dlp，只公开无 DRM） ----------
-  // 引擎：yt-dlp 官方单文件（约 3MB）存持久卷，python3 运行；没 python3 时
-  // apt 装（与 aria2 同路）。不传 cookies/账号，DRM/付费/私密/直播明确拒绝。
+  // 引擎优先官方独立版 yt-dlp_linux（约 39MB，带 curl_cffi 浏览器指纹，
+  // TikTok/IG/X 常需要；zipapp 版没有 impersonate 会被判机器人/不支持）。
+  // 独立版下不来/跑不了再退 zipapp+python3。存持久卷，重启不重下。
+  // 不传账号/登录 cookies，DRM/付费/私密/直播明确拒绝。
   const YTDLP_PATH = path.join(DATA_DIR, 'yt-dlp');
+  const YTDLP_BIN = path.join(DATA_DIR, 'yt-dlp_linux');
   const YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
+  const YTDLP_BIN_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
   let ytdlpInstalling = null;
+  let ytdlpBinOk = null; // 独立版是否能跑（null 未测）
   function ytdlpCmd() {
-    if (hasBin('yt-dlp')) return { bin: 'yt-dlp', prefix: [] };
+    if (fs.existsSync(YTDLP_BIN) && ytdlpBinOk !== false)
+      return { bin: YTDLP_BIN, prefix: [], impersonate: true };
+    if (hasBin('yt-dlp')) return { bin: 'yt-dlp', prefix: [], impersonate: false };
     if (fs.existsSync(YTDLP_PATH) && hasBin('python3'))
-      return { bin: 'python3', prefix: [YTDLP_PATH] };
+      return { bin: 'python3', prefix: [YTDLP_PATH], impersonate: false };
     return null;
   }
+  const runCheck = (bin, args) => new Promise(resolve => {
+    execFile(bin, args, { timeout: 30000 }, (err, stdout) =>
+      resolve(!err && String(stdout || '').trim().length > 0));
+  });
   async function ensureYtDlp() {
-    const readyCmd = ytdlpCmd();
-    if (readyCmd) return readyCmd;
     if (ytdlpInstalling) return ytdlpInstalling;
     ytdlpInstalling = (async () => {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      // 独立版缺失或超过 14 天：(重)下载最新版（站点反爬变得快，旧引擎最容易全挂）
+      let needBin = !fs.existsSync(YTDLP_BIN) && !hasBin('yt-dlp'); // 系统已装 yt-dlp 就用系统的
+      if (!needBin && fs.existsSync(YTDLP_BIN)) {
+        try { needBin = Date.now() - fs.statSync(YTDLP_BIN).mtimeMs > 14 * 864e5; } catch { needBin = true; }
+      }
+      if (needBin) {
+        console.log('下载 yt-dlp 独立版解析引擎…');
+        const tmp = YTDLP_BIN + '.tmp';
+        if (await fetchToFile(YTDLP_BIN_URL, tmp, 300000)) {
+          try { fs.chmodSync(tmp, 0o755); } catch {}
+          if (await runCheck(tmp, ['--version'])) {
+            fs.renameSync(tmp, YTDLP_BIN); ytdlpBinOk = true;
+          } else { fs.rmSync(tmp, { force: true }); ytdlpBinOk = false; }
+        } else fs.rmSync(tmp, { force: true });
+      }
+      if (fs.existsSync(YTDLP_BIN) && ytdlpBinOk === null)
+        ytdlpBinOk = await runCheck(YTDLP_BIN, ['--version']);
+      let cmd = ytdlpCmd();
+      if (cmd) { console.log('yt-dlp 就绪' + (cmd.impersonate ? '（独立版，带浏览器指纹）' : '')); return cmd; }
+      // 退路：zipapp + python3
       if (!hasBin('python3')) {
         console.log('安装 python3（yt-dlp 运行需要）…');
         await new Promise(r => execFile('bash', ['-c',
@@ -1681,19 +1711,69 @@ module.exports = function createOffline(deps) {
       }
       if (!fs.existsSync(YTDLP_PATH)) {
         console.log('下载 yt-dlp 解析引擎…');
-        fs.mkdirSync(DATA_DIR, { recursive: true });
         const tmp = YTDLP_PATH + '.tmp';
-        if (await fetchToFile(YTDLP_URL, tmp)) {
+        if (await fetchToFile(YTDLP_URL, tmp, 120000)) {
           fs.renameSync(tmp, YTDLP_PATH);
           try { fs.chmodSync(YTDLP_PATH, 0o755); } catch {}
         } else fs.rmSync(tmp, { force: true });
       }
-      const cmd = ytdlpCmd();
-      if (!cmd) throw new Error('视频解析引擎安装失败（python3/yt-dlp 没装上），稍后重试');
+      cmd = ytdlpCmd();
+      if (!cmd) throw new Error('视频解析引擎安装失败（yt-dlp 没装上），稍后重试');
       console.log('yt-dlp 就绪');
       return cmd;
     })().finally(() => { ytdlpInstalling = null; });
     return ytdlpInstalling;
+  }
+  // 短链还原：vm/vt.tiktok.com、b23.tv、t.co 等跟跳转拿到完整播放页地址。
+  // 短链在机房 IP 下常被跳到首页（yt-dlp 报 Unsupported URL），先还原再解析。
+  async function resolveShortLink(url) {
+    let host = '';
+    try { host = new URL(url).hostname.toLowerCase(); } catch { return url; }
+    if (!/^(vm|vt)\.tiktok\.com$|^b23\.tv$|^t\.co$|^dai\.ly$|^fb\.watch$/.test(host)) return url;
+    let cur = url;
+    for (let i = 0; i < 5; i++) {
+      try {
+        const r = await fetch(cur, { redirect: 'manual', signal: AbortSignal.timeout(15000),
+          headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1' } });
+        const loc = r.headers.get('location');
+        try { await r.body?.cancel(); } catch {}
+        if (!loc) break;
+        cur = new URL(loc, cur).toString();
+        if (/tiktok\.com\/@[^/]+\/video\/\d+/.test(cur) || /bilibili\.com\/video\//.test(cur)) break;
+      } catch { break; }
+    }
+    // 跳到首页 = 短链被站点拦了，还原失败就用原地址让解析报错说清
+    try {
+      const u = new URL(cur);
+      if ((u.hostname.endsWith('tiktok.com') && (u.pathname === '/' || u.pathname === ''))) return url;
+    } catch {}
+    return cur;
+  }
+  // 西瓜/抖音匿名会话：现取分享页 Set-Cookie（无登录信息）写 Netscape 文件给 yt-dlp。
+  // 海外 IP 下分享页 item_list 为空（is_oversea），那是地区限制，明确报出来不硬绕。
+  async function anonCookieFile(url, dir) {
+    const share = videoSite.normalizeVideoUrl(url);
+    const r = await fetch(share, { signal: AbortSignal.timeout(20000),
+      headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1' } });
+    const text = await r.text().catch(() => '');
+    if (/"is_oversea":1/.test(text) && /"item_list":\[\]/.test(text))
+      throw new Error('西瓜/抖音对海外服务器不给公开数据（海外 IP 返回空数据），不是你的账号问题。当前服务器在华盛顿，这类国内站公开视频也解析不了；换 B站/YouTube/TikTok 等地址，或用直链/磁力');
+    const cookies = typeof r.headers.getSetCookie === 'function' ? r.headers.getSetCookie() : [];
+    if (!cookies.length) return null;
+    const lines = ['# Netscape HTTP Cookie File'];
+    for (const c of cookies) {
+      const [pair] = c.split(';');
+      const eq = pair.indexOf('=');
+      if (eq < 1) continue;
+      const name = pair.slice(0, eq).trim(), value = pair.slice(eq + 1).trim();
+      for (const dom of ['.iesdouyin.com', '.douyin.com', '.ixigua.com'])
+        lines.push([dom, 'TRUE', '/', 'TRUE', '1893456000', name, value].join('\t'));
+    }
+    if (lines.length < 2) return null;
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'anon-cookies.txt');
+    fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600 });
+    return file;
   }
   const ffmpegPath = () => {
     const local = path.join(DATA_DIR, 'ffmpeg', 'ffmpeg');
@@ -1742,16 +1822,37 @@ module.exports = function createOffline(deps) {
       await taskStore.update(task.id, { status: 'downloading',
         error: '来源 ' + videoSite.sourceOf(task.link).icon + ' ' + videoSite.sourceOf(task.link).label + ' · 解析中（只公开、无 DRM、无需登录）…' }).catch(() => {});
       const cmd = await ensureYtDlp();
-      // 1) 先解析元数据把关：DRM/付费/私密/需登录/直播直接拒绝，不硬下
-      const probePromise = spawnYtDlp(cmd,
-        ['-J', '--skip-download', '-f', videoSite.formatSelector({ hasFfmpeg: !!ffmpegPath() }),
-          ...videoSite.baseArgs(task.link)], { timeoutMs: 120000 });
-      handle.child = spawnYtDlp.lastChild;
-      const probe = await probePromise;
-      if (probe.code !== 0) throw new Error(videoSite.mapYtDlpError(probe.err));
-      let meta;
-      try { meta = JSON.parse(probe.out); }
-      catch { throw new Error('视频网站解析结果读不懂，换单个视频地址再试'); }
+      // 1) 先解析元数据把关：DRM/付费/私密/需登录/直播直接拒绝，不硬下。
+      // 机房 IP 常被站点当机器人（YouTube/TikTok 实测只有 X/IG 能过）：
+      // 依次换公开策略重试（node JS 运行时、YouTube 公开客户端、浏览器指纹、
+      // 西瓜/抖音匿名会话），哪种探通下载就用哪种；硬拒绝不重试。
+      const resolved = await resolveShortLink(task.link);
+      const attempts = videoSite.probeAttempts(resolved, { impersonate: !!cmd.impersonate });
+      let meta = null, win = null, lastErr = '';
+      for (const att of attempts) {
+        const extra = [...att.extra];
+        if (att.anonCookie) {
+          const cookieFile = await anonCookieFile(att.url, dir); // 海外空数据在这里明确抛
+          if (cookieFile) extra.push('--cookies', cookieFile);
+        }
+        await taskStore.update(task.id, { status: 'downloading',
+          error: '来源 ' + videoSite.sourceOf(task.link).icon + ' ' + videoSite.sourceOf(task.link).label +
+            ' · 解析中（' + att.label + '，只公开、无 DRM、无需登录）…' }).catch(() => {});
+        const probePromise = spawnYtDlp(cmd,
+          ['-J', '--skip-download', '-f', videoSite.formatSelector({ hasFfmpeg: !!ffmpegPath() }),
+            ...videoSite.baseArgs(att.url, { nodePath: process.execPath, extra })], { timeoutMs: 120000 });
+        handle.child = spawnYtDlp.lastChild;
+        const probe = await probePromise;
+        if (probe.code === 0) {
+          try { meta = JSON.parse(probe.out); } catch { meta = null; }
+          if (meta) { win = { url: att.url, extra }; break; }
+          lastErr = '视频网站解析结果读不懂，换单个视频地址再试';
+          continue;
+        }
+        lastErr = videoSite.mapYtDlpError(probe.err);
+        if (!videoSite.isRetryableProbeError(probe.err)) throw new Error(lastErr);
+      }
+      if (!meta || !win) throw new Error(lastErr || '视频解析失败，稍后重试');
       if (meta && meta._type === 'playlist' && Array.isArray(meta.entries) && meta.entries[0])
         meta = meta.entries[0];
       videoSite.assertPublicMeta(meta);
@@ -1776,7 +1877,7 @@ module.exports = function createOffline(deps) {
         const dlPromise = spawnYtDlp(cmd,
           ['-f', videoSite.formatSelector({ single: true }), '--newline',
             '--progress-template', 'download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
-            '-o', '-', ...videoSite.baseArgs(task.link)],
+            '-o', '-', ...videoSite.baseArgs(win.url, { nodePath: process.execPath, extra: win.extra })],
           { onStdout: d => { writeChain = writeChain.then(() => uploader.write(d)).catch(e => { writeErr = e; }); },
             onLine: l => { const pr = videoSite.parseProgressLine(l);
               if (pr) taskStore.update(task.id, { progress: pr.percent,
@@ -1800,7 +1901,7 @@ module.exports = function createOffline(deps) {
         '--progress-template', 'download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
         '-o', outTpl];
       if (ff) args.push('--ffmpeg-location', ff);
-      args.push(...videoSite.baseArgs(task.link));
+      args.push(...videoSite.baseArgs(win.url, { nodePath: process.execPath, extra: win.extra }));
       let lastNoteAt = 0;
       const dlPromise = spawnYtDlp(cmd, args, {
         onLine: l => {
@@ -2433,7 +2534,7 @@ module.exports = function createOffline(deps) {
       });
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
-    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), error: state.error || undefined,
+    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
