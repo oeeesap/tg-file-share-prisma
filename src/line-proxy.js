@@ -96,7 +96,7 @@ function createLineServer({ target, secret }) {
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
       let i = 0;
       const t = setInterval(() => {
-        res.write('chunk' + i + ' ' + Date.now() + '\n');
+        res.write('chunk' + i + ' ' + Date.now() + '\n' + 'x'.repeat(65536) + '\n');
         if (++i >= 4) { clearInterval(t); res.end(); }
       }, 500);
       return;
