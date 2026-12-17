@@ -247,9 +247,10 @@ function probeAttempts(raw, { impersonate = false, lineProxy = null } = {}) {
   if (lineProxy && lineProxy.secret && Array.isArray(lineProxy.hosts)) {
     for (const l of lineProxy.hosts) {
       if (!l || !l.host) continue;
-      // extra 由上层填本地隧道代理地址（--proxy http://127.0.0.1:端口），
-      // 隧道经线路 wss 出网；这里只记线路域名
-      lineAttempts.push({ label: '线路解析·' + (l.name || l.host), url, extra: [], lineHost: l.host });
+      // 8443 是 tls-only TCP 模式端口：CONNECT 原样透传到线路实例
+      // （443 http 模式网关拦 CONNECT 实测 405、剥 upgrade、缓冲响应）
+      lineAttempts.push({ label: '线路解析·' + (l.name || l.host), url,
+        extra: ['--proxy', `https://tgfs:${encodeURIComponent(lineProxy.secret)}@${l.host}:8443`] });
     }
   }
   const attempts = [{ label: '默认解析', url, extra: [] }];

@@ -5,7 +5,8 @@
  * 为什么需要：源站（华盛顿）机房 IP 被 YouTube/TikTok 当机器人拦，
  * 公开视频也解析不了。自带线路（新加坡/法兰克福/达拉斯/旧金山）是
  * 不同地区、不同 IP 的小实例，在线路上开一个带鉴权的 HTTP 转发代理，
- * yt-dlp 用 --proxy https://tgfs:<密钥>@<线路域名> 经线路出口解析/下载，
+ * yt-dlp 用 --proxy https://tgfs:<密钥>@<线路域名>:8443 经线路出口解析/下载
+ * （8443 tls-only TCP 模式透传 CONNECT；443 http 模式拦 CONNECT/剥 upgrade/缓冲），
  * 换个 IP 往往就通了。只解析公开无 DRM 内容的规矩在 video-site.js 把关，
  * 这里只负责转发字节，不带账号/cookies、不绕 DRM/付费/地区限制
  * （线路所在地区看不了的，站点照样拒绝，如实报错）。
@@ -21,7 +22,6 @@ const https = require('https');
 const net = require('net');
 const dns = require('dns').promises;
 const crypto = require('crypto');
-const { attachTunnelServer } = require('./ws-tunnel');
 
 const isPrivateIp = ip => {
   const s = String(ip || '');
@@ -92,15 +92,6 @@ function attachConnectProxy(server, secret) {
 function createLineServer({ target, secret }) {
   const TARGET = String(target || '').replace(/\/$/, '');
   const server = http.createServer((req, res) => {
-    if (req.url === '/line-stream-test') {
-      res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
-      let i = 0;
-      const t = setInterval(() => {
-        res.write('chunk' + i + ' ' + Date.now() + '\n' + 'x'.repeat(65536) + '\n');
-        if (++i >= 4) { clearInterval(t); res.end(); }
-      }, 500);
-      return;
-    }
     // 普通 http 转发请求（绝对地址）：带鉴权才转发到目标站（yt-dlp 拉 http 资源时用）
     if (/^http:\/\//i.test(req.url || '')) {
       if (!proxyAuthOk(req, secret)) { res.writeHead(407); return res.end('proxy auth required'); }
@@ -129,8 +120,6 @@ function createLineServer({ target, secret }) {
     req.pipe(up);
   });
   attachConnectProxy(server, secret);
-  // 网关拦 CONNECT 时走 wss 隧道（/tunnel，同一密钥鉴权）
-  if (secret) attachTunnelServer(server, secret, checkTarget);
   return server;
 }
 

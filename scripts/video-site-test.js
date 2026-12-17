@@ -93,7 +93,7 @@ assert.ok(cnAtt.some(a => a.anonCookie), '西瓜应有匿名会话尝试');
 // 线路出口解析：YouTube/TikTok 线路尝试排在客户端/指纹前面，其他站排后面
 const lp = { secret: 's3cret', hosts: [{ name: '新加坡', host: 'sin.example.app' }, { name: '法兰克福', host: 'fra.example.app' }] };
 const ytLine = vs.probeAttempts('https://www.youtube.com/watch?v=x', { impersonate: true, lineProxy: lp });
-assert.ok(ytLine[1].label.includes('新加坡') && ytLine[1].lineHost === 'sin.example.app',
+assert.ok(ytLine[1].label.includes('新加坡') && ytLine[1].extra.join(' ').includes('--proxy https://tgfs:s3cret@sin.example.app:8443'),
   'YouTube 应紧跟默认走线路出口');
 assert.ok(ytLine.findIndex(a => a.label.includes('法兰克福')) < ytLine.findIndex(a => a.extra.join(' ').includes('android_vr')),
   '线路尝试应在公开客户端前面');
@@ -101,7 +101,7 @@ const ttLine = vs.probeAttempts('https://www.tiktok.com/@u/video/123', { imperso
 assert.ok(ttLine[1].label.includes('线路解析'), 'TikTok 应紧跟默认走线路出口');
 const xLine = vs.probeAttempts('https://x.com/u/status/1', { impersonate: true, lineProxy: lp });
 assert.ok(xLine[xLine.length - 1].label.includes('线路解析'), 'X 本机能通，线路尝试排最后');
-assert.ok(!vs.probeAttempts('https://www.youtube.com/watch?v=x', {}).some(a => a.lineHost),
+assert.ok(!vs.probeAttempts('https://www.youtube.com/watch?v=x', {}).some(a => a.extra.includes('--proxy')),
   '没配线路密钥不走线路');
 assert.ok(vs.baseArgs('https://x/', { nodePath: '/usr/bin/node' }).join(' ').includes('--js-runtimes node:/usr/bin/node'),
   '应启用 node JS 运行时');
