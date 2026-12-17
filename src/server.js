@@ -183,6 +183,24 @@ async function playLinesWithIp() {
     return geo ? { ...l, ip, cc: geo.cc, country: geo.country || l.country, city: geo.city } : { ...l, ip };
   }));
 }
+// 下载线路选择：本机直连（默认）或经自定义/VPS 线路反代取源（只对 http/https 直链生效；
+// 磁力/种子/电驴是 P2P 直连本机找源，线路不生效，面板上已注明）。选择存 cfg，重启不丢。
+function downloadLine() {
+  const id = String(cfg.downloadLineId || 'local');
+  if (id === 'local') return null;
+  return customLines().find(l => l.id === id) || null;
+}
+const dlFetchSig = (url, exp) => crypto.createHmac('sha256', ADMIN_PASSWORD || 'tgfs-dl')
+  .update('dl-fetch:' + exp + ':' + url).digest('hex');
+// 直链取源地址：选了线路就改走 https://<线路域名>/dl-fetch?u=…（签名防被当开放代理偷流量，7 天有效）；
+// 没选/本机/非 http 原样返回，现有下载不受影响。
+function downloadFetchUrl(url) {
+  const line = downloadLine();
+  if (!line || !/^https?:\/\//i.test(String(url || ''))) return url;
+  const exp = Date.now() + 7 * 24 * 3600 * 1000;
+  const u = Buffer.from(String(url)).toString('base64url');
+  return `https://${line.host}/dl-fetch?u=${u}&exp=${exp}&sig=${dlFetchSig(String(url), exp)}`;
+}
 const PROXY_TO = String(process.env.PROXY_TO || '').replace(/\/$/, '');
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 2048); // 网页分片上传上限，默认 2GB
 const CHUNK_MB = 4; // 每片 4MB：Unikraft 网关 openresty 请求体上限约 8MB，8MB 分片加 multipart 开销必 413（2026-12-16 实测 7.5MB 通、8MB 413）；4MB 手机也更稳，前端遇 413 还会自动对半切
@@ -431,6 +449,7 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
 const offline = require('./offline')({
   DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare, sendChunkToTelegram,
   notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg, getNotifyChatId: notifyChatId,
+  downloadFetchUrl, getDownloadLineName: () => (downloadLine() ? downloadLine().name : '本机'),
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -685,6 +704,9 @@ app.get('/', requireAuthPage, async (req, res) => {
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
     <div class="card"><div class="sec"><span class="chip">⚡</span>离线下载<small>磁力 · 电驴 · 直链</small></div>
+    <label><small>下载线路（只对 http/https 直链生效；磁力/种子/电驴是 P2P 直连本机找源，选线路也不生效）</small></label>
+    <select id="dlLine"><option value="local"${downloadLine() ? '' : ' selected'}>本机直连（华盛顿源站）</option>${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</select>
+    <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链经这条线路反代取源' : '本机直连'}。切换只影响之后新开始/重试的直链任务，正在下的不断。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；上限 ${MAX_MB}MB。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
@@ -697,6 +719,10 @@ app.get('/', requireAuthPage, async (req, res) => {
     <script>const CHUNK=${CHUNK_BYTES};
     const $=id=>document.getElementById(id);
     const f=$('f'),out=$('out'),of=$('of'),tf=$('tf'),oout=$('oout'),otasks=$('otasks'),otaskerr=$('otaskerr'),linkInput=$('linkInput');
+    const dlLine=$('dlLine');if(dlLine)dlLine.onchange=async()=>{const o=$('dlLineOut');o.textContent='保存下载线路…';
+      try{const r=await fetch('/api/download-line',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:dlLine.value})});
+      const j=await r.json().catch(()=>({}));o.textContent=j.ok?('✅ 下载线路已切换：'+j.name+'（直链生效，磁力/电驴仍本机直连）'):('❌ '+(j.error||'保存失败'));}
+      catch(e){o.textContent='❌ '+e.message}};
     f.onsubmit=async e=>{e.preventDefault();const file=f.file.files[0];if(!file)return;
     const chunks=[];let done=0;
     const up=async(start,end,idx,total)=>{ // 遇 413 自动对半切小再传，网关上限再低也能过
@@ -1358,6 +1384,46 @@ app.get('/ping', (req, res) => {
   res.json({ ok: true, t: Date.now() });
 });
 
+// 下载线路选择保存（面板下拉，登录后可改）
+app.post('/api/download-line', requireAuthApi, (req, res) => {
+  const id = String(req.body?.id || 'local');
+  if (id !== 'local' && !customLines().some(l => l.id === id))
+    return res.status(400).json({ error: '这条线路不存在，先在设置里添加自定义线路' });
+  cfg.downloadLineId = id;
+  try { saveCfg(); } catch {}
+  backupConfigToDb().catch(() => {});
+  res.json({ ok: true, id, name: downloadLine() ? downloadLine().name : '本机直连' });
+});
+// 直链经线路反代取源：线路域名把 /dl-fetch 转发回源站，这里验签名后向源地址取流（Range 透传，断点续传不断）。
+// 签名绑定原地址+过期时间，防被当开放代理；只允许 http/https 公网地址（内网拦截，防 SSRF）。
+app.all('/dl-fetch', async (req, res) => {
+  try {
+    const url = Buffer.from(String(req.query.u || ''), 'base64url').toString('utf8');
+    const exp = Number(req.query.exp || 0);
+    if (!url || !exp || exp < Date.now() || String(req.query.sig || '') !== dlFetchSig(url, exp))
+      return res.status(403).send('链接签名无效或已过期');
+    const u = new URL(url);
+    if (!/^https?:$/.test(u.protocol)) return res.status(400).send('只支持 http/https 直链');
+    const host = u.hostname.toLowerCase();
+    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') ||
+        /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host))
+      return res.status(400).send('不能取内网地址');
+    const headers = { 'User-Agent': 'Mozilla/5.0' };
+    if (req.headers.range) headers.Range = req.headers.range;
+    if (req.headers['if-range']) headers['If-Range'] = req.headers['if-range'];
+    const r = await fetch(url, { method: req.method === 'HEAD' ? 'HEAD' : 'GET', headers, redirect: 'follow' });
+    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition', 'etag', 'last-modified']) {
+      const v = r.headers.get(h); if (v) res.setHeader(h, v);
+    }
+    res.status(r.status);
+    if (req.method === 'HEAD' || !r.body) return res.end();
+    const reader = r.body.getReader();
+    req.on('close', () => reader.cancel().catch(() => {}));
+    for (;;) { const { done, value } = await reader.read(); if (done) break; if (!res.write(Buffer.from(value))) await new Promise(r2 => res.once('drain', r2)); }
+    res.end();
+  } catch (e) { if (!res.headersSent) res.status(502).send('取源失败：' + e.message); else res.end(); }
+});
+
 app.get('/health', async (req, res) => {
   // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
   const tasks = await offline.listTasks().catch(() => []);
@@ -1376,6 +1442,7 @@ app.get('/health', async (req, res) => {
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     transcode: transcode.health(),
     webhookHost: webhookBoundHost || cfg.publicHost || null, customLines: customLines().length,
+    downloadLine: downloadLine() ? downloadLine().name : 'local',
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
     uptimeS: Math.round(process.uptime()),
@@ -1709,7 +1776,7 @@ async function backupConfigToDb() {
   if (!prisma || !BOT_TOKEN) return;
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
   const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
-    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '', customLines: cfg.customLines || [],
+    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] });
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
@@ -1733,6 +1800,7 @@ async function syncConfigWithDb() {
         cfg.customLines = [...cur, ...saved.customLines.filter(l => !hosts.has(String(l.host).toLowerCase()) && !deletedHosts.has(String(l.host).toLowerCase()))].slice(0, 10);
         try { saveCfg(); } catch {}
       }
+      if (!cfg.downloadLineId && saved?.downloadLineId) cfg.downloadLineId = saved.downloadLineId;
       ensureSeedCustomLine();
       await backupConfigToDb();
     } else {
@@ -1770,4 +1838,4 @@ if (require.main === module) {
     .finally(() =>
     app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY}`)));
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, parseLineGeo, lineGeo, playLinesWithIp };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadFetchUrl, dlFetchSig };

@@ -162,6 +162,9 @@ class EvictStore {
 module.exports = function createOffline(deps) {
   const { DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare,
     sendChunkToTelegram, notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg, getNotifyChatId } = deps;
+  // 下载线路：http/https 直链经所选线路反代取源（server 注入签名地址）；磁力/种子/电驴 P2P 直连本机，线路不生效
+  const fetchUrl = url => (deps.downloadFetchUrl ? deps.downloadFetchUrl(url) : url);
+  const dlLineName = () => (deps.getDownloadLineName ? deps.getDownloadLineName() : '本机');
   const notifyId = chatId => chatId || (getNotifyChatId ? getNotifyChatId() : null); // 重启恢复的任务没带 chatId，完成消息发用户私聊而非存档频道
   const getPrisma = deps.getPrisma;
   const ready = deps.ready; // () => {ok, error}
@@ -868,7 +871,7 @@ module.exports = function createOffline(deps) {
       let fileName = task.name;
       if (/^https?:/i.test(task.link)) {
         try {
-          const h = await fetch(task.link, { method: 'HEAD', redirect: 'follow', signal: AbortSignal.timeout(20000) });
+          const h = await fetch(fetchUrl(task.link), { method: 'HEAD', redirect: 'follow', signal: AbortSignal.timeout(20000) });
           const len = Number(h.headers.get('content-length')) || null;
           if (len) total = len;
           const cd = h.headers.get('content-disposition') || '';
@@ -886,13 +889,13 @@ module.exports = function createOffline(deps) {
       }
       task.name = fileName; if (total) task.size = total;
       await taskStore.update(task.id, { mode: 'stream', name: fileName, size: total,
-        error: `边下边转存中：直链流式下载，满 4MB 转存电报${uploaded ? '，从已转存 ' + fmtMB(uploaded) + ' 续传' : ''}` });
+        error: `边下边转存中：直链流式下载（线路：${dlLineName()}），满 4MB 转存电报${uploaded ? '，从已转存 ' + fmtMB(uploaded) + ' 续传' : ''}` });
       let uploader = new ChunkUploader(task, fileName, total, { chunks, uploaded });
       if (uploader.gapUnknown) {
         await taskStore.update(task.id, { error: '发现一整片分片记录丢失，正在定位缺口只补那一片（已转存分片不重传）…' });
         await repairGap(uploader, async i => {
           const start = i * CHUNK_BYTES;
-          const r = await fetch(task.link, { redirect: 'follow',
+          const r = await fetch(fetchUrl(task.link), { redirect: 'follow',
             headers: { Range: `bytes=${start}-${start + CHUNK_BYTES - 1}` },
             signal: AbortSignal.timeout(120000) });
           if (r.status !== 206) throw new Error('服务器不支持 Range，定位不了缺口，已中止避免生成损坏文件');
@@ -910,7 +913,7 @@ module.exports = function createOffline(deps) {
           } else {
             const ac = new AbortController(); handle.abort = ac;
             const headers = uploader.uploaded > 0 ? { Range: `bytes=${uploader.uploaded}-` } : {};
-            const r = await fetch(task.link, { redirect: 'follow', headers, signal: ac.signal });
+            const r = await fetch(fetchUrl(task.link), { redirect: 'follow', headers, signal: ac.signal });
             if (r.status === 416 && total && uploader.uploaded >= total) break; // 已下完
             if (!r.ok) throw new Error('直链返回 ' + r.status + (r.status === 403 || r.status === 401 ? '（服务器要登录授权，这个地址下不了）' : ''));
             if (uploader.uploaded > 0 && r.status === 200) {
@@ -1343,6 +1346,7 @@ module.exports = function createOffline(deps) {
       taskStore.update(task.id, { progress: 0,
         error: '找源/获取文件信息中：还没开始下文件，拿到文件大小先查空间够不够' }).catch(() => {});
     }
+    if (task.kind === 'http' && /^https?:/i.test(input)) input = fetchUrl(input); // 直链经所选下载线路取源
     args.push(input);
     if (task.kind === 'http') args.splice(args.length - 1, 0, '--out=' + task.name.replace(/[\\/]/g, '_'));
     const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1505,7 +1509,7 @@ module.exports = function createOffline(deps) {
     fs.mkdirSync(dir, { recursive: true });
     const dest = path.join(dir, task.name.replace(/[\\/]/g, '_'));
     try {
-      const r = await fetch(task.link, { redirect: 'follow' });
+      const r = await fetch(fetchUrl(task.link), { redirect: 'follow' });
       if (!r.ok) throw new Error('直链返回 ' + r.status);
       const total = Number(r.headers.get('content-length')) || task.size || 0;
       if (total > MAX_MB * 1024 * 1024) throw new Error('文件超过上限 ' + MAX_MB + 'MB');
