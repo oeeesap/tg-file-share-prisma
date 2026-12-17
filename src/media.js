@@ -68,4 +68,24 @@ function planChunks(sizes, start, end) {
   }
   return plan;
 }
-module.exports = { MIME_BY_EXT, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks };
+/** 边读边写一片的 [offset, offset+length)：上游支持 Range 时 offset 传 0；
+ *  不支持时流式跳过 offset，不等整片下完才吐第一字节（旧版 arrayBuffer
+ *  整片下载完才写，首字节/拖动要多等一整片 4MB 的时间）。
+ *  write(buf) 返回 Promise（背压）；返回实际写出字节数。 */
+async function pipeSlice(reader, offset, length, write) {
+  let skip = offset, remain = length, written = 0;
+  while (remain > 0) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    let buf = Buffer.from(value);
+    if (skip > 0) {
+      if (buf.length <= skip) { skip -= buf.length; continue; }
+      buf = buf.subarray(skip); skip = 0;
+    }
+    if (buf.length > remain) buf = buf.subarray(0, remain);
+    remain -= buf.length; written += buf.length;
+    await write(buf);
+  }
+  return written;
+}
+module.exports = { MIME_BY_EXT, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice };

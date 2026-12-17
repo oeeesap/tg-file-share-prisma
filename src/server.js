@@ -13,7 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const multer = require('multer');
-const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks } = require('./media');
+const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
 const { createTraffic } = require('./traffic');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('./dual');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
@@ -505,20 +505,38 @@ async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks 
  *  getFile 下载地址短时缓存 45 分钟：播放器每次 Range/拖进度都来取片，
  *  不缓存的话每片都要多一趟 getFile 往返，首帧和拖动都慢半拍。 */
 const filePathCache = new Map(); // fileId -> {path, exp}
-async function fetchTelegramChunk(fileId, chatIdRaw, messageId, backup) {
+// range={start,end} 时只向电报取需要的字节（播放探头/拖动不用整片 4MB 拉下来）；
+// 电报不支持 Range 回 200 时 r._rangeHonored=false，调用方流式跳过 offset。
+// signal 用于播放器断开时取消预取，别白占带宽和连接。
+async function fetchTelegramChunk(fileId, chatIdRaw, messageId, backup, range, signal) {
   const tryGet = async id => {
+    const headers = {};
+    if (range) headers.Range = `bytes=${range.start}-${range.end}`;
+    const opts = { headers, ...(signal ? { signal } : {}) };
+    const accept = r => {
+      if (!r || !(r.status === 200 || r.status === 206)) return null;
+      r._rangeHonored = !!range && r.status === 206;
+      return r;
+    };
     const cached = filePathCache.get(id);
     if (cached && cached.exp > Date.now()) {
-      const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${cached.path}`).catch(() => null);
-      if (r?.ok) return r;
+      const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${cached.path}`, opts).catch(() => null);
+      if (accept(r)) return r;
+      if (r && r.status === 416 && range) // 记录大小与实际不符：退回整片取，调用方切片
+        return accept(await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${cached.path}`,
+          { ...(signal ? { signal } : {}) }).catch(() => null));
       filePathCache.delete(id); // 地址过期/失效，清掉走正常 getFile
     }
     const j = await tg('getFile', { file_id: id });
     if (!j?.ok) return null;
     filePathCache.set(id, { path: j.result.file_path, exp: Date.now() + 45 * 60 * 1000 });
     if (filePathCache.size > 2000) filePathCache.clear();
-    const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${j.result.file_path}`);
-    return r.ok ? r : null;
+    const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${j.result.file_path}`, opts);
+    if (accept(r)) return r;
+    if (r.status === 416 && range)
+      return accept(await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${j.result.file_path}`,
+        { ...(signal ? { signal } : {}) }).catch(() => null));
+    return null;
   };
   // 双频道：主位置和备份位置都试。先用现成 file_id（便宜），
   // 都不行再逐个用原消息 copyMessage 恢复（换 bot 后 file_id 全失效、
@@ -1287,9 +1305,9 @@ app.get('/s/:code', async (req, res) => {
   // 播放设置（分辨率/音画同步/音量/家庭影院）折叠式：点标题展开，不占地方，记住开合状态
   const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（兼容档/分辨率 · 音画同步 · 音量 · 家庭影院）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
   const player = kind === 'video'
-    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></video></div>`
+    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="auto" src="/p/${row.shortCode}"></video></div>`
     : kind === 'audio'
-    ? `<audio id="player" controls crossorigin="anonymous" preload="metadata" src="/p/${row.shortCode}"></audio>`
+    ? `<audio id="player" controls crossorigin="anonymous" preload="auto" src="/p/${row.shortCode}"></audio>`
     : kind === 'image'
     ? `<img class="preview" alt="${esc(row.fileName)}" src="/p/${row.shortCode}">`
     : '';
@@ -1516,7 +1534,7 @@ app.get('/s/:code', async (req, res) => {
       const linebarEl=document.getElementById('linebar');
       if(linebarEl)linebarEl.addEventListener('click',()=>{if(syncAudio)setTimeout(()=>{syncAudio.src=player.src;syncAudio.load();},50);});
       // YouTube 式缓冲/卡顿自恢复：浏览器用 Range 分段预取（等效 MSE 分段拉取，
-      // 但音视频同轨原生解码，iOS 也能播）；显示已缓冲秒数，卡住超 10 秒自动
+      // 但音视频同轨原生解码，iOS 也能播）；显示已缓冲秒数，卡住超 6 秒自动
       // 同地址同进度重连一次（最多 3 次），不降清晰度、不切线路。
       const bufnow=document.getElementById('bufnow');
       const bufLabel=()=>{if(!bufnow)return;let ahead=0;
@@ -1538,7 +1556,7 @@ app.get('/s/:code', async (req, res) => {
           player.src=src;player.load();
           player.addEventListener('loadedmetadata',function h(){player.removeEventListener('loadedmetadata',h);
             try{player.currentTime=t;}catch{}player.play().catch(()=>{});});
-        },10000);
+        },6000);
       });
       player.addEventListener('playing',()=>{if(stallTimer){clearTimeout(stallTimer);stallTimer=null;}bufLabel();});
     }</script>`));
@@ -1551,19 +1569,39 @@ app.get('/api/variants/:code', async (req, res) => {
   res.json({ ok: true, variants: variants.map(v => ({ quality: v.quality, status: v.status,
     progress: v.progress || 0, size: v.size != null ? String(v.size) : null, error: v.error || '' })) });
 });
+// 播放热路径缓存：播放器一次播放发很多 Range 请求，每次都查 Prisma（新加坡）
+// 会给每次拖动/续播加一趟跨区往返。分享记录和已生成档位 60 秒内复用。
+const playRowCache = new Map(); // code -> {row, exp}
+async function playRow(code) {
+  const c = playRowCache.get(code);
+  if (c && c.exp > Date.now()) return c.row;
+  const row = await store.byCode(code).catch(() => null);
+  if (row) {
+    playRowCache.set(code, { row, exp: Date.now() + 60000 });
+    if (playRowCache.size > 500) playRowCache.clear();
+  }
+  return row;
+}
+const variantCache = new Map(); // code:q -> {vs, exp}
 /** ?q=720/480 时换成该档位的分片/大小；没生成好返回 {error}。原画返回 null 用原记录。 */
 async function variantSource(row, req) {
   const q = Number(req.query.q || 0);
   if (!q) return null;
   if (!transcode.QUALITIES.includes(q)) return { error: '不支持的分辨率档位' };
+  const ck = `${row.shortCode}:${q}`;
+  const cachedVs = variantCache.get(ck);
+  if (cachedVs && cachedVs.exp > Date.now()) return cachedVs.vs;
   const v = await transcode.getVariant(row.shortCode, q).catch(() => null);
   if (!v || v.status !== 'done')
     return { error: v?.status === 'skipped' ? (q === 1080 ? '原画已兼容，不用兼容档' : `原画分辨率更低，没有 ${q}p 档`) : `${q === 1080 ? '兼容档' : q + 'p'} 还在生成中，稍后再试` };
   let chunks = null;
   try { chunks = JSON.parse(v.chunksJson || 'null'); } catch {}
   if (!Array.isArray(chunks) || !chunks.length) return { error: `${q}p 记录不完整` };
-  return { chunks, size: v.size, quality: q,
+  const vs = { chunks, size: v.size, quality: q,
     fileName: String(row.fileName || 'video').replace(/\.[a-z0-9]+$/i, '') + (q === 1080 ? '_兼容档.mp4' : `_${q}p.mp4`) };
+  variantCache.set(ck, { vs, exp: Date.now() + 60000 });
+  if (variantCache.size > 500) variantCache.clear();
+  return vs;
 }
 
 app.get('/d/:code', async (req, res) => {
@@ -1597,7 +1635,7 @@ app.get('/d/:code', async (req, res) => {
 // 跨分片定位只取需要的片、片内切片流式输出，不整文件载入内存；/d/ 下载保持原样。
 app.all('/p/:code', async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).send('method not allowed');
-  const row = await store.byCode(req.params.code).catch(() => null);
+  const row = await playRow(req.params.code);
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date())) return res.status(404).send('not found');
   if (!BOT_TOKEN) return res.status(500).send('BOT_TOKEN not configured');
   const vs = await variantSource(row, req);
@@ -1611,9 +1649,13 @@ app.all('/p/:code', async (req, res) => {
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Access-Control-Allow-Origin', '*'); // 跨线路播放+WebAudio 接管不被静音
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
-  // 内容不变（分片不可变）：允许浏览器/播放器缓存，拖回已播位置不用重新取片
-  res.setHeader('Cache-Control', 'public, max-age=3600');
-  res.setHeader('ETag', `"${row.shortCode}-${vs?.quality || 'orig'}-${total}"`);
+  // 内容不变（分片不可变）：允许浏览器/播放器缓存，拖回已播位置不用重新取片。
+  // 原画永不变可长缓存；转码档可能重转，保守 1 小时。
+  res.setHeader('Cache-Control', vs ? 'public, max-age=3600' : 'public, max-age=86400, immutable');
+  const etag = `"${row.shortCode}-${vs?.quality || 'orig'}-${total}"`;
+  res.setHeader('ETag', etag);
+  if (!req.headers.range && req.headers['if-none-match'] === etag) return res.status(304).end();
+  try { res.socket?.setNoDelay(true); } catch {} // 小包不等 Nagle，首帧/拖动更跟手
   if (!total) { // 大小未知：整文件流式（无 Range），和 /d/ 一样逐片拼
     if (req.method === 'HEAD') return res.end();
     try {
@@ -1639,32 +1681,65 @@ app.all('/p/:code', async (req, res) => {
   }
   res.setHeader('Content-Length', String(end - start + 1));
   if (req.method === 'HEAD') return res.end();
+  // 播放器断开（拖动换 Range/关页面）就取消在途取片，别白占电报连接和带宽
+  const ac = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   try {
     const plan = planChunks(sizes, start, end);
-    // 并行预取 3 片：电报单连接速度有限（实测约 4.3Mbps，低于 1080 原画码率会卡），
-    // 多片并行拉取叠加带宽，按序写出；缓冲上限约 3 片 12MB，内存可控。
-    const fetchPartBuf = async part => {
+    // 取片优化（2026-12-18）：旧版每片 arrayBuffer 整片 4MB 下完才写第一字节，
+    // 实测首字节 1.6~2.4s，探头小 Range 也拉整片，拖动/续播一卡一卡。
+    // 现在：①带 Range 只取需要的字节；②当前片边读边写，首字节=电报首包；
+    // ③后面 3 片并行预取整片缓冲（电报单连接约 4.3Mbps，多连接叠加带宽），
+    // 当前片播完下一片已就绪。内存上限约预取 3 片 12MB。
+    const partRange = part => ({ start: part.offset, end: part.offset + part.length - 1 });
+    const fetchPart = part => {
       const c = chunks[part.index];
-      const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId ?? row.messageId, c.backup).catch(() => null);
+      return fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId,
+        c.messageId ?? row.messageId, c.backup, partRange(part), ac.signal).catch(() => null);
+    };
+    const fetchPartBuf = async part => {
+      const up = await fetchPart(part);
       if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
       const buf = Buffer.from(await up.arrayBuffer());
-      const out = buf.subarray(part.offset, part.offset + part.length);
+      const out = up._rangeHonored ? buf.subarray(0, part.length)
+        : buf.subarray(part.offset, part.offset + part.length);
       if (out.length < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
       return out;
     };
-    const WINDOW = 3;
+    const writeBuf = async buf => {
+      if (res.destroyed) throw new Error('client gone');
+      if (!res.write(buf)) await new Promise(r => res.once('drain', r));
+    };
+    const PREFETCH = 3;
     const pending = new Map();
-    const launch = i => { if (i < plan.length && !pending.has(i)) pending.set(i, fetchPartBuf(plan[i])); };
-    for (let i = 0; i < Math.min(WINDOW, plan.length); i++) launch(i);
+    const launch = i => {
+      if (i < plan.length && !pending.has(i)) {
+        const p = fetchPartBuf(plan[i]);
+        p.catch(() => {}); // 断开取消时不冒未处理拒绝，真正用到时再抛
+        pending.set(i, p);
+      }
+    };
     for (let pi = 0; pi < plan.length; pi++) {
       if (res.destroyed) return;
-      const buf = await pending.get(pi);
-      pending.delete(pi);
-      launch(pi + WINDOW);
-      if (!res.write(buf)) await new Promise(r => res.once('drain', r));
+      for (let i = pi + 1; i <= Math.min(pi + PREFETCH, plan.length - 1); i++) launch(i);
+      if (pending.has(pi)) { // 预取好的片直接写
+        const buf = await pending.get(pi);
+        pending.delete(pi);
+        await writeBuf(buf);
+      } else { // 第一片（或预取没覆盖到的）流式边读边写
+        const part = plan[pi];
+        const up = await fetchPart(part);
+        if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
+        const written = await pipeSlice(up.body.getReader(),
+          up._rangeHonored ? 0 : part.offset, part.length, writeBuf);
+        if (written < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
+      }
     }
     res.end();
-  } catch (e) { console.error('play error:', e.message); res.end(); }
+  } catch (e) {
+    if (!ac.signal.aborted) console.error('play error:', e.message);
+    try { res.end(); } catch {}
+  }
 });
 
 app.get('/api/files', requireAuthApi, async (req, res) => {
