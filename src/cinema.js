@@ -3,9 +3,9 @@
 // 音画同步的独立音轨经 window.__gainConnect 接入同一条链。模拟环绕，非真杜比。
 const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
   <filter id="hdsharpen" x="-5%" y="-5%" width="110%" height="110%">
-    <feGaussianBlur stdDeviation="0.35" result="dn"/>
+    <feGaussianBlur stdDeviation="0.25" result="dn"/>
     <feConvolveMatrix in="dn" order="3" preserveAlpha="true"
-      kernelMatrix="0 -0.22 0 -0.22 1.88 -0.22 0 -0.22 0"/>
+      kernelMatrix="0 -0.08 0 -0.08 1.32 -0.08 0 -0.08 0"/>
   </filter></defs></svg>
   <div class="btnrow" id="cinemabar">
   <button type="button" class="qbtn" id="cinemabtn" aria-pressed="false">🎬 家庭影院模式：关</button>
@@ -49,7 +49,7 @@ const cinemaScript = `
         if(!actx||!cinemaIn||!bypassGain)return;
         const t=actx.currentTime;
         cinemaIn.gain.setTargetAtTime(cinema?1:0,t,0.05);
-        bypassGain.gain.setTargetAtTime(cinema?0:1,t,0.05);
+        bypassGain.gain.setTargetAtTime(cinema?0.5:1,t,0.05);
       };
       const ensure=()=>{
         if(actx){if(actx.state==='suspended')actx.resume().catch(()=>{});routeCinema();return true;}
@@ -71,14 +71,14 @@ const cinemaScript = `
           const voice=actx.createBiquadFilter();voice.type='peaking';voice.frequency.value=2500;voice.Q.value=0.9;voice.gain.value=2;
           const treble=actx.createBiquadFilter();treble.type='highshelf';treble.frequency.value=8000;treble.gain.value=1;
           cinemaIn.connect(bass);bass.connect(voice);voice.connect(treble);
-          // 立体声展宽：L'=L+k(L-R), R'=R+k(R-L)，k=0.22 适度不空
-          const split=actx.createChannelSplitter(2),merge=actx.createChannelMerger(2),k=0.22;
+          // 立体声展宽：L'=L+k(L-R), R'=R+k(R-L)，k=0.08 弱展宽，避免中置人声被抵消只剩配音
+          const split=actx.createChannelSplitter(2),merge=actx.createChannelMerger(2),k=0.08;
           const gLL=actx.createGain(),gLR=actx.createGain(),gRL=actx.createGain(),gRR=actx.createGain();
           gLL.gain.value=1+k;gLR.gain.value=-k;gRL.gain.value=-k;gRR.gain.value=1+k;
           treble.connect(split);
           split.connect(gLL,0);split.connect(gRL,0);split.connect(gLR,1);split.connect(gRR,1);
           gLL.connect(merge,0,0);gLR.connect(merge,0,0);gRL.connect(merge,0,1);gRR.connect(merge,0,1);
-          const cinemaOut=actx.createGain();cinemaOut.gain.value=0.85;
+          const cinemaOut=actx.createGain();cinemaOut.gain.value=0.65; // 与干声直通 0.5 混合，保留原音/人声
           merge.connect(cinemaOut);cinemaOut.connect(comp);
           // 适度混响：生成 1.2s 衰减脉冲，湿声 8%，营造空间感不糊
           try{
@@ -86,7 +86,7 @@ const cinemaScript = `
             for(let ch=0;ch<2;ch++){const d=imp.getChannelData(ch);
               for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,2.6);}
             const verb=actx.createConvolver();verb.buffer=imp;
-            const wet=actx.createGain();wet.gain.value=0.02;
+            const wet=actx.createGain();wet.gain.value=0.01;
             treble.connect(verb);verb.connect(wet);wet.connect(cinemaOut);
           }catch{}
           routeCinema();

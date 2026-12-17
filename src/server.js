@@ -624,13 +624,13 @@ body.cinema{background:radial-gradient(120% 90% at 50% 0%,#0a1e3d 0%,#02060f 55%
 body.cinema .card{box-shadow:0 0 0 1px rgba(56,189,248,.18),0 24px 70px rgba(0,0,0,.75),0 0 90px rgba(14,116,233,.22)}
 body.cinema .vwrap{border-radius:14px;box-shadow:0 0 60px rgba(14,165,233,.35),0 18px 50px rgba(0,0,0,.8)}
 body.cinema .vwrap::after{content:'';position:absolute;inset:0;border-radius:14px;pointer-events:none;z-index:1;background:radial-gradient(115% 100% at 50% 45%,transparent 62%,rgba(0,0,0,.42) 100%)}
-body.cinema video{filter:contrast(1.09) saturate(1.16) brightness(1.03);border-color:rgba(125,211,252,.45)}
+body.cinema video{filter:contrast(1.04) saturate(1.07) brightness(1.01);border-color:rgba(125,211,252,.45)}
 body.cinema audio{box-shadow:0 0 40px rgba(14,165,233,.3)}
 /* HD 增强：对比/饱和/亮度微调（适度，不糊不假）；锐化层由 SVG 滤镜叠加，可与影院模式同开 */
-body.hd video{filter:contrast(1.12) saturate(1.2) brightness(1.02)}
-body.hd-sharp video{filter:url(#hdsharpen) contrast(1.12) saturate(1.2) brightness(1.02)}
-body.cinema.hd video{filter:contrast(1.16) saturate(1.26) brightness(1.03)}
-body.cinema.hd-sharp video{filter:url(#hdsharpen) contrast(1.16) saturate(1.26) brightness(1.03)}
+body.hd video{filter:contrast(1.03) saturate(1.05) brightness(1.01)}
+body.hd-sharp video{filter:url(#hdsharpen) contrast(1.03) saturate(1.05) brightness(1.01)}
+body.cinema.hd video{filter:contrast(1.05) saturate(1.08) brightness(1.01)}
+body.cinema.hd-sharp video{filter:url(#hdsharpen) contrast(1.05) saturate(1.08) brightness(1.01)}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
 /* 分享页/电视台播放器横向贴边：页面加宽、播放器冲出卡片内边距，两边延伸到边、尽量靠上 */
 .wrap:has(.sharecard),.wrap:has(.tvcard){max-width:1180px;padding-top:10px}
