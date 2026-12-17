@@ -775,14 +775,19 @@ app.get('/', requireAuthPage, async (req, res) => {
       if(!Array.isArray(rows))return;
       $('recentCnt').textContent=rows.length;
       $('recentList').innerHTML=rows.slice(0,30).map(x=>'<div class="row"><div><a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
-        +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads+      if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
+        +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads
+        +(x.createdAt?' · '+new Date(x.createdAt).toLocaleString('zh-CN'):'')
+        +'</small></div><a class="btn" href="/d/'+x.code+'">下载</a></div>').join('')
+        ||'<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
+      }catch{}}
+    async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>null);
+      if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
+      otaskerr.innerHTML='';
+      if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
+      if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
         const card=(ico,label,x)=>'<div class="tcard"><span class="tico">'+ico+'</span><b>'+label+' '+fm(x.total)+'</b><small><span class="dn">⬇ 下载 '+fm(x.rx)+'</span><br><span class="up">⬆ 上传 '+fm(x.tx)+'</span></small></div>';
         $('otraffic').innerHTML='<div class="traffic-head"><span class="ticon">📊</span>服务器流量<span class="eq"><i></i><i></i><i></i><i></i></span><small>华盛顿源站 · 网卡实测<br>从 '+(j.traffic.since?new Date(j.traffic.since).toLocaleDateString('zh-CN'):'今天')+' 开始统计</small></div><div class="traffic-grid">'
           +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>';}
-+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
-      if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
-        const seg=(label,x)=>label+' ↓'+fm(x.rx)+' ↑'+fm(x.tx)+' 合计 '+fm(x.total);
-        $('otraffic').textContent='📊 服务器流量（华盛顿源站，网卡实测）：'+seg('今日',j.traffic.today)+' · '+seg('本周',j.traffic.week)+' · '+seg('本月',j.traffic.month)+'（从 '+(j.traffic.since?new Date(j.traffic.since).toLocaleDateString('zh-CN'):'今天')+' 开始统计）';}
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
       const bar='<div class="pbar"><div class="pfill '+((searching||queued)?'searching':t.status==='done'?'done':['failed','cancelled'].includes(t.status)?'failed':'')+'" style="width:'+pct+'%"></div></div>';
