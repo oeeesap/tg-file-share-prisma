@@ -1617,6 +1617,10 @@ module.exports = function createOffline(deps) {
   // 会堵住后面所有大文件排队（2026-12-17 实测 downloading1/queued2 全停）。
   // 真正切流式时 startStream 再占名额，名额满则回队列等。
   const isStreamTask = t => streamable(t.kind) && (t.mode === 'stream' || shouldStream(t.size));
+  // 超 5GB 大文件独占下载（用户定）：它下载时其余一律排队；它排到队首时等正在下的下完再开始，
+  // 不让后面的小文件插队把它一直往后挤。大小未知时先按普通任务，探明超 5GB 后下一次调度起生效。
+  const BIG_BYTES = 5 * 1024 * 1024 * 1024;
+  const isBigTask = t => Number(t && t.size) > BIG_BYTES;
   let scheduling = false;
   async function scheduleQueue() {
     if (scheduling) return;
@@ -1624,12 +1628,17 @@ module.exports = function createOffline(deps) {
     try {
       await dedupeDoneDuplicates(); // 出队前先剔除与已完成同地址的排队任务，别让它开始下
       while (activeTasks.size < MAX_CONCURRENT) {
-        const tasks = await taskStore.list(50).catch(() => []);
+        const tasks = await taskStore.list(200).catch(() => []);
+        const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
+        if (activeBig) break; // 超5GB大文件独占：其余排队
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
-        // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
-        const next = queued.find(t => (cooldownUntil.get(t.id) || 0) <= Date.now()
-          && !(isStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT));
+        const eligible = queued.filter(t => (cooldownUntil.get(t.id) || 0) <= Date.now());
+        // 队首是超5GB大文件且还有任务在下：等它独占，不让后面插队挤它
+        if (eligible.length && isBigTask(eligible[0]) && activeTasks.size > 0) break;
+        // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列；大文件只能在没人下时开始
+        const next = eligible.find(t => !(isStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
+          && !(isBigTask(t) && activeTasks.size > 0));
         if (!next) break;
         activeTasks.add(next.id);
         if (isStreamTask(next)) activeStreamTasks.add(next.id);
@@ -1644,7 +1653,8 @@ module.exports = function createOffline(deps) {
           .catch(e => failTask(next, e.message, ctx.chatId || null));
       }
       // 刷新排队备注，让面板/机器人看得出在等
-      const tasks = await taskStore.list(50).catch(() => []);
+      const tasks = await taskStore.list(200).catch(() => []);
+      const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
       const queued = tasks.filter(t => t.status === 'queued')
         .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
       for (let i = 0; i < queued.length; i++) {
@@ -1652,7 +1662,11 @@ module.exports = function createOffline(deps) {
         await taskStore.update(queued[i].id,
           { error: cool > 0
             ? `连接超 5 分钟没进展，已排下一个先下，这个约 ${Math.ceil(cool / 60000)} 分钟后自动重试`
-            : `排队中：第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
+            : activeBig
+              ? `排队中：第 ${i + 1} 位，超5GB大文件独占下载中，下完自动开始`
+              : isBigTask(queued[i]) && activeTasks.size > 0
+                ? `排队中：第 ${i + 1} 位，超5GB大文件等正在下的下完后独占下载`
+                : `排队中：第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
       }
     } catch (e) { console.error('scheduleQueue:', e.message); }
     finally { scheduling = false; }
@@ -2160,11 +2174,11 @@ module.exports = function createOffline(deps) {
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
-      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, maxMB: MAX_MB, maxLabel: MAX_LABEL,
+      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL } };
+      taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES } };
 };
