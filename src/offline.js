@@ -166,6 +166,10 @@ module.exports = function createOffline(deps) {
   const fetchUrl = url => (deps.downloadFetchUrl ? deps.downloadFetchUrl(url) : url);
   const dlLineName = () => (deps.getDownloadLineName ? deps.getDownloadLineName() : '本机');
   const notifyId = chatId => chatId || (getNotifyChatId ? getNotifyChatId() : null); // 重启恢复的任务没带 chatId，完成消息发用户私聊而非存档频道
+  // 地址频道（只收地址不分片）：完成通知私聊发成功后同步一份过去；
+  // 私聊没配置时地址频道可当唯一通知对象（notifyAddressChannel 会按 excludeId 防重复）。
+  const notifyAddress = deps.notifyAddressChannel || (async () => false);
+  const addressChatId = () => (deps.getAddressChatId ? deps.getAddressChatId() : null);
   const getPrisma = deps.getPrisma;
   const ready = deps.ready; // () => {ok, error}
   const DIR = path.join(DATA_DIR, 'offline');
@@ -815,7 +819,7 @@ module.exports = function createOffline(deps) {
     delete st.notifyState; delete st.notifyClaimAt;
   });
   async function notifyDoneOnce(task, text, chatId, attempt = 0) {
-    const target = notifyId(chatId);
+    const target = notifyId(chatId) || addressChatId();
     if (!target || !task || !task.id) return false; // 没配置通知对象就不抢占，留待补发
     if (notifySentLocal.has(task.id) || notifyInFlight.has(task.id)) return false;
     notifyInFlight.add(task.id);
@@ -830,6 +834,9 @@ module.exports = function createOffline(deps) {
       }
       const sent = await tgSend(target, text).catch(() => null);
       if (sent?.ok) {
+        // 同步一份到地址频道：不 await 阻塞确认落库，失败不重试整条
+        // （私聊已发成功，重试会让私聊重复；地址频道漏一条可看私聊补）
+        notifyAddress(text, target).catch(() => {});
         notifySentLocal.add(task.id);
         const confirmed = await confirmDoneNotify(task);
         if (!confirmed.ok && !confirmed.skipped)
@@ -856,7 +863,7 @@ module.exports = function createOffline(deps) {
       && notifyStateOf(parseJsonSafe(t.streamState, {})) !== 'sent')
       .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
     if (!done.length) return;
-    if (!notifyId(null)) { console.log('有未通知的完成任务，但通知对象未配置，暂不标记，配置好后重启补发'); return; }
+    if (!notifyId(null) && !addressChatId()) { console.log('有未通知的完成任务，但通知对象未配置，暂不标记，配置好后重启补发'); return; }
     let waitMs = 0;
     for (let i = 0; i < done.length; i++) {
       const t = done[i];

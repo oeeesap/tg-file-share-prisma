@@ -10,24 +10,38 @@
  *   后台回填镜像（backfill），把缺备份的分片重新镜像齐。
  */
 
+/** 地址频道（只收完成地址、不存分片）靠频道名识别：名字里带「地址/链接」
+ *  的新频道接为地址频道。必须靠名字区分——不然它会被当成备份频道，
+ *  或在双频道已满时被当第三个频道忽略。主/备份频道改名带地址也不受影响，
+ *  因为下面先按 id 认已有角色。 */
+function isAddressTitle(title) {
+  return /地址|链接/.test(String(title || ''));
+}
+
 /** 机器人被加为某频道管理员时，这个频道该当什么角色。
  *  关键：主频道已是频道时，新频道只能当备份，绝不能像旧逻辑那样
- *  直接抢占主存档（那样加第二频道反而把主频道顶掉）。 */
-function decideChannelRole({ primaryId, primaryKind, backupId }, chatId) {
+ *  直接抢占主存档（那样加第二频道反而把主频道顶掉）。
+ *  地址频道例外：名字带「地址/链接」且地址位空着时接为地址频道，
+ *  不占备份位、不抢主/备份；地址位已有别的频道时不顶替。 */
+function decideChannelRole({ primaryId, primaryKind, backupId, addressId }, chatId, title) {
   const id = String(chatId);
   if (primaryId && String(primaryId) === id) return 'primary'; // 主频道重新加回
   if (backupId && String(backupId) === id) return 'backup'; // 备份频道重新加回
+  if (addressId && String(addressId) === id) return 'address'; // 地址频道重新加回
+  if (isAddressTitle(title)) return addressId ? 'ignore-third' : 'new-address';
   if (!primaryId || primaryKind !== 'channel') return 'new-primary';
   if (!backupId) return 'new-backup';
   return 'ignore-third'; // 已有双频道，第三个不抢位
 }
 
 /** 机器人被移出某频道时怎么办。主频道没了就把备份提升为主，
- *  新分片先单写，等用户再加一个第二频道后回填镜像补齐。 */
-function removalAction({ primaryId, backupId }, chatId) {
+ *  新分片先单写，等用户再加一个第二频道后回填镜像补齐。
+ *  地址频道没了只清地址位，绝不提升它存分片。 */
+function removalAction({ primaryId, backupId, addressId }, chatId) {
   const id = String(chatId);
   if (primaryId && String(primaryId) === id) return backupId ? 'promote-backup' : 'clear-primary';
   if (backupId && String(backupId) === id) return 'clear-backup';
+  if (addressId && String(addressId) === id) return 'clear-address';
   return 'ignore';
 }
 
@@ -85,4 +99,20 @@ async function mirrorRecord(rec, backupId, copyFn, opts = {}) {
   return false;
 }
 
-module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord };
+/** 地址频道里发的消息是不是「排队下载」指令：第一行是下载地址才算。
+ *  机器人自己发到地址频道的完成消息（✅/📥 开头、含播放地址）绝不能
+ *  被当成新任务，不然完成一条就自己再排一条，循环刷屏。
+ *  自己分享页/播放/下载直链也不排（那是已完成文件的地址）。 */
+function queueLinkFromText(text, ownHosts = []) {
+  const t = String(text || '').trim();
+  if (!t || t.includes('播放地址') || t.includes('离线下载完成')) return null;
+  const first = t.split(/\r?\n/)[0].trim();
+  if (!/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(first)) return null;
+  const link = first.split(/\s+/)[0];
+  // 自家 /p/ /s/ /d/ 地址不重复下载（只拦自家域名，不误伤外站直链）
+  const m = link.match(/^https?:\/\/([^/]+)\/[psd]\//i);
+  if (m && ownHosts.some(h => h && m[1].toLowerCase() === String(h).toLowerCase())) return null;
+  return link;
+}
+
+module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText };

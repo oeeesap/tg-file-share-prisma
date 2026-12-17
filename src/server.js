@@ -15,7 +15,7 @@ const express = require('express');
 const multer = require('multer');
 const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks } = require('./media');
 const { createTraffic } = require('./traffic');
-const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord } = require('./dual');
+const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText } = require('./dual');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -46,6 +46,13 @@ let STORAGE_CHAT_TYPE = cfg.storageChatType || (STORAGE_CHAT_ID ? (String(STORAG
 let BACKUP_CHAT_ID = process.env.TG_BACKUP_CHAT_ID || cfg.backupChatId || '';
 let BACKUP_CHAT_TITLE = cfg.backupChatTitle || '';
 let BACKUP_CHAT_TYPE = cfg.backupChatType || (BACKUP_CHAT_ID ? 'channel' : '');
+// 地址频道：只收完成通知的播放/下载/分享地址，不存分片、不镜像。
+// 靠频道名识别（名字带「地址/链接」，如「℡xlkkcccc机器人-地址」）：
+// 建私密频道起名带地址、把机器人加为管理员（给发消息权限），自动接通；
+// 不占备份位、不抢主/备份频道。/setup 也可手动填 id 兜底。
+let ADDRESS_CHAT_ID = process.env.TG_ADDRESS_CHAT_ID || cfg.addressChatId || '';
+let ADDRESS_CHAT_TITLE = cfg.addressChatTitle || '';
+let ADDRESS_CHAT_TYPE = cfg.addressChatType || (ADDRESS_CHAT_ID ? 'channel' : '');
 const notifyChatId = () => OWNER_CHAT_ID || STORAGE_CHAT_ID || null;
 const storageKind = () => !STORAGE_CHAT_ID ? 'none' : STORAGE_CHAT_TYPE === 'private' || !String(STORAGE_CHAT_ID).startsWith('-') ? 'private' : 'channel';
 const storageLabel = () => storageKind() === 'channel'
@@ -54,10 +61,16 @@ const storageLabel = () => storageKind() === 'channel'
 const dualChannel = () => storageKind() === 'channel' && !!BACKUP_CHAT_ID && String(BACKUP_CHAT_ID) !== String(STORAGE_CHAT_ID);
 const backupLabel = () => BACKUP_CHAT_ID
   ? `备份频道${BACKUP_CHAT_TITLE ? '《' + BACKUP_CHAT_TITLE + '》' : ''}（id …${String(BACKUP_CHAT_ID).slice(-4)}）` : '未接第二频道';
+const addressChannel = () => !!ADDRESS_CHAT_ID
+  && String(ADDRESS_CHAT_ID) !== String(STORAGE_CHAT_ID)
+  && String(ADDRESS_CHAT_ID) !== String(BACKUP_CHAT_ID);
+const addressLabel = () => addressChannel()
+  ? `地址频道${ADDRESS_CHAT_TITLE ? '《' + ADDRESS_CHAT_TITLE + '》' : ''}（id …${String(ADDRESS_CHAT_ID).slice(-4)}）` : '未接地址频道';
 function persistChatCfg() {
   cfg.storageChatId = STORAGE_CHAT_ID; cfg.ownerChatId = OWNER_CHAT_ID;
   cfg.storageChatTitle = STORAGE_CHAT_TITLE; cfg.storageChatType = STORAGE_CHAT_TYPE;
   cfg.backupChatId = BACKUP_CHAT_ID; cfg.backupChatTitle = BACKUP_CHAT_TITLE; cfg.backupChatType = BACKUP_CHAT_TYPE;
+  cfg.addressChatId = ADDRESS_CHAT_ID; cfg.addressChatTitle = ADDRESS_CHAT_TITLE; cfg.addressChatType = ADDRESS_CHAT_TYPE;
   try { saveCfg(); } catch {}
   backupConfigToDb().catch(() => {});
 }
@@ -331,12 +344,22 @@ function noteHost(req) {
   if (BOT_TOKEN && webhookBoundHost !== host) bindWebhook(host).catch(() => {});
 }
 
-/** 网页上传完成后，在机器人会话里显示下载地址（文件消息保留不删） */
+/** 完成地址另发一份到地址频道（只地址不分片）。失败只记日志：
+ *  私聊那条才是主通知，不能因为地址频道抖动把完成通知拖失败/重复发。
+ *  excludeId 是已发过同一条的会话，避免地址频道和私聊是同一个时重复。 */
+async function notifyAddressChannel(text, excludeId) {
+  if (!addressChannel() || String(ADDRESS_CHAT_ID) === String(excludeId || '')) return false;
+  const sent = await tgSend(ADDRESS_CHAT_ID, text).catch(() => null);
+  if (!sent?.ok) console.error('地址频道发送失败（私聊通知不受影响）');
+  return !!sent?.ok;
+}
+
+/** 网页上传完成后，在机器人会话里显示下载地址（文件消息保留不删），地址频道同步一份 */
 async function notifyStorageAddress(row, req) {
   const target = notifyChatId();
-  if (!target) return;
-  await tgSend(target,
-    `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`);
+  const text = `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`;
+  if (target) await tgSend(target, text);
+  await notifyAddressChannel(text, target);
 }
 
 /** 文件名兜底：电报很多类型不带 file_name（图片/贴纸/动画/语音…），
@@ -554,6 +577,7 @@ async function backfillMirror(reason = '') {
 const offline = require('./offline')({
   DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare, sendChunkToTelegram,
   notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg, getNotifyChatId: notifyChatId,
+  notifyAddressChannel, getAddressChatId: () => (addressChannel() ? ADDRESS_CHAT_ID : null),
   downloadFetchUrl, getDownloadLineName: () => (downloadLine() ? downloadLine().name : '本机'),
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
@@ -818,7 +842,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     ${lineCard}
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
-    ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : dualChannel() ? `<br><small>🪞 双频道备份已接通：${esc(backupLabel())}。每片两边都存，任一频道出事另一个自动顶上${mirrorState.running ? `（旧分片镜像回填中 ${mirrorState.done}/${mirrorState.total} 片）` : ''}。两个频道都别删、别清消息、自动删除保持关闭。</small>` : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。想防频道被封：再建一个私密频道、把机器人加为管理员（给发消息权限），会自动接为第二备份频道，旧分片后台自动镜像过去。</small>'}</div></div></div>` : ''}
+    ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : dualChannel() ? `<br><small>🪞 双频道备份已接通：${esc(backupLabel())}。每片两边都存，任一频道出事另一个自动顶上${mirrorState.running ? `（旧分片镜像回填中 ${mirrorState.done}/${mirrorState.total} 片）` : ''}。两个频道都别删、别清消息、自动删除保持关闭。</small>` : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。想防频道被封：再建一个私密频道、把机器人加为管理员（给发消息权限），会自动接为第二备份频道，旧分片后台自动镜像过去。</small>'}${addressChannel() ? `<br><small>🔗 地址频道：${esc(addressLabel())}，完成地址同步发那里（只地址不分片）。</small>` : '<br><small>🔗 想另收一份完成地址：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）把机器人加为管理员，自动接为地址频道，只收地址不存分片、不抢主/备份。</small>'}</div></div></div>` : ''}
     <div class="card"><div class="sec"><span class="chip">⬆️</span>上传文件<small>上限 ${MAX_MB}MB</small></div>
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
@@ -1566,6 +1590,7 @@ app.get('/health', async (req, res) => {
     ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
     storageChat: !!STORAGE_CHAT_ID, storageKind: storageKind(), storageTitle: STORAGE_CHAT_TITLE || null, ownerChat: !!OWNER_CHAT_ID,
     dualChannel: dualChannel(), backupChat: !!BACKUP_CHAT_ID, backupTitle: BACKUP_CHAT_TITLE || null,
+    addressChat: addressChannel(), addressTitle: ADDRESS_CHAT_TITLE || null,
     mirror: { running: mirrorState.running, total: mirrorState.total, done: mirrorState.done,
       failed: mirrorState.failed, finishedAt: mirrorState.finishedAt },
     configured: !!prisma && !!BOT_TOKEN,
@@ -1638,7 +1663,7 @@ app.get('/setup', async (req, res) => {
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
-    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
@@ -1651,6 +1676,8 @@ app.get('/setup', async (req, res) => {
       <input name="storageChatId" placeholder="-1001234567890" autocomplete="off">
       <label><small>第二备份频道 chat id（防一个频道被封；留空=不改。更简单：再建一个私密频道把机器人加为管理员，会自动接为备份频道并后台镜像旧分片，不用填这里。两个频道自动删除都要关闭）</small></label>
       <input name="backupChatId" placeholder="-1001234567890" autocomplete="off">
+      <label><small>地址频道 chat id（只收完成地址、不存分片；留空=不改。更简单：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）、把机器人加为管理员给发消息权限，会自动接通，不用填这里，也不会抢主/备份频道）</small></label>
+      <input name="addressChatId" placeholder="-1001234567890" autocomplete="off">
       <button>保存并重启生效</button>
     </form><p id="out"></p>
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
@@ -1759,6 +1786,23 @@ app.post('/setup', async (req, res) => {
       storageMsg += `双频道备份已接通${backupLabel()}，旧分片后台自动镜像。`;
       setTimeout(() => backfillMirror('setup').catch(() => {}), 3000);
     }
+    if (b.addressChatId) {
+      const id = String(b.addressChatId).trim();
+      if (!/^-\d+$/.test(id)) return res.status(400).json({ error: '地址频道 chat id 应为负数（如 -1001234567890）' });
+      if (id === String(STORAGE_CHAT_ID) || id === String(BACKUP_CHAT_ID))
+        return res.status(400).json({ error: '地址频道不能和主存档/备份频道是同一个，要建另一个频道（起名带「地址」）' });
+      if (!BOT_TOKEN) return res.status(400).json({ error: '先配置机器人，再填地址频道' });
+      const chat = await tg('getChat', { chat_id: id }).catch(() => null);
+      if (!chat?.ok) return res.status(400).json({ error: '这个地址频道 id 查不到：先把机器人加为该频道管理员，再回来填' });
+      const me = await tg('getMe', {}).catch(() => null);
+      const member = me?.ok ? await tg('getChatMember', { chat_id: id, user_id: me.result.id }).catch(() => null) : null;
+      if (!member?.ok || !['administrator', 'creator'].includes(member.result.status))
+        return res.status(400).json({ error: '机器人还不是地址频道的管理员，先在频道里把机器人加为管理员（给发消息权限）' });
+      ADDRESS_CHAT_ID = id; ADDRESS_CHAT_TITLE = chat.result.title || ''; ADDRESS_CHAT_TYPE = chat.result.type || 'channel';
+      persistChatCfg();
+      storageMsg += `地址频道已接通${addressLabel()}，以后完成地址同步发这里（只地址不分片）。`;
+      tgSend(ADDRESS_CHAT_ID, '🔗 地址频道已接通：以后下载/上传完成，播放/下载/分享地址会发到这里，只收地址、不存分片。在这里直接发下载地址（磁力/电驴/迅雷/http 直链）或种子文件，也会自动排队离线下载，完成地址回这里。').catch(() => {});
+    }
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
     WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
     // 本机域名先记住：这次 BOT_TOKEN 可能还没从 Prisma 恢复绑不了，重启恢复后靠它自动绑
@@ -1791,13 +1835,25 @@ app.post('/webhook', async (req, res) => {
       if (!OWNER_CHAT_ID && mcm.from?.id) OWNER_CHAT_ID = String(mcm.from.id);
       if (['administrator', 'creator'].includes(status) && canPost) {
         const role = decideChannelRole(
-          { primaryId: STORAGE_CHAT_ID, primaryKind: storageKind(), backupId: BACKUP_CHAT_ID }, mcm.chat.id);
+          { primaryId: STORAGE_CHAT_ID, primaryKind: storageKind(), backupId: BACKUP_CHAT_ID, addressId: ADDRESS_CHAT_ID },
+          mcm.chat.id, mcm.chat.title);
         if (role === 'primary') {
           STORAGE_CHAT_TITLE = mcm.chat.title || STORAGE_CHAT_TITLE; STORAGE_CHAT_TYPE = mcm.chat.type;
           persistChatCfg();
         } else if (role === 'backup') {
           BACKUP_CHAT_TITLE = mcm.chat.title || BACKUP_CHAT_TITLE; BACKUP_CHAT_TYPE = mcm.chat.type;
           persistChatCfg();
+        } else if (role === 'address') {
+          ADDRESS_CHAT_TITLE = mcm.chat.title || ADDRESS_CHAT_TITLE; ADDRESS_CHAT_TYPE = mcm.chat.type;
+          persistChatCfg();
+        } else if (role === 'new-address') {
+          ADDRESS_CHAT_ID = String(mcm.chat.id);
+          ADDRESS_CHAT_TITLE = mcm.chat.title || ''; ADDRESS_CHAT_TYPE = mcm.chat.type;
+          persistChatCfg();
+          // 往地址频道发一条接通证明（也验证发布权限真的给了），私聊再报一次
+          await tgSend(ADDRESS_CHAT_ID, '🔗 地址频道已接通：以后下载/上传完成，播放/下载/分享地址会发到这里，只收地址、不存分片。在这里直接发下载地址（磁力/电驴/迅雷/http 直链）或种子文件，也会自动排队离线下载，完成地址回这里。');
+          if (notifyChatId() && String(notifyChatId()) !== String(ADDRESS_CHAT_ID))
+            await tgSend(notifyChatId(), `🔗 地址频道已接通：${addressLabel()}。\n以后离线下载/网页上传/直发文件完成，地址除了发这里私聊，还会同步一份到地址频道（只地址不分片）。主频道和备份频道不受影响。`);
         } else if (role === 'new-primary') {
           STORAGE_CHAT_ID = String(mcm.chat.id);
           STORAGE_CHAT_TITLE = mcm.chat.title || ''; STORAGE_CHAT_TYPE = mcm.chat.type;
@@ -1812,10 +1868,10 @@ app.post('/webhook', async (req, res) => {
             await tgSend(notifyChatId(), `🪞 双频道备份已接通：${backupLabel()}。\n以后每片分片主频道和备份频道各存一份，任一频道被封/删，另一个自动顶上继续播/下。旧分片正在后台自动镜像过去，补齐了我再告诉你。\n两个频道都别删、别清消息、自动删除保持关闭。`);
           setTimeout(() => backfillMirror('new-backup').catch(() => {}), 3000);
         } else if (notifyChatId()) {
-          await tgSend(notifyChatId(), `ℹ️ 已经有双频道了（主：${storageLabel()}；${backupLabel()}），新频道《${mcm.chat.title || '未命名'}》没有接入，不会抢占现有存档。`);
+          await tgSend(notifyChatId(), `ℹ️ 新频道《${mcm.chat.title || '未命名'}》没有接入，不会抢占现有存档（主：${storageLabel()}；${backupLabel()}；${addressLabel()}）。想接地址频道：频道名要带「地址」（如 ℡xlkkcccc机器人-地址），改名后把机器人移出再重新加为管理员即可。`);
         }
       } else if (['left', 'kicked'].includes(status)) {
-        const action = removalAction({ primaryId: STORAGE_CHAT_ID, backupId: BACKUP_CHAT_ID }, mcm.chat.id);
+        const action = removalAction({ primaryId: STORAGE_CHAT_ID, backupId: BACKUP_CHAT_ID, addressId: ADDRESS_CHAT_ID }, mcm.chat.id);
         if (action === 'promote-backup') {
           STORAGE_CHAT_ID = BACKUP_CHAT_ID; STORAGE_CHAT_TITLE = BACKUP_CHAT_TITLE; STORAGE_CHAT_TYPE = BACKUP_CHAT_TYPE || 'channel';
           BACKUP_CHAT_ID = ''; BACKUP_CHAT_TITLE = ''; BACKUP_CHAT_TYPE = '';
@@ -1827,6 +1883,11 @@ app.post('/webhook', async (req, res) => {
           persistChatCfg();
           if (notifyChatId())
             await tgSend(notifyChatId(), '⚠️ 机器人已不在备份频道里，双频道备份暂停，主频道照常存分片。再建一个私密频道把我加为管理员即可恢复双写，缺的镜像后台会自动补齐。');
+        } else if (action === 'clear-address') {
+          ADDRESS_CHAT_ID = ''; ADDRESS_CHAT_TITLE = ''; ADDRESS_CHAT_TYPE = '';
+          persistChatCfg();
+          if (notifyChatId())
+            await tgSend(notifyChatId(), '⚠️ 机器人已不在地址频道里，地址同步暂停，完成地址照常发私聊。把机器人重新加为地址频道管理员（频道名带「地址」）即可恢复。');
         } else if (action === 'clear-primary') {
           STORAGE_CHAT_ID = OWNER_CHAT_ID || ''; STORAGE_CHAT_TITLE = ''; STORAGE_CHAT_TYPE = STORAGE_CHAT_ID ? 'private' : '';
           persistChatCfg();
@@ -1838,8 +1899,39 @@ app.post('/webhook', async (req, res) => {
     }
     const msg = req.body?.message || req.body?.channel_post;
     if (!msg) return;
+    // 地址频道也能发地址排队下载：在频道里发下载地址/种子文件，自动进离线队列，
+    // 完成地址回地址频道（同时照常发私聊）。机器人自己发的完成消息不算指令，防循环。
+    if (req.body?.channel_post && addressChannel() && String(msg.chat.id) === String(ADDRESS_CHAT_ID)) {
+      const link = queueLinkFromText(msg.text || msg.caption || '', [LINK_HOST, NEW_HOST, cfg.publicHost]);
+      const chanFile = extractFile(msg);
+      try {
+        if (link) {
+          const { task, duplicate, retried, alreadyDone } = await offline.createTask(link, req, null);
+          await tgSend(ADDRESS_CHAT_ID, alreadyDone
+            ? `✅ 这个地址已经下载完成了，不重复下载：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
+            : duplicate ? `⏳ 这个已经在离线下载了：${task.name}，下好地址回这里。`
+            : retried ? `⚡ 之前失败的任务已重新开始：${task.name}，已下部分续传，下好地址回这里。`
+            : task.status === 'queued' ? `⏳ 已排队：${task.name}，前面任务完成自动开始（最多2个同时下载），下好地址回这里。`
+            : `⚡ 开始离线下载：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}，下好地址回这里。`, msg.message_id);
+        } else if (chanFile && /\.torrent$/i.test(chanFile.fileName)) {
+          const up = await fetchTelegramFile({ telegramFileId: chanFile.fileId, chatId: msg.chat.id, messageId: msg.message_id });
+          if (!up) throw new Error('种子文件取回失败');
+          const buf = Buffer.from(await up.arrayBuffer());
+          const { task, duplicate, alreadyDone } = await offline.createTorrentTask(buf, chanFile.fileName, req, null);
+          await tgSend(ADDRESS_CHAT_ID, alreadyDone
+            ? `✅ 这个种子已经下载完成了，不重复下载：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
+            : duplicate ? `⏳ 这个种子已经在离线下载了：${task.name}，下好地址回这里。`
+            : task.status === 'queued' ? `⏳ 种子已排队：${task.name}，前面任务完成自动开始（最多2个同时下载），下好地址回这里。`
+            : `⚡ 开始离线下载种子：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}，下好地址回这里。`, msg.message_id);
+        }
+        // 其他帖子（包括机器人自己的完成/接通消息）忽略，不当新文件处理
+      } catch (e) {
+        await tgSend(ADDRESS_CHAT_ID, '❌ ' + e.message, msg.message_id).catch(() => {});
+      }
+      return;
+    }
     // 存档频道里的分片帖子不要当新文件处理（防重复入库/频道刷屏）
-    if (req.body?.channel_post && [String(STORAGE_CHAT_ID), String(BACKUP_CHAT_ID)].includes(String(msg.chat.id))) return;
+    if (req.body?.channel_post && [String(STORAGE_CHAT_ID), String(BACKUP_CHAT_ID), String(ADDRESS_CHAT_ID)].includes(String(msg.chat.id))) return;
     const chatId = msg.chat.id, text = (msg.text || '').trim();
     if (msg.chat.type === 'private' && (OWNER_CHAT_ID !== String(chatId) || !STORAGE_CHAT_ID)) {
       OWNER_CHAT_ID = String(chatId);
@@ -1847,7 +1939,7 @@ app.post('/webhook', async (req, res) => {
       persistChatCfg();
     }
     if (text.startsWith('/start') || text.startsWith('/help')) {
-      return void tgSend(chatId, `⚡ 极速影音中心\n离线下载 · 高清播放 · 电视直播\n✅ 存档会话已记下，网页上传也开通了。\n🗄️ 分片存档位置：${storageLabel()}${storageKind() === 'private' ? '（建个频道把我加为管理员，分片就改存频道，这里只留完整版链接）' : dualChannel() ? `\n🪞 双频道备份：${backupLabel()}，任一频道出事另一个自动顶上` : '\n🪞 还没接第二频道：再建一个私密频道把我加为管理员，自动双写防封'}` + '\n\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
+      return void tgSend(chatId, `⚡ 极速影音中心\n离线下载 · 高清播放 · 电视直播\n✅ 存档会话已记下，网页上传也开通了。\n🗄️ 分片存档位置：${storageLabel()}${storageKind() === 'private' ? '（建个频道把我加为管理员，分片就改存频道，这里只留完整版链接）' : dualChannel() ? `\n🪞 双频道备份：${backupLabel()}，任一频道出事另一个自动顶上` : '\n🪞 还没接第二频道：再建一个私密频道把我加为管理员，自动双写防封'}${addressChannel() ? `\n🔗 地址频道：${addressLabel()}，完成地址同步发那里` : '\n🔗 还没接地址频道：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）把我加为管理员，完成地址会同步一份过去（只地址不分片）'}` + '\n\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
     }
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);
@@ -1925,7 +2017,9 @@ app.post('/webhook', async (req, res) => {
       uploaderId: msg.from?.id ?? chatId, caption: msg.caption, chunks: botChunks,
     });
     const tooBig = row.sizeBytes != null && Number(row.sizeBytes) > 20 * 1024 * 1024;
-    await tgSend(chatId, `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}${tooBig ? '\n⚠️ 超过 20MB：电报不让 bot 下载这么大的直发文件，下载地址可能打不开。大文件请用网页分片上传：' + baseUrl(req) : ''}`, msg.message_id);
+    const doneText = `📥 ${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}${tooBig ? '\n⚠️ 超过 20MB：电报不让 bot 下载这么大的直发文件，下载地址可能打不开。大文件请用网页分片上传：' + baseUrl(req) : ''}`;
+    await tgSend(chatId, doneText, msg.message_id);
+    await notifyAddressChannel(doneText, chatId);
   } catch (e) {
     console.error('webhook error:', e);
     // 出错也要回话，别让用户以为机器人没反应、没给下载地址
@@ -1985,6 +2079,7 @@ async function backupConfigToDb() {
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
   const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
     backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
+    addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
     webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] });
   await prisma.$executeRawUnsafe(
@@ -2016,6 +2111,14 @@ async function syncConfigWithDb() {
         cfg.backupChatId = BACKUP_CHAT_ID; cfg.backupChatTitle = BACKUP_CHAT_TITLE; cfg.backupChatType = BACKUP_CHAT_TYPE;
         try { saveCfg(); } catch {}
       }
+      if (!ADDRESS_CHAT_ID && saved?.addressChatId
+        && String(saved.addressChatId) !== String(STORAGE_CHAT_ID)
+        && String(saved.addressChatId) !== String(BACKUP_CHAT_ID)) {
+        ADDRESS_CHAT_ID = saved.addressChatId; ADDRESS_CHAT_TITLE = saved.addressChatTitle || '';
+        ADDRESS_CHAT_TYPE = saved.addressChatType || 'channel';
+        cfg.addressChatId = ADDRESS_CHAT_ID; cfg.addressChatTitle = ADDRESS_CHAT_TITLE; cfg.addressChatType = ADDRESS_CHAT_TYPE;
+        try { saveCfg(); } catch {}
+      }
       ensureSeedCustomLine();
       await backupConfigToDb();
     } else {
@@ -2030,6 +2133,9 @@ async function syncConfigWithDb() {
         BACKUP_CHAT_ID = saved.backupChatId || BACKUP_CHAT_ID;
         BACKUP_CHAT_TITLE = saved.backupChatTitle || BACKUP_CHAT_TITLE;
         BACKUP_CHAT_TYPE = saved.backupChatType || BACKUP_CHAT_TYPE;
+        ADDRESS_CHAT_ID = saved.addressChatId || ADDRESS_CHAT_ID;
+        ADDRESS_CHAT_TITLE = saved.addressChatTitle || ADDRESS_CHAT_TITLE;
+        ADDRESS_CHAT_TYPE = saved.addressChatType || ADDRESS_CHAT_TYPE;
         BOT_USERNAME = saved.botUsername || BOT_USERNAME;
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
         ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
