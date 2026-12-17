@@ -84,9 +84,11 @@ function parseLink(raw, depth = 0) {
     let u;
     try { u = new URL(link); } catch { throw new Error('地址格式不对'); }
     const cls = videoSite.classifyVideoUrl(link);
-    if (cls.isVideoPage)
-      return { kind: 'video', url: link, name: (cls.site || u.hostname) + ' 视频（解析中）',
+    if (cls.isVideoPage) {
+      const src = videoSite.sourceOf(link);
+      return { kind: 'video', url: link, name: src.icon + ' ' + src.label + ' 视频（解析中）',
         size: null, hash: videoSite.videoHash(link) };
+    }
     const name = safeDecode(path.basename(u.pathname)) || u.hostname;
     return { kind: 'http', url: link, name, size: null, hash: null };
   }
@@ -1738,7 +1740,7 @@ module.exports = function createOffline(deps) {
     running.set(task.id, handle);
     try {
       await taskStore.update(task.id, { status: 'downloading',
-        error: '解析视频网站中（只公开、无 DRM、无需登录的内容）…' }).catch(() => {});
+        error: '来源 ' + videoSite.sourceOf(task.link).icon + ' ' + videoSite.sourceOf(task.link).label + ' · 解析中（只公开、无 DRM、无需登录）…' }).catch(() => {});
       const cmd = await ensureYtDlp();
       // 1) 先解析元数据把关：DRM/付费/私密/需登录/直播直接拒绝，不硬下
       const probePromise = spawnYtDlp(cmd,
@@ -1757,7 +1759,7 @@ module.exports = function createOffline(deps) {
       let fileName = cleanShareName(videoSite.videoFileName(meta));
       task.name = fileName; if (estSize) task.size = estSize;
       await taskStore.update(task.id, { name: fileName, size: estSize || task.size || null,
-        error: `解析成功：${meta.title || fileName}${meta.duration ? '（' + Math.round(meta.duration / 60) + ' 分钟）' : ''}，开始下载（优选 HD ≤1080p）…` }).catch(() => {});
+        error: `来源 ${videoSite.sourceOf(task.link).icon} ${videoSite.sourceOf(task.link).label} · 解析成功：${meta.title || fileName}${meta.duration ? '（' + Math.round(meta.duration / 60) + ' 分钟）' : ''}，开始下载（优选 HD ≤1080p）…` }).catch(() => {});
       fs.mkdirSync(dir, { recursive: true });
       const ff = ffmpegPath();
       const diskAvail = (diskInfo(DATA_DIR) || {}).freeBytes || 0;
@@ -1808,7 +1810,7 @@ module.exports = function createOffline(deps) {
           if (now - lastNoteAt < 3000 && pr.percent < 99) return;
           lastNoteAt = now;
           taskStore.update(task.id, { progress: pr.percent,
-            error: `视频下载中：${pr.percent}%${pr.speed ? ' · ' + pr.speed : ''}${pr.eta ? ' · 剩余 ' + pr.eta : ''}` }).catch(() => {});
+            error: `来源 ${videoSite.sourceOf(task.link).icon} ${videoSite.sourceOf(task.link).label} · 下载中：${pr.percent}%${pr.speed ? ' · ' + pr.speed : ''}${pr.eta ? ' · 剩余 ' + pr.eta : ''}` }).catch(() => {});
         } });
       handle.child = spawnYtDlp.lastChild;
       const dl = await dlPromise;
@@ -1825,7 +1827,7 @@ module.exports = function createOffline(deps) {
       task.name = finalName; task.size = file.size;
       await taskStore.update(task.id, { name: finalName, size: file.size }).catch(() => {});
       const row = await finishTask(task, [{ path: file.path, name: finalName }], req);
-      await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`, chatId);
+      await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n🎬 来源：${videoSite.sourceOf(task.link).icon} ${videoSite.sourceOf(task.link).label}\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`, chatId);
       fs.rmSync(dir, { recursive: true, force: true });
     } catch (e) {
       // 暂停/取消时进程被杀，这里会报错：任务已是 paused/cancelled 就别覆盖成 failed

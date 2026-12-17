@@ -64,6 +64,38 @@ function classifyVideoUrl(raw) {
   return { isVideoPage: false, host };
 }
 
+
+// 来源区分显示：站点 -> 友好名+图标（面板徽章/机器人消息/任务备注共用）
+const SITE_LABELS = {
+  'youtube.com': ['YouTube', '🔴'], 'youtu.be': ['YouTube', '🔴'],
+  'tiktok.com': ['TikTok', '🎵'], 'instagram.com': ['Instagram', '📸'],
+  'x.com': ['X', '𝕏'], 'twitter.com': ['X', '𝕏'],
+  'bilibili.com': ['B站', '📺'], 'b23.tv': ['B站', '📺'],
+  'youku.com': ['优酷', '🎬'], 'iqiyi.com': ['爱奇艺', '🥝'],
+  'ixigua.com': ['西瓜视频', '🍉'], 'acfun.cn': ['AcFun', '🍌'],
+  'mgtv.com': ['芒果TV', '🥭'], 'douyin.com': ['抖音', '🎶'],
+  'kuaishou.com': ['快手', '⚡'], 'weibo.com': ['微博', '👁️'],
+  'vimeo.com': ['Vimeo', '🎞️'], 'dailymotion.com': ['Dailymotion', '▶️'],
+  'twitch.tv': ['Twitch', '🟣'], 'facebook.com': ['Facebook', '📘'],
+  'fb.watch': ['Facebook', '📘'], 'reddit.com': ['Reddit', '🟠'],
+  'nicovideo.jp': ['Niconico', '📺'], 'rutube.ru': ['Rutube', '🎥'],
+  'vk.com': ['VK', '🔵'], 'archive.org': ['Archive', '🏛️'],
+  'streamable.com': ['Streamable', '▶️'], 'rumble.com': ['Rumble', '▶️'],
+  'odysee.com': ['Odysee', '▶️'], 'ted.com': ['TED', '🎤'],
+  'soundcloud.com': ['SoundCloud', '☁️'], 'huya.com': ['虎牙', '🐯'],
+  'douyu.com': ['斗鱼', '🐟'], 'cctv.com': ['央视', '📺'],
+};
+/** 视频地址的来源（区分显示用）：{site,label,icon}，未知站用域名 */
+function sourceOf(raw) {
+  const cls = classifyVideoUrl(raw);
+  let host = cls.host || '';
+  if (!host) { try { host = new URL(String(raw || '')).hostname.toLowerCase(); } catch {} }
+  const key = cls.site && SITE_LABELS[cls.site] ? cls.site
+    : Object.keys(SITE_LABELS).find(k => hostMatches(host, k));
+  if (key) { const [label, icon] = SITE_LABELS[key]; return { site: key, label, icon }; }
+  return { site: host || 'video', label: host || '视频网站', icon: '🎬' };
+}
+
 /** 去掉分享跟踪参数后算稳定 hash，同一视频不同分享链接去重 */
 function canonicalVideoUrl(raw) {
   try {
@@ -197,6 +229,6 @@ function baseArgs(url) {
     '--', String(url)];
 }
 
-module.exports = { classifyVideoUrl, canonicalVideoUrl, videoHash, assertPublicMeta,
+module.exports = { classifyVideoUrl, canonicalVideoUrl, videoHash, sourceOf, assertPublicMeta,
   mapYtDlpError, formatSelector, estimateSize, videoFileName, parseProgressLine,
   baseArgs, REFUSE, VIDEO_HOST_SUFFIXES };

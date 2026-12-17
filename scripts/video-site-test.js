@@ -36,6 +36,14 @@ for (const u of [
   'ftp://example.com/video.mp4',
 ]) assert.ok(!vs.classifyVideoUrl(u).isVideoPage, '不应误判为视频页: ' + u);
 
+// ---- 来源区分显示 ----
+assert.strictEqual(vs.sourceOf('https://youtu.be/x').label, 'YouTube');
+assert.strictEqual(vs.sourceOf('https://vm.tiktok.com/a').label, 'TikTok');
+assert.strictEqual(vs.sourceOf('https://www.instagram.com/reel/1').label, 'Instagram');
+assert.strictEqual(vs.sourceOf('https://x.com/u/status/1').label, 'X');
+assert.strictEqual(vs.sourceOf('https://www.bilibili.com/video/BV1').label, 'B站');
+assert.strictEqual(vs.sourceOf('https://v.youku.com/v_show/id_1.html').label, '优酷');
+
 // ---- 去重 hash：分享参数不同、youtu.be 与 youtube.com 同一视频 ----
 assert.strictEqual(
   vs.videoHash('https://youtu.be/aqz-KE-bpKQ?si=aaa'),
@@ -133,7 +141,7 @@ const waitFor = async (fn, ms = 15000) => {
   });
   assert.ok(done.shareCode, '完成应有分享码');
   assert.ok(done.name.includes('公开测试视频'), '文件名应是标题: ' + done.name);
-  assert.ok(notices.some(n => n.includes('离线下载完成')), '应发完成通知');
+  assert.ok(notices.some(n => n.includes('离线下载完成') && n.includes('来源') && n.includes('YouTube')), '完成通知应带来源: ' + notices.join('|'));
 
   // 同一视频换分享链接：已完成去重，不重复下
   const rDup = await offline.createTask('https://youtu.be/public1?si=zzz', null, '999');
