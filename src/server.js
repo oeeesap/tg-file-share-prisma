@@ -558,6 +558,13 @@ body.hd-sharp video{filter:url(#hdsharpen) contrast(1.12) saturate(1.2) brightne
 body.cinema.hd video{filter:contrast(1.16) saturate(1.26) brightness(1.03)}
 body.cinema.hd-sharp video{filter:url(#hdsharpen) contrast(1.16) saturate(1.26) brightness(1.03)}
 .meta{word-break:break-all;background:rgba(2,12,27,.45);border:1px solid rgba(140,190,255,.16);border-radius:12px;padding:10px 12px}
+/* 分享页播放器横向贴边：页面加宽、播放器冲出卡片内边距，两边延伸到边、尽量靠上 */
+.wrap:has(.sharecard){max-width:1180px;padding-top:10px}
+.sharecard{padding-top:14px}
+.sharecard .vwrap{margin:10px -18px 0}
+.sharecard .vwrap video{border-radius:0;border-left:none;border-right:none;margin:0}
+body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after{border-radius:0}
+@media(max-width:560px){.wrap:has(.sharecard){padding:6px 0 40px}.wrap:has(.sharecard) .topbar{margin:0 8px 8px}.sharecard{border-left:none;border-right:none;border-radius:0;padding:12px 10px}.sharecard h2{font-size:16px}.sharecard .vwrap{margin:8px -10px 0}.sharecard audio,.sharecard img.preview{width:calc(100% + 20px);margin-left:-10px;margin-right:-10px;border-radius:0;border-left:none;border-right:none}}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
@@ -907,7 +914,7 @@ app.get('/s/:code', async (req, res) => {
     <a class="btn" href="vlc://${esc(pUrl)}">VLC 打开</a>
     <a class="btn" href="iina://weblink?url=${encodeURIComponent(pUrl)}">IINA 打开</a>
     <a class="btn" href="potplayer://${esc(pUrl)}">PotPlayer 打开</a>` : '';
-  res.send(page(row.fileName, `<div class="topbar playhead"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span>${(kind === 'video' || kind === 'audio') ? '<span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span>' : ''}</div></div><div class="card"><div class="playhead"><h2>📄 ${esc(row.fileName)}</h2>
+  res.send(page(row.fileName, `<div class="topbar playhead"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span>${(kind === 'video' || kind === 'audio') ? '<span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span>' : ''}</div></div><div class="card sharecard"><div class="playhead"><h2>📄 ${esc(row.fileName)}</h2>
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}</div>
     ${player}
