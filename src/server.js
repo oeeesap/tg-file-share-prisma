@@ -17,6 +17,7 @@ const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks } = requir
 const { createTraffic } = require('./traffic');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('./dual');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
+const ledgerBackup = require('./backup');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -644,6 +645,7 @@ async function backfillMirror(reason = '') {
   return mirrorState;
 }
 
+
 // ---------- 离线下载（电驴/磁力/直链/迅雷等，见 src/offline.js） ----------
 const offline = require('./offline')({
   DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare, sendChunkToTelegram,
@@ -666,6 +668,81 @@ const transcode = require('./transcode')({
   isDownloadBusy: () => offline.health(),
 });
 onShareSaved = row => transcode.enqueueShare(row);
+
+// ---------- Prisma 账本预防备份：防 Prisma 被删账本没了、分片对不上号 ----------
+// 每天自动导出全部账本表+机器人配置，管理密码加密后存持久卷并发送到备份频道
+// （没接备份频道就发主存档频道）。Prisma 真没了时：新库填 /setup 保存建表后，
+// 在 /setup 账本备份卡上传频道里的备份文件+管理密码恢复，只补缺失不覆盖。
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUP_INTERVAL_MS = Math.max(1, Number(process.env.LEDGER_BACKUP_HOURS || 24)) * 3600000;
+const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null,
+  lastFile: cfg.ledgerBackupLastFile || null, lastCounts: cfg.ledgerBackupCounts || null,
+  lastError: '', channelOk: null };
+async function sendBackupToChannel(buf, name, caption) {
+  const targets = [BACKUP_CHAT_ID, STORAGE_CHAT_ID].filter((v, i, a) => v && a.indexOf(v) === i);
+  for (const chatId of targets) {
+    const fd = new FormData();
+    fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
+    fd.append('caption', caption);
+    fd.append('document', new Blob([buf], { type: 'application/octet-stream' }), name);
+    const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
+      { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) }).catch(() => null);
+    const j = r ? await r.json().catch(() => null) : null;
+    if (j?.ok) return String(chatId);
+    console.error('账本备份发频道失败', chatId, j?.description || r?.status || '无响应');
+  }
+  return null;
+}
+async function runLedgerBackup(reason = 'manual') {
+  if (backupState.running) return { ok: false, error: '账本备份正在跑，等它跑完' };
+  if (!prisma) return { ok: false, error: 'Prisma 还没连上，没法备份账本' };
+  if (!ADMIN_PASSWORD) return { ok: false, error: '还没设管理密码，备份没法加密' };
+  backupState.running = true;
+  try {
+    const data = await ledgerBackup.exportLedger(prisma, { config: {
+      botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID,
+      storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
+      backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
+      addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
+      webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
+      botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', webhookSecret2: WEBHOOK_SECRET_2 || '',
+      customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
+      deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] } });
+    const name = ledgerBackup.backupFileName();
+    const buf = ledgerBackup.encryptBackup(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD);
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    fs.writeFileSync(path.join(BACKUP_DIR, name), buf, { mode: 0o600 });
+    for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 7))
+      fs.unlinkSync(path.join(BACKUP_DIR, old));
+    const countsText = `文件记录 ${data.counts.FileShare} · 离线任务 ${data.counts.offline_tasks} · 转码档 ${data.counts.file_variants} · 电视台 ${data.counts.tv_channels}`;
+    let channelOk = null;
+    if (BOT_TOKEN && (BACKUP_CHAT_ID || STORAGE_CHAT_ID))
+      channelOk = await sendBackupToChannel(buf, name,
+        `🗄️ 账本备份 ${name}\n${countsText}\n这是 Prisma 账本的加密备份（管理密码加密）。Prisma 出事时在 /setup 上传这个文件恢复。别删、别开自动删除。管理密码忘了这份备份解不开。`);
+    backupState.lastOkAt = new Date().toISOString(); backupState.lastFile = name;
+    backupState.lastCounts = data.counts; backupState.lastError = ''; backupState.channelOk = !!channelOk;
+    cfg.ledgerBackupLastOkAt = backupState.lastOkAt; cfg.ledgerBackupLastFile = name;
+    cfg.ledgerBackupCounts = data.counts; try { saveCfg(); } catch {}
+    console.log(`账本备份(${reason}) ${name} ${countsText} channel=${channelOk || '未发'}`);
+    if (reason !== 'manual' && notifyChatId())
+      tgSend(notifyChatId(), `🗄️ 账本备份完成：${name}\n${countsText}\n已存持久卷${channelOk ? '并发送到' + (String(channelOk) === String(BACKUP_CHAT_ID) ? '备份频道' : '主存档频道') : '（频道没发上，下次自动重试）'}。Prisma 出事时在 /setup 上传备份文件恢复。`).catch(() => {});
+    return { ok: true, file: name, counts: data.counts, size: buf.length, channelOk: !!channelOk };
+  } catch (e) {
+    backupState.lastError = e.message;
+    console.error('账本备份失败:', e.message);
+    if (reason !== 'manual' && notifyChatId())
+      tgSend(notifyChatId(), `⚠️ 账本自动备份失败：${e.message}\n下次会自动重试；也可以打开 /setup 手动备份一次。`).catch(() => {});
+    return { ok: false, error: e.message };
+  } finally { backupState.running = false; }
+}
+function scheduleLedgerBackup() {
+  const tick = () => {
+    if (ledgerBackup.backupDue(backupState.lastOkAt, Date.now(), BACKUP_INTERVAL_MS))
+      runLedgerBackup('auto').catch(() => {});
+  };
+  setTimeout(tick, 120000).unref?.(); // 开机 2 分钟后查：从没备份/超期就先备一份
+  setInterval(tick, 3600000).unref?.();
+}
 
 // ---------- Web ----------
 const app = express();
@@ -1676,6 +1753,9 @@ app.get('/health', async (req, res) => {
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     traffic: traffic.sample(),
+    ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
+      counts: backupState.lastCounts, channelOk: backupState.channelOk,
+      running: backupState.running, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
     transcode: transcode.health(),
     webhookHost: webhookBoundHost || cfg.publicHost || null,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
@@ -1744,7 +1824,7 @@ app.get('/setup', async (req, res) => {
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
-    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
@@ -1764,6 +1844,18 @@ app.get('/setup', async (req, res) => {
       <button>保存并重启生效</button>
     </form><p id="out"></p>
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
+    <div class="card"><div class="sec"><span class="chip">🗄️</span>账本备份（防 Prisma 出事）</div>
+    <p><small>每天自动把 Prisma 账本（文件/分片记录、离线任务、转码档、电视台）和机器人配置加密备份一份，存服务器持久卷并发送到备份频道。Prisma 被删时：新开一个 Prisma 库，把直连串填到上面保存（自动建表），再在这里上传频道里的备份文件恢复，只补缺失、不覆盖现有记录。备份用管理密码加密，<b>管理密码忘了备份解不开</b>，密码要记牢；频道里的备份文件别删。</small></p>
+    <p><small id="bkst">${backupState.lastOkAt ? '上次备份：' + esc(backupState.lastFile || '') + '（' + esc(backupState.lastOkAt.slice(0, 16).replace('T', ' ')) + ' UTC）' : '还没备份过，开机 2 分钟后会自动备第一份，也可以现在手动备。'}</small></p>
+    <form id="bkf">
+      <label><small>管理密码（已登录可留空）</small></label>
+      <input type="password" name="bkPassword" autocomplete="current-password">
+      <button type="button" id="bknow">立即备份一份</button>
+      <button type="button" id="bkdl">下载最新备份</button>
+      <label><small>恢复：选择备份文件（.tgfsbak，从备份频道下载的那个）</small></label>
+      <input type="file" name="bkFile" accept=".tgfsbak">
+      <button type="button" id="bkrestore">上传并恢复账本</button>
+    </form><p id="bkout"></p></div>
     <div class="card"><div class="sec"><span class="chip">🌐</span>自定义外部线路</div>
     <p><small>把外部节点（比如 VPN 服务器上跑的反代）的域名加进来，保存后分享页和电视台的线路列表里就能切换，延迟真实实测。外部节点要先做好 HTTP 反代转发到源站 https://${LINK_HOST}（保留 Range 和路径，/ping、/p/、/tv/proxy 都要能通）；只有 VPN 没有反代是接不进来的。</small></p>
     <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}${l.note ? ' · ' + esc(l.note) : ''}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
@@ -1777,6 +1869,26 @@ app.get('/setup', async (req, res) => {
       <button>添加线路</button>
     </form><p id="lout"></p></div>
     <script>
+
+    const bkPw=()=>document.querySelector('[name=bkPassword]').value;
+    bknow.onclick=async()=>{bkout.textContent='备份中…';
+      const r=await fetch('/api/backup-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
+      const j=await r.json().catch(()=>({}));
+      bkout.textContent=j.ok?('✅ 已备份 '+j.file+'，文件记录 '+(j.counts&&j.counts.FileShare)+' 条'+(j.channelOk?'，已发送到频道':'，频道没发上（持久卷里有）')):'❌ '+(j.error||'备份失败');};
+    bkdl.onclick=async()=>{bkout.textContent='下载中…';
+      const r=await fetch('/api/backup-download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
+      if(!r.ok){const j=await r.json().catch(()=>({}));bkout.textContent='❌ '+(j.error||'下载失败');return;}
+      const blob=await r.blob();const a=document.createElement('a');
+      a.href=URL.createObjectURL(blob);a.download=(r.headers.get('content-disposition')||'').split('filename=')[1]||'ledger-backup.tgfsbak';
+      a.click();URL.revokeObjectURL(a.href);bkout.textContent='✅ 已下载，存好这个文件。';};
+    bkrestore.onclick=async()=>{const f=document.querySelector('[name=bkFile]').files[0];
+      if(!f){bkout.textContent='❌ 先选择备份文件';return;}
+      if(!confirm('确定恢复账本吗？只补缺失记录，不覆盖现有数据。'))return;
+      bkout.textContent='恢复中…';
+      const fd=new FormData();fd.append('file',f);fd.append('adminPassword',bkPw());
+      const r=await fetch('/api/backup-restore',{method:'POST',body:fd});
+      const j=await r.json().catch(()=>({}));
+      bkout.textContent=j.ok?('✅ '+j.msg):('❌ '+(j.error||'恢复失败'));};
     lf.onsubmit=async e=>{e.preventDefault();lout.textContent='添加并测试中…';
       const fd=new FormData(lf);
       const r=await fetch('/api/lines',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1934,6 +2046,55 @@ app.post('/setup', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+
+
+// ---------- 账本备份：手动备份 / 下载 / 恢复（管理密码或已登录） ----------
+const backupAdminOk = req => isAuthed(req) || passwordOk(req.body?.adminPassword);
+app.post('/api/backup-now', async (req, res) => {
+  if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再备份）' });
+  const r = await runLedgerBackup('manual');
+  res.status(r.ok ? 200 : 400).json(r);
+});
+app.post('/api/backup-download', async (req, res) => {
+  if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再下载）' });
+  try {
+    const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
+    if (!files.length) return res.status(404).json({ error: '还没有备份，先点「立即备份一份」' });
+    res.setHeader('Content-Disposition', 'attachment; filename=' + files[0]);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.send(fs.readFileSync(path.join(BACKUP_DIR, files[0])));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+const uploadBackup = multer({ storage: multer.memoryStorage(), limits: { fileSize: 64 * 1024 * 1024 } });
+app.post('/api/backup-restore', uploadBackup.single('file'), async (req, res) => {
+  try {
+    if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再恢复）' });
+    if (!prisma) return res.status(400).json({ error: 'Prisma 还没连上：先把新库直连串填到上面保存建表，再来恢复' });
+    if (!req.file) return res.status(400).json({ error: '先选择备份文件' });
+    const plain = ledgerBackup.decryptBackup(req.file.buffer, ADMIN_PASSWORD);
+    const data = JSON.parse(plain.toString());
+    await ensureTables(); // 新库先建表再灌记录
+    const result = await ledgerBackup.importLedger(prisma, data);
+    const sum = Object.entries(result).map(([t, r]) =>
+      `${t} 补回 ${r.inserted}/${r.total}${r.missingTable ? '（表不存在已跳过）' : ''}`).join(' · ');
+    // 配置只在当前没配置机器人时才恢复，避免覆盖正在用的配置
+    let cfgMsg = '';
+    if (data.config && !BOT_TOKEN) {
+      const saved = { ...data.config }; delete saved.publicHost; delete saved.baseUrl;
+      Object.assign(cfg, saved);
+      BOT_TOKEN = saved.botToken || BOT_TOKEN; BOT2_USERNAME = saved.bot2Username || BOT2_USERNAME;
+      BOT_USERNAME = saved.botUsername || BOT_USERNAME;
+      if (saved.botToken2 && saved.botToken2 !== BOT_TOKEN) BOT_TOKEN_2 = saved.botToken2;
+      STORAGE_CHAT_ID = saved.storageChatId || STORAGE_CHAT_ID;
+      BACKUP_CHAT_ID = saved.backupChatId || BACKUP_CHAT_ID;
+      ADDRESS_CHAT_ID = saved.addressChatId || ADDRESS_CHAT_ID;
+      OWNER_CHAT_ID = saved.ownerChatId || OWNER_CHAT_ID;
+      try { saveCfg(); } catch {}
+      cfgMsg = '机器人配置也已恢复，重启后生效。';
+    }
+    res.json({ ok: true, result, msg: `账本恢复完成（备份于 ${data.createdAt || '未知时间'}）：${sum}。${cfgMsg}刷新首页看记录回来没。` });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
 
 // ---------- 第二入口机器人 webhook（如 @xlooop_bot） ----------
 // 只接私聊发地址/种子排队下载，完成/失败回它私聊（chatId 带 bot2: 前缀路由）。
@@ -2376,6 +2537,7 @@ if (require.main === module) {
           Promise.resolve().then(() => {
             setTimeout(() => backfillMirror('boot').catch(() => {}), 90000).unref?.();
             setInterval(() => backfillMirror('periodic').catch(() => {}), 30 * 60 * 1000).unref?.();
+            scheduleLedgerBackup();
           }),
         ]))
     .finally(() =>
