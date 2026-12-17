@@ -181,6 +181,7 @@ module.exports = function createOffline(deps) {
   const activeTasks = new Set(); // 占着下载名额的任务 id（含电驴，电驴不在 running 里）
   const activeStreamTasks = new Set(); // 其中走边下边转存的任务 id
   const pendingCtx = new Map(); // id -> {req, chatId} 排队任务的通知上下文
+  const cooldownUntil = new Map(); // 卡住轮换：id -> 冷却到期时间，期间跳过让下一个先下
   let amuleProc = null;
   let amuleStarting = null;
 
@@ -1063,9 +1064,9 @@ module.exports = function createOffline(deps) {
               err.fallbackAria2 = true;
               reject(err);
             }
-            else if (Date.now() - lastProgressAt > 30 * 60 * 1000) {
+            else if (Date.now() - lastProgressAt > 5 * 60 * 1000) {
               clearInterval(stall);
-              reject(new Error('找源超时：30 分钟没找到可用源（已连接 ' + (torrent.numPeers || 0) + ' 个源）。冷门文件可能没源了，可以点重试再试'));
+              const err = new Error('__REQUEUE_STALLED__'); err.requeue = true; reject(err);
             }
           }, 30000);
           // 带 .torrent 元数据启动时 metadata 可能在注册监听前就已发出，漏听会永远等下去：
@@ -1217,7 +1218,9 @@ module.exports = function createOffline(deps) {
           if (store && store.bytes < STREAM_STORE_LOW) { try { client.throttleDownload(-1); } catch {} }
           selectWindow(piece);
           if (!torrent.bitfield || !torrent.bitfield.get(piece)) {
-            // 等这一片：源数备注由 noteTimer 每 15 秒更新
+            if (Date.now() - lastProgressAt > 5 * 60 * 1000) {
+              const err = new Error('__REQUEUE_STALLED__'); err.requeue = true; throw err;
+            }
             await new Promise(r => setTimeout(r, 1000));
             continue;
           }
@@ -1253,6 +1256,12 @@ module.exports = function createOffline(deps) {
         await doneStreamTask(task, rows, req, chatId);
       }
     } catch (e) {
+      if (e.requeue && !handle.cancelled) {
+        if (client) client.destroy(() => {});
+        client = null;
+        if (running.get(task.id) === handle) running.delete(task.id);
+        return requeueStalled(task, req, chatId, '边下边转存找源停滞，已转存分片保留续传');
+      }
       if (e.fallbackAria2 && !handle.cancelled) {
         if (client) client.destroy(() => {});
         client = null;
@@ -1310,7 +1319,7 @@ module.exports = function createOffline(deps) {
       '--min-split-size=1M', '--continue=true', '--auto-file-renaming=false', '--follow-torrent=true',
       // 不预分配：aria2 默认 prealloc 会先把整个文件占满 1GB 持久卷，文件稍大就退出码 9 磁盘不足
       '--file-allocation=none', '--disk-cache=8M', '--bt-save-metadata=true',
-      '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=600'];
+      '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=0'];
     if (task.kind === 'magnet-bt' || task.kind === 'torrent') {
       // 裸磁力（只有 xt、没 tr/dn）只能靠 DHT 找源，无入站端口时很慢：
       // 补公共 tracker + DHT 入口 + 持久化 DHT 路由表，提高找到源的概率
@@ -1343,15 +1352,14 @@ module.exports = function createOffline(deps) {
     let spaceFailMsg = '';
     let stallFailMsg = '';
     const ariaStartedAt = Date.now();
+    let lastAdvanceAt = Date.now(); let lastDlBytes = 0;
     let switchingToStream = false;
     let tail = '';
     const checkSpace = () => {
       if (spaceFailMsg || stallFailMsg || switchingToStream) return true;
-      // 磁力 10 分钟拿不到元数据（0 源/冷门）：判失败释放名额让排队任务先下，
-      // 任务保留可点重试，不再无限卡住整条队列
-      if ((task.kind === 'magnet-bt' || task.kind === 'torrent') && !task.size
-        && Date.now() - ariaStartedAt > 10 * 60 * 1000 && !readMetadata(task, dir)) {
-        stallFailMsg = '找源超时：10 分钟没连上源、拿不到文件信息（无入站端口，冷门文件常见）。任务保留，点重试可再试，或换个源多的地址';
+      // 连接超 5 分钟没进展（拿不到元数据或下载停滞）：放回排队轮换，下一个先下
+      if (Date.now() - lastAdvanceAt > 5 * 60 * 1000) {
+        stallFailMsg = '__REQUEUE_STALLED__';
         clearInterval(metaTimer);
         try { child.kill('SIGTERM'); } catch {}
         return true;
@@ -1393,6 +1401,9 @@ module.exports = function createOffline(deps) {
       tail = (tail + d).slice(-4000);
       if (Date.now() - lastCheck > 1000) { lastCheck = Date.now(); if (checkSpace()) return; }
       const sum = parseAria2Summary(tail);
+      if (sum.downloadedBytes != null && sum.downloadedBytes > lastDlBytes) {
+        lastDlBytes = sum.downloadedBytes; lastAdvanceAt = Date.now();
+      }
       const filePhase = isFilePhase(task, sum);
       // 只有文件阶段的百分比才是文件进度；元数据阶段进度保持 0 并标注阶段
       if (filePhase && sum.pct != null)
@@ -1452,6 +1463,7 @@ module.exports = function createOffline(deps) {
         return startStream(task, req, chatId);
       }
       try {
+        if (stallFailMsg === '__REQUEUE_STALLED__') return requeueStalled(task, req, chatId, 'aria2 找源/下载停滞');
         if (stallFailMsg) throw new Error(stallFailMsg);
         if (spaceFailMsg) throw new Error(spaceFailMsg);
         if (code !== 0) {
@@ -1533,7 +1545,8 @@ module.exports = function createOffline(deps) {
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
         // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
-        const next = queued.find(t => !(isStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT));
+        const next = queued.find(t => (cooldownUntil.get(t.id) || 0) <= Date.now()
+          && !(isStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT));
         if (!next) break;
         activeTasks.add(next.id);
         if (isStreamTask(next)) activeStreamTasks.add(next.id);
@@ -1551,9 +1564,13 @@ module.exports = function createOffline(deps) {
       const tasks = await taskStore.list(50).catch(() => []);
       const queued = tasks.filter(t => t.status === 'queued')
         .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-      for (let i = 0; i < queued.length; i++)
+      for (let i = 0; i < queued.length; i++) {
+        const cool = (cooldownUntil.get(queued[i].id) || 0) - Date.now();
         await taskStore.update(queued[i].id,
-          { error: `排队中：第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
+          { error: cool > 0
+            ? `连接超 5 分钟没进展，已排下一个先下，这个约 ${Math.ceil(cool / 60000)} 分钟后自动重试`
+            : `排队中：第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
+      }
     } catch (e) { console.error('scheduleQueue:', e.message); }
     finally { scheduling = false; }
   }
@@ -1567,6 +1584,16 @@ module.exports = function createOffline(deps) {
     const now = (await taskStore.list(50).catch(() => [])).find(t => t.id === task.id);
     if (now) task.status = now.status;
     return task;
+  }
+  // 卡住轮换（用户定）：连接/找源超 5 分钟没进展，放回排队冷却 3 分钟，
+  // 下一个任务先下，冷却后自动重试；不删任务、不判失败、不阻塞队列
+  async function requeueStalled(task, req, chatId, reason) {
+    cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
+    await taskStore.update(task.id, { status: 'queued',
+      error: `连接超 5 分钟没进展，先排下一个任务继续，这个 3 分钟后自动重试（${reason || '找源慢'}）` }).catch(() => {});
+    releaseTask(task.id);
+    pendingCtx.set(task.id, { req, chatId });
+    console.log('离线任务卡住轮换回队列', task.kind, task.name);
   }
   // 释放名额并让下一个排队任务开始（完成/失败/取消都走这里，重复调用无害）
   function releaseTask(id) {
