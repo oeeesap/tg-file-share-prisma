@@ -44,7 +44,7 @@ curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 - `magnet:?xt=urn:btih:...` 磁力、`magnet:?xt=urn:ed2k:...`（小文件 aria2，大文件 WebTorrent 顺序下载边下边转存）
 - `http://` `https://` `ftp://` 直链（小文件 aria2，大文件流式边下边转存，断线按已转存偏移 Range 续传）
 - `thunder://` 迅雷、`qqdl://` QQ旋风、`flashget://` 快车（自动解码后分流）
-- 全球视频网站播放页（YouTube、TikTok、X/Twitter、B站、优酷、爱奇艺、西瓜等，yt-dlp 解析，优选 HD ≤1080p）：**只支持公开、无 DRM、无需登录/付费的内容**，不带账号、不传 cookies；DRM/付费/会员/私密/直播/地区限制会明确拒绝，不绕过。分享文案（文字+链接）可直接粘贴，自动提取链接
+- 全球视频网站播放页（YouTube、TikTok、Instagram、X/Twitter、B站、优酷、爱奇艺、西瓜等，yt-dlp 解析，优选 HD ≤1080p）：**只支持公开、无 DRM、无需登录/付费的内容**，不带账号、不传 cookies；DRM/付费/会员/私密/直播/地区限制会明确拒绝，不绕过。分享文案（文字+链接）可直接粘贴，自动提取链接
 - `.torrent` 种子文件：首页上传，或直接发给机器人
 
 边下边转存：文件大于 700MB（或大于服务器可用空间）时自动启用，顺序下载、满 4MB 转存电报并释放空间，

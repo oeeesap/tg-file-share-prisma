@@ -15,6 +15,8 @@ for (const u of [
   'https://vm.tiktok.com/ZMabc123/',
   'https://vt.tiktok.com/ZSxyz/',
   'https://x.com/user/status/1234567890',
+  'https://www.instagram.com/reel/Cabc123/',
+  'https://www.instagram.com/p/Cabc123/',
   'https://twitter.com/user/status/1234567890',
   'https://www.bilibili.com/video/BV1xx411c7mD',
   'https://b23.tv/abc123',
