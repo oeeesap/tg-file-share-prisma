@@ -4,6 +4,7 @@
  * - ed2k://|file|... 电驴 -> njMule headless 下载
  * - magnet:?xt=urn:ed2k:... -> njMule；magnet:?xt=urn:btih:... 磁力 -> aria2
  * - http:// https:// ftp:// 直链 -> aria2（没有 aria2 时 fetch 兜底）
+ * - 全球视频网站播放页 -> yt-dlp 解析下载（只公开无 DRM/无需登录，见 src/video-site.js）
  * - thunder:// 迅雷、qqdl:// QQ旋风、flashget:// 快车 -> 解码后按上面分流（可嵌套）
  * 下载完成后自动分片转存电报、存 Prisma、机器人回下载地址。
  */
@@ -11,6 +12,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
+const videoSite = require('./video-site');
 
 const MIME_BY_EXT = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mov: 'video/quicktime',
@@ -29,7 +31,12 @@ const b64decode = s => {
 
 /** 解析各种地址，返回 {kind:'ed2k'|'magnet-bt'|'http', url, name, size, hash} 或抛错 */
 function parseLink(raw, depth = 0) {
-  const link = String(raw || '').trim();
+  let link = String(raw || '').trim();
+  // TikTok/X 等分享文案是「文字 + 链接」，自动提取里面第一个地址
+  if (depth === 0 && /\s/.test(link) && !/^(ed2k:\/\/|magnet:\?)/i.test(link)) {
+    const m = link.match(/(https?:\/\/[^\s]+|magnet:\?[^\s]+|ed2k:\/\/[^\s]+|thunder:\/\/[^\s]+)/i);
+    if (m) link = m[1].replace(/[。．，,；;）)】\]]+$/, '');
+  }
   if (!link) throw new Error('地址是空的');
   if (depth > 3) throw new Error('地址嵌套太深，解不开');
   const lower = link.toLowerCase();
@@ -72,8 +79,18 @@ function parseLink(raw, depth = 0) {
       return { kind: 'magnet-bt', url: link, name, size, hash: (xts.match(/urn:btih:([a-z0-9]+)/) || [])[1] || null };
     throw new Error('磁力地址里没有 btih/ed2k hash，检查是否复制完整');
   }
-  // http/https/ftp 直链
-  if (/^(https?|ftp):\/\//i.test(link)) {
+  // http/https：视频网站播放页走 yt-dlp 解析（只公开无 DRM），直链文件走原下载
+  if (/^https?:\/\//i.test(link)) {
+    let u;
+    try { u = new URL(link); } catch { throw new Error('地址格式不对'); }
+    const cls = videoSite.classifyVideoUrl(link);
+    if (cls.isVideoPage)
+      return { kind: 'video', url: link, name: (cls.site || u.hostname) + ' 视频（解析中）',
+        size: null, hash: videoSite.videoHash(link) };
+    const name = safeDecode(path.basename(u.pathname)) || u.hostname;
+    return { kind: 'http', url: link, name, size: null, hash: null };
+  }
+  if (/^ftp:\/\//i.test(link)) {
     let name = 'download';
     try {
       const u = new URL(link);
@@ -81,7 +98,7 @@ function parseLink(raw, depth = 0) {
     } catch { throw new Error('直链地址格式不对'); }
     return { kind: 'http', url: link, name, size: null, hash: null };
   }
-  throw new Error('不认识这个地址。支持：ed2k 电驴、magnet 磁力、http/https/ftp 直链、thunder 迅雷、qqdl、flashget 快车');
+  throw new Error('不认识这个地址。支持：ed2k 电驴、magnet 磁力、http/https/ftp 直链、全球视频网站播放页（只公开无DRM）、thunder 迅雷、qqdl、flashget 快车');
 }
 
 /** 解析 .torrent 种子文件（bencode），拿名字和总大小 */
@@ -266,7 +283,7 @@ module.exports = function createOffline(deps) {
     const d = diskInfo(DATA_DIR);
     return !!(d && sizeBytes > d.freeBytes - RESERVE_BYTES);
   }
-  const streamable = kind => ['http', 'magnet-bt', 'torrent', 'ed2k'].includes(kind);
+  const streamable = kind => ['http', 'magnet-bt', 'torrent', 'ed2k', 'video'].includes(kind);
   const isEd2kStream = t => t.kind === 'ed2k' && (t.mode === 'stream' || shouldStream(t.size));
   // 文件比整个卷还大时永远下不下：清掉这条任务的残留部分文件，把空间还给其他下载
   // （只动本任务 incoming 目录，保留 .torrent 元数据；任务记录和文件名/大小在库里不丢）
@@ -1636,12 +1653,196 @@ module.exports = function createOffline(deps) {
     } catch (e) { failTask(task, e.message, chatId); }
   }
 
+
+  // ---------- 全球视频网站解析下载（yt-dlp，只公开无 DRM） ----------
+  // 引擎：yt-dlp 官方单文件（约 3MB）存持久卷，python3 运行；没 python3 时
+  // apt 装（与 aria2 同路）。不传 cookies/账号，DRM/付费/私密/直播明确拒绝。
+  const YTDLP_PATH = path.join(DATA_DIR, 'yt-dlp');
+  const YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
+  let ytdlpInstalling = null;
+  function ytdlpCmd() {
+    if (hasBin('yt-dlp')) return { bin: 'yt-dlp', prefix: [] };
+    if (fs.existsSync(YTDLP_PATH) && hasBin('python3'))
+      return { bin: 'python3', prefix: [YTDLP_PATH] };
+    return null;
+  }
+  async function ensureYtDlp() {
+    const readyCmd = ytdlpCmd();
+    if (readyCmd) return readyCmd;
+    if (ytdlpInstalling) return ytdlpInstalling;
+    ytdlpInstalling = (async () => {
+      if (!hasBin('python3')) {
+        console.log('安装 python3（yt-dlp 运行需要）…');
+        await new Promise(r => execFile('bash', ['-c',
+          'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 && apt-get clean && rm -rf /var/lib/apt/lists/*'],
+          { timeout: 600000 }, () => r()));
+      }
+      if (!fs.existsSync(YTDLP_PATH)) {
+        console.log('下载 yt-dlp 解析引擎…');
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        const tmp = YTDLP_PATH + '.tmp';
+        if (await fetchToFile(YTDLP_URL, tmp)) {
+          fs.renameSync(tmp, YTDLP_PATH);
+          try { fs.chmodSync(YTDLP_PATH, 0o755); } catch {}
+        } else fs.rmSync(tmp, { force: true });
+      }
+      const cmd = ytdlpCmd();
+      if (!cmd) throw new Error('视频解析引擎安装失败（python3/yt-dlp 没装上），稍后重试');
+      console.log('yt-dlp 就绪');
+      return cmd;
+    })().finally(() => { ytdlpInstalling = null; });
+    return ytdlpInstalling;
+  }
+  const ffmpegPath = () => {
+    const local = path.join(DATA_DIR, 'ffmpeg', 'ffmpeg');
+    if (fs.existsSync(local)) return local;
+    return hasBin('ffmpeg') ? 'ffmpeg' : null;
+  };
+  // 跑 yt-dlp 并收集输出；onLine 逐行回调（进度），stdout 可流式消费（边下边转存）
+  function spawnYtDlp(cmd, args, { timeoutMs = 0, onLine = null, onStdout = null } = {}) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(cmd.bin, [...cmd.prefix, ...args],
+        { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      let out = '', err = '', lineBuf = '', settled = false;
+      const timer = timeoutMs ? setTimeout(() => {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+      }, timeoutMs) : null;
+      child.stdout.on('data', d => {
+        if (onStdout) { onStdout(d); return; }
+        if (out.length < 32 * 1024 * 1024) out += d;
+      });
+      child.stderr.on('data', d => {
+        err += d; if (err.length > 200000) err = err.slice(-100000);
+        if (onLine) {
+          lineBuf += d;
+          const lines = lineBuf.split(/\r?\n/);
+          lineBuf = lines.pop();
+          for (const l of lines) if (l.trim()) onLine(l.trim());
+        }
+      });
+      child.on('error', e => { if (!settled) { settled = true; if (timer) clearTimeout(timer); reject(e); } });
+      child.on('close', code => {
+        if (settled) return; settled = true; if (timer) clearTimeout(timer);
+        resolve({ code, out, err, child });
+      });
+      // 供暂停/取消杀整个进程组（含合并用的 ffmpeg 子进程）
+      resolve.child = child;
+      spawnYtDlp.lastChild = child;
+    });
+  }
+  async function runVideo(task, req, chatId) {
+    const dir = path.join(INCOMING, task.id);
+    const handle = { stream: true, child: null,
+      destroy() { if (this.child) { try { process.kill(-this.child.pid, 'SIGKILL'); } catch { try { this.child.kill('SIGKILL'); } catch {} } } },
+      kill() { this.destroy(); } };
+    running.set(task.id, handle);
+    try {
+      await taskStore.update(task.id, { status: 'downloading',
+        error: '解析视频网站中（只公开、无 DRM、无需登录的内容）…' }).catch(() => {});
+      const cmd = await ensureYtDlp();
+      // 1) 先解析元数据把关：DRM/付费/私密/需登录/直播直接拒绝，不硬下
+      const probePromise = spawnYtDlp(cmd,
+        ['-J', '--skip-download', '-f', videoSite.formatSelector({ hasFfmpeg: !!ffmpegPath() }),
+          ...videoSite.baseArgs(task.link)], { timeoutMs: 120000 });
+      handle.child = spawnYtDlp.lastChild;
+      const probe = await probePromise;
+      if (probe.code !== 0) throw new Error(videoSite.mapYtDlpError(probe.err));
+      let meta;
+      try { meta = JSON.parse(probe.out); }
+      catch { throw new Error('视频网站解析结果读不懂，换单个视频地址再试'); }
+      if (meta && meta._type === 'playlist' && Array.isArray(meta.entries) && meta.entries[0])
+        meta = meta.entries[0];
+      videoSite.assertPublicMeta(meta);
+      const estSize = videoSite.estimateSize(meta);
+      let fileName = cleanShareName(videoSite.videoFileName(meta));
+      task.name = fileName; if (estSize) task.size = estSize;
+      await taskStore.update(task.id, { name: fileName, size: estSize || task.size || null,
+        error: `解析成功：${meta.title || fileName}${meta.duration ? '（' + Math.round(meta.duration / 60) + ' 分钟）' : ''}，开始下载（优选 HD ≤1080p）…` }).catch(() => {});
+      fs.mkdirSync(dir, { recursive: true });
+      const ff = ffmpegPath();
+      const diskAvail = (diskInfo(DATA_DIR) || {}).freeBytes || 0;
+      // 2) 大到卷上放不下：单文件格式边下边转存电报，不占卷（画质为单文件最高）
+      if (estSize && estSize > diskAvail - RESERVE_BYTES) {
+        await taskStore.update(task.id, { mode: 'stream',
+          error: `文件约 ${fmtMB(estSize)}，卷上放不下，边下边转存电报（单文件最高画质）…` }).catch(() => {});
+        const resume = streamResume(task);
+        // 流式续传对不上（换格式字节流不同）：已有分片就从头重下会拼坏，直接明确失败等用户删任务重发
+        if (resume.uploaded > 0)
+          throw new Error('这个大视频上次边下边转存中断过，字节流没法续传。删掉这个任务重新发地址从头下');
+        const uploader = new ChunkUploader(task, fileName, null, { chunks: [], uploaded: 0 });
+        let writeChain = Promise.resolve(), writeErr = null;
+        const dlPromise = spawnYtDlp(cmd,
+          ['-f', videoSite.formatSelector({ single: true }), '--newline',
+            '--progress-template', 'download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
+            '-o', '-', ...videoSite.baseArgs(task.link)],
+          { onStdout: d => { writeChain = writeChain.then(() => uploader.write(d)).catch(e => { writeErr = e; }); },
+            onLine: l => { const pr = videoSite.parseProgressLine(l);
+              if (pr) taskStore.update(task.id, { progress: pr.percent,
+                error: `边下边转存中：${pr.percent}%${pr.speed ? ' · ' + pr.speed : ''}${pr.eta ? ' · 剩余 ' + pr.eta : ''}，已转存 ${fmtMB(uploader.uploaded)}` }).catch(() => {}); } });
+        handle.child = spawnYtDlp.lastChild;
+        const dl = await dlPromise;
+        await writeChain;
+        if (writeErr) throw writeErr;
+        if (dl.code !== 0) throw new Error(videoSite.mapYtDlpError(dl.err));
+        if (!uploader.uploaded && !uploader.partsLen) throw new Error('视频下载下来是空的，站点可能拦了服务器，稍后重试');
+        const row = await finishStreamFile(task, uploader, fileName, null, req);
+        task.size = uploader.uploaded;
+        await taskStore.update(task.id, { size: uploader.uploaded }).catch(() => {});
+        await doneStreamTask(task, [row], req, chatId);
+        return;
+      }
+      // 3) 常规：下到卷上（音视频合并 mp4），完成分片转存电报
+      const outTpl = path.join(dir, '%(title).120B.%(ext)s');
+      const args = ['-f', videoSite.formatSelector({ hasFfmpeg: !!ff }),
+        '--merge-output-format', 'mp4', '--continue', '--newline',
+        '--progress-template', 'download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
+        '-o', outTpl];
+      if (ff) args.push('--ffmpeg-location', ff);
+      args.push(...videoSite.baseArgs(task.link));
+      let lastNoteAt = 0;
+      const dlPromise = spawnYtDlp(cmd, args, {
+        onLine: l => {
+          const pr = videoSite.parseProgressLine(l);
+          if (!pr) return;
+          const now = Date.now();
+          if (now - lastNoteAt < 3000 && pr.percent < 99) return;
+          lastNoteAt = now;
+          taskStore.update(task.id, { progress: pr.percent,
+            error: `视频下载中：${pr.percent}%${pr.speed ? ' · ' + pr.speed : ''}${pr.eta ? ' · 剩余 ' + pr.eta : ''}` }).catch(() => {});
+        } });
+      handle.child = spawnYtDlp.lastChild;
+      const dl = await dlPromise;
+      if (dl.code !== 0) throw new Error(videoSite.mapYtDlpError(dl.err));
+      // 找成品文件（排除 .part/.ytdl 等中间文件），取最大那个
+      const files = fs.readdirSync(dir)
+        .filter(n => !/\.(part|ytdl|temp|tmp)$/i.test(n) && !n.endsWith('.part-Frag1'))
+        .map(n => { const f = path.join(dir, n); try { return { path: f, name: n, size: fs.statSync(f).size }; } catch { return null; } })
+        .filter(f => f && f.size > 0)
+        .sort((a, b) => b.size - a.size);
+      if (!files.length) throw new Error('视频下载完成但没找到成品文件，站点可能改了格式，稍后重试');
+      const file = files[0];
+      const finalName = cleanShareName(file.name);
+      task.name = finalName; task.size = file.size;
+      await taskStore.update(task.id, { name: finalName, size: file.size }).catch(() => {});
+      const row = await finishTask(task, [{ path: file.path, name: finalName }], req);
+      await notifyDoneOnce(task, `✅ 离线下载完成：${row.fileName}（${fmtSize(row.sizeBytes)}）\n▶️ 播放地址：${playUrl(row.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row.shortCode, req)}\n🔗 分享页：${shareUrl(row.shortCode, req)}`, chatId);
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (e) {
+      // 暂停/取消时进程被杀，这里会报错：任务已是 paused/cancelled 就别覆盖成 failed
+      const cur = await taskStore.get(task.id).catch(() => null);
+      if (cur && ['paused', 'cancelled'].includes(cur.status)) { releaseTask(task.id); return; }
+      failTask(task, e.message, chatId);
+    } finally {
+      if (running.get(task.id) === handle) running.delete(task.id);
+    }
+  }
+
   // ---------- 排队调度：最多 MAX_CONCURRENT 个同时下载 ----------
   // 是否走边下边转存（流式同时只跑 1 个，防两个 WebTorrent 把内存挤爆）
   // 未知大小的磁力先走 aria2 拿元数据，不占流式名额：否则 0 源卡在找源阶段
   // 会堵住后面所有大文件排队（2026-12-17 实测 downloading1/queued2 全停）。
   // 真正切流式时 startStream 再占名额，名额满则回队列等。
-  const isStreamTask = t => streamable(t.kind) && (t.mode === 'stream' || shouldStream(t.size));
+  const isStreamTask = t => t.kind === 'video' || (streamable(t.kind) && (t.mode === 'stream' || shouldStream(t.size))); // 视频解析+合并吃 CPU/内存，占流式名额同时只跑 1 个
   // 超 5GB 大文件独占下载（用户定）：它下载时其余一律排队；它排到队首时等正在下的下完再开始，
   // 不让后面的小文件插队把它一直往后挤。大小未知时先按普通任务，探明超 5GB 后下一次调度起生效。
   const BIG_BYTES = 5 * 1024 * 1024 * 1024;
@@ -1780,7 +1981,9 @@ module.exports = function createOffline(deps) {
     return { task };
   }
   async function startTask(task, req, chatId) {
-    if (task.kind === 'ed2k') {
+    if (task.kind === 'video') {
+      runVideo(task, req, chatId).catch(e => failTask(task, e.message, chatId));
+    } else if (task.kind === 'ed2k') {
       if (!(await ensureAmule())) throw new Error(state.error || '电驴引擎没起来');
       const res = await njCmd(['--remote', 'add', task.link]);
       if (!res.ok) throw new Error('njMule 添加失败：' + res.out.slice(0, 200));
@@ -2011,7 +2214,7 @@ module.exports = function createOffline(deps) {
       if (!hasBin('aria2c')) {
         console.log('安装 aria2…');
         await new Promise(r => execFile('bash', ['-c',
-          'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2 xz-utils && apt-get clean && rm -rf /var/lib/apt/lists/*'],
+          'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2 xz-utils python3 && apt-get clean && rm -rf /var/lib/apt/lists/*'],
           { timeout: 600000 }, (e, so, se) => { if (e) console.error('aria2 安装失败:', String(se || e.message).slice(-300)); r(); }));
       }
       if (!njBin()) {
@@ -2030,7 +2233,8 @@ module.exports = function createOffline(deps) {
           fs.rmSync(path.join(dir, 'njmule-0.9.0-linux-x64-static'), { recursive: true, force: true });
         } else console.error('njMule 下载失败');
       }
-      console.log('离线引擎就绪: aria2=' + hasBin('aria2c') + ' njmule=' + !!njBin());
+      await ensureYtDlp().catch(e => console.error('yt-dlp 预装失败（发视频地址时会再试）:', e.message));
+      console.log('离线引擎就绪: aria2=' + hasBin('aria2c') + ' njmule=' + !!njBin() + ' yt-dlp=' + !!ytdlpCmd());
     } catch (e) { console.error('引擎安装失败:', e.message); }
     finally { enginesInstalling = false; }
   }
@@ -2194,7 +2398,7 @@ module.exports = function createOffline(deps) {
       });
       return ts; },
     cancelTask, retryTask, pauseTask, deleteTask, init,
-    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), error: state.error || undefined,
+    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
@@ -2207,5 +2411,5 @@ module.exports = function createOffline(deps) {
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES } };
+      taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd } };
 };

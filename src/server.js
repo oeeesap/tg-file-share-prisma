@@ -1106,12 +1106,12 @@ app.get('/', requireAuthPage, async (req, res) => {
     <div class="card"><div class="sec"><span class="chip">⬆️</span>上传文件<small>${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '无上限 · 分片转存'}</small></div>
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
     <p id="out"></p></div>
-    <div class="card"><div class="sec"><span class="chip">⚡</span>离线下载<small>磁力 · 电驴 · 直链</small></div>
+    <div class="card"><div class="sec"><span class="chip">⚡</span>离线下载<small>磁力 · 电驴 · 直链 · 全球视频网站</small></div>
     <label><small>下载线路（只对 http/https 直链生效；磁力/种子/电驴是 P2P 直连本机找源，选线路也不生效）</small></label>
     <select id="dlLine"><option value="local"${downloadLine() ? '' : ' selected'}>本机直连（华盛顿源站）</option>${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</select>
     <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链经这条线路反代取源' : '本机直连'}。切换只影响之后新开始/重试的直链任务，正在下的不断。</small></p>
-    <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / thunder 迅雷 / qqdl / flashget" required></textarea>
-    <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。也可以直接把地址发给机器人。</small></form>
+    <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
+    <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
     <p><small id="odisk"></small></p>
     <div class="traffic" id="otraffic"><div class="traffic-head"><span class="ticon">📊</span>服务器流量<small>华盛顿源站 · 网卡实测</small></div><small>统计中…</small></div>
@@ -2340,7 +2340,7 @@ app.post('/webhook2', async (req, res) => {
   try {
     const action = decideBot2Action(msg);
     if (action === 'start') {
-      return void send2(`⚡ 极速影音中心（第二入口 @${BOT2_USERNAME || 'bot2'}）\n直接把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好在这里回你播放/下载地址。\n也可以发 .torrent 种子文件。\n/offline 看离线任务\n文件/图片请发主机器人${BOT_USERNAME ? ' @' + BOT_USERNAME : ''}或用网页上传：${baseUrl(req)}`, msg.message_id);
+      return void send2(`⚡ 极速影音中心（第二入口 @${BOT2_USERNAME || 'bot2'}）\n直接把 ed2k/磁力/迅雷/http/视频网站播放页地址发给我（YouTube/TikTok/B站等，只公开无DRM），我离线下载好在这里回你播放/下载地址。\n也可以发 .torrent 种子文件。\n/offline 看离线任务\n文件/图片请发主机器人${BOT_USERNAME ? ' @' + BOT_USERNAME : ''}或用网页上传：${baseUrl(req)}`, msg.message_id);
     }
     if (action === 'offline') {
       const tasks = await offline.listTasks().catch(() => []);
@@ -2529,7 +2529,7 @@ app.post('/webhook', async (req, res) => {
       persistChatCfg();
     }
     if (text.startsWith('/start') || text.startsWith('/help')) {
-      return void tgSend(chatId, `⚡ 极速影音中心\n离线下载 · 高清播放 · 电视直播\n✅ 存档会话已记下，网页上传也开通了。\n🗄️ 分片存档位置：${storageLabel()}${storageKind() === 'private' ? '（建个频道把我加为管理员，分片就改存频道，这里只留完整版链接）' : dualChannel() ? `\n🪞 双频道备份：${backupLabel()}，任一频道出事另一个自动顶上` : '\n🪞 还没接第二频道：再建一个私密频道把我加为管理员，自动双写防封'}${addressChannel() ? `\n🔗 地址频道：${addressLabel()}，完成地址同步发那里` : '\n🔗 还没接地址频道：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）把我加为管理员，完成地址会同步一份过去（只地址不分片）'}` + '\n\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http 地址发给我，我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
+      return void tgSend(chatId, `⚡ 极速影音中心\n离线下载 · 高清播放 · 电视直播\n✅ 存档会话已记下，网页上传也开通了。\n🗄️ 分片存档位置：${storageLabel()}${storageKind() === 'private' ? '（建个频道把我加为管理员，分片就改存频道，这里只留完整版链接）' : dualChannel() ? `\n🪞 双频道备份：${backupLabel()}，任一频道出事另一个自动顶上` : '\n🪞 还没接第二频道：再建一个私密频道把我加为管理员，自动双写防封'}${addressChannel() ? `\n🔗 地址频道：${addressLabel()}，完成地址同步发那里` : '\n🔗 还没接地址频道：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）把我加为管理员，完成地址会同步一份过去（只地址不分片）'}` + '\n\n直接把文件/图片/视频发给我，我回你分享链接。\n把 ed2k/磁力/迅雷/http/视频网站播放页地址发给我（YouTube/TikTok/B站等，只公开无DRM），我离线下载好回你下载地址。\n/offline 看离线任务\n/list 看我分享过的文件\n/delete <代码> 删除一条分享', msg.message_id);
     }
     if (text.startsWith('/list')) {
       const rows = await store.listByUploader(msg.from?.id ?? chatId, 20);

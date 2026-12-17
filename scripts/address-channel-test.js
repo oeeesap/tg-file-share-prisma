@@ -66,7 +66,7 @@ assert.ok(src.includes('await notifyAddressChannel(text, target)'), 'web upload 
 assert.ok(src.includes('await notifyAddressChannel(doneText, chatId)'), 'direct file syncs address');
 assert.ok(src.includes('String(ADDRESS_CHAT_ID)]'), 'address channel posts ignored');
 assert.ok(off.includes('notifyAddress(text, target)'), 'offline done syncs address');
-assert.ok(off.includes('notifyId(chatId) || addressChatId()'), 'address-only notify fallback');
+assert.ok(off.includes('notifyId(null) || addressChatId()'), 'address-only notify fallback');
 assert.ok(src.includes('queueLinkFromText(msg.text'), 'address channel link queues download');
 assert.ok(src.includes('offline.createTask(link, req, null)'), 'channel task notifies owner+address');
 assert.ok(src.includes('offline.createTorrentTask(buf, chanFile.fileName, req, null)'), 'channel torrent queues');
