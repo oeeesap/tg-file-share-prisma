@@ -251,8 +251,11 @@ module.exports = function createOffline(deps) {
     return total;
   }
   // 清理可安全清理的缓存/残留：引擎压缩包、解压副本、已完成/未知任务的下载目录。
-  // 失败任务的目录保留（重试时 aria2 --continue 续传已下部分），用户文件和配置不动。
-  async function cleanupStale() {
+  // 平时失败/暂停/取消任务的目录保留（重试续传）；持久卷吃紧（空闲<180MB）时
+  // 清掉这三类任务的残留文件腾空间——任务记录和原始地址保留，已完成不动，
+  // 代价是这些任务断点进度没了、重新下载从头开始（流式已转存分片在电报，不受影响）。
+  const CLEANUP_FREE_MB = 180;
+  async function cleanupStale(forcePressure = false) {
     try { if (njBin()) fs.rmSync(path.join(DIR, 'njmule.tar.xz'), { force: true }); } catch {}
     try {
       const njDir = path.join(DATA_DIR, 'njmule');
@@ -261,11 +264,32 @@ module.exports = function createOffline(deps) {
           if (/^njmule-.*-static$/.test(n)) fs.rmSync(path.join(njDir, n), { recursive: true, force: true });
     } catch {}
     try {
-      const tasks = await taskStore.list(100).catch(() => []);
-      const keep = new Set(tasks.filter(t => ['downloading', 'queued', 'uploading', 'failed', 'cancelled', 'paused'].includes(t.status)).map(t => t.id));
+      const tasks = await taskStore.list(200).catch(() => []);
+      const disk = diskInfo(DATA_DIR);
+      const pressure = forcePressure || !!(disk && disk.freeMB < CLEANUP_FREE_MB);
+      const keep = new Set(tasks.filter(t => ['downloading', 'queued', 'uploading'].includes(t.status)
+        || (!pressure && ['failed', 'cancelled', 'paused'].includes(t.status))).map(t => t.id));
+      let freedBytes = 0, cleaned = 0;
       if (fs.existsSync(INCOMING))
-        for (const n of fs.readdirSync(INCOMING))
-          if (!keep.has(n)) fs.rmSync(path.join(INCOMING, n), { recursive: true, force: true });
+        for (const n of fs.readdirSync(INCOMING)) {
+          if (keep.has(n)) continue;
+          const dir = path.join(INCOMING, n);
+          const bytes = dirDiskBytes(dir);
+          fs.rmSync(dir, { recursive: true, force: true });
+          if (bytes > 0) { freedBytes += bytes; cleaned++; }
+        }
+      if (pressure && cleaned) {
+        // 残留已清的任务：地址保留，进度归零并注明，重新下载从头开始
+        for (const t of tasks.filter(t => ['failed', 'cancelled', 'paused'].includes(t.status))) {
+          const patch = { error: '残留文件已清理腾空间，原始地址保留，重新下载将从头开始' };
+          if (!(t.mode === 'stream' && t.uploadedBytes > 0)) patch.progress = 0;
+          await taskStore.update(t.id, patch).catch(() => {});
+        }
+        const after = diskInfo(DATA_DIR);
+        state.lastCleanup = { at: new Date().toISOString(), cleaned,
+          freedMB: Math.round(freedBytes / 1048576), freeMB: after ? after.freeMB : null };
+        console.log(`offline cleanup: 卷吃紧，清失败/暂停/取消残留 ${cleaned} 个，腾出约 ${state.lastCleanup.freedMB}MB，空闲 ${state.lastCleanup.freeMB}MB`);
+      }
     } catch (e) { console.error('offline cleanup:', e.message); }
   }
   // 空间预检：文件比可用空间大就提前说人话，别下到一半 aria2 退出码 9/1
@@ -2545,10 +2569,11 @@ module.exports = function createOffline(deps) {
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
       streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
-      disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp') }),
+      disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd } };
+      taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
+      cleanupStale } };
 };
