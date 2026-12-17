@@ -1,7 +1,11 @@
 'use strict';
 /** 服务器流量监测：采样 /proc/net/dev 网卡累计计数（非 lo），增量按北京时间记入每日桶。
  *  持久化到 DATA_DIR/traffic.json，重启不丢；网卡计数清零（容器重启）时以当前值计增量。
- *  首次采样只建基线，不把开机以来历史算进今天。 */
+ *  首次采样只建基线，不把开机以来历史算进今天。
+ *  另按请求入口自动识别流量来源（当前服务器直达 / 外部VPS线路 / 自带线路）：
+ *  播放·电视·下载请求带线路标记（via），或按转发域名/Host/Referer 匹配线路域名；
+ *  识别到的字节是网卡总量的一部分（经线路的流量同时经过源站），不重复加。
+ *  网卡总量减已识别 = 当前服务器其他流量（找源下载、转存电报等）。 */
 const fs = require('fs');
 const path = require('path');
 
@@ -33,6 +37,36 @@ function weekStartKey(now = Date.now()) {
   return addDays(key, -((dow + 6) % 7));
 }
 
+const normHost = h => String(h || '').trim().toLowerCase()
+  .replace(/^https?:\/\//, '').split('/')[0].split(':')[0].replace(/\.$/, '');
+const hostOfUrl = u => { try { return normHost(new URL(String(u || '')).hostname); } catch { return ''; } };
+/** 自动识别一条请求走的哪条线路：
+ *  via=线路 id（播放/电视/下载请求自带标记，最准）优先；
+ *  其次转发域名（x-tgfs-via-host / x-forwarded-host）、Host、Referer 域名匹配线路域名；
+ *  都对不上 = 当前服务器直达。custom 线路归外部VPS，builtin 非 was 归自带线路。 */
+function classifyRoute(input = {}, lines = {}) {
+  const custom = Array.isArray(lines.custom) ? lines.custom : [];
+  const builtin = Array.isArray(lines.builtin) ? lines.builtin : [];
+  const via = String(input.via || '').trim();
+  if (via) {
+    const c = custom.find(l => String(l.id) === via);
+    if (c) return { kind: 'vps', id: String(c.id), name: String(c.name || '外部VPS线路') };
+    const b = builtin.find(l => String(l.id) === via);
+    if (b) return b.id === 'was'
+      ? { kind: 'local', id: 'was', name: '当前服务器' }
+      : { kind: 'builtin', id: String(b.id), name: String(b.name || '自带线路') };
+  }
+  const hosts = [input.viaHost, input.forwardedHost, input.host, hostOfUrl(input.referer)]
+    .map(normHost).filter(Boolean);
+  for (const h of hosts) {
+    const c = custom.find(l => normHost(l.host) === h);
+    if (c) return { kind: 'vps', id: String(c.id), name: String(c.name || '外部VPS线路') };
+    const b = builtin.find(l => l.host && normHost(l.host) === h);
+    if (b) return { kind: 'builtin', id: String(b.id), name: String(b.name || '自带线路') };
+  }
+  return { kind: 'local', id: 'was', name: '当前服务器' };
+}
+
 function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
   const file = path.join(dataDir || '/data', 'traffic.json');
   const read = readNetDev || (() => parseNetDev(fs.readFileSync('/proc/net/dev', 'utf8')));
@@ -42,7 +76,9 @@ function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (raw && typeof raw === 'object') state = { last: raw.last || null, days: raw.days || {}, since: raw.since || null };
   } catch {}
+  let lastSaveAt = 0, saveDirty = false;
   function save() {
+    lastSaveAt = now(); saveDirty = false;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const tmp = file + '.tmp';
@@ -75,13 +111,51 @@ function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
     save();
     return summary();
   }
+  // 记录一条已识别来源的请求字节（rx=请求体，tx=响应体）；落盘节流，sample 每分钟也会存
+  function record(route, rx, tx) {
+    rx = Math.max(0, Number(rx) || 0); tx = Math.max(0, Number(tx) || 0);
+    if (!rx && !tx) return;
+    const kind = ['local', 'vps', 'builtin'].includes(route?.kind) ? route.kind : 'local';
+    const k = dayKey(now());
+    const d = state.days[k] || (state.days[k] = { rx: 0, tx: 0 });
+    if (!d.routes) d.routes = {};
+    const r = d.routes[kind] || (d.routes[kind] = { rx: 0, tx: 0 });
+    r.rx += rx; r.tx += tx;
+    if (kind !== 'local' && route.id) {
+      if (!d.lines) d.lines = {};
+      const l = d.lines[route.id] || (d.lines[route.id] = { name: route.name || route.id, kind, rx: 0, tx: 0 });
+      l.name = route.name || l.name; l.kind = kind; l.rx += rx; l.tx += tx;
+    }
+    if (now() - lastSaveAt >= 5000) save(); else saveDirty = true;
+  }
   function sumRange(fromKey, toKey) {
     let rx = 0, tx = 0;
+    const routes = { local: { rx: 0, tx: 0 }, vps: { rx: 0, tx: 0 }, builtin: { rx: 0, tx: 0 } };
+    const lines = {};
     for (let k = fromKey; k <= toKey; k = addDays(k, 1)) {
       const d = state.days[k];
-      if (d) { rx += d.rx || 0; tx += d.tx || 0; }
+      if (!d) continue;
+      rx += d.rx || 0; tx += d.tx || 0;
+      for (const kind of Object.keys(routes)) {
+        const r = d.routes?.[kind];
+        if (r) { routes[kind].rx += r.rx || 0; routes[kind].tx += r.tx || 0; }
+      }
+      for (const [id, l] of Object.entries(d.lines || {})) {
+        const x = lines[id] || (lines[id] = { id, name: l.name || id, kind: l.kind || 'vps', rx: 0, tx: 0 });
+        x.name = l.name || x.name; x.rx += l.rx || 0; x.tx += l.tx || 0;
+      }
     }
-    return { rx, tx, total: rx + tx };
+    for (const kind of Object.keys(routes)) routes[kind].total = routes[kind].rx + routes[kind].tx;
+    const identifiedRx = routes.local.rx + routes.vps.rx + routes.builtin.rx;
+    const identifiedTx = routes.local.tx + routes.vps.tx + routes.builtin.tx;
+    // 其他 = 网卡总量 - 已识别（找源/转存/协议开销等）；采样时差可能短暂为负，钳到 0
+    routes.other = { rx: Math.max(0, rx - identifiedRx), tx: Math.max(0, tx - identifiedTx) };
+    routes.other.total = routes.other.rx + routes.other.tx;
+    routes.identified = { rx: identifiedRx, tx: identifiedTx, total: identifiedRx + identifiedTx };
+    const lineList = Object.values(lines)
+      .map(l => ({ ...l, total: l.rx + l.tx }))
+      .sort((a, b) => b.total - a.total);
+    return { rx, tx, total: rx + tx, routes, lines: lineList };
   }
   function summary() {
     const t = now();
@@ -95,7 +169,7 @@ function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
       last30: sumRange(addDays(today, -29), today),
     };
   }
-  return { sample, summary, _state: () => state };
+  return { sample, summary, record, _state: () => state };
 }
 
-module.exports = { createTraffic, parseNetDev, dayKey, weekStartKey, addDays };
+module.exports = { createTraffic, parseNetDev, dayKey, weekStartKey, addDays, classifyRoute };

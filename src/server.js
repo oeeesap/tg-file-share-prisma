@@ -14,7 +14,7 @@ const path = require('path');
 const express = require('express');
 const multer = require('multer');
 const { contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
-const { createTraffic } = require('./traffic');
+const { createTraffic, classifyRoute } = require('./traffic');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('./dual');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
 const ledgerBackup = require('./backup');
@@ -236,7 +236,7 @@ function downloadFetchUrl(url) {
   if (!line || !/^https?:\/\//i.test(String(url || ''))) return url;
   const exp = Date.now() + 7 * 24 * 3600 * 1000;
   const u = Buffer.from(String(url)).toString('base64url');
-  return `https://${line.host}/dl-fetch?u=${u}&exp=${exp}&sig=${dlFetchSig(String(url), exp)}`;
+  return `https://${line.host}/dl-fetch?u=${u}&exp=${exp}&sig=${dlFetchSig(String(url), exp)}&via=${encodeURIComponent(line.id)}`; // via=线路标记，流量识别区分外部VPS/当前服务器
 }
 const PROXY_TO = String(process.env.PROXY_TO || '').replace(/\/$/, '');
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 0); // 文件大小上限 MB：默认 0=无限制（边下边转存+排队，大文件不占卷）；设 MAX_UPLOAD_MB>0 才限
@@ -771,7 +771,7 @@ app.use((req, res, next) => {
   const target = PROXY_TO || (hostOf(req) === OLD_HOST ? `https://${NEW_HOST}` : '');
   if (!target) return next();
   const u = new URL(target + (req.originalUrl || '/'));
-  const headers = { ...req.headers, host: u.host };
+  const headers = { ...req.headers, host: u.host, 'x-tgfs-via-host': hostOf(req) }; // 告诉源站这条流量经哪条自带线路进来（流量识别）
   delete headers['content-length'];
   const up = https.request(u, { method: req.method, headers }, r => {
     const h = { ...r.headers };
@@ -781,6 +781,32 @@ app.use((req, res, next) => {
   });
   up.on('error', e => { if (!res.headersSent) res.status(502).send('线路暂时连不上源站，请换一条线路'); else res.end(); });
   req.pipe(up);
+});
+// 流量来源自动识别：按 via 标记/转发域名区分外部VPS线路、自带线路、当前服务器直达，
+// 统计每条请求的响应字节（+请求体大小），记入每日流量桶与网卡总量对照显示。
+// 本机内部请求（转码读 /p/）不计，归到「当前服务器其他」。
+app.use((req, res, next) => {
+  const h = hostOf(req);
+  if (h === '127.0.0.1' || h === 'localhost' || h === '::1') return next();
+  const route = classifyRoute({
+    via: req.query?.via, viaHost: req.headers['x-tgfs-via-host'],
+    forwardedHost: String(req.headers['x-forwarded-host'] || '').split(',')[0],
+    host: h, referer: req.headers.referer || req.headers.referrer,
+  }, { custom: customLines(), builtin: BUILTIN_LINES });
+  let tx = 0, done = false;
+  const count = (chunk, enc) => {
+    try { if (chunk) tx += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk), typeof enc === 'string' ? enc : 'utf8'); } catch {}
+  };
+  const write = res.write.bind(res), end = res.end.bind(res);
+  res.write = (chunk, enc, cb) => { count(chunk, enc); return write(chunk, enc, cb); };
+  res.end = (chunk, enc, cb) => { if (chunk && typeof chunk !== 'function') count(chunk, enc); return end(chunk, enc, cb); };
+  const finish = () => {
+    if (done) return; done = true;
+    const rx = Number(req.headers['content-length']) || 0;
+    try { traffic.record(route, rx, tx); } catch {}
+  };
+  res.on('finish', finish); res.on('close', finish);
+  next();
 });
 const jsonSmall = express.json({ limit: '2mb' });
 app.use((req, res, next) => req.path === '/api/upload-complete' ? next() : jsonSmall(req, res, next)); // 分片记录随文件变大，complete 单独放大
@@ -948,7 +974,12 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 .tcard .up{color:#c084fc;font-weight:700;text-shadow:0 0 8px rgba(192,132,252,.8)}
 @keyframes tshine{0%,100%{filter:brightness(1)}50%{filter:brightness(1.45) saturate(1.3)}}
 @keyframes tsweep{from{background-position:180% 0}to{background-position:-80% 0}}
-@media(max-width:560px){.traffic-grid{gap:6px}.tcard{padding:8px}.tcard b{font-size:13px}.tcard small{font-size:11px}}
+.troute{margin-top:8px;border-radius:14px;padding:10px 12px;border:1px solid rgba(125,211,252,.4);background:linear-gradient(150deg,rgba(2,32,71,.8),rgba(14,116,144,.45) 55%,rgba(76,29,149,.45));box-shadow:inset 0 1px 0 rgba(186,230,253,.35)}
+.troute .rhead{font-weight:750;margin-bottom:6px}.troute .rrow{display:flex;justify-content:space-between;gap:8px;padding:3px 0;font-size:13px}
+.troute .rrow b{white-space:nowrap}.troute .vps{color:#fbbf24;text-shadow:0 0 8px rgba(251,191,36,.65)}
+.troute .local{color:#38bdf8;text-shadow:0 0 8px rgba(56,189,248,.65)}.troute .builtin{color:#c084fc;text-shadow:0 0 8px rgba(192,132,252,.65)}
+.troute small{display:block;margin-top:6px;line-height:1.55}
+@media(max-width:560px){.traffic-grid{gap:6px}.tcard{padding:8px}.tcard b{font-size:13px}.tcard small{font-size:11px}.troute .rrow{font-size:12px}}
 @media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
@@ -1078,8 +1109,20 @@ app.get('/', requireAuthPage, async (req, res) => {
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
       if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
         const card=(ico,label,x)=>'<div class="tcard"><span class="tico">'+ico+'</span><b>'+label+' '+fm(x.total)+'</b><small><span class="dn">⬇ 下载 '+fm(x.rx)+'</span><br><span class="up">⬆ 上传 '+fm(x.tx)+'</span></small></div>';
+        const rt=j.traffic.today.routes||{},pct=n=>j.traffic.today.total?Math.round((Number(n)||0)/j.traffic.today.total*100)+'%':'—';
+        const rrow=(cls,label,x)=>'<div class="rrow"><span class="'+cls+'">'+label+'</span><b>'+fm(x&&x.total)+' · '+pct(x&&x.total)+'</b></div>';
+        const vpsLines=(j.traffic.today.lines||[]).filter(l=>l.kind==='vps'&&l.total>0)
+          .map(l=>escH(l.name)+' '+fm(l.total)).join(' · ');
+        const wm=(label,x)=>label+' 外部VPS '+fm(x.routes&&x.routes.vps&&x.routes.vps.total)+' · 直达 '+fm(x.routes&&x.routes.local&&x.routes.local.total);
         $('otraffic').innerHTML='<div class="traffic-head"><span class="ticon">📊</span>服务器流量<span class="eq"><i></i><i></i><i></i><i></i></span><small>华盛顿源站 · 网卡实测<br>从 '+(j.traffic.since?new Date(j.traffic.since).toLocaleDateString('zh-CN'):'今天')+' 开始统计</small></div><div class="traffic-grid">'
-          +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>';}
+          +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>'
+          +'<div class="troute"><div class="rhead">🔎 今日流量来源（自动识别）</div>'
+          +rrow('vps','🌐 外部VPS线路'+(vpsLines?'（'+vpsLines+'）':''),rt.vps)
+          +rrow('local','🖥️ 当前服务器直达',rt.local)
+          +rrow('builtin','🚀 自带线路（旧金山/新加坡/达拉斯/法兰克福）',rt.builtin)
+          +rrow('','⚙️ 当前服务器其他（找源下载/转存电报等）',rt.other)
+          +'<small>'+wm('本周',j.traffic.week)+'；'+wm('本月',j.traffic.month)
+          +'。经线路的流量同时经过源站，已含在上方总量里，不重复加；识别从今天上线后开始累计。</small></div>';}
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
       const bar='<div class="pbar"><div class="pfill '+((searching||queued)?'searching':t.status==='done'?'done':['failed','cancelled'].includes(t.status)?'failed':'')+'" style="width:'+pct+'%"></div></div>';
@@ -1382,14 +1425,14 @@ app.get('/s/:code', async (req, res) => {
     // 播放线路选择：五区域按钮，记住选择；切线路保持进度，播放地址切到对应区域域名
     (function(){
       const bar=document.getElementById('linebar'),el=document.getElementById('player');
-      window.__lineBase='';window.__curQ='';
+      window.__lineBase='';window.__curQ='';window.__lineId='was';
       if(!bar||!el)return;
       const code=${JSON.stringify(row.shortCode)};
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
       const apply=(id,reload)=>{
         const b=bar.querySelector('[data-line="'+id+'"]');
         if(!b||b.disabled)return false;
-        window.__lineBase=b.dataset.host?'https://'+b.dataset.host:'';
+        window.__lineBase=b.dataset.host?'https://'+b.dataset.host:'';window.__lineId=id;
         const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
         bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
           x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
@@ -1399,7 +1442,7 @@ app.get('/s/:code', async (req, res) => {
         localStorage.setItem('play-line',id);
         if(reload){
           const t=el.currentTime||0,wasPlaying=!el.paused;
-          el.src=window.__lineBase+'/p/'+code+(window.__curQ?'?q='+window.__curQ:'');
+          el.src=window.__lineBase+'/p/'+code+'?via='+encodeURIComponent(id)+(window.__curQ?'&q='+window.__curQ:'');
           el.addEventListener('loadedmetadata',function h(){el.removeEventListener('loadedmetadata',h);
             try{el.currentTime=t;}catch{} if(wasPlaying)el.play().catch(()=>{});});
           el.load();
@@ -1444,7 +1487,7 @@ app.get('/s/:code', async (req, res) => {
         player.addEventListener('loadedmetadata',finish,{once:true});
         player.addEventListener('canplay',finish,{once:true});
         setTimeout(finish,6000);
-        player.src=(window.__lineBase||'')+'/p/'+code+(q?'?q='+q:'');
+        player.src=(window.__lineBase||'')+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'was')+(q?'&q='+q:'');
         player.load();
         if(wasPlaying)player.play().catch(()=>{});
       });

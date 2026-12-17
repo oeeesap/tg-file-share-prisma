@@ -182,7 +182,7 @@ const cinemaScript = `
           let best=null;
           for(let i=0;i<3;i++){
             const t0=performance.now();
-            try{await fetch(base+'/ping?r='+Date.now()+'_'+i,{cache:'no-store'});}
+            try{await fetch(base+'/ping?via='+encodeURIComponent(id)+'&r='+Date.now()+'_'+i,{cache:'no-store'});}
             catch{break;}
             const ms=Math.round(performance.now()-t0);
             if(best===null||ms<best)best=ms;

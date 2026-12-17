@@ -558,8 +558,8 @@ module.exports = function createTv(deps) {
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
       let channels=[],hls=null,current=null;
       const proxyTok=${JSON.stringify(proxyToken())};
-      let lineBase='',lineName='华盛顿';
-      const proxySrc=u=>(lineBase||'')+'/tv/proxy?u='+encodeURIComponent(u)+(proxyTok?'&t='+encodeURIComponent(proxyTok):'');
+      let lineBase='',lineName='华盛顿',lineId='was';
+      const proxySrc=u=>(lineBase||'')+'/tv/proxy?u='+encodeURIComponent(u)+(proxyTok?'&t='+encodeURIComponent(proxyTok):'')+'&via='+encodeURIComponent(lineId);
       async function load(){
         const r=await fetch('/api/tv/channels');const j=await r.json().catch(()=>({}));
         channels=j.channels||[];
@@ -684,7 +684,7 @@ module.exports = function createTv(deps) {
         const apply=(id,replay)=>{
           const b=bar.querySelector('[data-line="'+id+'"]');
           if(!b||b.disabled)return false;
-          lineBase=b.dataset.host?'https://'+b.dataset.host:'';
+          lineBase=b.dataset.host?'https://'+b.dataset.host:'';lineId=id;
           window.__lineBase=lineBase;
           lineName=b.dataset.name||id;
           bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
@@ -779,7 +779,8 @@ module.exports = function createTv(deps) {
           const text = await up.text();
           res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
           res.setHeader('Cache-Control', 'no-cache');
-          const tok = validProxyToken(req.query.t) ? '&t=' + encodeURIComponent(req.query.t) : '';
+          const tok = (validProxyToken(req.query.t) ? '&t=' + encodeURIComponent(req.query.t) : '')
+            + (req.query.via ? '&via=' + encodeURIComponent(req.query.via) : ''); // 线路标记随分片走，流量识别不丢
           return res.send(rewriteM3u8(text, finalUrl, '/tv/proxy?u=').replace(/(\/tv\/proxy\?u=[^"'\s]+)/g, '$1' + tok));
         }
         res.status(up.status);
