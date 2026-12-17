@@ -4,6 +4,7 @@ const http = require('http');
 const net = require('net');
 const assert = require('assert');
 const { createLineServer, checkTarget, proxyAuthOk } = require('../src/line-proxy');
+const { attachTunnelServer, createTunnelClientProxy } = require('../src/ws-tunnel');
 
 const SECRET = 'test-secret-123';
 const auth = 'Basic ' + Buffer.from('tgfs:' + SECRET).toString('base64');
@@ -57,7 +58,37 @@ async function main() {
   assert.ok(priv.head.includes('403'), '内网目标应 403: ' + priv.head);
   priv.s.destroy();
 
+  // wss 隧道全链路（本地明文版）：本地代理 CONNECT -> 隧道 -> echo 目标
+  const tunnelSrv = http.createServer((req, res) => res.end('x'));
+  attachTunnelServer(tunnelSrv, SECRET, async authority => {
+    const [host, port] = authority.split(':');
+    return { host, port: Number(port) }; // 测试放行本地 echo，生产用 checkTarget 拦内网
+  });
+  await new Promise(r => tunnelSrv.listen(0, '127.0.0.1', r));
+  const tp = await createTunnelClientProxy({ lineHost: '127.0.0.1', secret: SECRET,
+    linePort: tunnelSrv.address().port, useTls: false });
+  const echoPort = echo.address().port;
+  const tunneled = await new Promise((resolve, reject) => {
+    const s = net.connect(tp.port, '127.0.0.1', () => {
+      s.write(`CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\nHost: 127.0.0.1:${echoPort}\r\n\r\n`);
+    });
+    let buf = '', established = false;
+    s.on('data', d => {
+      buf += d;
+      if (!established && buf.includes('\r\n\r\n')) {
+        assert.ok(buf.includes('200'), '隧道 CONNECT 应 200: ' + buf);
+        established = true; buf = '';
+        s.write('hello-tunnel');
+      } else if (established && buf.includes('hello-tunnel')) { s.destroy(); resolve(buf); }
+    });
+    s.on('error', reject);
+    setTimeout(() => reject(new Error('tunnel timeout: ' + buf)), 5000);
+  });
+  assert.ok(tunneled.includes('hello-tunnel'), '隧道应透传字节');
+  tp.close(); tunnelSrv.close();
+
   line.close(); origin.close(); echo.close();
   console.log('LINE_PROXY_TEST_PASS');
+  process.exit(0);
 }
 main().catch(e => { console.error(e); process.exit(1); });

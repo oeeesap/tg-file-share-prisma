@@ -247,8 +247,9 @@ function probeAttempts(raw, { impersonate = false, lineProxy = null } = {}) {
   if (lineProxy && lineProxy.secret && Array.isArray(lineProxy.hosts)) {
     for (const l of lineProxy.hosts) {
       if (!l || !l.host) continue;
-      lineAttempts.push({ label: '线路解析·' + (l.name || l.host), url,
-        extra: ['--proxy', `https://tgfs:${encodeURIComponent(lineProxy.secret)}@${l.host}`] });
+      // extra 由上层填本地隧道代理地址（--proxy http://127.0.0.1:端口），
+      // 隧道经线路 wss 出网；这里只记线路域名
+      lineAttempts.push({ label: '线路解析·' + (l.name || l.host), url, extra: [], lineHost: l.host });
     }
   }
   const attempts = [{ label: '默认解析', url, extra: [] }];

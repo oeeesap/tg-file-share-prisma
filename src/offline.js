@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 const videoSite = require('./video-site');
+const { createTunnelClientProxy } = require('./ws-tunnel');
 
 const MIME_BY_EXT = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mov: 'video/quicktime',
@@ -1818,6 +1819,7 @@ module.exports = function createOffline(deps) {
       destroy() { if (this.child) { try { process.kill(-this.child.pid, 'SIGKILL'); } catch { try { this.child.kill('SIGKILL'); } catch {} } } },
       kill() { this.destroy(); } };
     running.set(task.id, handle);
+    const tunnelProxies = []; // 线路隧道本地代理，任务结束统一关
     try {
       await taskStore.update(task.id, { status: 'downloading',
         error: '来源 ' + videoSite.sourceOf(task.link).icon + ' ' + videoSite.sourceOf(task.link).label + ' · 解析中（只公开、无 DRM、无需登录）…' }).catch(() => {});
@@ -1832,6 +1834,14 @@ module.exports = function createOffline(deps) {
       let meta = null, win = null, lastErr = '';
       for (const att of attempts) {
         const extra = [...att.extra];
+        if (att.lineHost) {
+          // 线路出口：本地代理 -> wss 隧道 -> 线路实例出网，换 IP 解析
+          const lp = deps.getLineProxy ? deps.getLineProxy() : null;
+          const tp = await createTunnelClientProxy({ lineHost: att.lineHost, secret: lp.secret });
+          tunnelProxies.push(tp);
+          extra.push('--proxy', tp.proxyUrl);
+          if (cmd.impersonate) extra.push('--impersonate', 'chrome');
+        }
         if (att.anonCookie) {
           const cookieFile = await anonCookieFile(att.url, dir); // 海外空数据在这里明确抛
           if (cookieFile) extra.push('--cookies', cookieFile);
@@ -1937,6 +1947,7 @@ module.exports = function createOffline(deps) {
       if (cur && ['paused', 'cancelled'].includes(cur.status)) { releaseTask(task.id); return; }
       failTask(task, e.message, chatId);
     } finally {
+      for (const tp of tunnelProxies) tp.close();
       if (running.get(task.id) === handle) running.delete(task.id);
     }
   }

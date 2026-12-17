@@ -21,6 +21,7 @@ const https = require('https');
 const net = require('net');
 const dns = require('dns').promises;
 const crypto = require('crypto');
+const { attachTunnelServer } = require('./ws-tunnel');
 
 const isPrivateIp = ip => {
   const s = String(ip || '');
@@ -119,6 +120,8 @@ function createLineServer({ target, secret }) {
     req.pipe(up);
   });
   attachConnectProxy(server, secret);
+  // 网关拦 CONNECT 时走 wss 隧道（/tunnel，同一密钥鉴权）
+  if (secret) attachTunnelServer(server, secret, checkTarget);
   return server;
 }
 

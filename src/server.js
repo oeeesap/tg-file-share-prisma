@@ -2825,7 +2825,10 @@ if (require.main === module) {
       const server = app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY} lineProxy=${!!LINE_PROXY_SECRET}`));
       // 旧金山线路实例跑的是这份全量代码：挂带鉴权 CONNECT 转发，
       // 源站 yt-dlp 经它换 IP 解析公开视频（没配密钥不开转发）
-      if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
+      if (LINE_PROXY_SECRET) {
+        lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
+        require('./ws-tunnel').attachTunnelServer(server, LINE_PROXY_SECRET, lineProxyMod.checkTarget);
+      }
     });
 }
 module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadFetchUrl, dlFetchSig };
