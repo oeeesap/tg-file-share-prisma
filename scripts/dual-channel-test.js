@@ -11,7 +11,9 @@ const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecor
   assert.strictEqual(decideChannelRole({ primaryId: '', primaryKind: 'none', backupId: '' }, '-1001'), 'new-primary');
   // 关键：主频道已是频道时，新频道只能当备份，绝不抢主
   assert.strictEqual(decideChannelRole({ primaryId: '-1001', primaryKind: 'channel', backupId: '' }, '-1002'), 'new-backup');
-  assert.strictEqual(decideChannelRole({ primaryId: '-1001', primaryKind: 'channel', backupId: '-1002' }, '-1003'), 'ignore-third');
+  // 双频道已满、地址位空着：第三个频道认地址频道（名字不带地址也认）；地址也齐了才忽略
+  assert.strictEqual(decideChannelRole({ primaryId: '-1001', primaryKind: 'channel', backupId: '-1002', addressId: '' }, '-1003'), 'new-address');
+  assert.strictEqual(decideChannelRole({ primaryId: '-1001', primaryKind: 'channel', backupId: '-1002', addressId: '-1003' }, '-1004'), 'ignore-third');
   assert.strictEqual(decideChannelRole({ primaryId: '-1001', primaryKind: 'channel', backupId: '-1002' }, '-1001'), 'primary');
   assert.strictEqual(decideChannelRole({ primaryId: '-1001', primaryKind: 'channel', backupId: '-1002' }, '-1002'), 'backup');
 

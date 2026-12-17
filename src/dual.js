@@ -31,7 +31,11 @@ function decideChannelRole({ primaryId, primaryKind, backupId, addressId }, chat
   if (isAddressTitle(title)) return addressId ? 'ignore-third' : 'new-address';
   if (!primaryId || primaryKind !== 'channel') return 'new-primary';
   if (!backupId) return 'new-backup';
-  return 'ignore-third'; // 已有双频道，第三个不抢位
+  // 双频道已满、地址位空着：用户这时再加的频道就是地址频道
+  // （2026-12-18 实测：频道名叫「xlooop-影视2号-备份库」不带地址，
+  // 按名字识别接不上）。名字不带地址也认，不用用户改名。
+  if (!addressId) return 'new-address';
+  return 'ignore-third'; // 主/备份/地址都齐了，第四个不抢位
 }
 
 /** 机器人被移出某频道时怎么办。主频道没了就把备份提升为主，

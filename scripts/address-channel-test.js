@@ -9,8 +9,11 @@ const dual = { primaryId: '-1001', primaryKind: 'channel', backupId: '-1002', ad
 // 双频道已满，第三个名字带地址 -> 地址频道（不被忽略、不抢位）
 assert.strictEqual(decideChannelRole(dual, '-1003', '℡xlkkcccc机器人-地址'), 'new-address');
 assert.strictEqual(decideChannelRole(dual, '-1003', '完成链接'), 'new-address');
-// 双频道已满，名字不带地址 -> 仍忽略，不抢位
-assert.strictEqual(decideChannelRole(dual, '-1003', '随便频道'), 'ignore-third');
+// 双频道已满、地址位空着，名字不带地址也认地址频道（实测频道名「xlooop-影视2号-备份库」）
+assert.strictEqual(decideChannelRole(dual, '-1003', 'xlooop-影视2号-备份库'), 'new-address');
+assert.strictEqual(decideChannelRole(dual, '-1003', '随便频道'), 'new-address');
+// 主/备份/地址都齐了，第四个仍忽略不抢位
+assert.strictEqual(decideChannelRole({ ...dual, addressId: '-1003' }, '-1004', '随便频道'), 'ignore-third');
 // 备份位还空着时，地址频道也不占备份位（之后真备份还能接）
 assert.strictEqual(decideChannelRole({ ...dual, backupId: '' }, '-1003', '机器人-地址'), 'new-address');
 assert.strictEqual(decideChannelRole({ ...dual, backupId: '' }, '-1003', '备份频道'), 'new-backup');
