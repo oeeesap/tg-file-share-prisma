@@ -20,7 +20,13 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   .vwrap:fullscreen video,.vwrap:-webkit-full-screen video{width:100%;height:100%;max-height:none!important;margin:0;border:none;border-radius:0;object-fit:contain;background:#000}
   /* 填满按用户手机 3200×1440（20:9）比例做舞台：舞台居中、画面 cover 铺满舞台 */
   .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{width:min(100vw,calc(100vh*3200/1440));height:min(100vh,calc(100vw*1440/3200));aspect-ratio:3200/1440;object-fit:cover}
-  .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none}
+  .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none;will-change:transform}
+  /* 全屏性能：去掉 SVG 锐化滤镜和影院暗角叠层（逐帧合成最吃 GPU，是切换/操作卡顿主因），
+     只留便宜的色彩层；退出全屏自动恢复原效果 */
+  body.hd-sharp .vwrap:fullscreen video,body.hd-sharp .vwrap:-webkit-full-screen video{filter:contrast(1.03) saturate(1.05) brightness(1.01)}
+  body.cinema.hd-sharp .vwrap:fullscreen video,body.cinema.hd-sharp .vwrap:-webkit-full-screen video{filter:contrast(1.05) saturate(1.08) brightness(1.01)}
+  body.cinema .vwrap:fullscreen::after,body.cinema .vwrap:-webkit-full-screen::after{display:none}
+  .vwrap:fullscreen,.vwrap:-webkit-full-screen{contain:layout paint}
   /* 横屏区文字做小、图标点缀，排版紧凑不占地方 */
   #cinemabar #fsbtn{padding:5px 11px;min-height:32px;font-size:12px;border-radius:999px}
   #fsmodebar{display:inline-flex;align-items:center;gap:4px;padding:3px 4px;font-size:12px}
@@ -28,10 +34,17 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   /* 折叠式：默认只露当前档，点开才展开三档，选完自动收起 */
   #fsmodeOpts{display:none;align-items:center;gap:4px}
   #fsmodebar.open #fsmodeOpts{display:inline-flex}
-  #fsoverlay{position:absolute;top:8px;right:8px;z-index:5;display:none;gap:5px;align-items:center;background:rgba(4,18,38,.72);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:5px 6px;backdrop-filter:blur(6px);transition:opacity .3s}
+  /* 浮层不用毛玻璃 backdrop-filter（盖在视频上逐帧模糊，卡顿+点按迟钝），改实底色；
+     contain 隔离重绘，opacity 只走合成层 */
+  #fsoverlay{position:absolute;top:8px;right:8px;z-index:5;display:none;gap:5px;align-items:center;background:rgba(4,18,38,.88);border:1px solid rgba(125,211,252,.45);border-radius:999px;padding:5px 6px;contain:layout paint;will-change:opacity}
   .vwrap:fullscreen #fsoverlay,.vwrap:-webkit-full-screen #fsoverlay{display:flex}
   #fsoverlay.hide{opacity:0;pointer-events:none}
-  #fsoverlay button{border:1px solid rgba(140,190,255,.4);background:rgba(10,35,70,.85);color:#dbeafe;border-radius:999px;padding:5px 10px;font-size:11.5px;line-height:1.2;cursor:pointer;touch-action:manipulation}
+  #fsoverlay button{border:1px solid rgba(140,190,255,.4);background:rgba(10,35,70,.92);color:#dbeafe;border-radius:999px;padding:6px 10px;min-height:32px;font-size:11.5px;line-height:1.2;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+  /* 小锁：很小一个，横屏全屏时左上角半透明常驻；锁定时只剩它，点它解锁 */
+  #fslock{position:absolute;top:8px;left:8px;z-index:6;display:none;width:30px;height:30px;padding:0;border-radius:50%;border:1px solid rgba(140,190,255,.35);background:rgba(4,18,38,.55);color:#dbeafe;font-size:13px;line-height:1;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;opacity:.75;contain:layout paint}
+  .vwrap:fullscreen #fslock,.vwrap:-webkit-full-screen #fslock{display:block}
+  .vwrap.fs-locked #fslock{opacity:1;background:rgba(2,132,199,.85);border-color:#38bdf8}
+  .vwrap.fs-locked #fsoverlay{opacity:0!important;pointer-events:none!important}
   #fsoverlay button.on{background:#0284c7;color:#fff;border-color:#38bdf8;font-weight:700}
   .fsmode.on{background:#0284c7!important;color:#fff!important}</style>
   <span class="qnow" id="pingnow" title="当前线路延迟（实测 ping）" style="padding:4px 9px;font-size:12px"><span id="pingdot"></span><span id="pingtxt">-- ms</span></span></div>
@@ -162,7 +175,8 @@ const cinemaScript = `
         const lineNames={was:'华盛顿',sfo:'旧金山',sin:'新加坡',dal:'达拉斯',fra:'法兰克福'};
         let pinging=false;
         const measure=async()=>{
-          if(pinging)return;pinging=true;
+          // 全屏观看/页面隐藏时不测延迟：圆点看不见，还跟视频抢网络和主线程，易卡顿
+          if(pinging||document.hidden||document.fullscreenElement||document.webkitFullscreenElement)return;pinging=true;
           const base=window.__lineBase||'';
           const id=localStorage.getItem('play-line')||'was';
           let best=null;
@@ -200,10 +214,15 @@ const cinemaScript = `
           // (捏合缩放1~3倍+拖动移位，双击或点「自动」复位)。记住选择。
           let fsMode=localStorage.getItem('fs-mode')||'original';
           if(!['original','fill','manual'].includes(fsMode))fsMode='original';
-          let mScale=1,mX=0,mY=0;
+          let mScale=1,mX=0,mY=0,rafPending=false;
+          // 手势位移用 rAF 合并到一帧只写一次 transform（translate3d 走 GPU 合成），
+          // 避免 pointermove 高频直写样式造成拖动卡顿/跟手迟钝
           const applyTransform=()=>{
-            el.style.transform=(fsMode==='manual'&&(mScale!==1||mX||mY))
-              ?'translate('+mX+'px,'+mY+'px) scale('+mScale+')':'';
+            if(rafPending)return;rafPending=true;
+            requestAnimationFrame(()=>{rafPending=false;
+              el.style.transform=(fsMode==='manual'&&(mScale!==1||mX||mY))
+                ?'translate3d('+mX+'px,'+mY+'px,0) scale('+mScale+')':'';
+            });
           };
           const autoFit=()=>{mScale=1;mX=0;mY=0;applyTransform();}; // 手动档自动调试复位
           const modeBar=document.getElementById('fsmodebar');
@@ -214,20 +233,29 @@ const cinemaScript = `
             const open=modeBar.classList.toggle('open');
             modeToggle.setAttribute('aria-expanded',open?'true':'false');
           });
+          // 三档按钮只查一次缓存（浮层按钮建好后补进来），切换时不再全文档 querySelectorAll
+          const modeBtns=[...document.querySelectorAll('[data-fsmode]')];
+          let modeInited=false;
           const setMode=m=>{
-            fsMode=m;localStorage.setItem('fs-mode',m);
+            if(modeInited&&m===fsMode){ // 同档重复点不做无用功，防操作失灵感
+              if(modeBar)modeBar.classList.remove('open');
+              if(modeToggle)modeToggle.setAttribute('aria-expanded','false');
+              return;
+            }
+            modeInited=true;
+            fsMode=m;try{localStorage.setItem('fs-mode',m);}catch{}
             if(modeNow)modeNow.textContent=modeNames[m]||m;
             if(modeBar)modeBar.classList.remove('open'); // 选完自动折叠收起
             if(modeToggle)modeToggle.setAttribute('aria-expanded','false');
             wrap.classList.toggle('fs-fill',m==='fill');
             wrap.classList.toggle('fs-manual',m==='manual');
             if(m!=='manual')autoFit();else applyTransform();
-            document.querySelectorAll('[data-fsmode]').forEach(b=>{
+            modeBtns.forEach(b=>{
               const on=b.dataset.fsmode===m;
               b.classList.toggle('on',on);b.setAttribute('aria-pressed',on?'true':'false');
             });
           };
-          document.querySelectorAll('[data-fsmode]').forEach(b=>
+          modeBtns.forEach(b=>
             b.addEventListener('click',()=>setMode(b.dataset.fsmode)));
           // 全屏内浮层：切三档+自动复位+退出，点画面显示、2.5秒自动隐藏
           const overlay=document.createElement('div');overlay.id='fsoverlay';
@@ -237,21 +265,52 @@ const cinemaScript = `
             +'<button type="button" id="fsauto" title="自动调试复位">✨ 自动</button>'
             +'<button type="button" id="fsexit">✕ 退出</button>';
           wrap.appendChild(overlay);
-          overlay.querySelectorAll('[data-fsmode]').forEach(b=>
-            b.addEventListener('click',e=>{e.stopPropagation();setMode(b.dataset.fsmode);pokeOverlay();}));
+          overlay.querySelectorAll('[data-fsmode]').forEach(b=>{modeBtns.push(b);
+            b.addEventListener('click',e=>{e.stopPropagation();setMode(b.dataset.fsmode);pokeOverlay();});});
           overlay.querySelector('#fsauto').addEventListener('click',e=>{e.stopPropagation();autoFit();pokeOverlay();});
           overlay.querySelector('#fsexit').addEventListener('click',e=>{e.stopPropagation();fsBtn.click();});
-          let overlayTimer=null;
+          // 小锁（左上角，很小一个）：点锁后锁定观看——隐藏原生控制条和浮层，
+          // 画面点按/拖动全部拦截防误触暂停快进，只剩小锁，点它解锁；横屏方向保持锁定
+          const lockBtn=document.createElement('button');
+          lockBtn.type='button';lockBtn.id='fslock';lockBtn.textContent='🔓';
+          lockBtn.title='锁定屏幕观看';lockBtn.setAttribute('aria-label','锁定屏幕观看');
+          lockBtn.setAttribute('aria-pressed','false');
+          wrap.appendChild(lockBtn);
+          let fsLocked=false,controlsWereOn=true;
+          const setLocked=on=>{
+            fsLocked=on;
+            wrap.classList.toggle('fs-locked',on);
+            lockBtn.textContent=on?'🔒':'🔓';
+            lockBtn.title=on?'解锁':'锁定屏幕观看';
+            lockBtn.setAttribute('aria-label',on?'解锁':'锁定屏幕观看');
+            lockBtn.setAttribute('aria-pressed',on?'true':'false');
+            if(on){controlsWereOn=!!el.controls;el.controls=false;overlay.classList.add('hide');}
+            else{el.controls=controlsWereOn;pokeOverlay();}
+          };
+          lockBtn.addEventListener('click',e=>{e.stopPropagation();setLocked(!fsLocked);});
+          lockBtn.addEventListener('pointerdown',e=>e.stopPropagation());
+          // 锁定时在捕获阶段拦掉画面手势（小锁除外），防误触
+          ['pointerdown','click','dblclick','touchstart'].forEach(ev=>
+            wrap.addEventListener(ev,e=>{
+              if(!fsLocked||e.target===lockBtn)return;
+              e.preventDefault();e.stopPropagation();
+            },true));
+          let overlayTimer=null,lastPoke=0;
           const pokeOverlay=()=>{
-            overlay.classList.remove('hide');clearTimeout(overlayTimer);
+            if(fsLocked)return;
+            const now=Date.now();
+            overlay.classList.remove('hide');
+            if(now-lastPoke<400)return; // 节流：连点不反复清/设定时器
+            lastPoke=now;clearTimeout(overlayTimer);
             overlayTimer=setTimeout(()=>overlay.classList.add('hide'),2500);
           };
-          wrap.addEventListener('pointerdown',pokeOverlay);
+          wrap.addEventListener('pointerdown',pokeOverlay,{passive:true});
           // 手动调试手势：单指拖动、双指捏合缩放、双击自动复位（仅全屏+手动档）
           const pointers=new Map();let pinchDist=0,lastTap=0;
           const inFs=()=>!!(document.fullscreenElement||document.webkitFullscreenElement);
           el.addEventListener('pointerdown',e=>{
-            if(fsMode!=='manual'||!inFs())return;
+            if(fsLocked||fsMode!=='manual'||!inFs())return;
+            try{el.setPointerCapture(e.pointerId);}catch{}
             pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
             if(pointers.size===2){
               const p=[...pointers.values()];
@@ -262,7 +321,7 @@ const cinemaScript = `
             lastTap=now;
           });
           el.addEventListener('pointermove',e=>{
-            if(fsMode!=='manual'||!inFs()||!pointers.has(e.pointerId))return;
+            if(fsLocked||fsMode!=='manual'||!inFs()||!pointers.has(e.pointerId))return;
             const prev=pointers.get(e.pointerId);
             pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
             if(pointers.size===1){mX+=e.clientX-prev.x;mY+=e.clientY-prev.y;}
@@ -284,9 +343,13 @@ const cinemaScript = `
             fsBtn.setAttribute('aria-pressed',on?'true':'false');
             fsBtn.textContent=on?'✓ ⛶ 横屏全屏：开':'⛶ 横屏全屏';
           };
+          let fsBusy=false;
           fsBtn.addEventListener('click',async()=>{
+            if(fsBusy)return; // 防连点排队进/退全屏互相打架（操作失灵感来源）
+            fsBusy=true;
             try{
               if(document.fullscreenElement||document.webkitFullscreenElement){
+                if(fsLocked)setLocked(false);
                 if(document.exitFullscreen)await document.exitFullscreen();
                 else if(document.webkitExitFullscreen)document.webkitExitFullscreen();
                 return;
@@ -295,14 +358,19 @@ const cinemaScript = `
               else if(wrap.webkitRequestFullscreen)wrap.webkitRequestFullscreen();
               else if(el.webkitEnterFullscreen){el.webkitEnterFullscreen();return;} // iOS 原生全屏
               else return;
-              // 全屏后锁横屏；不支持/被拒就保持全屏不报错
-              try{if(screen.orientation&&screen.orientation.lock)await screen.orientation.lock('landscape');}catch{}
-            }catch{}
+              // 全屏后锁横屏；不 await 等它（部分机型 lock 迟迟不返回会拖住后续操作），
+              // 不支持/被拒就保持全屏不报错
+              try{const p=screen.orientation&&screen.orientation.lock&&screen.orientation.lock('landscape');
+                if(p&&p.catch)p.catch(()=>{});}catch{}
+            }catch{}finally{fsBusy=false;}
             fsLabel();
           });
           const onFsChange=()=>{
-            fsLabel();pokeOverlay();
+            // 延到下一帧再更新 UI，避开全屏切换动画期间的主线程抢占，减少卡顿
+            requestAnimationFrame(()=>{fsLabel();pokeOverlay();});
             if(!(document.fullscreenElement||document.webkitFullscreenElement)){
+              if(fsLocked)setLocked(false);
+              pointers.clear();pinchDist=0;
               try{if(screen.orientation&&screen.orientation.unlock)screen.orientation.unlock();}catch{}
             }
           };

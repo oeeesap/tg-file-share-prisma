@@ -21,6 +21,18 @@ assert(cinemaBarHtml.includes('id="fsmodeToggle"') && cinemaBarHtml.includes('id
 assert(cinemaBarHtml.includes('#fsmodeOpts{display:none') && cinemaBarHtml.includes('#fsmodebar.open #fsmodeOpts{display:inline-flex}'), 'fold css missing');
 assert(cinemaBarHtml.includes('#fsoverlay button{') && cinemaBarHtml.includes('font-size:11.5px'), 'overlay not compact');
 assert(cinemaScript.includes("modeBar.classList.remove('open')"), 'select should collapse fold');
+// 卡顿优化：浮层无毛玻璃、全屏去 SVG 滤镜/暗角、rAF 合并 transform、全屏不测延迟、防连点
+assert(!cinemaBarHtml.includes('backdrop-filter:blur(6px)'), 'overlay backdrop blur should be gone');
+assert(cinemaBarHtml.includes('body.hd-sharp .vwrap:fullscreen video'), 'fullscreen should drop svg filter');
+assert(cinemaBarHtml.includes('body.cinema .vwrap:fullscreen::after'), 'fullscreen should drop vignette');
+assert(cinemaScript.includes('requestAnimationFrame') && cinemaScript.includes('translate3d'), 'rAF transform missing');
+assert(cinemaScript.includes('document.fullscreenElement||document.webkitFullscreenElement)return;pinging=true'), 'ping should skip fullscreen');
+assert(cinemaScript.includes('if(fsBusy)return'), 'fs double-tap guard missing');
+// 小锁：左上角、很小、锁定时只剩小锁
+assert(cinemaBarHtml.includes('#fslock{position:absolute;top:8px;left:8px'), 'lock should be top-left');
+assert(cinemaBarHtml.includes('width:30px;height:30px'), 'lock should be small');
+assert(cinemaBarHtml.includes('.vwrap.fs-locked #fsoverlay'), 'locked should hide overlay');
+assert(cinemaScript.includes("lockBtn.id='fslock'") && cinemaScript.includes('锁定屏幕观看'), 'lock button missing');
 new Function(cinemaScript); // 语法检查
 
 // 模拟 DOM 跑脚本，只验证全屏按钮逻辑（其余模块容错跳过）
@@ -42,11 +54,14 @@ const overlayBtns = ['original', 'fill', 'manual'].map(m => {
   const b = mkEl('ov-' + m); b.dataset = { fsmode: m }; return b;
 });
 const wrapClasses = new Set();
+const wrapListeners = {};
+const appended = [];
 const wrap = {
   requestFullscreen: async () => { fsReq++; global.document.fullscreenElement = wrap; },
   classList: { toggle: (c, on) => on ? wrapClasses.add(c) : wrapClasses.delete(c),
-    contains: c => wrapClasses.has(c), add() {}, remove() {} },
-  appendChild() {}, addEventListener() {},
+    contains: c => wrapClasses.has(c), add: c => wrapClasses.add(c), remove: c => wrapClasses.delete(c) },
+  appendChild(el) { appended.push(el); },
+  addEventListener(ev, fn, opts) { (wrapListeners[ev + ':' + (opts === true ? 'capture' : 'bubble')] ||= []).push(fn); },
 };
 global.document = {
   getElementById: id => els[id] || null,
@@ -55,7 +70,8 @@ global.document = {
   exitFullscreen: async () => { global.document.fullscreenElement = null; },
   querySelector: () => null,
   querySelectorAll: sel => sel === '[data-fsmode]' ? [...modeBtns, ...overlayBtns] : [],
-  createElement: () => {
+  createElement: tag => {
+    if (tag === 'button') return mkEl('fslock-created');
     const o = mkEl('fsoverlay');
     o.querySelectorAll = () => overlayBtns;
     o.querySelector = sel => mkEl(sel);
@@ -68,6 +84,8 @@ global.localStorage = { getItem: () => null, setItem() {} };
 global.navigator = { userAgent: 'Android' };
 global.screen = { orientation: { lock: async o => { locked = o; }, unlock: () => { unlocked++; } } };
 global.fetch = async () => ({});
+global.requestAnimationFrame = fn => { fn(); return 1; };
+els.player.controls = true;
 els.player.addEventListener = (ev, fn) => { (listeners['player:' + ev] ||= []).push(fn); };
 
 eval(cinemaScript);
@@ -88,14 +106,35 @@ eval(cinemaScript);
   const pd = listeners['player:pointerdown'][0], pm = listeners['player:pointermove'][0];
   pd({ pointerId: 1, clientX: 0, clientY: 0 });
   pm({ pointerId: 1, clientX: 30, clientY: 10 });
-  assert(els.player.style.transform.includes('translate(30px,10px)'), 'manual drag transform: ' + els.player.style.transform);
+  assert(els.player.style.transform.includes('translate3d(30px,10px,0)'), 'manual drag transform: ' + els.player.style.transform);
   listeners['mode-original:click'][0]();
   assert(!wrapClasses.has('fs-fill') && !wrapClasses.has('fs-manual'), 'original mode class');
   assert.strictEqual(els.player.style.transform, '', 'transform reset on original');
+  // 小锁：点锁→锁定观看（控制条隐藏、画面手势拦截），点锁→解锁恢复
+  const lockBtn = appended.find(e => e.id === 'fslock');
+  assert(lockBtn, 'lock button not appended');
+  const lockClick = listeners['fslock-created:click'][0];
+  assert(lockClick, 'no lock click handler');
+  lockClick({ stopPropagation() {} });
+  assert(wrapClasses.has('fs-locked'), 'locked class missing');
+  assert.strictEqual(lockBtn.textContent, '🔒', 'lock icon not locked');
+  assert.strictEqual(els.player.controls, false, 'controls should hide when locked');
+  let prevented = 0, stopped = 0;
+  (wrapListeners['pointerdown:capture'] || []).forEach(fn =>
+    fn({ target: els.player, preventDefault: () => prevented++, stopPropagation: () => stopped++ }));
+  assert(prevented >= 1 && stopped >= 1, 'locked should intercept screen gestures');
+  lockClick({ stopPropagation() {} });
+  assert(!wrapClasses.has('fs-locked'), 'unlock should clear class');
+  assert.strictEqual(lockBtn.textContent, '🔓', 'lock icon not unlocked');
+  assert.strictEqual(els.player.controls, true, 'controls should restore on unlock');
   await click(); // 退全屏
   assert.strictEqual(global.document.fullscreenElement, null, 'not exited');
   (listeners['doc:fullscreenchange'] || []).forEach(fn => fn());
   assert.strictEqual(unlocked, 1, 'orientation not unlocked');
+  // 连点防护：同时两次点击只进一次全屏
+  const before = fsReq;
+  await Promise.all([click(), click()]);
+  assert.strictEqual(fsReq, before + 1, 'double tap should enter fullscreen once');
   console.log('FULLSCREEN_TEST_PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
