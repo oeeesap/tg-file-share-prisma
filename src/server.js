@@ -18,6 +18,7 @@ const { createTraffic, classifyRoute } = require('./traffic');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('./dual');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
 const ledgerBackup = require('./backup');
+const panelLock = require('./panel-lock');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -79,6 +80,8 @@ function persistChatCfg() {
 let BASE_URL = (process.env.BASE_URL || cfg.baseUrl || '').replace(/\/$/, '');
 let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
+// 面板第二层密码哈希（用户在 /setup 自己设置，只存 scrypt 哈希不存明文；空=未启用第二层）
+let PANEL_PASSWORD_HASH = panelLock.isPanelHash(cfg.panelPasswordHash) ? cfg.panelPasswordHash : '';
 let BOT_USERNAME = cfg.botUsername || '';
 // 第二入口机器人（如 @xlooop_bot）：只收下载地址/种子，完成回它私聊；
 // 分片存档/镜像/取片仍归主机器人（file_id 按机器人隔离，不能混用）。
@@ -841,14 +844,31 @@ function setAuthCookie(req, res) {
   res.setHeader('Set-Cookie',
     `${AUTH_COOKIE}=${encodeURIComponent(authToken(exp))}; Path=/; Max-Age=${AUTH_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
 }
-const safeNext = n => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/login')) ? n : '/';
+const safeNext = n => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/login') && !n.startsWith('/unlock')) ? n : '/';
+// 第二层锁：设了面板密码后，光登录不够，还要解锁才能看首页/电视台/下载等面板功能；
+// 分享链接 /s /d /p 不走这里、不受影响。x-admin-password 头是管理凭据本身，直接放行。
+const panelSet = () => panelLock.isPanelHash(PANEL_PASSWORD_HASH);
+const isUnlockedReq = req => req.headers['x-admin-password'] === ADMIN_PASSWORD && !!ADMIN_PASSWORD
+  || panelLock.isUnlocked(req.headers.cookie, PANEL_PASSWORD_HASH, ADMIN_PASSWORD);
+function setUnlockCookie(req, res) {
+  if (!panelSet()) return;
+  const exp = Date.now() + panelLock.UNLOCK_TTL_MS;
+  const secure = req.headers['x-forwarded-proto'] === 'https' ||
+    (req.headers.host && !req.headers.host.includes('localhost'));
+  res.append('Set-Cookie',
+    `${panelLock.UNLOCK_COOKIE}=${encodeURIComponent(panelLock.unlockToken(PANEL_PASSWORD_HASH, ADMIN_PASSWORD, exp))}; Path=/; Max-Age=${panelLock.UNLOCK_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
+}
 function requireAuthPage(req, res, next) {
   if (!ADMIN_PASSWORD) return res.redirect('/setup'); // 还没设管理密码，先去配置页设
-  if (isAuthed(req)) return next();
-  return res.redirect('/login?next=' + encodeURIComponent(req.originalUrl || '/'));
+  const d = panelLock.decideAccess({ authed: isAuthed(req), panelSet: panelSet(), unlocked: isUnlockedReq(req) });
+  if (d === 'ok') return next();
+  const back = encodeURIComponent(req.originalUrl || '/');
+  return res.redirect(d === 'unlock' ? '/unlock?next=' + back : '/login?next=' + back);
 }
 function requireAuthApi(req, res, next) {
-  if (isAuthed(req)) return next();
+  const d = panelLock.decideAccess({ authed: isAuthed(req), panelSet: panelSet(), unlocked: isUnlockedReq(req) });
+  if (d === 'ok') return next();
+  if (d === 'unlock') return res.status(401).json({ error: '面板已锁定：打开首页输入第二层密码解锁后再试', needUnlock: true });
   return res.status(401).json({ error: '需要先登录：打开首页输入管理密码后再上传' });
 }
 const loginFails = new Map(); // ip -> {n, until} 简单防爆破
@@ -986,12 +1006,13 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 // ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
 const { cinemaBarHtml, cinemaScript } = require('./cinema');
 const tv = require('./tv')({ getPrisma: () => prisma, esc, page, requireAuthPage, requireAuthApi,
-  playLinesWithIp, flagImg, getProxySecret: () => ADMIN_PASSWORD });
+  playLinesWithIp, flagImg, getProxySecret: () => ADMIN_PASSWORD + '|' + PANEL_PASSWORD_HASH });
 tv.mount(app);
 
 app.get('/login', (req, res) => {
   if (!ADMIN_PASSWORD) return res.redirect('/setup');
-  if (isAuthed(req)) return res.redirect(safeNext(req.query.next));
+  if (isAuthed(req)) return res.redirect(panelSet() && !isUnlockedReq(req)
+    ? '/unlock?next=' + encodeURIComponent(safeNext(req.query.next)) : safeNext(req.query.next));
   res.send(page('登录', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div></div><div class="card">
     <p><small>这个页面设了密码，防止别人偷跑流量。输入管理密码（/setup 里设的那个）进入，30 天内不用再输。</small></p>
     <form id="f"><input type="password" name="password" placeholder="管理密码" required autocomplete="current-password" autofocus>
@@ -1018,10 +1039,49 @@ app.post('/login', (req, res) => {
   loginFails.delete(ip);
   setAuthCookie(req, res);
   noteHost(req); // 登录成功顺手确认 webhook 绑在本域名（换实例后不用再去 setup 保存）
+  const dest = safeNext(req.body?.next);
+  res.json({ ok: true, next: panelSet() && !isUnlockedReq(req) ? '/unlock?next=' + encodeURIComponent(dest) : dest });
+});
+const unlockFails = new Map(); // ip -> {n, until} 第二层防爆破（与登录分开计数）
+app.get('/unlock', (req, res) => {
+  if (!ADMIN_PASSWORD) return res.redirect('/setup');
+  if (!isAuthed(req)) return res.redirect('/login?next=' + encodeURIComponent(safeNext(req.query.next)));
+  if (!panelSet() || isUnlockedReq(req)) return res.redirect(safeNext(req.query.next));
+  res.send(page('面板锁定', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心</span></div></div><div class="card">
+    <p>🔒 <b>面板已锁定</b></p>
+    <p><small>这是第二层密码（在设置里设的那个，和管理密码不一样）。输入后 7 天内不用再输；分享链接不受影响，照常能打开。</small></p>
+    <form id="f"><input type="password" name="password" placeholder="第二层密码" required autocomplete="current-password" autofocus>
+    <button style="width:100%">解锁进入</button></form><p id="out"></p>
+    <p><small>忘了第二层密码？用管理密码打开 <a href="/setup">设置页</a> 重设或清除，不会锁死。</small></p></div>
+    <script>const next=${JSON.stringify(safeNext(req.query.next))};
+    f.onsubmit=async e=>{e.preventDefault();out.textContent='验证中…';
+    const r=await fetch('/unlock',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:f.password.value,next})});
+    const j=await r.json().catch(()=>({}));
+    if(j.ok)location.href=j.next||'/';else out.textContent='❌ '+(j.error||'解锁失败');};</script>`));
+});
+app.post('/unlock', (req, res) => {
+  if (!isAuthed(req)) return res.status(401).json({ error: '先登录管理密码，再解锁' });
+  if (!panelSet()) return res.json({ ok: true, next: safeNext(req.body?.next) });
+  const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'unknown';
+  const rec = unlockFails.get(ip);
+  if (rec && rec.until > Date.now()) return res.status(429).json({ error: '第二层密码错太多次，10 分钟后再试' });
+  if (!panelLock.verifyPanelPassword(req.body?.password, PANEL_PASSWORD_HASH)) {
+    const n = (rec?.n || 0) + 1;
+    unlockFails.set(ip, n >= 10 ? { n: 0, until: Date.now() + 10 * 60 * 1000 } : { n, until: 0 });
+    return res.status(401).json({ error: '第二层密码不对' });
+  }
+  unlockFails.delete(ip);
+  setUnlockCookie(req, res);
   res.json({ ok: true, next: safeNext(req.body?.next) });
 });
+app.get('/lock', (req, res) => { // 手动锁定：只清第二层，登录态保留，下次打开要输第二层密码
+  res.setHeader('Set-Cookie', `${panelLock.UNLOCK_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`);
+  res.redirect('/unlock');
+});
 app.get('/logout', (req, res) => {
-  res.setHeader('Set-Cookie', `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`);
+  res.setHeader('Set-Cookie', [`${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`,
+    `${panelLock.UNLOCK_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`]);
   res.redirect('/login');
 });
 
@@ -1036,7 +1096,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
   const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join(' ')}</small></div></div></div>`;
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
-    <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a><a href="/logout">退出</a></nav></div>
+    <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a>${panelSet() ? '<a href="/lock">🔒 锁定</a>' : ''}<a href="/logout">退出</a></nav></div>
     ${lineCard}
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
@@ -1879,7 +1939,7 @@ app.get('/health', async (req, res) => {
     webhookHost: webhookBoundHost || cfg.publicHost || null,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
-    downloadLine: downloadLine() ? downloadLine().name : 'local',
+    downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(),
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
     uptimeS: Math.round(process.uptime()),
@@ -1888,7 +1948,7 @@ app.get('/health', async (req, res) => {
 });
 
 // ---------- 自定义外部线路：/setup 填名称+反代域名，分享页/电视台可切换 ----------
-const lineAdminOk = req => isAuthed(req) || passwordOk(req.body?.adminPassword);
+const lineAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk(req.body?.adminPassword);
 app.get('/api/lines', async (req, res) => {
   if (!lineAdminOk(req)) return res.status(401).json({ error: '需要先登录或填管理密码' });
   const lines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
@@ -1943,7 +2003,7 @@ app.get('/setup', async (req, res) => {
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
-    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(panelSet(), '面板第二层锁：' + (panelSet() ? '已启用（登录后还要输第二层密码）' : '未启用（在下面设置）'))}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
@@ -1960,6 +2020,8 @@ app.get('/setup', async (req, res) => {
       <input name="backupChatId" placeholder="-1001234567890" autocomplete="off">
       <label><small>地址频道 chat id（只收完成地址、不存分片；留空=不改。更简单：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）、把机器人${BOT_USERNAME ? ' @' + esc(BOT_USERNAME) : ''}（认准这个用户名，别加同名的其他机器人）加为管理员给发消息权限，会自动接通，不用填这里，也不会抢主/备份频道）</small></label>
       <input name="addressChatId" placeholder="-1001234567890" autocomplete="off">
+      <label><small>🔒 面板第二层密码（更牢固：登录管理密码后，还要输这一层才能看见下载/播放/电视台；分享链接不受影响。设一个和管理密码不一样的，至少4位，记牢。留空=不改，填 clear=清除第二层）</small></label>
+      <input type="password" name="panelPassword" placeholder="留空不改 / clear 清除" autocomplete="new-password">
       <button>保存并重启生效</button>
     </form><p id="out"></p>
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
@@ -2033,6 +2095,12 @@ app.get('/setup', async (req, res) => {
 app.post('/setup', async (req, res) => {
   try {
     const b = req.body || {};
+    // 面板第二层先校验再动任何配置，避免首次设置时管理密码写一半、面板密码被拒
+    const panelActEarly = panelLock.panelPasswordAction(b.panelPassword);
+    if (panelActEarly.action === 'set') {
+      const problem = panelLock.panelPasswordProblem(panelActEarly.password, ADMIN_PASSWORD || b.adminPassword);
+      if (problem) return res.status(400).json({ error: problem });
+    }
     if (ADMIN_PASSWORD) {
       if (b.adminPassword !== ADMIN_PASSWORD) return res.status(401).json({ error: '管理密码不对' });
     } else {
@@ -2143,6 +2211,18 @@ app.post('/setup', async (req, res) => {
       storageMsg += `地址频道已接通${addressLabel()}，以后完成地址同步发这里（只地址不分片）。`;
       tgSend(ADDRESS_CHAT_ID, '🔗 地址频道已接通：以后下载/上传完成，播放/下载/分享地址会发到这里，只收地址、不存分片。在这里直接发下载地址（磁力/电驴/迅雷/http 直链）或种子文件，也会自动排队离线下载，完成地址回这里。').catch(() => {});
     }
+    let panelMsg = '';
+    const panelAct = panelLock.panelPasswordAction(b.panelPassword);
+    if (panelAct.action === 'set') {
+      const problem = panelLock.panelPasswordProblem(panelAct.password, ADMIN_PASSWORD);
+      if (problem) return res.status(400).json({ error: problem });
+      PANEL_PASSWORD_HASH = panelLock.hashPanelPassword(panelAct.password);
+      cfg.panelPasswordHash = PANEL_PASSWORD_HASH;
+      panelMsg = '面板第二层锁已启用：以后登录后还要输第二层密码才能进面板（本机已自动解锁，7 天内不用输；分享链接不受影响）。';
+    } else if (panelAct.action === 'clear') {
+      PANEL_PASSWORD_HASH = ''; cfg.panelPasswordHash = '';
+      panelMsg = '面板第二层锁已清除，恢复只用管理密码登录。';
+    }
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
     WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
     // 本机域名先记住：这次 BOT_TOKEN 可能还没从 Prisma 恢复绑不了，重启恢复后靠它自动绑
@@ -2158,8 +2238,8 @@ app.post('/setup', async (req, res) => {
       const j2 = await bindWebhook2(cfg.publicHost);
       hookMsg += j2?.ok ? '第二机器人 webhook 已绑定。' : '第二机器人 webhook 绑定失败：' + (j2?.description || '');
     }
-    hookMsg += bot2Msg;
-    setAuthCookie(req, res);
+    hookMsg += bot2Msg + panelMsg;
+    setAuthCookie(req, res); setUnlockCookie(req, res); // 刚设第二层别把自己锁在外面，本机直接解锁
     res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${storageMsg}${hookMsg}重启后刷新首页，配置状态应全绿。` });
     if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -2168,7 +2248,7 @@ app.post('/setup', async (req, res) => {
 
 
 // ---------- 账本备份：手动备份 / 下载 / 恢复（管理密码或已登录） ----------
-const backupAdminOk = req => isAuthed(req) || passwordOk(req.body?.adminPassword);
+const backupAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk(req.body?.adminPassword);
 app.post('/api/backup-now', async (req, res) => {
   if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再备份）' });
   const r = await runLedgerBackup('manual');
@@ -2562,7 +2642,7 @@ async function backupConfigToDb() {
     addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
     webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
     botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
-    deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] });
+    deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '' });
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
 }
@@ -2586,6 +2666,10 @@ async function syncConfigWithDb() {
         try { saveCfg(); } catch {}
       }
       if (!cfg.downloadLineId && saved?.downloadLineId) cfg.downloadLineId = saved.downloadLineId;
+      if (!PANEL_PASSWORD_HASH && panelLock.isPanelHash(saved?.panelPasswordHash)) {
+        PANEL_PASSWORD_HASH = saved.panelPasswordHash; cfg.panelPasswordHash = PANEL_PASSWORD_HASH;
+        try { saveCfg(); } catch {}
+      }
       if (!BACKUP_CHAT_ID && saved?.backupChatId && String(saved.backupChatId) !== String(STORAGE_CHAT_ID)) {
         BACKUP_CHAT_ID = saved.backupChatId; BACKUP_CHAT_TITLE = saved.backupChatTitle || '';
         BACKUP_CHAT_TYPE = saved.backupChatType || 'channel';
@@ -2630,7 +2714,9 @@ async function syncConfigWithDb() {
         }
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
         ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
-        Object.assign(cfg, saved); ensureSeedCustomLine(); try { saveCfg(); } catch {}
+        Object.assign(cfg, saved);
+        PANEL_PASSWORD_HASH = panelLock.isPanelHash(cfg.panelPasswordHash) ? cfg.panelPasswordHash : '';
+        ensureSeedCustomLine(); try { saveCfg(); } catch {}
         console.log('已从 Prisma 恢复机器人配置');
       }
     }
