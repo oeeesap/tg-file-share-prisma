@@ -17,7 +17,10 @@ assert(!cinemaBarHtml.includes('aspect-ratio:3200/1440') && !cinemaBarHtml.inclu
 assert(cinemaBarHtml.includes('🖼️ 原屏') && cinemaBarHtml.includes('🔲 填满') && cinemaBarHtml.includes('↔️ 宽屏') && cinemaBarHtml.includes('✋ 手动'), 'missing mode icons');
 // 宽屏填满：绝对定位 inset:0 贴满四边拉伸（object-fit:fill），区别于填满裁切；
 // 全屏容器清卡片负边距、页面 viewport-fit=cover 延伸进挖孔区，左边不再留黑边
-assert(cinemaBarHtml.includes('.vwrap.fs-wide:fullscreen video') && cinemaBarHtml.includes('position:absolute;inset:0') && cinemaBarHtml.includes('object-fit:fill'), 'wide mode css missing');
+assert(cinemaBarHtml.includes('.vwrap.fs-wide:fullscreen video') && cinemaBarHtml.includes('object-fit:fill'), 'wide mode css missing');
+// 挖孔超扫描：env(safe-area-inset-*) 外扩 + JS 按 screen/inner 差值兜底，左边摄像头黑边贴满
+assert(cinemaBarHtml.includes('env(safe-area-inset-left,0px)') && cinemaBarHtml.includes('calc(100dvw + env(safe-area-inset-left,0px)'), 'safe-area overscan css missing');
+assert(cinemaScript.includes('applyOverscan') && cinemaScript.includes('readInsets') && cinemaScript.includes('fullW-iw'), 'overscan js missing');
 assert(cinemaBarHtml.includes('margin:0!important;padding:0!important') && cinemaBarHtml.includes('100dvw') && cinemaBarHtml.includes('100dvh'), 'fullscreen margin reset missing');
 assert(require('fs').readFileSync(__dirname + '/../src/server.js', 'utf8').includes('viewport-fit=cover'), 'viewport-fit=cover missing');
 assert(cinemaScript.includes("wrap.classList.toggle('fs-wide',m==='wide')"), 'wide mode class toggle missing');
@@ -94,7 +97,9 @@ global.window = global;
 global.location = { pathname: '/s/test', href: 'https://yss.xccde.nyc.mn/s/test', origin: 'https://yss.xccde.nyc.mn' };
 global.localStorage = { getItem: () => null, setItem() {} };
 global.navigator = { userAgent: 'Android' };
-global.screen = { orientation: { lock: async o => { locked = o; }, unlock: () => { unlocked++; } } };
+global.screen = { width: 1600, height: 720, orientation: { angle: 90, lock: async o => { locked = o; }, unlock: () => { unlocked++; } } };
+global.innerWidth = 1560; global.innerHeight = 720; // 视口被挖孔安全区缩进 40px
+global.addEventListener = () => {};
 global.fetch = async () => ({});
 global.requestAnimationFrame = fn => { fn(); return 1; };
 els.player.controls = true;
@@ -123,6 +128,8 @@ eval(cinemaScript);
   assert(wrapClasses.has('fs-fill') && !wrapClasses.has('fs-manual'), 'fill mode class');
   listeners['mode-wide:click'][0]();
   assert(wrapClasses.has('fs-wide') && !wrapClasses.has('fs-fill'), 'wide mode class');
+  assert.strictEqual(els.player.style.left, '-40px', 'overscan should extend into camera cutout: ' + els.player.style.left);
+  assert.strictEqual(els.player.style.width, '1600px', 'overscan width should reach physical edge: ' + els.player.style.width);
   // 详细统计：点浮层「📊 详细」打开，面板应含实测分辨率/缓冲
   const statsClick = listeners['#fsstatsbtn:click'][0];
   assert(statsClick, 'no stats click handler');
@@ -143,6 +150,7 @@ eval(cinemaScript);
   listeners['mode-original:click'][0]();
   assert(!wrapClasses.has('fs-fill') && !wrapClasses.has('fs-wide') && !wrapClasses.has('fs-manual'), 'original mode class');
   assert.strictEqual(els.player.style.transform, '', 'transform reset on original');
+  assert.strictEqual(els.player.style.left, '', 'overscan cleared on original');
   // 小锁：点锁→锁定观看（控制条隐藏、画面手势拦截），点锁→解锁恢复
   const lockBtn = appended.find(e => e.id === 'fslock');
   assert(lockBtn, 'lock button not appended');

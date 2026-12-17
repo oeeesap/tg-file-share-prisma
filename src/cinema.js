@@ -22,10 +22,13 @@ const cinemaBarHtml = `<svg width="0" height="0" style="position:absolute" aria-
   .vwrap:fullscreen video,.vwrap:-webkit-full-screen video{width:100%;height:100%;max-width:none;max-height:none!important;margin:0;padding:0;border:none;border-radius:0;object-fit:contain;background:#000}
   /* 填满：按用户手机 3200×1440（20:9）横屏比例，画面 cover 直接铺满实际屏幕四边裁切不变形。
      不再用 min() 舞台居中——视口因挖孔/导航栏略偏离 20:9 时舞台会缩一圈留黑边 */
-  .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{position:absolute;inset:0;width:100vw;width:100dvw;height:100vh;height:100dvh;object-fit:cover}
-  /* 宽屏填满：画面绝对定位 inset:0 贴满左右上下四边拉伸，不留黑边
+  /* 挖孔超扫描：安卓横屏全屏会把视口缩进前置摄像头安全区，左边留一条黑边，
+     viewport-fit=cover 在部分机型/浏览器不生效。用 env(safe-area-inset-*) 把画面
+     向四边各外扩安全区宽度贴到物理边缘；env 读不到时 JS 再按 screen 与 inner 差值外扩 */
+  .vwrap.fs-fill:fullscreen video,.vwrap.fs-fill:-webkit-full-screen video{position:absolute;left:calc(-1*env(safe-area-inset-left,0px));top:calc(-1*env(safe-area-inset-top,0px));width:calc(100dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));height:calc(100dvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));object-fit:cover}
+  /* 宽屏填满：画面贴满左右上下四边拉伸+挖孔超扫描，不留黑边
      （与填满的区别：填满裁切不变形，宽屏拉伸可能轻微变形） */
-  .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{position:absolute;inset:0;width:100vw;width:100dvw;height:100vh;height:100dvh;object-fit:fill}
+  .vwrap.fs-wide:fullscreen video,.vwrap.fs-wide:-webkit-full-screen video{position:absolute;left:calc(-1*env(safe-area-inset-left,0px));top:calc(-1*env(safe-area-inset-top,0px));width:calc(100dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));height:calc(100dvh + env(safe-area-inset-top,0px) + env(safe-area-inset-bottom,0px));object-fit:fill}
   .vwrap.fs-manual:fullscreen video,.vwrap.fs-manual:-webkit-full-screen video{object-fit:contain;touch-action:none;will-change:transform}
   /* 全屏性能：去掉 SVG 锐化滤镜和影院暗角叠层（逐帧合成最吃 GPU，是切换/操作卡顿主因），
      只留便宜的色彩层；退出全屏自动恢复原效果 */
@@ -235,6 +238,47 @@ const cinemaScript = `
             });
           };
           const autoFit=()=>{mScale=1;mX=0;mY=0;applyTransform();}; // 手动档自动调试复位
+          // 挖孔超扫描（JS 兜底）：env(safe-area-inset-*) 读不到时，安卓仍可能把全屏
+          // 视口缩进摄像头安全区、左边留黑边。按物理屏 screen 长短边与 innerWidth/Height
+          // 的差值，把填满/宽屏画面向外扩到物理边缘；探针读到 insets 就按真实值分配，
+          // 读不到时差值全给摄像头侧（横屏主方向 angle 90/未知=左侧，270=右侧）。
+          const readInsets=()=>{
+            try{
+              const p=document.createElement('div');
+              p.style.cssText='position:fixed;visibility:hidden;pointer-events:none;'
+                +'padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px);'
+                +'padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)';
+              document.body.appendChild(p);
+              const cs=getComputedStyle(p);
+              const v={l:parseFloat(cs.paddingLeft)||0,r:parseFloat(cs.paddingRight)||0,
+                t:parseFloat(cs.paddingTop)||0,b:parseFloat(cs.paddingBottom)||0};
+              p.remove();return v;
+            }catch{return{l:0,r:0,t:0,b:0};}
+          };
+          const clearOverscan=()=>{el.style.left='';el.style.top='';el.style.width='';el.style.height='';};
+          const applyOverscan=()=>{
+            const inFsNow=!!(document.fullscreenElement||document.webkitFullscreenElement);
+            if(!inFsNow||(fsMode!=='fill'&&fsMode!=='wide')){clearOverscan();return;}
+            try{
+              const iw=window.innerWidth||0,ih=window.innerHeight||0;
+              if(!iw||!ih||iw<ih){clearOverscan();return;} // 只处理横屏
+              const sw=(screen&&screen.width)||0,sh=(screen&&screen.height)||0;
+              const fullW=Math.max(sw,sh),fullH=Math.min(sw,sh);
+              let ins=readInsets();
+              let diffW=Math.max(0,fullW-iw),diffH=Math.max(0,fullH-ih);
+              // 探针值与差值取大者（CSS env 已外扩时 JS 内联同值覆盖，不重复叠加）
+              let L=Math.max(ins.l,0),R=Math.max(ins.r,0),T=Math.max(ins.t,0),B=Math.max(ins.b,0);
+              if(diffW>L+R){ // env 没报全：剩余差值给摄像头侧
+                const rest=diffW-(L+R);
+                const angle=(screen.orientation&&screen.orientation.angle);
+                if(angle===270)R+=rest;else L+=rest;
+              }
+              if(diffH>T+B)B+=diffH-(T+B);
+              if(!L&&!R&&!T&&!B){clearOverscan();return;}
+              el.style.left=(-L)+'px';el.style.top=(-T)+'px';
+              el.style.width=(iw+L+R)+'px';el.style.height=(ih+T+B)+'px';
+            }catch{clearOverscan();}
+          };
           const modeBar=document.getElementById('fsmodebar');
           const modeToggle=document.getElementById('fsmodeToggle');
           const modeNow=document.getElementById('fsmodeNow');
@@ -261,6 +305,7 @@ const cinemaScript = `
             wrap.classList.toggle('fs-wide',m==='wide');
             wrap.classList.toggle('fs-manual',m==='manual');
             if(m!=='manual')autoFit();else applyTransform();
+            applyOverscan();
             modeBtns.forEach(b=>{
               const on=b.dataset.fsmode===m;
               b.classList.toggle('on',on);b.setAttribute('aria-pressed',on?'true':'false');
@@ -465,7 +510,8 @@ const cinemaScript = `
           });
           const onFsChange=()=>{
             // 延到下一帧再更新 UI，避开全屏切换动画期间的主线程抢占，减少卡顿
-            requestAnimationFrame(()=>{fsLabel();pokeOverlay();});
+            requestAnimationFrame(()=>{fsLabel();pokeOverlay();applyOverscan();});
+            setTimeout(applyOverscan,350); // 锁横屏旋转落定后再按新尺寸外扩一次
             if(document.fullscreenElement||document.webkitFullscreenElement)startStats();
             else stopStats();
             if(!(document.fullscreenElement||document.webkitFullscreenElement)){
@@ -476,6 +522,8 @@ const cinemaScript = `
           };
           document.addEventListener('fullscreenchange',onFsChange);
           document.addEventListener('webkitfullscreenchange',onFsChange);
+          window.addEventListener('resize',applyOverscan);
+          window.addEventListener('orientationchange',()=>setTimeout(applyOverscan,350));
           fsLabel();
         }
       }
