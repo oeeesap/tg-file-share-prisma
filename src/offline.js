@@ -221,13 +221,21 @@ module.exports = function createOffline(deps) {
   async function assignWorker(kind) {
     const route = routeOf();
     if (route === 'sin') return (await workerFresh('sin')) ? 'sin' : 'was';
+    if (route === 'vps-us') return (await workerFresh('vps-us')) ? 'vps-us' : 'was';
     if (route === 'was') return 'was';
-    // 自动：电驴优先分流到新加坡（第二线专长），新加坡不在线回华盛顿；
-    // 其他协议华盛顿忙（有任务在下）且新加坡空闲时也分流，全套功能一致。
-    const sin = await workerFresh('sin');
-    if (!sin) return 'was';
-    if (kind === 'ed2k') return 'sin';
-    return (activeTasks.size >= 1 && sin.active === 0) ? 'sin' : 'was';
+    // 自动：电驴优先新加坡（第二线专长），新加坡满/不在线去美国VPS第三线，再不行回华盛顿；
+    // 其他协议华盛顿忙时依次分流新加坡、美国VPS，全套功能一致、通知华盛顿统一发。
+    const [sin, vps] = await Promise.all([workerFresh('sin'), workerFresh('vps-us')]);
+    if (kind === 'ed2k') {
+      if (sin && sin.active < MAX_CONCURRENT) return 'sin';
+      if (vps && vps.active < MAX_CONCURRENT) return 'vps-us';
+      return sin ? 'sin' : vps ? 'vps-us' : 'was';
+    }
+    if (activeTasks.size >= 1) {
+      if (sin && sin.active < MAX_CONCURRENT) return 'sin';
+      if (vps && vps.active < MAX_CONCURRENT) return 'vps-us';
+    }
+    return 'was';
   }
   const mine = t => {
     const a = String(t.assignedWorker || '');
@@ -248,6 +256,7 @@ module.exports = function createOffline(deps) {
   const MAX_CONCURRENT = 2;
   const MAX_STREAM_CONCURRENT = 1; // 流式(WebTorrent)最吃内存，同时只跑 1 个，另一个名额留给电驴/aria2
   const activeTasks = new Set(); // 占着下载名额的任务 id（含电驴，电驴不在 running 里）
+  const activeTaskInfo = new Map(); // 本机正在下任务的快照：另一条线把重复任务剔除删行后，靠快照停本机引擎
   const activeStreamTasks = new Set(); // 其中走边下边转存的任务 id
   const pendingCtx = new Map(); // id -> {req, chatId} 排队任务的通知上下文
   const cooldownUntil = new Map(); // 卡住轮换：id -> 冷却到期时间，期间跳过让下一个先下
@@ -474,8 +483,9 @@ module.exports = function createOffline(deps) {
     async get(id) {
       const prisma = getPrisma();
       if (prisma) {
+        // 查询出错要抛出去，不能伪装成「任务不存在」：对账靠这个区分删行和账本暂时连不上
         const rows = await prisma.$queryRawUnsafe(
-          'SELECT * FROM offline_tasks WHERE id=$1 LIMIT 1', id).catch(() => null);
+          'SELECT * FROM offline_tasks WHERE id=$1 LIMIT 1', id);
         if (!rows || !rows.length) return null;
         const r = rows[0];
         return { id: r.id, link: r.link, kind: r.kind, name: r.name,
@@ -2015,7 +2025,10 @@ module.exports = function createOffline(deps) {
   // 未知大小的磁力先走 aria2 拿元数据，不占流式名额：否则 0 源卡在找源阶段
   // 会堵住后面所有大文件排队（2026-12-17 实测 downloading1/queued2 全停）。
   // 真正切流式时 startStream 再占名额，名额满则回队列等。
-  const isStreamTask = t => t.kind === 'video' || (streamable(t.kind) && (t.mode === 'stream' || shouldStream(t.size))); // 视频解析+合并吃 CPU/内存，占流式名额同时只跑 1 个
+  const isStreamTask = t => t.kind === 'video' || (streamable(t.kind) && (t.mode === 'stream' || shouldStream(t.size)));
+  // 重流式名额只卡 WebTorrent/视频解析（吃内存）；电驴是 njMule 单进程+前缀转存，程序不大，
+  // 新加坡第二线可两个电驴任务同时进行（总并发仍 2、超5GB仍独占，1GB 内存防 OOM）。
+  const isHeavyStreamTask = t => t.kind !== 'ed2k' && isStreamTask(t);
   // 超 5GB 大文件独占下载（用户定）：它下载时其余一律排队；它排到队首时等正在下的下完再开始，
   // 不让后面的小文件插队把它一直往后挤。大小未知时先按普通任务，探明超 5GB 后下一次调度起生效。
   const BIG_BYTES = 5 * 1024 * 1024 * 1024;
@@ -2037,7 +2050,7 @@ module.exports = function createOffline(deps) {
         // 队首是超5GB大文件且还有任务在下：等它独占，不让后面插队挤它
         if (eligible.length && isBigTask(eligible[0]) && activeTasks.size > 0) break;
         // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列；大文件只能在没人下时开始
-        const next = eligible.find(t => !(isStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
+        const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
           && !(isBigTask(t) && activeTasks.size > 0));
         if (!next) break;
         // 原子领取：只有抢到租约的机器能下，另一台同时调度也抢不到
@@ -2054,7 +2067,8 @@ module.exports = function createOffline(deps) {
           if (!Number(claimed)) continue;
         }
         activeTasks.add(next.id);
-        if (isStreamTask(next)) activeStreamTasks.add(next.id);
+        activeTaskInfo.set(next.id, { ...next });
+        if (isHeavyStreamTask(next)) activeStreamTasks.add(next.id);
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading'; next.workerId = WORKER_ID;
@@ -2110,6 +2124,7 @@ module.exports = function createOffline(deps) {
   // 释放名额并让下一个排队任务开始（完成/失败/取消都走这里，重复调用无害）
   function releaseTask(id) {
     activeStreamTasks.delete(id);
+    activeTaskInfo.delete(id);
     if (activeTasks.delete(id)) console.log('离线任务释放名额', id, 'active=' + activeTasks.size);
     pendingCtx.delete(id);
     setTimeout(() => scheduleQueue().catch(() => {}), 500);
@@ -2429,6 +2444,21 @@ module.exports = function createOffline(deps) {
     finally { enginesInstalling = false; }
   }
 
+  // 指令对账：另一条线暂停/取消/完成去重剔除本机任务时停本机引擎。
+  // 剔除是直接删行（cur=null），必须靠 activeTaskInfo 快照拿到 kind/hash 停引擎，
+  // 否则电驴/aria2 会成孤儿继续下、干重复活（用户定：同地址直接剔除）。
+  async function reconcileActiveTasks() {
+    for (const id of [...activeTasks]) {
+      let cur;
+      try { cur = await taskStore.get(id); } catch { continue; } // 账本暂时连不上：这轮不动，别误杀正在下的
+      if (!cur || ['paused', 'cancelled', 'done', 'failed'].includes(cur.status)) {
+        await stopTask(cur || activeTaskInfo.get(id) || { id }).catch(() => {});
+        if (!cur) fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true });
+        releaseTask(id);
+      }
+    }
+  }
+
   async function init() {
     setTimeout(() => installEngines().catch(() => {}), WORKER_MODE ? 5000 : 60000); // 第二线专职下载，引擎尽快装；华盛顿推迟防抢内存
     state.amule = !!njBin();
@@ -2474,19 +2504,13 @@ module.exports = function createOffline(deps) {
     // 华盛顿看门狗：新加坡租约过期（掉线）的下载中任务收回华盛顿续传
     setInterval(async () => {
       try {
-        for (const id of [...activeTasks]) {
-          const cur = await taskStore.get(id).catch(() => null);
-          if (!cur || ['paused', 'cancelled', 'done', 'failed'].includes(cur.status)) {
-            if (cur) await stopTask(cur).catch(() => {});
-            releaseTask(id);
-          }
-        }
+        await reconcileActiveTasks();
         if (!WORKER_MODE) {
           const prisma = getPrisma();
           if (prisma) await prisma.$executeRawUnsafe(
             `UPDATE offline_tasks SET status='queued', assigned_worker='was', worker_id='',
-               lease_until=NULL, error='新加坡线掉线，华盛顿接管续传…', updated_at=NOW()
-             WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'')='sin'
+               lease_until=NULL, error='下载线掉线，华盛顿接管续传…', updated_at=NOW()
+             WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','vps-us')
                AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => {});
         }
       } catch {}
@@ -2659,7 +2683,7 @@ module.exports = function createOffline(deps) {
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
-      enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
+      enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, mine, WORKER_ID, WORKER_MODE } };
