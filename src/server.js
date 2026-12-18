@@ -21,6 +21,7 @@ const ledgerBackup = require('./backup');
 const panelLock = require('./panel-lock');
 const videoSite = require('./video-site');
 const lineProxyMod = require('./line-proxy');
+const movieSite = require('./movie-site');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -911,7 +912,7 @@ app.use((req, res, next) => {
 // 只压 HTML 页面（/s/ /tv 首页等），视频 /p/ /d/ 绝不碰。
 const zlib = require('zlib');
 app.use((req, res, next) => {
-  const isPage = req.method === 'GET' && /^(\/s\/|\/tv$|\/$|\/login|\/setup|\/unlock)/.test(req.path);
+  const isPage = req.method === 'GET' && /^(\/s\/|\/tv$|\/cinema$|\/$|\/login|\/setup|\/unlock)/.test(req.path);
   if (!isPage || !/gzip/.test(String(req.headers['accept-encoding'] || ''))) return next();
   const chunks = [];
   const write = res.write.bind(res), end = res.end.bind(res);
@@ -1130,6 +1131,95 @@ const tv = require('./tv')({ getPrisma: () => prisma, esc, page, requireAuthPage
   playLinesWithIp, flagImg, getProxySecret: () => ADMIN_PASSWORD + '|' + PANEL_PASSWORD_HASH });
 tv.mount(app);
 
+// ---------- 个人影视站 /cinema（需登录+第二层解锁，与首页同级） ----------
+// 电报频道分片是大仓库、Prisma 是账本，这里只做海报墙门面：读账本已完成文件，
+// 下载完自动上架；点海报进现有 /s/ 播放器（线路/画质/KMPlayer 沿用）。不公开。
+const POSTER_DIR = path.join(DATA_DIR, 'posters'); // 抽帧封面缓存（可再生小图，上限 200 张自动清旧）
+const posterQueue = []; const posterQueued = new Set(); let posterRunning = false;
+function posterPaths(code) {
+  const safe = String(code).replace(/[^A-Za-z0-9_-]/g, '');
+  return { jpg: path.join(POSTER_DIR, safe + '.jpg'), fail: path.join(POSTER_DIR, safe + '.fail') };
+}
+function prunePosters() {
+  try {
+    const files = fs.readdirSync(POSTER_DIR).filter(f => f.endsWith('.jpg'))
+      .map(f => ({ f, t: fs.statSync(path.join(POSTER_DIR, f)).mtimeMs })).sort((a, b) => a.t - b.t);
+    for (const x of files.slice(0, Math.max(0, files.length - 200)))
+      fs.unlinkSync(path.join(POSTER_DIR, x.f));
+  } catch {}
+}
+function extractPoster(code) {
+  return new Promise(resolve => {
+    const bin = fs.existsSync(path.join(DATA_DIR, 'ffmpeg', 'ffmpeg'))
+      ? path.join(DATA_DIR, 'ffmpeg', 'ffmpeg')
+      : ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'].find(x => fs.existsSync(x)) || null;
+    if (!bin) return resolve(false); // ffmpeg 还没装好：先占位，转码装好后下次自动抽
+    const { jpg, fail } = posterPaths(code);
+    const tmp = jpg + '.tmp.jpg';
+    const { execFile } = require('child_process');
+    const run = seek => execFile(bin,
+      ['-nostdin', '-loglevel', 'error', '-ss', String(seek),
+       '-i', `http://127.0.0.1:${PORT}/p/${code}`,
+       '-frames:v', '1', '-vf', 'scale=480:-2', '-q:v', '4', '-y', tmp],
+      { timeout: 45000 }, err => {
+        let ok = false;
+        try { ok = !err && fs.statSync(tmp).size > 2048; } catch {}
+        if (ok) { try { fs.renameSync(tmp, jpg); fs.unlinkSync(fail); } catch {} prunePosters(); return resolve(true); }
+        try { fs.unlinkSync(tmp); } catch {}
+        if (seek > 5) return run(5); // 短片 90 秒处没帧，退到 5 秒再抽一次
+        try { fs.mkdirSync(POSTER_DIR, { recursive: true }); fs.writeFileSync(fail, String(Date.now())); } catch {}
+        resolve(false);
+      });
+    try { fs.mkdirSync(POSTER_DIR, { recursive: true }); } catch {}
+    run(90);
+  });
+}
+function queuePoster(code) {
+  const { jpg, fail } = posterPaths(code);
+  if (fs.existsSync(jpg) || posterQueued.has(code)) return;
+  try { if (Date.now() - fs.statSync(fail).mtimeMs < 86400000) return; } catch {} // 失败一天内不重试，免拖源站
+  posterQueued.add(code); posterQueue.push(code);
+  if (posterRunning) return;
+  posterRunning = true;
+  (async () => { // 一次只抽一张，nice 级别靠 ffmpeg 本身轻量；边下边转存时也不抢
+    while (posterQueue.length) {
+      const c = posterQueue.shift();
+      await extractPoster(c).catch(() => false);
+      posterQueued.delete(c);
+    }
+    posterRunning = false;
+  })();
+}
+app.get('/cinema', requireAuthPage, async (req, res) => {
+  const cat = ['movie', 'series', 'library'].includes(req.query.cat) ? req.query.cat : 'home';
+  const q = String(req.query.q || '').trim().slice(0, 60);
+  const rows = await store.list(200).catch(() => []);
+  let items = rows
+    .filter(r => !r.expiresAt || new Date(r.expiresAt) > new Date())
+    .map(r => ({ code: r.shortCode, fileName: r.fileName,
+      title: movieSite.cleanTitle(r.fileName), year: movieSite.yearOf(r.fileName),
+      quality: movieSite.qualityOf(r.fileName), episode: movieSite.episodeLabel(r.fileName),
+      cat: movieSite.classify(r.fileName), kind: mediaKind(r.fileName, r.mimeType),
+      sizeLabel: fmtSize(r.sizeBytes), createdAt: r.createdAt }));
+  if (q) { const needle = q.toLowerCase();
+    items = items.filter(i => i.title.toLowerCase().includes(needle) || i.fileName.toLowerCase().includes(needle)); }
+  res.send(movieSite.renderCinemaPage({ items, logo: LOGO, cat, q }));
+});
+app.get('/cinema/poster/:code', requireAuthPage, async (req, res) => {
+  const row = await store.byCode(req.params.code).catch(() => null);
+  if (!row || mediaKind(row.fileName, row.mimeType) !== 'video') return res.status(404).end();
+  const { jpg } = posterPaths(row.shortCode);
+  if (fs.existsSync(jpg)) {
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    return fs.createReadStream(jpg).pipe(res);
+  }
+  queuePoster(row.shortCode); // 懒生成：先回占位，抽好后刷新即是真封面
+  res.setHeader('Content-Type', 'image/svg+xml');
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.send(movieSite.placeholderSvg(movieSite.cleanTitle(row.fileName)));
+});
+
 app.get('/login', (req, res) => {
   if (!ADMIN_PASSWORD) return res.redirect('/setup');
   if (isAuthed(req)) return res.redirect(panelSet() && !isUnlockedReq(req)
@@ -1217,7 +1307,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
   const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}`).join(' ')}</small></div></div></div>`;
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
-    <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a>${panelSet() ? '<a href="/lock">🔒 锁定</a>' : ''}<a href="/logout">退出</a></nav></div>
+    <nav class="nav"><a href="/cinema">🎬 影视站</a><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a>${panelSet() ? '<a href="/lock">🔒 锁定</a>' : ''}<a href="/logout">退出</a></nav></div>
     ${lineCard}
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
@@ -1651,6 +1741,21 @@ app.get('/s/:code', async (req, res) => {
       set(localStorage.getItem('playctl-open')==='1');
       head.addEventListener('click',()=>set(!body.classList.contains('open')));
       head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();set(!body.classList.contains('open'));}});
+    })();
+    // 继续观看进度：按 code 存 localStorage，影视站大横幅/海报卡读取；#t= 带进度进来自动定位
+    (function(){
+      const el=document.getElementById('player');if(!el)return;
+      const code=${JSON.stringify(row.shortCode)},title=${JSON.stringify(movieSite.cleanTitle(row.fileName)).replace(/</g,'\\u003c')};
+      const save=()=>{try{if(!(el.duration>0)||el.currentTime<5)return;
+        const all=JSON.parse(localStorage.getItem('watch-progress')||'{}');
+        if(el.currentTime>el.duration*0.98)delete all[code];
+        else all[code]={t:el.currentTime,d:el.duration,at:Date.now(),title:title};
+        localStorage.setItem('watch-progress',JSON.stringify(all));}catch(e){}};
+      let last=0;el.addEventListener('timeupdate',()=>{const n=Date.now();if(n-last>5000){last=n;save();}});
+      el.addEventListener('pause',save);el.addEventListener('ended',save);
+      const m=String(location.hash||'').match(/#t=([0-9.]+)/);
+      if(m){const seek=()=>{try{el.currentTime=parseFloat(m[1]);}catch(e){}};
+        if(el.readyState>=1)seek();else el.addEventListener('loadedmetadata',seek,{once:true});}
     })();
     ${cinemaScript}
     // 播放线路选择：记住选择；切线路保持进度/播放状态。
