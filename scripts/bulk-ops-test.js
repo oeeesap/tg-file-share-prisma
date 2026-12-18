@@ -37,7 +37,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   tasks = await taskStore.list(50);
   const running = tasks.filter(t => ['downloading', 'uploading'].includes(t.status)).length;
   const queued = tasks.filter(t => t.status === 'queued').length;
-  assert.ok(running <= 2, '最多2个同时下载, got ' + running);
+  assert.ok(running <= 5, '找源不占名额最多5个同时找源/下载, got ' + running);
   assert.ok(running + queued === 7, '7个都在下载/排队: ' + running + '+' + queued);
   assert.strictEqual(tasks.find(t => t.id === 'done1').status, 'done', '已完成仍不动');
 

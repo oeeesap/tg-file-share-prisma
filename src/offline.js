@@ -256,6 +256,10 @@ module.exports = function createOffline(deps) {
   // 排队机制：最多 2 个任务同时下载，第三个起 queued 等前面完成/失败/取消后自动开始。
   // 1GB 内存实例上电驴+磁力+大文件流式全并发会 OOM 崩溃循环（2026-12-16 实测），重启恢复也走队列。
   const MAX_CONCURRENT = 2;
+  // 找源不占下载名额（用户 2026-12-19）：冷门磁力卡在找源/拿元数据 0% 时占满名额，
+  // 后面 18 个排队干等。每台最多 5 个任务同时找源/下载，重流式仍只 1 个、超5GB仍独占，
+  // 真正在下文件的 aria2/电驴多开几个内存可控，找源慢的自然被轮换挤下去。
+  const MAX_ACTIVE_WITH_PROBING = 5;
   const MAX_STREAM_CONCURRENT = 1; // 流式(WebTorrent)最吃内存，同时只跑 1 个，另一个名额留给电驴/aria2
   const activeTasks = new Set(); // 占着下载名额的任务 id（含电驴，电驴不在 running 里）
   const activeTaskInfo = new Map(); // 本机正在下任务的快照：另一条线把重复任务剔除删行后，靠快照停本机引擎
@@ -2042,7 +2046,7 @@ module.exports = function createOffline(deps) {
     scheduling = true;
     try {
       await dedupeDoneDuplicates(); // 出队前先剔除与已完成同地址的排队任务，别让它开始下
-      while (activeTasks.size < MAX_CONCURRENT) {
+      while (activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = await taskStore.list(200).catch(() => []);
         const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
         if (activeBig) break; // 超5GB大文件独占：其余排队
