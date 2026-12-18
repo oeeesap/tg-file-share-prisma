@@ -1264,7 +1264,7 @@ app.get('/login', (req, res) => {
   if (isAuthed(req)) return res.redirect(panelSet() && !isUnlockedReq(req)
     ? '/unlock?next=' + encodeURIComponent(safeNext(req.query.next)) : safeNext(req.query.next));
   res.send(page('登录', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div></div><div class="card">
-    <p><small>这个页面设了密码，防止别人偷跑流量。输入管理密码（/setup 里设的那个）进入，30 天内不用再输。</small></p>
+    <p><small>欢迎使用，请登陆您的密码</small></p>
     <form id="f"><input type="password" name="password" placeholder="管理密码" required autocomplete="current-password" autofocus>
     <button style="width:100%">进入</button></form><p id="out"></p></div>
     <script>const next=${JSON.stringify(safeNext(req.query.next))};
