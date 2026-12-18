@@ -247,7 +247,7 @@ async function lineGeo(ip) {
   return geo;
 }
 // 线路探活：源站后台每 5 分钟探一次各线路 /ping（不挡页面渲染），
-// 探不通的线路按钮标「⚠️连不上」——如法国VPS临时隧道断了时一眼能看出，
+// 探不通的线路按钮标「⚠️连不上」——隧道类线路断了时一眼能看出，
 // 不用切过去对着缓冲猜。探活结果只作提示，按钮仍可点（源站视角可能与手机不同）。
 const lineHealthCache = new Map(); // host -> {ok, at}
 let lineHealthRefreshing = false;
@@ -1753,7 +1753,7 @@ app.get('/s/:code', async (req, res) => {
       };
       const saved=localStorage.getItem('play-line');
       // 内联脚本已把记住的线路设为首源时只同步 UI，不再重载一遍
-      // 记住的线路已被剔除（如法国VPS）时回落华盛顿并清掉旧记录，不卡死
+      // 记住的线路已被剔除时回落华盛顿并清掉旧记录，不卡死
       if(saved&&saved!=='was'&&apply(saved,window.__initialLine!==saved)){}
       else{if(saved&&saved!=='was'){localStorage.setItem('play-line','was');
         window.__lineId='was';window.__lineBase='';

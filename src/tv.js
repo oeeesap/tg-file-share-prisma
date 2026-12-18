@@ -723,7 +723,7 @@ module.exports = function createTv(deps) {
           return true;
         };
         const saved=localStorage.getItem('play-line');
-        // 记住的线路已被剔除（如法国VPS）时回落华盛顿并清掉旧记录
+        // 记住的线路已被剔除时回落华盛顿并清掉旧记录
         if(saved&&saved!=='was'&&!apply(saved,false)){
           localStorage.setItem('play-line','was');lineId='was';lineBase='';lineName='华盛顿';
           window.__lineId='was';window.__lineBase='';
