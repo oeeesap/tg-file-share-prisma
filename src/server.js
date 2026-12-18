@@ -881,10 +881,11 @@ function scheduleLedgerBackup() {
 // ---------- Web ----------
 const app = express();
 if (WORKER_MODE) app.use((req, res, next) => {
-  // 第二线不开公开面板：只留健康检查；还没配置时允许 /setup 填 DATABASE_URL 一次
+  // 第二线不开公开面板：根路径伪装普通个人小站；只留健康检查；还没配置时允许 /setup 填 DATABASE_URL 一次
   if (req.path === '/health' || req.path === '/ping') return next();
   if (req.path === '/setup' && !BOT_TOKEN) return next();
-  return res.status(404).send('download worker');
+  if (req.path === '/' || req.path === '/index.html') return res.type('html').send(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>山茶手记</title><style>body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f3ec;color:#3a332a}main{max-width:680px;margin:0 auto;padding:64px 24px}h1{font-size:32px;margin:0 0 8px}p{line-height:1.9;color:#6b6154}.card{background:#fff;border:1px solid #e8dfd2;border-radius:16px;padding:24px;margin-top:28px;box-shadow:0 8px 30px rgba(90,70,40,.06)}small{color:#a2937f}</style></head><body><main><h1>山茶手记</h1><p>记录日常、读书和旅行的小站，慢慢更新。</p><div class="card"><h2>最近</h2><p>整理旧照片，补几篇游记。天气好的时候去走走，回来再写。</p><small>© 山茶手记</small></div></main></body></html>`);
+  return res.status(404).send('not found');
 });
 // 区域线路实例（旧金山旧实例 / PROXY_TO 实例）只做反代到华盛顿源站：
 // 保留 path+query+Range，播放拖进度走本区域取片；不绑 webhook、不装引擎、不抢机器人。
