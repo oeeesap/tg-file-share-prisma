@@ -182,7 +182,9 @@ module.exports = function createOffline(deps) {
   const { DATA_DIR, MAX_MB, CHUNK_BYTES, fmtSize, cleanShareName, saveShare,
     sendChunkToTelegram, notifyStorageAddress, tgSend, downloadUrl, shareUrl, playUrl, cfg, saveCfg, getNotifyChatId } = deps;
   // 下载线路：http/https 直链经所选线路反代取源（server 注入签名地址）；磁力/种子/电驴 P2P 直连本机，线路不生效
-  const fetchUrl = url => (deps.downloadFetchUrl ? deps.downloadFetchUrl(url) : url);
+  // 下载线路代理的签名密钥只在华盛顿，worker 线经它取直链会被拒（VPS 实测 aria2 瞬间失败）；
+  // 第二/三线直连源站取直链，本身就是独立出口，不需要再绕下载线路。
+  const fetchUrl = url => (!WORKER_MODE && deps.downloadFetchUrl ? deps.downloadFetchUrl(url) : url);
   const dlLineName = () => (deps.getDownloadLineName ? deps.getDownloadLineName() : '本机');
   const notifyId = chatId => chatId || (getNotifyChatId ? getNotifyChatId() : null); // 重启恢复的任务没带 chatId，完成消息发用户私聊而非存档频道
   // 地址频道（只收地址不分片）：完成通知私聊发成功后同步一份过去；
@@ -2044,7 +2046,11 @@ module.exports = function createOffline(deps) {
         const tasks = await taskStore.list(200).catch(() => []);
         const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
         if (activeBig) break; // 超5GB大文件独占：其余排队
-        const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && mine(t))
+        // 空闲线捡活：任务排队超 90 秒还没被分配的机器领走（那台忙/流式名额满），
+        // 本机有空位就领取，别让新加坡/VPS 空着、任务在一台机器后面干等（用户实测反馈）。
+        // 90 秒宽限保证电驴优先新加坡等初始分配先有机会被目标机器领取。
+        const stealable = t => !mine(t) && Date.now() - new Date(t.createdAt).getTime() > 90000;
+        const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t)))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
         const eligible = queued.filter(t => (cooldownUntil.get(t.id) || 0) <= Date.now());
         // 队首是超5GB大文件且还有任务在下：等它独占，不让后面插队挤它
@@ -2057,11 +2063,10 @@ module.exports = function createOffline(deps) {
         const prisma = getPrisma();
         if (prisma) {
           const claimed = await prisma.$executeRawUnsafe(
-            `UPDATE offline_tasks SET status='downloading', worker_id=$2,
+            `UPDATE offline_tasks SET status='downloading', worker_id=$2, assigned_worker=$2,
                lease_until=NOW()+($3::int * INTERVAL '1 millisecond'), heartbeat_at=NOW(),
                error='排队结束，开始下载…', updated_at=NOW()
              WHERE id=$1 AND status='queued'
-               AND (COALESCE(assigned_worker,'')='' OR assigned_worker=$2)
                AND (lease_until IS NULL OR lease_until < NOW() OR worker_id=$2)`,
             next.id, WORKER_ID, LEASE_MS).catch(() => 0);
           if (!Number(claimed)) continue;

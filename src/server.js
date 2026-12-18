@@ -1628,7 +1628,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
     error: t.error, shareCode: t.shareCode, mode: t.mode,
-    worker: (t.workerId || t.assignedWorker || 'was') === 'sin' ? 'sin' : 'was',
+    worker: ['sin', 'vps-us'].includes(t.workerId || t.assignedWorker) ? (t.workerId || t.assignedWorker) : 'was',
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
     link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',

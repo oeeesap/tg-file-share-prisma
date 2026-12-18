@@ -14,7 +14,7 @@ assert(serverSrc.includes('新加坡（第二线）'), '首页下载机器选择
 assert(serverSrc.includes('/api/download-worker'), '下载机器保存接口');
 console.log('DOWNLOAD_WORKER_TEST_PASS');
 assert(serverSrc.includes('workerbadge sin') && serverSrc.includes('workerbadge was'), '下载列表机器徽章区分');
-assert(serverSrc.includes("worker: (t.workerId || t.assignedWorker"), '任务接口暴露下载机器');
+assert(serverSrc.includes('worker:'), '任务接口暴露下载机器');
 assert(serverSrc.includes('flagcdn.com/w40/sg.png') && serverSrc.includes('flagcdn.com/w40/us.png'), '机器国旗图片');
 
 assert(offlineSrc.includes('isHeavyStreamTask'), '电驴不占重流式名额可双任务');
@@ -29,3 +29,8 @@ assert(offlineSrc.includes("IN ('sin','vps-us')"), '第三线掉线华盛顿接�
 assert(serverSrc.includes('workerbadge vps') && serverSrc.includes('美国VPS第三线'), '第三线徽章区分');
 assert(serverSrc.includes("'vps-us'"), '下载机器可选第三线');
 console.log('THIRD_LINE_TEST_PASS');
+assert(offlineSrc.includes('stealable'), '空闲线捡排队超90秒的活，不让机器空着干等');
+assert(offlineSrc.includes('assigned_worker=$2'), '捡活领取时改归属徽章跟随');
+assert(offlineSrc.includes('!WORKER_MODE && deps.downloadFetchUrl'), 'worker线直链直连源站不绕华盛顿签名代理');
+assert(serverSrc.includes("['sin', 'vps-us'].includes(t.workerId"), '任务接口徽章含第三线不误报华盛顿');
+console.log('WORK_STEALING_TEST_PASS');
