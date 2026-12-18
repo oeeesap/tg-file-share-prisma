@@ -289,7 +289,7 @@ small{color:#9db8d6;line-height:1.7}#out{color:#fda4af;min-height:1.4em}</style>
 <body><div class="wrap"><div class="brand"><img src="${LOGO}" alt=""><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>${body}</div></body></html>`;
 }
 function loginPage(next, err) {
-  return shell('登录', `<div class="card"><p><small>个人影视站，设了密码防止别人偷跑流量。输入站点密码进入，30 天内不用再输。</small></p>
+  return shell('登录', `<div class="card"><p><small>欢迎使用，请登陆您的密码</small></p>
 <form id="f"><input type="password" name="password" placeholder="站点密码" required autocomplete="current-password" autofocus>
 <button>进入影视站</button></form><p id="out">${esc(err || '')}</p></div>
 <script>const next=${JSON.stringify(next)};
