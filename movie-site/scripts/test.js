@@ -1,0 +1,137 @@
+'use strict';
+/* 独立影视站：渲染/分类/未登录保护/Video.js 本地资源/线路配置 */
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const m = require('../src/movie-site');
+
+assert.strictEqual(m.classify('某剧.S02E05.1080p.mkv'), 'series');
+assert.strictEqual(m.classify('某电影.2024.2160p.mkv'), 'movie');
+assert.strictEqual(m.cleanTitle('[字幕组] 某电影.2024.2160p.BluRay.x265.中字.mkv'), '某电影');
+
+const items = [
+  { code: 'AAA', fileName: '电影甲.2024.1080p.mkv', title: '电影甲', year: '2024', quality: '1080p', episode: '', cat: 'movie', kind: 'video', sizeLabel: '3.20 GB', createdAt: new Date() },
+  { code: 'BBB', fileName: '剧集乙.S01E02.mp4', title: '剧集乙', year: '', quality: '', episode: 'S1E02', cat: 'series', kind: 'video', sizeLabel: '800 MB', createdAt: new Date() },
+];
+const html = m.renderCinemaPage({ items, logo: 'data:,', cat: 'home', q: '', sourceBase: 'https://example.invalid' });
+for (const k of ['极速影音中心', '首页', '电影', '剧集', '电视直播', '我的片库', '正在播放',
+  '今日推荐', '立即播放', '热门电影', '热播剧集', '最近下载完成', '/watch/AAA', '/poster/AAA',
+  'https://example.invalid/tv', 'watch-progress'])
+  assert(html.includes(k), 'missing: ' + k);
+assert.strictEqual((html.match(/class="eq"/g) || []).length, 1, 'four dots only once');
+assert(!html.includes('/cinema'), 'no washington /cinema links in standalone');
+for (const k of ['orientation:landscape', 'safe-area-inset-left', '100dvh']) assert(html.includes(k), 'cinema landscape missing: ' + k);
+new vm.Script(html.slice(html.indexOf('<script>') + 8, html.lastIndexOf('</script>')));
+const detailHtml = m.renderDetailPage({ work: { id:'AAA', title:'电影甲', year:'2024', quality:'1080p', cat:'movie', episodeCount:0, primary:items[0], versions:[{...items[0], episodeLabel:''}], episodeList:[], codes:['AAA'], meta:null }, logo:'data:,', sourceBase:'https://example.invalid' });
+assert(detailHtml.includes('orientation:landscape') && detailHtml.includes('safe-area-inset'), 'detail landscape missing');
+assert(m.renderCinemaPage({ items: [], logo: 'data:,', sourceBase: 'https://example.invalid' }).includes('片库还是空的'));
+
+// server 逻辑（不起监听）
+process.env.SITE_PASSWORD = 'test-only';
+process.env.SOURCE_BASE = 'https://example.invalid';
+process.env.PLAY_LINES = '[{"name":"线路甲","base":"https://a.example.invalid/"},{"name":"坏线路","base":"http://insecure.invalid"}]';
+delete require.cache[require.resolve('../src/server')];
+const srv = require('../src/server');
+assert.strictEqual(srv.playLines().length, 1, 'only https lines kept');
+assert.strictEqual(srv.playLines()[0].base, 'https://a.example.invalid');
+assert.strictEqual(srv.mediaKind('a.mkv'), 'video');
+assert.strictEqual(srv.fmtSize(1073741824), '1.00 GB');
+const src = fs.readFileSync(path.join(__dirname, '../src/server.js'), 'utf8')
+  + fs.readFileSync(path.join(__dirname, '../src/fullscreen.js'), 'utf8')
+  + fs.readFileSync(path.join(__dirname, '../src/effects.js'), 'utf8');
+for (const k of ['/vendor/video.min.js', '/vendor/video-js.min.css', 'videojs(', 'playbackRates',
+  'com.kmplayer', 'watch-progress', 'SITE_PASSWORD', 'DATABASE_URL', 'FROM "FileShare"',
+  "screen.orientation.lock('landscape')", 'orientation.unlock', 'fullscreenchange', 'orientation:landscape', 'safe-area-inset',
+  'applyOverscan', 'readInsets', '--overscan-left', '.vwrap:fullscreen .vjs-tech', '100dvw + env(safe-area-inset-left',
+  // 源站全横屏整套：六档（含新增填充）+ 全屏容器 + 浮层 + 小锁 + 详细统计
+  '🖼️ 原屏', '🔲 填满', '↔️ 宽屏', '🧲 填充', '✋ 手动', 'fs-stretch', 'stretch',
+  'wrap.requestFullscreen', 'fsoverlay', 'fslock', 'fs-locked', '锁定屏幕观看',
+  'fsstats', '📊 详细', '详细统计', 'getVideoPlaybackQuality', '测不到',
+  'fs-mode', 'fsmodebar', '⛶ 宽屏观看（详情+小锁）', 'object-fit:fill',
+  '视频解码', '音频解码', '时速/下载率', '码率', 'MEDIA_INFO', 'codecInfo', '📺 原生全屏', '纯满屏备选', 'wideNativeBtn', '原生宽屏满屏无黑边', '原生满屏无黑边 · 宽屏观看内详情+小锁',
+  // 自定义档已剔除（减负提速）；宽屏只用 object-fit、原生全屏停后台活
+  '-20dvw', 'iw*0.20', 'native-fs', 'is-playing',
+  'setInterval(updateStats,2000)', 'dns-prefetch', 'startAutoPing',
+  // 海报分片：源站代转存电报频道 + 账本记录 + 本地热缓存恢复
+  'MoviePosterShard', '/api/poster-store', '/api/poster-file', 'queuePosterShard',
+  'restorePosterShard', 'posterShards',
+  // 原生全屏：旧版右下角按钮恢复可见 + 📺入口 + 直达 video 本身 + 宽屏组合 + 退出恢复控件
+  'pureNativeBtn', 'nativeFsBtn', 'el.requestFullscreen', 'webkitEnterFullscreen', 'webkitendfullscreen',
+  '.vjs-tech:fullscreen', 'vjs-fullscreen-control', '原生宽屏满屏无黑边；长按3秒上详情', "setMode('wide')",
+  'el.controls=true', 'restoreNative', 'statsBarBtn',
+  // 长按 3 秒上详情：画面/原生按钮长按、进度条、松手切满屏+小锁详情、抑制误触 click
+  'fslongpress', 'LP_MS=3000', '按住 3 秒上详情', '长按3秒上详情', 'lpBindButton',
+  'lpSuppressClickUntil', 'statsAfterNativeExit', '松手上详情',
+  // 原生宽屏小锁：🔒入口直达满屏上锁、长按切档详情+小锁一起上
+  'nativeLockBtn', '🔒 小锁', 'lockAfterFs', 'lockAfterNativeExit'])
+  assert(src.includes(k), 'server missing: ' + k);
+assert(!/postgres:\/\/[^\s"']+:[^\s"']+@/.test(src), 'no real db string in code');
+for (const k of ['bestUntriedLine', 'switchLine', 'lineScores', '缓冲慢，自动切到', '限并发 2 条', 'switchingUntil', '进度保留'])
+  assert(src.includes(k), 'stall line-switch missing: ' + k);
+assert(!src.includes('fscustombar') && !src.includes('fs-custom'), 'custom mode removed');
+assert(!src.includes("data-fsmode=\"custom\""), 'custom button removed');
+// 播放器重叠修复 + 消失事故防复发（2026-12-18 22:22）：
+// 详情 join('\n') 在模板字符串里变真实换行曾让整个内联脚本语法错误、
+// 播放器从未初始化；去掉原生控件后页面上完全看不到播放器。
+for (const k of ['controls:true', '/backdrop/', 'el.controls=false',
+  'orientation:portrait', 'object-fit:contain!important', 'background-size:cover!important', 'placeholderSvg'])
+  assert(src.includes(k), 'overlap fix missing: ' + k);
+assert(!src.includes('poster="/poster/'), 'portrait poster attr removed from watch page');
+// 原生兜底：Video.js 初始化失败/脚本出错时播放器仍可见可播，初始化成功后关原生防重叠
+assert(src.includes('controls playsinline'), 'native fallback controls present');
+assert(src.includes('poster="/backdrop/'), 'native fallback poster present');
+assert(src.includes("querySelector('.vjs-tech').controls=false"), 'native controls off after Video.js init');
+assert(src.includes('aspect-ratio:16/9;min-height:180px'), 'player container height guaranteed');
+// 整页内联脚本语法必须正确（根因回归测试）
+const watchHtml = srv.watchPage({ code: 'AAA', title: '电影甲', displayTitle: '电影甲', year: '2024', quality: '1080p', sizeLabel: '3.20 GB', fileName: '电影甲.2024.1080p.mkv', autoQuality: '', meta: null });
+assert(/<video id="player"[^>]*controls/.test(watchHtml), 'watch page has visible native fallback player');
+assert(watchHtml.includes('<source src="https://a.example.invalid/p/AAA"'), 'watch page has fallback source');
+const inlineScripts = [...watchHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x => x[1]);
+assert(inlineScripts.length >= 1, 'watch page inline script present');
+inlineScripts.forEach(s => new vm.Script(s)); // 语法错误直接抛，防播放器再次消失
+// 线路国旗/延迟整套（移植源站）：国旗图片+国家城市IP+延迟点颜色+实测ms+记住选择
+for (const k of ['flagcdn.com/w40/', 'flagimg', 'latdot', 'latms', 'linenow', '当前线路：',
+  "ms<=400?'#22c55e':ms<=800?'#f97316':'#ef4444'", '#94a3b8', '/api/line-geo', 'lineGeoInfo',
+  'ip-api.com', 'ipwho.is', 'KNOWN_LINE_GEO', 'renderLineBar', 'movie-line-manual',
+  "mode:'no-cors'", 'latpulse', '延迟自动监测'] )
+  assert(src.includes(k), 'line flag/latency missing: ' + k);
+assert(watchHtml.includes('id="linenow"'), 'watch page has current-line badge');
+for (const k of ['id="latbadge"', 'latbadgeTxt', '自动监测', "ld.style.background"])
+  assert(src.includes(k), 'latency badge missing: ' + k);
+// 延迟去重：只留带闪烁点的独立徽章，剔除无图标纯文字延迟
+assert(!watchHtml.includes('id="lat"'), 'plain latency display removed');
+assert(!src.includes("getElementById('lat')"), 'plain latency references removed');
+assert(watchHtml.includes('id="latbadge"'), 'icon latency badge kept');
+// 延迟图标青色亮芯+白环+深描边，与绿/橙/红/灰四档底色都可区分
+assert(src.includes('#latbadge .latdot{width:15px;height:15px;background:#00e5ff;border:2px solid #fff;box-shadow:0 0 0 2px #0a1f44,0 0 16px #00e5ff}'), 'latency icon cyan core missing');
+// 线路栏波浪闪烁加强（旧版分层极光）：高对比条纹快速流动+极光呼吸+边框/选中呼吸
+for (const k of ['.region-panel::before', '.region-panel::after', 'rgba(125,211,252,.55)',
+  'rgba(255,255,255,.5)', 'regionstripes 1.7s', 'regionaurora 1.5s', 'regionborder 1.8s', 'chipglow 1.5s',
+  'line-scroll', 'id="lineScroll"', 'data-wave="v4-fine"', 'animation-play-state:running!important', 'mix-blend-mode:screen'])
+  assert(src.includes(k), 'line wave glow missing: ' + k);
+// 动态闪烁不能被系统减弱动态关掉（旧版无此守卫，用户明确要闪烁）；外层裁切、内层滚动，伪元素不被滚动内容盖住
+assert(!src.includes('@media(prefers-reduced-motion:reduce){.region-panel'), 'region wave must not be disabled by reduced-motion');
+assert(!src.includes('@media(prefers-reduced-motion:reduce){.chip.on'), 'chip glow must not be disabled by reduced-motion');
+assert(watchHtml.includes('id="lineScroll"'), 'watch page line scroll inner layer');
+// 播放器下方功能折叠+自动隐藏（2026-12-18 23:16）：默认收起、开关/延迟徽章常驻、
+// 播放自动收、暂停/点按展开、面板内操作续命；全部功能入口仍在面板内可达
+for (const k of ['id="funcToggle"', 'id="funcPanel"', 'aria-controls="funcPanel"', '⚙️ 播放功能',
+  'func-panel', 'setFunc', 'scheduleFuncHide', 'movie-func-open', '播放时自动隐藏'])
+  assert(src.includes(k), 'func fold missing: ' + k);
+assert(watchHtml.includes('class="func-panel" id="funcPanel" aria-hidden="true"'), 'func panel collapsed by default');
+assert(watchHtml.indexOf('id="funcToggle"') < watchHtml.indexOf('id="funcPanel"'), 'func toggle before panel');
+assert(watchHtml.indexOf('id="latbadge"') < watchHtml.indexOf('id="funcPanel"'), 'latency badge stays visible outside panel');
+for (const k of ['id="lineBar"', 'id="qBar"', 'id="fitBar"', 'id="fxBar"', 'id="volbar"', 'id="kmBtn"', 'id="copyBtn"'])
+  assert(watchHtml.indexOf(k) > watchHtml.indexOf('id="funcPanel"'), 'func entry inside panel: ' + k);
+console.log('MOVIE_SITE_TEST_PASS');
+
+// HD增强/家庭影音/杜比音效（模拟）整套移植源站 cinema.js + 延迟保留
+for (const k of ['hdsharpen', '✨ HD 增强', 'hd-enhance', 'body.hd-sharp', 'contrast(1.03) saturate(1.05)',
+  '🎬 家庭影音', '🔊 杜比音效（模拟）', '非真杜比解码', '默认直通', 'volslider', 'max="160"',
+  'createMediaElementSource', 'createDynamicsCompressor', 'limiter.threshold.value=-1',
+  'createChannelSplitter', 'createConvolver', 'k:0.08', 'k:0.14', 'crossorigin="anonymous"',
+  'fxBar', 'fxScript', 'effects extras failed'])
+  assert(src.includes(k), 'effects missing: ' + k);
+for (const k of ['id="hdbtn"', 'id="cinemabtn"', 'id="dolbybtn"', 'id="volslider"', 'id="linenow"', 'latdot'])
+  assert(watchHtml.includes(k), 'watch page effects/latency missing: ' + k);

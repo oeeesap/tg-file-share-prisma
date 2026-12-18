@@ -1,0 +1,1020 @@
+'use strict';
+/* 个人影视站（独立部署版）
+ * 分工：本服务只做门面——读 Prisma 账本出海报墙、Video.js 播放页、自己密码锁。
+ * 文件本体在电报频道分片，拼装播放仍由华盛顿源站 /p/ 完成（或配置的外部线路域名 /p/）。
+ * 华盛顿源站被噶时：本服务海报墙/片库仍在（账本在 Prisma），但点播会失败，
+ * 直到把拼装程序在另一台拉起来——完整接管是第二步，见 README。
+ * 环境变量见 README / .env.example，真实值绝不写进代码或仓库。 */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const zlib = require('zlib');
+const { execFile } = require('child_process');
+const movieSite = require('./movie-site');
+const automation = require('./automation');
+const LOGO = require('./logo');
+const { fsCss, fsBarHtml, fsScript } = require('./fullscreen');
+const { fxCss, fxBarHtml, fxScript } = require('./effects');
+
+const PORT = Number(process.env.PORT || 3000);
+const DATA_DIR0 = process.env.DATA_DIR || '/tmp/movie-site-data';
+// /setup 配置：环境变量优先，其次持久卷 movie-site-config.json（用户在 /setup 填一次）
+let fileCfg = {};
+try { fileCfg = JSON.parse(fs.readFileSync(path.join(DATA_DIR0, 'movie-site-config.json'), 'utf8')); } catch {}
+const cfg = k => process.env[k] || fileCfg[k] || '';
+const SITE_PASSWORD = cfg('SITE_PASSWORD');
+const SESSION_SECRET = cfg('SESSION_SECRET') || SITE_PASSWORD;
+// 连接串容错：去引号/空白，只截取 postgres:// 开头到空白或中文标点为止（防粘贴带尾巴）
+const DATABASE_URL = (() => { const raw = cfg('DATABASE_URL').trim().replace(/^["']|["']$/g, ''); const m = raw.match(/postgres(?:ql)?:\/\/[^\s"'，。；、）】]+/); return m ? m[0] : raw.replace(/\s+/g, ''); })();
+const DB_HOST_KIND = /@db\.prisma\.io[:/]/.test(DATABASE_URL) ? 'prisma-direct' : (DATABASE_URL ? 'other-host' : 'empty');
+const SOURCE_BASE = (cfg('SOURCE_BASE')).replace(/\/+$/, '');
+const DATA_DIR = DATA_DIR0;
+const DEMO_DATA = process.env.DEMO_DATA === '1'; // 仅本地验证用假数据，线上绝不开
+const TMDB_API_KEY = cfg('TMDB_API_KEY'); // 用户提供，走 env，绝不写进代码
+const SCAN_INTERVAL_MS = Math.max(60, Number(process.env.SCAN_INTERVAL_MIN || 1) * 60) * 1000;
+const tmdb = automation.createTmdbClient({ apiKey: TMDB_API_KEY });
+let autoState = automation.loadState(DATA_DIR);
+let scanning = null;
+async function runScan(rows) {
+  if (scanning) return scanning;
+  scanning = (async () => {
+    try {
+      const r = await automation.scanOnce(rows, { dataDir: DATA_DIR, tmdb, state: autoState });
+      autoState = r.state;
+      queueAllPosterShards(); // 海报异步转存电报分片，不阻塞扫描/页面
+      if (r.stats.processed) console.log('automation scan', JSON.stringify(r.stats));
+      return r.stats;
+    } catch (e) { console.log('automation scan failed', String(e.message || e).slice(0, 120)); }
+    finally { scanning = null; }
+  })();
+  return scanning;
+}
+
+// 播放线路：PLAY_LINES='[{"name":"华盛顿","base":"https://源站域名"},{"name":"Pxxl线路","base":"https://线路域名"}]'
+// 不配置则只有 SOURCE_BASE 一条。线路域名不硬编码进仓库，部署时 env 注入。
+// 线路国旗/国家/城市：env 可带 cc/country/city/note；已知线路按源站标注兜底，
+// 其余（VPS/IDX 等）由 /api/line-geo 域名→IP→真实地理查询补齐，查不到显示 🌐 不编造。
+const KNOWN_LINE_GEO = [
+  [/华盛顿/, { cc: 'us', country: '美国', city: '华盛顿' }],
+  [/旧金山/, { cc: 'us', country: '美国', city: '旧金山' }],
+  [/新加坡/, { cc: 'sg', country: '新加坡', city: '新加坡' }],
+  [/达拉斯/, { cc: 'us', country: '美国', city: '达拉斯' }],
+  [/法兰克福/, { cc: 'de', country: '德国', city: '法兰克福' }],
+  [/Deplexo/i, { cc: 'de', country: '德国', city: '' }],
+  [/serv00/i, { cc: 'pl', country: '波兰', city: '' }],
+  [/Cloudflare/i, { cc: 'us', country: '美国', city: '纽华克', note: 'Cloudflare anycast 入口' }],
+  [/Pxxl/i, { cc: 'us', country: '美国', city: '', note: 'Cloudflare anycast 入口' }],
+];
+function lineGeoDefaults(name) {
+  for (const [re, g] of KNOWN_LINE_GEO) if (re.test(name)) return g;
+  return {};
+}
+function playLines() {
+  try {
+    const arr = JSON.parse(cfg('PLAY_LINES') || '[]');
+    const ok = arr.filter(x => x && x.name && /^https:\/\//.test(x.base || ''))
+      .map(x => {
+        const name = String(x.name).slice(0, 24);
+        const d = lineGeoDefaults(name);
+        const cc = /^[a-z]{2}$/i.test(String(x.cc || '')) ? String(x.cc).toLowerCase() : (d.cc || '');
+        return { name, base: String(x.base).replace(/\/+$/, ''), cc,
+          country: String(x.country || d.country || '').slice(0, 30),
+          city: String(x.city || d.city || '').slice(0, 30),
+          note: String(x.note || d.note || '').slice(0, 60) };
+      });
+    if (ok.length) return ok;
+  } catch {}
+  return SOURCE_BASE ? [{ name: '华盛顿源站', base: SOURCE_BASE, cc: 'us', country: '美国', city: '华盛顿', note: '' }] : [];
+}
+// 线路 IP/地理实测（移植源站）：域名→IP→国家/城市，缓存 6 小时，失败 10 分钟重试
+const dnsPromises = require('dns').promises;
+const lineIpCache = new Map(), lineGeoCache = new Map();
+async function lineIp(host) {
+  const c = lineIpCache.get(host);
+  if (c && Date.now() - c.at < 600000) return c.ip;
+  const ip = await dnsPromises.lookup(host).then(r => r.address).catch(() => '');
+  lineIpCache.set(host, { ip, at: Date.now() });
+  return ip;
+}
+function parseLineGeo(j) {
+  if (!j) return null;
+  const cc = String(j.countryCode || j.country_code || '').toLowerCase();
+  if (!/^[a-z]{2}$/.test(cc)) return null;
+  return { cc, country: String(j.country || '').trim(), city: String(j.city || '').trim() };
+}
+async function fetchJsonTimeout(url, ms = 2500) {
+  try { const r = await fetch(url, { signal: AbortSignal.timeout(ms) }); return r.ok ? await r.json().catch(() => null) : null; }
+  catch { return null; }
+}
+async function lineGeo(ip) {
+  if (!ip || /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return null;
+  const c = lineGeoCache.get(ip);
+  if (c && Date.now() - c.at < (c.geo ? 6 * 3600000 : 600000)) return c.geo;
+  let geo = parseLineGeo(await fetchJsonTimeout('http://ip-api.com/json/' + encodeURIComponent(ip) + '?fields=status,country,countryCode,city&lang=zh-CN'));
+  if (!geo) geo = parseLineGeo(await fetchJsonTimeout('https://ipwho.is/' + encodeURIComponent(ip)));
+  lineGeoCache.set(ip, { geo, at: Date.now() });
+  return geo;
+}
+async function lineGeoInfo() {
+  return Promise.all(playLines().map(async l => {
+    let host = ''; try { host = new URL(l.base).hostname; } catch {}
+    const ip = host ? await lineIp(host).catch(() => '') : '';
+    if (l.cc) return { name: l.name, ip, cc: l.cc, country: l.country, city: l.city, note: l.note || '' }; // 已标注真实位置不拿边缘 IP 覆盖
+    const geo = ip ? await lineGeo(ip).catch(() => null) : null;
+    return geo ? { name: l.name, ip, cc: geo.cc, country: geo.country, city: geo.city, note: '' }
+               : { name: l.name, ip, cc: '', country: '', city: '', note: '' };
+  }));
+}
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function mediaKind(fileName, mime) {
+  const ext = String(fileName || '').toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] || '';
+  if (['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v', 'ts'].includes(ext) || String(mime || '').startsWith('video/')) return 'video';
+  if (['mp3', 'flac', 'aac', 'ogg', 'wav', 'm4a'].includes(ext) || String(mime || '').startsWith('audio/')) return 'audio';
+  if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext) || String(mime || '').startsWith('image/')) return 'image';
+  return 'file';
+}
+function fmtSize(n) {
+  n = Number(n || 0);
+  if (!n) return '';
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  return Math.ceil(n / 1024) + ' KB';
+}
+
+// ---------- 数据：Prisma 账本（Postgres 直连，只读） ----------
+let pool = null;
+function getPool() {
+  if (!DATABASE_URL) return null;
+  if (!pool) {
+    const { Pool } = require('pg');
+    pool = new Pool({ connectionString: DATABASE_URL, max: 3, ssl: /sslmode=require|db\.prisma\.io/.test(DATABASE_URL) ? { rejectUnauthorized: false } : undefined, connectionTimeoutMillis: 15000 });
+    pool.on('error', () => {});
+  }
+  return pool;
+}
+const DEMO_ITEMS = [
+  { shortCode: 'DEMO1', fileName: '演示电影.2024.1080p.WEB-DL.mkv', mimeType: 'video/x-matroska', sizeBytes: 3435973836, createdAt: new Date(), expiresAt: null },
+  { shortCode: 'DEMO2', fileName: '演示剧集.S01E02.720p.mp4', mimeType: 'video/mp4', sizeBytes: 838860800, createdAt: new Date(Date.now() - 864e5), expiresAt: null },
+  { shortCode: 'DEMO3', fileName: '演示音乐.flac', mimeType: 'audio/flac', sizeBytes: 31457280, createdAt: new Date(Date.now() - 1728e5), expiresAt: null },
+];
+let cache = { at: 0, rows: null, err: '' };
+let dbDiag = { rows: null, errKind: '', at: 0 };
+function dbErrKind(e) {
+  const m = String((e && e.message) || e || '');
+  if (/prisma\+postgres|Accelerate/i.test(DATABASE_URL)) return 'accelerate-string';
+  if (/password authentication|authentication failed/i.test(m)) return 'auth-failed';
+  if (/does not exist|relation .*FileShare/i.test(m)) return 'table-missing';
+  if (/SSL|ssl/i.test(m)) return 'ssl';
+  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(m)) return 'dns';
+  if (/timeout|ETIMEDOUT/i.test(m)) return 'timeout';
+  if (/ECONNREFUSED/i.test(m)) return 'refused';
+  if (/invalid|parse|connection string/i.test(m)) return 'bad-url';
+  return 'other';
+}
+async function listRows() {
+  if (DEMO_DATA) return { rows: DEMO_ITEMS, err: '演示数据（DEMO_DATA=1，仅本地验证）' };
+  if (!DATABASE_URL) return { rows: [], err: '还没配置 DATABASE_URL，片库读不到账本。部署时在环境变量里填 Prisma 直连串。' };
+  if (cache.rows && Date.now() - cache.at < 30000) return cache;
+  try {
+    const { rows } = await getPool().query(
+      'SELECT "shortCode","fileName","mimeType","sizeBytes","createdAt","expiresAt","telegramFileUniqueId" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 500');
+    cache = { at: Date.now(), rows, err: '' };
+    dbDiag = { rows: rows.length, errKind: '', at: Date.now() };
+  } catch (e) {
+    dbDiag = { rows: null, errKind: dbErrKind(e), at: Date.now() };
+    console.log('ledger query failed kind=' + dbDiag.errKind);
+    cache = { at: Date.now(), rows: cache.rows || [], err: '账本连接失败（' + dbDiag.errKind + '）：请核对 /setup 的 DATABASE_URL 是 Prisma 直连串 postgres://…@db.prisma.io:5432/…?sslmode=require，不要 prisma+postgres:// 开头那条。' };
+  }
+  return cache;
+}
+function toItems(rows) {
+  return automation.enrichItems(rows, autoState, { mediaKind, fmtSize });
+}
+let worksCache = { at: 0, key: '', data: null };
+async function worksAndItems() {
+  const { rows, err } = await listRows();
+  runScan(rows); // 后台采集识别，不阻塞页面；新片下次刷新带上海报简介
+  const key = rows.length + ':' + (rows[0] && rows[0].shortCode || '') + ':' + Object.keys(autoState.entries).length + ':' + Object.values(autoState.entries).filter(e => e && e.matched).length;
+  if (worksCache.data && worksCache.key === key && Date.now() - worksCache.at < 15000) return worksCache.data;
+  const items = toItems(rows);
+  const works = automation.groupWorks(items);
+  const data = { rows, err, items, works };
+  worksCache = { at: Date.now(), key, data };
+  return data;
+}
+
+// ---------- 密码锁 ----------
+function sign(v) { return crypto.createHmac('sha256', SESSION_SECRET || 'unset').update(v).digest('hex'); }
+function sessionCookie() {
+  const exp = Date.now() + 30 * 864e5;
+  return `ms_session=${exp}.${sign(String(exp))}; HttpOnly; Path=/; Max-Age=${30 * 86400}; SameSite=Lax`;
+}
+function isAuthed(req) {
+  if (!SITE_PASSWORD) return false;
+  const m = String(req.headers.cookie || '').match(/ms_session=(\d+)\.([a-f0-9]+)/);
+  if (!m || Number(m[1]) < Date.now()) return false;
+  const want = sign(m[1]);
+  return m[2].length === want.length && crypto.timingSafeEqual(Buffer.from(m[2]), Buffer.from(want));
+}
+const loginFails = new Map(); // ip -> {n, until}
+function loginLocked(ip) { const x = loginFails.get(ip); return x && x.until > Date.now(); }
+function loginFail(ip) {
+  const x = loginFails.get(ip) || { n: 0, until: 0 };
+  x.n++; if (x.n >= 10) { x.until = Date.now() + 600000; x.n = 0; }
+  loginFails.set(ip, x);
+}
+
+// ---------- 封面抽帧：ffmpeg 从源站 /p/ 抽，懒生成一次一张，失败占位 ----------
+const POSTER_DIR = path.join(DATA_DIR, 'posters');
+const posterQueue = []; const posterQueued = new Set(); let posterRunning = false;
+function posterPaths(code) {
+  const safe = String(code).replace(/[^A-Za-z0-9_-]/g, '');
+  return { jpg: path.join(POSTER_DIR, safe + '.jpg'), fail: path.join(POSTER_DIR, safe + '.fail') };
+}
+function extractPoster(code) {
+  return new Promise(resolve => {
+    if (!SOURCE_BASE) return resolve(false);
+    const bin = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'].find(x => fs.existsSync(x));
+    if (!bin) return resolve(false); // 镜像里装了 ffmpeg；没有就占位，不报错
+    const { jpg, fail } = posterPaths(code);
+    const tmp = jpg + '.tmp.jpg';
+    const run = seek => execFile(bin,
+      ['-nostdin', '-loglevel', 'error', '-ss', String(seek), '-i', `${SOURCE_BASE}/p/${code}`,
+       '-frames:v', '1', '-vf', 'scale=480:-2', '-q:v', '4', '-y', tmp],
+      { timeout: 45000 }, err => {
+        let ok = false;
+        try { ok = !err && fs.statSync(tmp).size > 2048; } catch {}
+        if (ok) { try { fs.renameSync(tmp, jpg); fs.unlinkSync(fail); } catch {} return resolve(true); }
+        try { fs.unlinkSync(tmp); } catch {}
+        if (seek > 5) return run(5);
+        try { fs.mkdirSync(POSTER_DIR, { recursive: true }); fs.writeFileSync(fail, String(Date.now())); } catch {}
+        resolve(false);
+      });
+    try { fs.mkdirSync(POSTER_DIR, { recursive: true }); } catch {}
+    run(90);
+  });
+}
+function queuePoster(code) {
+  const { jpg, fail } = posterPaths(code);
+  if (fs.existsSync(jpg) || posterQueued.has(code)) return;
+  try { if (Date.now() - fs.statSync(fail).mtimeMs < 86400000) return; } catch {}
+  posterQueued.add(code); posterQueue.push(code);
+  if (posterRunning) return;
+  posterRunning = true;
+  (async () => {
+    while (posterQueue.length) {
+      const c = posterQueue.shift();
+      await extractPoster(c).catch(() => false);
+      posterQueued.delete(c);
+    }
+    posterRunning = false;
+  })();
+}
+
+// ---------- 页面 ----------
+function shell(title, body) {
+  return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title)} · 极速影音中心</title>
+<style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;min-height:100vh;background:radial-gradient(1000px 560px at 85% -10%,rgba(29,78,137,.9),transparent 60%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
+a{color:#7cc4ff;text-decoration:none}.wrap{max-width:520px;margin:0 auto;padding:calc(48px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) calc(18px + env(safe-area-inset-left))}
+.brand{display:flex;align-items:center;gap:10px;font-size:20px;font-weight:800;color:#fff}
+.brand img{width:32px;height:32px;border-radius:8px}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
+.card{margin-top:26px;padding:26px;border-radius:18px;border:1px solid rgba(140,190,255,.28);background:rgba(255,255,255,.05);backdrop-filter:blur(12px)}
+input{width:100%;padding:13px 15px;border-radius:12px;border:1px solid rgba(140,190,255,.35);background:rgba(2,12,27,.55);color:#fff;font-size:16px;outline:none}
+button{width:100%;margin-top:14px;padding:13px;border:0;border-radius:999px;background:linear-gradient(92deg,#0284c7,#38bdf8);color:#fff;font-size:16px;font-weight:700;cursor:pointer}
+small{color:#9db8d6;line-height:1.7}#out{color:#fda4af;min-height:1.4em}</style></head>
+<body><div class="wrap"><div class="brand"><img src="${LOGO}" alt=""><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>${body}</div></body></html>`;
+}
+function loginPage(next, err) {
+  return shell('登录', `<div class="card"><p><small>个人影视站，设了密码防止别人偷跑流量。输入站点密码进入，30 天内不用再输。</small></p>
+<form id="f"><input type="password" name="password" placeholder="站点密码" required autocomplete="current-password" autofocus>
+<button>进入影视站</button></form><p id="out">${esc(err || '')}</p></div>
+<script>const next=${JSON.stringify(next)};
+f.onsubmit=async e=>{e.preventDefault();out.textContent='验证中…';
+const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:f.password.value,next})});
+const j=await r.json().catch(()=>({}));
+if(r.ok&&j.ok)location.href=j.next||'/';else out.textContent=j.error||'密码不对';};</script>`);
+}
+
+
+// ---------- 海报分片：TMDB 海报/背景转存电报频道（像文件分片一样持久备份） ----------
+// 本地 tmdb-images 是热缓存（首屏快）；分片是持久备份防卷丢失。影视站不存机器人 token：
+// 经源站 /api/poster-store 代转存（x-refresh-key 校验），源站发主频道+镜像备份频道；
+// file_id 等位置记 Prisma 账本新表 MoviePosterShard（卷丢了映射还在），
+// 本地缓存 miss 时经源站 /api/poster-file 取回并回填热缓存。异步队列单并发+间隔，
+// 失败不影响显示（本地缓存/TMDB 直下照常），不拖首屏。
+const posterShards = new Map(); // key(size+tmdbPath) -> {fileId,chatId,messageId,backup,size}
+const posterShardQueue = []; const posterShardQueued = new Set();
+let posterShardRunning = false, posterShardTableReady = false, posterShardErr = '';
+const posterShardFailAt = new Map(); // 失败冷却 30 分钟，防每分钟扫描反复锤源站
+const posterShardKey = (size, tmdbPath) => size + tmdbPath;
+async function ensurePosterShardTable() {
+  if (posterShardTableReady || !getPool()) return posterShardTableReady;
+  try {
+    await getPool().query(`CREATE TABLE IF NOT EXISTS "MoviePosterShard" (
+      "key" TEXT PRIMARY KEY, "fileId" TEXT NOT NULL, "chatId" TEXT, "messageId" BIGINT,
+      "backup" JSONB, "sizeBytes" BIGINT, "updatedAt" TIMESTAMPTZ DEFAULT now())`);
+    const { rows } = await getPool().query('SELECT "key","fileId","chatId","messageId","backup","sizeBytes" FROM "MoviePosterShard"');
+    for (const r of rows) posterShards.set(r.key, { fileId: r.fileId, chatId: r.chatId,
+      messageId: r.messageId ? Number(r.messageId) : null, backup: r.backup || null, size: Number(r.sizeBytes || 0) });
+    posterShardTableReady = true; posterShardErr = '';
+    console.log('poster shards loaded', posterShards.size);
+  } catch (e) { posterShardErr = String(e.message || e).slice(0, 120); console.log('poster shard table failed', posterShardErr); }
+  return posterShardTableReady;
+}
+function queuePosterShard(size, tmdbPath) {
+  if (!SOURCE_BASE || !cfg('REFRESH_KEY') || !tmdbPath) return;
+  const key = posterShardKey(size, tmdbPath);
+  if (posterShards.has(key) || posterShardQueued.has(key)) return;
+  if (Date.now() - (posterShardFailAt.get(key) || 0) < 1800000) return;
+  posterShardQueued.add(key); posterShardQueue.push({ size, tmdbPath, key });
+  if (posterShardRunning) return;
+  posterShardRunning = true;
+  (async () => {
+    try {
+      if (!await ensurePosterShardTable()) return;
+      while (posterShardQueue.length) {
+        const job = posterShardQueue.shift();
+        posterShardQueued.delete(job.key);
+        if (posterShards.has(job.key)) continue;
+        try {
+          const r = await fetch(SOURCE_BASE + '/api/poster-store', { method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-refresh-key': cfg('REFRESH_KEY') },
+            body: JSON.stringify({ url: 'https://image.tmdb.org/t/p/' + job.size + job.tmdbPath }),
+            signal: AbortSignal.timeout(60000) });
+          const j = await r.json().catch(() => null);
+          if (!r.ok || !j?.ok || !j.fileId) throw new Error((j && j.error) || ('poster-store ' + r.status));
+          const rec = { fileId: j.fileId, chatId: j.chatId || null, messageId: j.messageId || null,
+            backup: j.backup || null, size: j.size || 0 };
+          await getPool().query(`INSERT INTO "MoviePosterShard" ("key","fileId","chatId","messageId","backup","sizeBytes")
+            VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT ("key") DO UPDATE SET
+            "fileId"=EXCLUDED."fileId","chatId"=EXCLUDED."chatId","messageId"=EXCLUDED."messageId",
+            "backup"=EXCLUDED."backup","sizeBytes"=EXCLUDED."sizeBytes","updatedAt"=now()`,
+            [job.key, rec.fileId, rec.chatId, rec.messageId, rec.backup ? JSON.stringify(rec.backup) : null, rec.size]);
+          posterShards.set(job.key, rec); posterShardErr = '';
+          console.log('poster shard stored', job.key, 'total', posterShards.size);
+        } catch (e) { posterShardFailAt.set(job.key, Date.now());
+          posterShardErr = String(e.message || e).slice(0, 160);
+          console.log('poster shard failed', job.key, posterShardErr); }
+        await new Promise(r2 => setTimeout(r2, 900)); // 间隔防电报限流
+      }
+    } finally { posterShardRunning = false; }
+  })().catch(() => { posterShardRunning = false; });
+}
+// 扫描后把已匹配海报/背景排队转存（去重靠 posterShards/Queued，不阻塞页面）
+function queueAllPosterShards() {
+  for (const e of Object.values(autoState.entries)) {
+    if (!e || !e.matched || !e.meta) continue;
+    if (e.meta.posterPath) queuePosterShard('w780', e.meta.posterPath);
+    if (e.meta.backdropPath) queuePosterShard('w1280', e.meta.backdropPath);
+  }
+}
+// 本地热缓存 miss 时凭分片记录从源站取回（卷丢失恢复），成功回填热缓存
+async function restorePosterShard(size, tmdbPath) {
+  const key = posterShardKey(size, tmdbPath);
+  if (!posterShards.has(key)) await ensurePosterShardTable();
+  const rec = posterShards.get(key);
+  if (!rec || !SOURCE_BASE || !cfg('REFRESH_KEY')) return null;
+  const qs = new URLSearchParams({ fileId: rec.fileId, chatId: rec.chatId || '',
+    messageId: rec.messageId ? String(rec.messageId) : '',
+    backup: rec.backup ? JSON.stringify(rec.backup) : '' });
+  const r = await fetch(SOURCE_BASE + '/api/poster-file?' + qs,
+    { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(30000) }).catch(() => null);
+  if (!r || !r.ok) return null;
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.length < 1024) return null;
+  try {
+    const dest = automation.cachedImagePath(DATA_DIR, tmdbPath, size);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest + '.tmp', buf); fs.renameSync(dest + '.tmp', dest);
+  } catch {}
+  return buf;
+}
+
+function watchPage(item) {
+  const lines = playLines();
+  const linesJson = JSON.stringify(lines).replace(/</g, '\\u003c');
+  return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(item.title)} · 影视站</title>
+<link href="/vendor/video-js.min.css" rel="stylesheet">${lines.map(l=>`<link rel="dns-prefetch" href="${esc(l.base)}">`).join('')}
+<style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;min-height:100vh;background:radial-gradient(1000px 560px at 85% -10%,rgba(29,78,137,.9),transparent 60%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
+a{color:#7cc4ff;text-decoration:none}
+.topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:14px;padding:calc(10px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) 10px calc(20px + env(safe-area-inset-left));background:rgba(6,18,36,.78);border-bottom:1px solid rgba(140,190,255,.22);backdrop-filter:blur(14px)}
+.brand{display:flex;align-items:center;gap:9px;color:#fff;font-size:18px;font-weight:800}
+.brand img{width:30px;height:30px;border-radius:8px}
+.wrap{max-width:1180px;margin:0 auto;padding:16px calc(14px + env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left))}
+h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margin:0 2px 14px}
+.vwrap{position:relative;border-radius:16px;overflow:hidden;border:1px solid rgba(140,190,255,.3);box-shadow:0 18px 44px rgba(0,0,0,.45);background:#000;aspect-ratio:16/9;min-height:180px}
+.vwrap .video-js{position:absolute;inset:0;width:100%;height:100%;padding-top:0!important}
+.video-js .vjs-big-play-button{background:rgba(2,132,199,.85);border-color:rgba(186,230,253,.6);border-radius:999px;width:76px;height:76px;line-height:76px;margin:-38px 0 0 -38px}
+.video-js .vjs-control-bar{background:linear-gradient(0deg,rgba(3,10,24,.92),transparent)}
+.video-js .vjs-play-progress,.video-js .vjs-volume-level{background:#38bdf8}
+/* 快进进度条加大触摸区（用户 2026-12-19：点了没反应，默认太细点不中） */
+.video-js .vjs-progress-control{height:2.4em;touch-action:none}
+.video-js .vjs-progress-holder{height:.65em;border-radius:999px}
+.video-js .vjs-play-progress:before{font-size:1.15em;top:-.32em}
+.seekbtn{padding:8px 14px;border-radius:999px;border:1px solid rgba(125,211,252,.55);background:linear-gradient(92deg,#0a1f44,#123a7a);color:#eaf2ff;font-size:14px;font-weight:700;cursor:pointer}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0}
+.bar .lab{color:#9db8d6;font-size:13px;margin-right:2px}
+.chip{padding:8px 15px;border-radius:999px;border:1px solid rgba(140,190,255,.35);background:rgba(2,20,45,.42);color:#dbeafe;font-size:14px;cursor:pointer}
+.chip.on{background:linear-gradient(92deg,#0284c7,#38bdf8);color:#fff;font-weight:700;border-color:rgba(186,230,253,.85);box-shadow:0 0 14px rgba(56,189,248,.75),inset 0 1px 0 rgba(255,255,255,.55);animation:chipglow 1.5s ease-in-out infinite}
+@keyframes chipglow{0%,100%{filter:brightness(1)}50%{filter:brightness(1.28) saturate(1.25)}}
+#lineBar{overflow:hidden!important}
+.line-scroll{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:8px;align-items:center;scrollbar-width:none;position:relative;z-index:2;padding:2px}
+.line-scroll::-webkit-scrollbar{display:none}
+.region-panel{position:relative;overflow:hidden;border:1px solid rgba(125,211,252,.8)!important;border-radius:14px;padding:10px 12px;margin:16px 0;background:linear-gradient(115deg,rgba(2,32,71,.96),rgba(8,74,140,.86) 38%,rgba(14,116,144,.8) 68%,rgba(30,27,120,.92))!important;box-shadow:0 0 0 1px rgba(56,189,248,.45),0 12px 34px rgba(2,132,199,.55),inset 0 1px 0 rgba(186,230,253,.65);animation:regionborder 1.8s ease-in-out infinite;animation-play-state:running!important}
+.region-panel::before{content:"";position:absolute;inset:-30% -70%;z-index:0;pointer-events:none;background:repeating-linear-gradient(115deg,transparent 0 9px,rgba(125,211,252,.55) 9px 12px,rgba(255,255,255,.5) 12px 13.5px,rgba(192,132,252,.5) 13.5px 16.5px,transparent 16.5px 28px);mix-blend-mode:screen;will-change:transform,opacity;animation:regionstripes 1.7s linear infinite;animation-play-state:running!important}
+.region-panel::after{content:"";position:absolute;inset:-60% -25%;z-index:1;pointer-events:none;background:radial-gradient(45% 65% at 18% 0%,rgba(56,189,248,.85),transparent 70%),radial-gradient(42% 60% at 85% 100%,rgba(192,132,252,.8),transparent 70%);filter:blur(7px);mix-blend-mode:screen;will-change:transform,opacity;animation:regionaurora 1.5s ease-in-out infinite alternate;animation-play-state:running!important}
+.region-panel>*{position:relative;z-index:2}
+@keyframes regionstripes{0%{transform:translate3d(-54px,0,0);opacity:.45;filter:brightness(.85)}50%{opacity:1;filter:brightness(1.45)}100%{transform:translate3d(54px,0,0);opacity:.45;filter:brightness(.85)}}
+@keyframes regionaurora{from{opacity:.3;transform:translate3d(-4%,0,0) scale(1)}to{opacity:1;transform:translate3d(4%,0,0) scale(1.1)}}
+@keyframes regionborder{0%,100%{box-shadow:0 0 0 1px rgba(56,189,248,.35),0 10px 28px rgba(2,132,199,.42),inset 0 1px 0 rgba(186,230,253,.5)}50%{box-shadow:0 0 0 1px rgba(125,211,252,.85),0 12px 40px rgba(14,165,233,.75),0 0 24px rgba(139,92,246,.45),inset 0 1px 0 rgba(255,255,255,.8)}}
+/* 线路栏波浪闪烁照旧版常开：不被系统减弱动态关掉，用户明确要动态闪烁 */
+#lineBar .chip,#linenow{flex:0 0 auto;display:inline-flex;align-items:center;gap:5px}
+.flagimg{width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px}
+.latdot{width:12px;height:12px;border-radius:50%;background:#94a3b8;box-shadow:0 0 10px #94a3b8;display:inline-block;flex:0 0 auto;animation:latpulse 1.2s ease-in-out infinite}
+@keyframes latpulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.35);opacity:.65}}
+.latms{font-size:13px;font-weight:700;opacity:1}
+#linenow{padding:8px 13px;border-radius:999px;border:1px solid rgba(140,190,255,.35);background:rgba(255,255,255,.05);color:#dbeafe;font-size:13.5px}
+.btn{padding:9px 17px;border-radius:999px;border:1px solid rgba(140,190,255,.35);background:rgba(255,255,255,.06);color:#eaf2ff;font-size:14px;display:inline-flex}
+#latbadge{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;font-size:14px;font-weight:800;color:#fff;background:linear-gradient(92deg,#0a1f44,#123a7a);border:1px solid rgba(125,211,252,.55);box-shadow:0 6px 20px rgba(2,32,71,.55);flex:0 0 auto}
+#latbadge .latdot{width:15px;height:15px;background:#00e5ff;border:2px solid #fff;box-shadow:0 0 0 2px #0a1f44,0 0 16px #00e5ff}
+#latbadge small{font-weight:600;opacity:.85;font-size:11.5px}
+/* 播放器下方功能折叠（用户 2026-12-18 23:16）：线路/画质/画面/音画/外部播放
+   收进一个折叠面板，默认收起、播放时自动隐藏不挡画面，暂停/点按画面/点按钮展开；
+   折叠开关与延迟徽章常驻可见，全部功能入口一键可达，不藏死。 */
+.func-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0 0}
+.func-toggle{display:inline-flex;align-items:center;gap:8px;padding:10px 18px;border-radius:999px;border:1px solid rgba(125,211,252,.65);background:linear-gradient(92deg,rgba(2,32,71,.92),rgba(8,74,140,.88));color:#eaf2ff;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 8px 24px rgba(2,132,199,.35)}
+.func-toggle #funcState{font-size:12.5px;font-weight:500;color:#9db8d6}
+.func-toggle #funcChevron{display:inline-block;transition:transform .25s ease}
+.func-toggle[aria-expanded="true"] #funcChevron{transform:rotate(180deg)}
+.func-panel{display:grid;grid-template-rows:0fr;opacity:0;visibility:hidden;transition:grid-template-rows .32s ease,opacity .25s ease,visibility 0s linear .32s}
+.func-panel.open{grid-template-rows:1fr;opacity:1;visibility:visible;transition:grid-template-rows .32s ease,opacity .25s ease}
+.func-inner{min-height:0;overflow:hidden}
+.func-inner>.bar:first-child{margin-top:14px}
+@media(orientation:landscape) and (max-height:620px){
+body{overflow-x:hidden}
+.topbar{padding-top:calc(5px + env(safe-area-inset-top));padding-bottom:5px}
+.wrap{max-width:none;padding:0 0 calc(36px + env(safe-area-inset-bottom))}
+.vwrap{border-radius:0;border-left:0;border-right:0;border-top:0;overflow:visible;position:relative;left:calc(-1*env(safe-area-inset-left,0px));width:calc(100dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));aspect-ratio:auto;height:100vh;height:100dvh}
+.topbar{display:none}
+.vwrap .video-js{width:100%;height:100vh;height:100dvh}
+h1,.meta,.bar,.func-head,.func-panel{margin-left:calc(14px + env(safe-area-inset-left));margin-right:calc(14px + env(safe-area-inset-right))}
+}
+${fsCss}
+${fxCss}
+@media(max-width:560px){.wrap{padding:8px 0 40px}.vwrap{border-radius:0;border-left:0;border-right:0}h1,.meta,.bar,.func-head,.func-panel{margin-left:12px;margin-right:12px}}
+/* 竖屏正常播放时自动隐藏全部字样（用户 2026-12-19）：标题/信息/功能/延迟/顶栏全收，
+   只留画面；暂停自动回来。横屏与全屏不受影响。 */
+h1,.meta,.func-head,.func-panel,.topbar{transition:opacity .45s ease}
+@media(orientation:portrait){
+body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show-ui) .meta,body.is-playing.allow-hide:not(.show-ui) .func-head,body.is-playing.allow-hide:not(.show-ui) .func-panel,body.is-playing.allow-hide:not(.show-ui) .topbar{opacity:0;visibility:hidden;pointer-events:none}
+}</style></head>
+<body>
+<header class="topbar"><a class="brand" href="/"><img src="${LOGO}" alt=""><span>极速影音中心</span></a>
+<a href="/" style="margin-left:auto">🎬 影视站</a><a href="/logout">退出</a></header>
+<main class="wrap">
+<div class="vwrap fs-fill" id="vwrap"><video id="player" class="video-js vjs-default-skin vjs-big-play-centered" controls playsinline crossorigin="anonymous" preload="auto" poster="/backdrop/${esc(item.code)}?v=2"><source src="${esc(lines[0].base)}/p/${esc(item.code)}${item.autoQuality ? '?q=' + esc(item.autoQuality) : ''}" type="video/mp4"></video></div>
+<h1>${esc(item.displayTitle || item.title)}${item.episodeLabel ? ' · ' + esc(item.episodeLabel) : ''}</h1>
+<p class="meta">${[item.year, item.quality, item.sizeLabel, item.fileName].filter(Boolean).map(esc).join(' · ')}</p>
+<div class="func-head">
+<button type="button" class="func-toggle" id="funcToggle" aria-expanded="false" aria-controls="funcPanel" title="展开/折叠播放功能：线路、画质、画面、音画、外部播放；播放时自动隐藏，暂停或点按画面显示">⚙️ 播放功能<span id="funcState">已折叠 · 线路/画质/画面/音画</span><span id="funcChevron">▾</span></button>
+<button type="button" class="seekbtn" id="seekBack" title="后退10秒">⏪ 10秒</button><button type="button" class="seekbtn" id="seekFwd" title="快进10秒">10秒 ⏩</button><span id="latbadge"><span class="latdot"></span><span id="latbadgeTxt">延迟测速中…</span><small>自动监测</small></span>
+</div>
+<div class="func-panel" id="funcPanel" aria-hidden="true"><div class="func-inner">
+<div class="bar region-panel" id="lineBar" data-wave="v4-fine"><div class="line-scroll" id="lineScroll"><span class="lab">线路</span><span id="linenow">当前线路：测速中…</span></div></div>
+<div class="bar" id="qBar"><span class="lab">画质</span></div>
+${fsBarHtml}
+${fxBarHtml}
+<div class="bar">
+<a class="btn" id="kmBtn" href="#">KMPlayer 打开</a>
+<a class="btn" id="vlcBtn" href="#">VLC 打开</a>
+<button class="btn" id="copyBtn" type="button">复制播放地址</button>
+</div>
+</div></div>
+${item.meta && item.meta.overview ? `<p class="meta" style="line-height:1.75;font-size:14.5px;color:#dbeafe">${esc(item.meta.overview)}</p>` : ''}
+${item.meta && item.meta.cast && item.meta.cast.length ? `<p class="meta">主演：${esc(item.meta.cast.join(' / '))}</p>` : ''}
+<p class="meta">播放源由源站从电报分片拼装；线路自动选最快（手动选过则按你的），切线路/画质保持进度。倍速、画中画、全屏在播放器控制条里。</p>
+</main>
+<script src="/vendor/video.min.js"></script>
+<script>
+var CODE=${JSON.stringify(item.code)}, LINES=${linesJson}, AUTO_QUALITY=${JSON.stringify(item.autoQuality || '')};
+var MEDIA_INFO=${JSON.stringify({sizeBytes:item.sizeBytes||0,ext:item.ext||'',codec:item.codec||'',fileName:item.fileName||''}).replace(/</g,'\\u003c')};
+var lineIdx=0; try{var saved=localStorage.getItem('movie-line'); LINES.forEach(function(l,i){if(l.name===saved)lineIdx=i;});}catch(e){}
+var quality=AUTO_QUALITY; try{var mq=localStorage.getItem('movie-quality'); if(mq!==null)quality=mq;}catch(e){} // 自动选可播最高档，手动选过尊重手动
+var player=videojs('player',{controls:true,poster:${JSON.stringify('/backdrop/'+item.code+'?v=2')},playbackRates:[0.5,0.75,1,1.25,1.5,2],fluid:false,inactivityTimeout:4000,html5:{nativeControlsForTouch:false}});
+try{player.el().querySelector('.vjs-tech').controls=false;}catch(e){} // Video.js 接管后关原生控件防重叠；初始化失败时原生兜底仍可见可播
+player.on('playing',function(){document.body.classList.add('is-playing');});
+// 快进/后退按钮+双击画面左右快进（进度条太细点不中时的可靠入口）
+function seekBy(d){try{var t=Math.max(0,(player.currentTime()||0)+d);var dur=player.duration();if(dur&&isFinite(dur))t=Math.min(t,Math.max(0,dur-1));player.currentTime(t);player.play().catch(function(){});}catch(e){}}
+document.getElementById('seekBack').addEventListener('click',function(){seekBy(-10);});
+document.getElementById('seekFwd').addEventListener('click',function(){seekBy(10);});
+var lastTapSeek=0;
+document.getElementById('vwrap').addEventListener('pointerdown',function(e){
+  if(e.target.closest&&e.target.closest('button,.vjs-control-bar'))return;
+  var now=Date.now();
+  if(now-lastTapSeek<350){var r=e.currentTarget.getBoundingClientRect();
+    seekBy(e.clientX<r.left+r.width/2?-10:10);lastTapSeek=0;}
+  else lastTapSeek=now;
+},{passive:true});
+player.on('pause',function(){document.body.classList.remove('is-playing');});
+function srcUrl(){var b=LINES[lineIdx].base;return b+'/p/'+CODE+(quality?'?q='+quality:'');}
+var switchingUntil=0;
+function applySrc(keepTime){
+  var t=keepTime?player.currentTime():0, wasPlaying=!player.paused();
+  if(keepTime)switchingUntil=Date.now()+8000; // 切线重载期不计卡顿，防连环误切
+  var url=srcUrl();
+  player.src({src:url,type:'video/mp4'});
+  player.one('loadedmetadata',function(){ if(t>1)player.currentTime(t); if(wasPlaying||keepTime)player.play().catch(function(){}); });
+  document.getElementById('kmBtn').href='intent://'+url.replace(/^https?:\\/\\//,'')+'#Intent;scheme=https;package=com.kmplayer;type=video/*;end';
+  document.getElementById('vlcBtn').href='vlc://'+url;
+  pingLine();
+}
+var pingCache={};
+function setLatBadgeStatus(msg){
+  var lbt=document.getElementById('latbadgeTxt');
+  if(lbt)lbt.textContent=msg;
+}
+function pingLine(){
+  var name=LINES[lineIdx].name, seq=++pingLine.seq;
+  var hit=pingCache[name];
+  if(hit&&Date.now()-hit.at<15000){renderLineBar();return;}
+  var t0=performance.now();
+  fetch(LINES[lineIdx].base+'/ping',{cache:'no-store',mode:'no-cors'}).then(function(){
+    if(seq!==pingLine.seq)return;
+    var ms=Math.round(performance.now()-t0); pingCache[name]={ms:ms,at:Date.now()};
+    renderLineBar();
+  }).catch(function(){ if(seq===pingLine.seq)renderLineBar(); });
+}
+pingLine.seq=0;
+var lineBar=document.getElementById('lineScroll');
+// 线路栏整套（移植源站）：国旗图片版（emoji 国旗手机不显示）+ 国家/城市/IP + 延迟点/ms 实测
+// 延迟点（用户定）：<=400 绿 / 401-800 橙 / 801-1500 红（>1500 同红）/ 灰未测；记住选择、切线保进度画质（applySrc keepTime）
+function escH(t){return String(t==null?'':t).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+function flagHtml(l){return l.cc?'<img class="flagimg" src="https://flagcdn.com/w40/'+l.cc+'.png" alt="">':'<span>🌐</span>';}
+function latColor(ms){return ms==null?'#94a3b8':ms<=400?'#22c55e':ms<=800?'#f97316':'#ef4444';}
+function lineMs(l){var h=pingCache[l.name];return h?h.ms:null;}
+function lineLabel(l){return [l.country,l.city].filter(Boolean).join(' · ')+(l.country||l.city?' · ':'')+l.name+(l.ip?' · '+l.ip:'');}
+var renderLineBarTimer=null;
+function renderLineBar(){
+  if(renderLineBarTimer)return;
+  renderLineBarTimer=setTimeout(function(){renderLineBarTimer=null;renderLineBarNow();},250);
+}
+function renderLineBarNow(){
+  lineBar.querySelectorAll('.chip').forEach(function(c){c.remove();});
+  LINES.forEach(function(l,i){
+    var ms=lineMs(l), col=latColor(ms);
+    var b=document.createElement('button');b.className='chip'+(i===lineIdx?' on':'');
+    b.setAttribute('aria-pressed',i===lineIdx?'true':'false');
+    b.title=lineLabel(l)+(l.note?'（'+l.note+'）':'');
+    b.innerHTML=(i===lineIdx?'✓ ':'')+flagHtml(l)+escH(l.name)
+      +'<span class="latdot" style="background:'+col+';box-shadow:0 0 8px '+col+'"></span>'
+      +'<span class="latms">'+(ms==null?'-- ms':ms+' ms')+'</span>';
+    b.onclick=function(){ if(i===lineIdx)return; lineIdx=i;
+      try{localStorage.setItem('movie-line',l.name);localStorage.setItem('movie-line-manual','1');}catch(e){}
+      renderLineBar(); applySrc(true); };
+    lineBar.appendChild(b);
+  });
+  var ln=document.getElementById('linenow'), cur=LINES[lineIdx], cms=lineMs(cur), ccol=latColor(cms);
+  if(ln)ln.innerHTML='当前线路：'+flagHtml(cur)+escH(lineLabel(cur))
+    +' <span class="latdot" style="background:'+ccol+';box-shadow:0 0 8px '+ccol+'"></span> '
+    +(cms==null?'测速中…':cms+' ms');
+  var lb=document.getElementById('latbadge'), lbt=document.getElementById('latbadgeTxt');
+  if(lb&&lbt){lbt.textContent=cur.name+' '+(cms==null?'测速中…':cms+' ms');
+    var ld=lb.querySelector('.latdot'); if(ld){ld.style.background=ccol;ld.style.boxShadow='0 0 0 2px #0a1f44,0 0 16px '+ccol;}}
+}
+renderLineBar();
+// 国家/城市/IP 后台补齐（不挡播放）：服务端域名→IP→真实地理，回来刷新国旗栏
+fetch('/api/line-geo',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+  if(!j||!j.lines)return;
+  j.lines.forEach(function(g){LINES.forEach(function(l){if(l.name===g.name){
+    if(g.ip)l.ip=g.ip; if(g.cc&&!l.cc)l.cc=g.cc;
+    if(g.country&&!l.country)l.country=g.country; if(g.city&&!l.city)l.city=g.city;
+    if(g.note&&!l.note)l.note=g.note; }});});
+  renderLineBar();
+}).catch(function(){});
+var lineScores={}, triedLines={}, lastSwitchAt=0;
+function switchLine(i,msg){
+  if(i<0||i===lineIdx||i>=LINES.length)return false;
+  triedLines[lineIdx]=true; lineIdx=i; lastSwitchAt=Date.now();
+  renderLineBar();
+  setLatBadgeStatus(msg+' '+LINES[i].name+'（进度保留）');
+  applySrc(true); return true;
+}
+function bestUntriedLine(){
+  var cand=[];
+  for(var i=0;i<LINES.length;i++){
+    if(i===lineIdx||triedLines[i])continue;
+    var ms=lineScores[i];
+    if(ms==null&&pingCache[LINES[i].name])ms=pingCache[LINES[i].name].ms;
+    cand.push({i:i,ms:(ms==null?9000+((i-lineIdx+LINES.length)%LINES.length):ms)});
+  }
+  cand.sort(function(a,b){return a.ms-b.ms;});
+  return cand.length?cand[0].i:-1;
+}
+try{ ${fsScript} }catch(e){ if(window.console)console.error('fullscreen extras failed',e); } // 全屏增强失败不能拖死播放器本体
+try{ ${fxScript} }catch(e){ if(window.console)console.error('effects extras failed',e); } // 音画效果失败不能拖死播放器本体
+// 卡顿自救：先自动切到测速最快的未试线路保进度，再重连，最后才降画质（不擅自降到720以下）
+var stallCount=0,lastStallAt=0;
+player.on('waiting',function(){
+  var now=Date.now();
+  if(now<switchingUntil||now-lastStallAt<5000)return; lastStallAt=now; stallCount++;
+  if(stallCount===2||stallCount===4){
+    if(now-lastSwitchAt>12000&&switchLine(bestUntriedLine(),'缓冲慢，自动切到'))return;
+    if(stallCount===2){setLatBadgeStatus('缓冲慢，自动重连线路…');applySrc(true);return;}
+  }
+  if(stallCount>=6){
+    var order=['','1080','720'],idx=order.indexOf(quality);
+    if(idx>=0&&idx<order.length-1){quality=order[idx+1];stallCount=0;
+      qBar.querySelectorAll('.chip').forEach(function(c){c.classList.toggle('on',c.textContent===({'':'原画','1080':'兼容档','720':'720p'})[quality]);});
+      setLatBadgeStatus('网络慢，自动切到'+({'1080':'兼容档','720':'720p'})[quality]+'保流畅');
+      applySrc(true);}
+  }
+});
+var stallResetTimer=null;
+player.on('playing',function(){if(stallResetTimer)return;stallResetTimer=setTimeout(function(){stallResetTimer=null;stallCount=0;},20000);});
+var qBar=document.getElementById('qBar');
+[['','原画'],['1080','兼容档'],['720','720p'],['480','480p']].forEach(function(pair){
+  var b=document.createElement('button');b.className='chip'+(pair[0]===quality?' on':'');b.textContent=pair[1];
+  b.onclick=function(){ if(pair[0]===quality)return; quality=pair[0]; try{localStorage.setItem('movie-quality',quality);}catch(e){}
+    qBar.querySelectorAll('.chip').forEach(function(c){c.classList.remove('on');});b.classList.add('on');
+    applySrc(true); };
+  qBar.appendChild(b);
+});
+document.getElementById('copyBtn').onclick=function(){
+  var url=srcUrl(), btn=this;
+  (navigator.clipboard?navigator.clipboard.writeText(url):Promise.reject())
+    .then(function(){btn.textContent='已复制 ✓';})
+    .catch(function(){prompt('复制播放地址',url);});
+  setTimeout(function(){btn.textContent='复制播放地址';},2000);
+};
+// 继续观看进度：与海报墙共用 watch-progress
+function saveProg(){ try{
+  var p=JSON.parse(localStorage.getItem('watch-progress')||'{}');
+  p[CODE]={t:player.currentTime()||0,d:player.duration()||0,at:Date.now()};
+  localStorage.setItem('watch-progress',JSON.stringify(p));
+}catch(e){} }
+var lastProgSave=0;
+player.on('timeupdate',function(){ var n=Date.now(); if(n-lastProgSave<5000)return; lastProgSave=n; saveProg(); });
+player.on('pause',saveProg); player.on('ended',saveProg);
+// 自动选线：没手动选过就真实 ping 全部线路选最快；掉线（播放错误）自动切下一条
+var manualLine=false; try{manualLine=localStorage.getItem('movie-line-manual')==='1';}catch(e){}
+function pingAll(cb){
+  // 限并发 2 条轮测+间隔：11 条同时 ping 会跟视频抢连接/带宽，宽屏播放感觉卡
+  var results=LINES.map(function(l){return {name:l.name,ms:null};}), done=0, next=0;
+  if(!LINES.length)return cb(results);
+  function one(){
+    if(next>=LINES.length)return;
+    var i=next++, l=LINES[i];
+    var t0=performance.now(), finished=false;
+    function fin(){ if(finished)return; finished=true; clearTimeout(timer);
+      if(++done===LINES.length)cb(results); else setTimeout(one,120); }
+    var timer=setTimeout(fin,1800);
+    fetch(l.base+'/ping',{cache:'no-store',mode:'no-cors'}).then(function(){
+      results[i].ms=Math.round(performance.now()-t0);
+      lineScores[i]=results[i].ms;
+      pingCache[l.name]={ms:results[i].ms,at:Date.now()};
+      renderLineBar();
+      fin();
+    }).catch(fin);
+  }
+  for(var k=0;k<Math.min(2,LINES.length);k++)one();
+}
+player.on('error',function(){
+  switchLine(bestUntriedLine(),'线路掉线，自动切到');
+});
+// 先播不等测速；<source> 已指向当前线路+画质时不重设 src，避免首屏加载两次卡顿
+if(lineIdx!==0||quality!==AUTO_QUALITY)applySrc(false);
+else{var u0=srcUrl();
+  document.getElementById('kmBtn').href='intent://'+u0.replace(/^https?:\\/\\//,'')+'#Intent;scheme=https;package=com.kmplayer;type=video/*;end';
+  document.getElementById('vlcBtn').href='vlc://'+u0; pingLine();}
+var autoPingStarted=false;
+function startAutoPing(){
+  if(autoPingStarted||LINES.length<2)return; // 手动选线也测速存分，卡顿自救要用；只是不自动切
+  autoPingStarted=true;
+  pingAll(function(results){
+  var best=lineIdx,bestMs=Infinity;
+  results.forEach(function(r,i){ if(r.ms!==null&&r.ms<bestMs){bestMs=r.ms;best=i;} });
+  // 明显更快且刚开播才切换，避免中途打断
+  var cur=results[lineIdx]&&results[lineIdx].ms;
+  if(!manualLine&&best!==lineIdx&&player.currentTime()<30&&(cur===null||bestMs<cur*0.7)){
+    switchLine(best,'自动选最快线路');
+  }
+  });
+}
+player.one('playing',function(){setTimeout(startAutoPing,1500);});
+setTimeout(startAutoPing,3000); // 没自动播放也测，延迟图标尽快出来
+setInterval(function(){if(document.hidden)return;pingLine();},30000); // 延迟自动监测：当前线路每30秒刷新
+setInterval(function(){if(document.hidden||!player.paused())return;pingAll(function(){});},120000); // 全线路测速只在暂停时跑，不跟播放抢带宽
+// 播放器下方功能折叠+自动隐藏（用户 2026-12-18 23:16）：默认收起（记住手动展开），
+// 播放中无操作自动收起不挡画面，暂停/结束/点按画面自动展开；正在面板里操作
+// （点按/聚焦/拖滑杆）时不收，操作完再等一会儿收。开关与延迟徽章常驻可见。
+var funcToggle=document.getElementById('funcToggle'),
+    funcPanel=document.getElementById('funcPanel'),
+    funcState=document.getElementById('funcState'),
+    funcHideTimer=null, funcHasPlayed=false, funcManual=false;
+function funcOpen(){return funcPanel&&funcPanel.classList.contains('open');}
+function setFunc(open,manual){
+  if(!funcPanel||!funcToggle)return;
+  funcPanel.classList.toggle('open',open);
+  funcPanel.setAttribute('aria-hidden',open?'false':'true');
+  funcToggle.setAttribute('aria-expanded',open?'true':'false');
+  if(funcState)funcState.textContent=open?'已展开 · 播放时自动隐藏':'已折叠 · 线路/画质/画面/音画';
+  if(manual){funcManual=true;
+    try{localStorage.setItem('movie-func-open',open?'1':'0');}catch(e){}}
+}
+function cancelFuncHide(){if(funcHideTimer){clearTimeout(funcHideTimer);funcHideTimer=null;}}
+function scheduleFuncHide(delay){
+  cancelFuncHide();
+  // 用户 2026-12-19 01:47：没按「播放功能」折叠前，下面功能不许自动隐藏，还要操作；
+  // 按了折叠后才 15 秒把所有字样隐藏起来。
+  if(!document.body.classList.contains('allow-hide'))return;
+  if(player.paused()||player.ended())return;
+  funcHideTimer=setTimeout(function(){
+    funcHideTimer=null;
+    if(player.paused()||player.ended())return;
+    if(funcPanel&&funcPanel.contains(document.activeElement)
+      &&document.activeElement.tagName==='INPUT'){scheduleFuncHide(8000);return;} // 拖音量滑杆时不收
+    setFunc(false,false);
+  },delay||2500);
+}
+if(funcToggle)funcToggle.addEventListener('click',function(){
+  var open=!funcOpen(); setFunc(open,true);
+  document.body.classList.toggle('allow-hide',!open);
+  if(!open)showUi(); else document.body.classList.add('show-ui');
+  if(open)scheduleFuncHide(8000); else cancelFuncHide();
+});
+try{if(localStorage.getItem('movie-func-open')==='1')setFunc(true,false);}catch(e){}
+player.on('playing',function(){funcHasPlayed=true;scheduleFuncHide(2500);});
+player.on('pause',function(){cancelFuncHide();if(funcHasPlayed)setFunc(true,false);});
+player.on('ended',function(){cancelFuncHide();setFunc(true,false);});
+// 点按画面立刻显示全部字样+控制条（用户 2026-12-19：不用先暂停，点屏幕就出来，
+// 暂停按钮不用去角落找）；播放中 8 秒无操作再自动隐藏（用户：隐藏太快，来不及操作）。
+var showUiTimer=null;
+function showUi(){
+  document.body.classList.add('show-ui');
+  try{player.userActive(true);}catch(e){}
+  if(showUiTimer)clearTimeout(showUiTimer);
+  showUiTimer=setTimeout(function(){showUiTimer=null;
+    if(!player.paused()&&!player.ended())document.body.classList.remove('show-ui');},15000);
+}
+document.getElementById('vwrap').addEventListener('pointerdown',function(){
+  showUi(); setFunc(true,false); scheduleFuncHide(15000);
+},{passive:true});
+if(funcPanel)['pointerdown','focusin','input'].forEach(function(ev){
+  funcPanel.addEventListener(ev,showUi,{passive:true});
+});
+// 面板内操作续命：点按钮/聚焦/拖滑杆后 8 秒无操作且在播放才收
+if(funcPanel)['pointerdown','focusin','input'].forEach(function(ev){
+  funcPanel.addEventListener(ev,function(){scheduleFuncHide(8000);},{passive:true});
+});
+var startAt=0; var m=location.hash.match(/t=(\\d+)/); if(m)startAt=Number(m[1]);
+if(!startAt){ try{var p=JSON.parse(localStorage.getItem('watch-progress')||'{}')[CODE];
+  if(p&&p.t>5&&p.d>0&&p.t<p.d*0.98)startAt=p.t;}catch(e){} }
+if(startAt>1)player.one('loadedmetadata',function(){player.currentTime(startAt);});
+</script></body></html>`;
+}
+
+function setupPage() {
+  const has = k => fileCfg[k] || process.env[k] ? '（已填，留空不改）' : '';
+  return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>影视站设置</title><style>body{margin:0;font-family:system-ui;background:linear-gradient(160deg,#0a1a3a,#123a7a);color:#eaf2ff;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box}
+.card{background:rgba(10,25,55,.85);border:1px solid rgba(140,180,255,.35);border-radius:16px;padding:26px;max-width:520px;width:100%}
+label{display:block;margin:14px 0 6px;font-size:14px;color:#bcd4ff}input,textarea{width:100%;box-sizing:border-box;padding:11px;border-radius:10px;border:1px solid rgba(140,180,255,.4);background:#081630;color:#fff}
+button{margin-top:20px;width:100%;padding:13px;border:0;border-radius:10px;background:#2f7bff;color:#fff;font-size:16px}.err{color:#ffb3b3;min-height:20px}</style></head>
+<body><div class="card"><h2>🎬 影视站设置</h2><p>填一次存持久卷，保存后自动重启生效。</p>
+<label>站点密码 ${has('SITE_PASSWORD')}</label><input id="SITE_PASSWORD" type="password" autocomplete="new-password">
+<label>Prisma DATABASE_URL 直连串 ${has('DATABASE_URL')}</label><textarea id="DATABASE_URL" rows="3"></textarea>
+<label>源站地址 SOURCE_BASE ${has('SOURCE_BASE')}</label><input id="SOURCE_BASE" placeholder="https://你的源站域名">
+<label>TMDB API Key (v3 auth) ${has('TMDB_API_KEY')}</label><input id="TMDB_API_KEY" type="password">
+<label>即时触发密钥 REFRESH_KEY（与源站 /setup 里的一致） ${has('REFRESH_KEY')}</label><input id="REFRESH_KEY" type="password">
+<label>播放线路 PLAY_LINES（JSON 数组，可留空） ${has('PLAY_LINES')}</label><textarea id="PLAY_LINES" rows="3" placeholder='[{"name":"华盛顿源站","base":"https://..."}]'></textarea>
+<p class="err" id="err"></p><button onclick="save()">保存并重启</button></div>
+<script>async function save(){var b={};['SITE_PASSWORD','DATABASE_URL','SOURCE_BASE','TMDB_API_KEY','PLAY_LINES','REFRESH_KEY'].forEach(function(k){b[k]=document.getElementById(k).value;});
+var r=await fetch('/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});var j=await r.json();
+if(j.ok){document.getElementById('err').textContent='已保存，正在重启，几秒后自动去登录…';setTimeout(function(){location.href='/login';},6000);}
+else document.getElementById('err').textContent=j.error||'保存失败';}</script></body></html>`;
+}
+// ---------- HTTP ----------
+function send(req, res, status, type, body, extra) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  const headers = Object.assign({ 'Content-Type': type }, extra || {});
+  if (buf.length > 1024 && /gzip/.test(req.headers['accept-encoding'] || '') && /text|javascript|json/.test(type)) {
+    const gz = zlib.gzipSync(buf);
+    headers['Content-Encoding'] = 'gzip'; headers['Content-Length'] = gz.length;
+    res.writeHead(status, headers); return res.end(gz);
+  }
+  headers['Content-Length'] = buf.length;
+  res.writeHead(status, headers); res.end(buf);
+}
+function readBody(req) {
+  return new Promise(resolve => {
+    let s = ''; req.on('data', c => { s += c; if (s.length > 65536) req.destroy(); });
+    req.on('end', () => resolve(s)); req.on('error', () => resolve(''));
+  });
+}
+const safeNext = n => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//')) ? n : '/';
+const VENDOR = {
+  '/vendor/video.min.js': ['node_modules/video.js/dist/video.min.js', 'text/javascript; charset=utf-8'],
+  '/vendor/video-js.min.css': ['node_modules/video.js/dist/video-js.min.css', 'text/css; charset=utf-8'],
+};
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://x');
+    const p = url.pathname;
+    if (p === '/ping' || p === '/healthz') {
+      return send(req, res, 200, 'application/json', JSON.stringify({
+        ok: true, db: !!DATABASE_URL, dbHost: DB_HOST_KIND, dbRows: dbDiag.rows, dbErr: dbDiag.errKind || null, dbAt: dbDiag.at,
+        source: !!SOURCE_BASE, lines: playLines().length, demo: DEMO_DATA, refreshConfigured: !!cfg('REFRESH_KEY'),
+        tmdb: tmdb.enabled, tmdbErr: tmdb.lastError || autoState.tmdbErr || null, scanned: Object.keys(autoState.entries).length,
+        matched: Object.values(autoState.entries).filter(e => e && e.matched).length, lastScanAt: autoState.lastScanAt || 0,
+        posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
+      }), { 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
+    }
+    if (p === '/api/refresh' && req.method === 'POST') {
+      const want = cfg('REFRESH_KEY');
+      const got = String(req.headers['x-refresh-key'] || '');
+      if (!want || got.length !== want.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want)))
+        return send(req, res, 401, 'application/json', JSON.stringify({ ok: false, error: 'unauthorized' }));
+      cache.at = 0;
+      const { rows } = await listRows();
+      const stats = await runScan(rows); // 立即采集识别匹配，不等定时扫描
+      return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, scanned: Object.keys(autoState.entries).length, stats: stats || null, lastScanAt: autoState.lastScanAt || 0 }));
+    }
+    if (p === '/api/hot-reload' && req.method === 'POST') {
+      // 在线热更新（用户 2026-12-19：改 bug 不要重启实例）：只从固定 GitHub 仓库拉代码，
+      // 解包覆盖 /tmp/app 后 exit 42，启动脚本原地拉起新版（几秒，实例不重启）。
+      // 无参数、无任意 URL，拉不到/解包失败保持旧版继续跑。
+      try {
+        const r = await fetch('https://codeload.github.com/oeeesap/tg-file-share-prisma/tar.gz/refs/heads/main',
+          { signal: AbortSignal.timeout(60000) });
+        if (!r.ok) throw new Error('github ' + r.status);
+        const buf = Buffer.from(await r.arrayBuffer());
+        fs.writeFileSync('/tmp/hot.tgz', buf);
+        const { execFileSync } = require('child_process');
+        execFileSync('tar', ['-xzf', '/tmp/hot.tgz', '-C', '/tmp',
+          'tg-file-share-prisma-main/movie-site'], { timeout: 30000 });
+        execFileSync('cp', ['-r', '/tmp/tg-file-share-prisma-main/movie-site/src',
+          '/tmp/tg-file-share-prisma-main/movie-site/scripts',
+          '/tmp/tg-file-share-prisma-main/movie-site/package.json', '/tmp/app/'], { timeout: 30000 });
+        send(req, res, 200, 'application/json', JSON.stringify({ ok: true, reloading: true }));
+        setTimeout(() => process.exit(42), 300);
+        return;
+      } catch (e) {
+        return send(req, res, 500, 'application/json', JSON.stringify({ ok: false, error: String(e.message || e).slice(0, 120) }));
+      }
+    }
+    if (VENDOR[p]) {
+      const f = path.join(__dirname, '..', VENDOR[p][0]);
+      if (!fs.existsSync(f)) return send(req, res, 404, 'text/plain', 'vendor missing');
+      return send(req, res, 200, VENDOR[p][1], fs.readFileSync(f), { 'Cache-Control': 'public, max-age=604800, immutable' });
+    }
+    if (p === '/setup' && req.method === 'GET') {
+      const configured = !!(SITE_PASSWORD && DATABASE_URL);
+      if (configured && !isAuthed(req)) { res.writeHead(302, { Location: '/login?next=/setup' }); return res.end(); }
+      return send(req, res, 200, 'text/html; charset=utf-8', setupPage());
+    }
+    if (p === '/setup' && req.method === 'POST') {
+      const configured = !!(SITE_PASSWORD && DATABASE_URL);
+      if (configured && !isAuthed(req)) return send(req, res, 401, 'application/json', JSON.stringify({ ok: false, error: '先登录再改配置' }));
+      const j = JSON.parse(await readBody(req) || '{}');
+      const next = Object.assign({}, fileCfg);
+      for (const k of ['SITE_PASSWORD','DATABASE_URL','SOURCE_BASE','PLAY_LINES','TMDB_API_KEY','REFRESH_KEY']) {
+        if (typeof j[k] === 'string' && j[k].trim()) next[k] = j[k].trim();
+      }
+      if (!next.SITE_PASSWORD || !next.DATABASE_URL) return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '站点密码和 DATABASE_URL 必填' }));
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(path.join(DATA_DIR, 'movie-site-config.json'), JSON.stringify(next), { mode: 0o600 });
+      send(req, res, 200, 'application/json', JSON.stringify({ ok: true, restart: true }));
+      setTimeout(() => process.exit(42), 300); // 启动脚本原地重启生效
+      return;
+    }
+    if (p === '/login' && req.method === 'GET') {
+      if (isAuthed(req)) { res.writeHead(302, { Location: safeNext(url.searchParams.get('next')) }); return res.end(); }
+      const err = SITE_PASSWORD ? '' : '还没设置站点密码。先打开 /setup 填配置。';
+      return send(req, res, 200, 'text/html; charset=utf-8', loginPage(safeNext(url.searchParams.get('next')), err));
+    }
+    if (p === '/login' && req.method === 'POST') {
+      const ip = req.socket.remoteAddress || '';
+      if (!SITE_PASSWORD) return send(req, res, 503, 'application/json', JSON.stringify({ ok: false, error: '站点未设置密码' }));
+      if (loginLocked(ip)) return send(req, res, 429, 'application/json', JSON.stringify({ ok: false, error: '错太多次，10 分钟后再试' }));
+      const j = JSON.parse(await readBody(req) || '{}');
+      const a = Buffer.from(String(j.password || '')), b = Buffer.from(SITE_PASSWORD);
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        loginFails.delete(ip);
+        return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, next: safeNext(j.next) }),
+          { 'Set-Cookie': sessionCookie() });
+      }
+      loginFail(ip);
+      return send(req, res, 401, 'application/json', JSON.stringify({ ok: false, error: '密码不对' }));
+    }
+    if (p === '/logout') {
+      res.writeHead(302, { Location: '/login', 'Set-Cookie': 'ms_session=; HttpOnly; Path=/; Max-Age=0' });
+      return res.end();
+    }
+    // 以下全部要登录：海报墙/封面/播放页不公开
+    if (!isAuthed(req)) {
+      res.writeHead(302, { Location: '/login?next=' + encodeURIComponent(p + url.search) });
+      return res.end();
+    }
+    if (p === '/api/line-geo') {
+      const lines = await lineGeoInfo().catch(() => []);
+      return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, lines }), { 'Cache-Control': 'private, no-store' });
+    }
+    if (p === '/') {
+      const cat = ['movie', 'series', 'library'].includes(url.searchParams.get('cat')) ? url.searchParams.get('cat') : 'home';
+      const q = String(url.searchParams.get('q') || '').trim().slice(0, 60);
+      const { err, items, works } = await worksAndItems();
+      let shownWorks = works;
+      if (q) { const n = q.toLowerCase(); shownWorks = works.filter(w =>
+        w.title.toLowerCase().includes(n) || (w.meta && (w.meta.originalTitle || '').toLowerCase().includes(n)) ||
+        w.versions.some(v => v.fileName.toLowerCase().includes(n))); }
+      return send(req, res, 200, 'text/html; charset=utf-8',
+        movieSite.renderCinemaPage({ items, works: shownWorks, heroWork: automation.pickHero(works), logo: LOGO, cat, q, sourceBase: SOURCE_BASE, notice: err }),
+        { 'Cache-Control': 'private, no-cache' });
+    }
+    const posterM = p.match(/^\/(poster|backdrop)\/([A-Za-z0-9_-]+)$/);
+    if (posterM) {
+      const { rows } = await listRows();
+      const row = rows.find(r => r.shortCode === posterM[2]);
+      if (!row || mediaKind(row.fileName, row.mimeType) !== 'video') return send(req, res, 404, 'text/plain', 'not found');
+      const entry = autoState.entries[row.shortCode];
+      const meta = entry && entry.meta;
+      const tmdbPath = meta && (posterM[1] === 'backdrop' ? meta.backdropPath : meta.posterPath);
+      if (tmdbPath) {
+        const size = posterM[1] === 'backdrop' ? 'w1280' : 'w780'; // 高清海报（用户 2026-12-19：清晰度不够，w342 在高分屏发糊）
+        queuePosterShard(size, tmdbPath); // 异步转存分片，失败不影响显示
+        const cached = automation.cachedImagePath(DATA_DIR, tmdbPath, size);
+        if (fs.existsSync(cached)) {
+          res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=604800' });
+          return fs.createReadStream(cached).pipe(res);
+        }
+        const restored = await restorePosterShard(size, tmdbPath).catch(() => null);
+        if (restored) {
+          res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=604800' });
+          return res.end(restored);
+        }
+        try { const f = await automation.cacheImage(DATA_DIR, tmdbPath, size); if (f && fs.existsSync(f)) { res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=604800' }); return fs.createReadStream(f).pipe(res); } } catch {}
+      }
+      const { jpg } = posterPaths(row.shortCode);
+      if (fs.existsSync(jpg)) {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=604800' });
+        return fs.createReadStream(jpg).pipe(res);
+      }
+      queuePoster(row.shortCode);
+      return send(req, res, 200, 'image/svg+xml', movieSite.placeholderSvg(automation.parseFileName(row.fileName).title, posterM[1]==='backdrop'),
+        { 'Cache-Control': 'private, max-age=300' });
+    }
+    const detailM = p.match(/^\/detail\/([A-Za-z0-9_-]+)$/);
+    if (detailM) {
+      const { works } = await worksAndItems();
+      const work = works.find(w => w.id === detailM[1]);
+      if (!work) return send(req, res, 404, 'text/html; charset=utf-8', shell('没找到', '<div class="card"><p>这部片不在片库里了。</p><p><a href="/">回影视站</a></p></div>'));
+      return send(req, res, 200, 'text/html; charset=utf-8',
+        movieSite.renderDetailPage({ work, logo: LOGO, sourceBase: SOURCE_BASE }),
+        { 'Cache-Control': 'private, no-cache' });
+    }
+    if (p === '/fix' && req.method === 'POST') {
+      const j = JSON.parse(await readBody(req) || '{}');
+      const codes = Array.isArray(j.codes) ? j.codes.filter(c => /^[A-Za-z0-9_-]+$/.test(c)).slice(0, 100) : [];
+      const title = String(j.title || '').trim().slice(0, 80);
+      if (!codes.length || !title) return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '片名不能为空' }));
+      for (const c of codes) {
+        autoState.overrides[c] = { title, rematch: true };
+        if (autoState.entries[c]) autoState.entries[c].status = 'pending';
+      }
+      automation.saveState(DATA_DIR, autoState);
+      const { rows } = await listRows();
+      cache.at = 0;
+      runScan(rows.filter(r => codes.includes(r.shortCode)));
+      return send(req, res, 200, 'application/json', JSON.stringify({ ok: true }));
+    }
+    const watchM = p.match(/^\/watch\/([A-Za-z0-9_-]+)$/);
+    if (watchM) {
+      const { rows } = await listRows();
+      const item = toItems(rows).find(i => i.code === watchM[1]);
+      if (!item) return send(req, res, 404, 'text/html; charset=utf-8', shell('没找到', '<div class="card"><p>这部片不在账本里了。</p><p><a href="/">回影视站</a></p></div>'));
+      if (!playLines().length) return send(req, res, 503, 'text/html; charset=utf-8',
+        shell('未配置源站', '<div class="card"><p>还没配置 SOURCE_BASE / PLAY_LINES，播放源不知道去哪拿。部署时在环境变量里填源站地址。</p></div>'));
+      return send(req, res, 200, 'text/html; charset=utf-8', watchPage(item), { 'Cache-Control': 'private, no-cache' });
+    }
+    return send(req, res, 404, 'text/plain', 'not found');
+  } catch (e) {
+    return send(req, res, 500, 'text/plain', 'server error');
+  }
+});
+if (require.main === module) {
+  server.listen(PORT, '0.0.0.0', async () => {
+    console.log(`movie-site listening ${PORT} db=${!!DATABASE_URL} source=${!!SOURCE_BASE} demo=${DEMO_DATA} tmdb=${tmdb.enabled}`);
+    ensurePosterShardTable().catch(() => {});
+    const { rows } = await listRows();
+    runScan(rows); // 启动先采集一轮（海报分片队列随扫描后异步转存）
+    setInterval(async () => { cache.at = 0; const r = await listRows(); runScan(r.rows); }, SCAN_INTERVAL_MS).unref();
+  });
+}
+module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, getAutoState: () => autoState };

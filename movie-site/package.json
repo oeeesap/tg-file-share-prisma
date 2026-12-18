@@ -1,0 +1,1 @@
+{"dependencies": {"pg": "^8.13.0", "video.js": "^8.23.0"}, "description": "个人影视站（独立部署）：读 Prisma 账本海报墙 + Video.js 播放，文件本体仍在电报频道分片", "engines": {"node": ">=20"}, "main": "src/server.js", "name": "movie-site", "private": true, "scripts": {"start": "node src/server.js", "test": "node scripts/test.js && node scripts/automation-test.js"}, "version": "1.0.0"}
