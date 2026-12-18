@@ -351,12 +351,30 @@ if (process.env.DATABASE_URL) {
     catch (e) { prismaError = sanitizeDbError(e.message, url); console.error('Prisma 初始化失败:', prismaError); }
   }
 }
+// 影视站即时匹配：文件一入库立刻触发独立影视站采集识别（不等定时扫描）。
+// 地址/密钥在 /setup 填（cfg.movieSiteUrl / cfg.movieRefreshKey），失败不影响下载/通知，影视站 1 分钟扫描兜底。
+let movieRefreshTimer = null;
+function triggerMovieRefresh() {
+  const base = String(process.env.MOVIE_SITE_URL || cfg.movieSiteUrl || '').replace(/\/+$/, '');
+  const key = process.env.MOVIE_REFRESH_KEY || cfg.movieRefreshKey || '';
+  if (!base || !key) return;
+  if (movieRefreshTimer) return; // 合并短时间多次入库
+  movieRefreshTimer = setTimeout(() => {
+    movieRefreshTimer = null;
+    fetch(base + '/api/refresh', { method: 'POST', headers: { 'x-refresh-key': key }, signal: AbortSignal.timeout(30000) })
+      .then(r => console.log('影视站即时匹配触发', r.status))
+      .catch(e => console.error('影视站即时匹配触发失败（扫描兜底）', e.message));
+  }, 1500);
+  if (movieRefreshTimer.unref) movieRefreshTimer.unref();
+}
 const mem = new Map();
 const store = {
   async create(data) {
-    if (prisma) return prisma.fileShare.create({ data });
-    const row = { id: crypto.randomUUID(), downloads: 0, isPublic: true, createdAt: new Date(), ...data };
-    mem.set(row.shortCode, row); return row;
+    const row = prisma ? await prisma.fileShare.create({ data })
+      : { id: crypto.randomUUID(), downloads: 0, isPublic: true, createdAt: new Date(), ...data };
+    if (!prisma) mem.set(row.shortCode, row);
+    triggerMovieRefresh(); // 入库即触发影视站自动匹配
+    return row;
   },
   async byCode(code) {
     if (prisma) return prisma.fileShare.findUnique({ where: { shortCode: code } });
@@ -2427,6 +2445,10 @@ app.get('/setup', async (req, res) => {
       <input name="addressChatId" placeholder="-1001234567890" autocomplete="off">
       <label><small>🔒 面板第二层密码（更牢固：登录管理密码后，还要输这一层才能看见下载/播放/电视台；分享链接不受影响。设一个和管理密码不一样的，至少4位，记牢。留空=不改，填 clear=清除第二层）</small></label>
       <input type="password" name="panelPassword" placeholder="留空不改 / clear 清除" autocomplete="new-password">
+      <label><small>🎬 独立影视站地址（入库完成立刻触发它自动匹配海报；如 https://movie-site-xxxx.was.unikraft.app，留空=不改）</small></label>
+      <input name="movieSiteUrl" placeholder="https://影视站域名" autocomplete="off">
+      <label><small>🎬 影视站即时触发密钥（与影视站 /setup 的 REFRESH_KEY 填同一个；留空=不改）</small></label>
+      <input type="password" name="movieRefreshKey" placeholder="留空不改" autocomplete="off">
       <button>保存并重启生效</button>
     </form><p id="out"></p>
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
@@ -2628,6 +2650,8 @@ app.post('/setup', async (req, res) => {
       PANEL_PASSWORD_HASH = ''; cfg.panelPasswordHash = '';
       panelMsg = '面板第二层锁已清除，恢复只用管理密码登录。';
     }
+    if (b.movieSiteUrl) cfg.movieSiteUrl = String(b.movieSiteUrl).trim().replace(/\/+$/, '');
+    if (b.movieRefreshKey) cfg.movieRefreshKey = String(b.movieRefreshKey).trim();
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
     WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
     // 本机域名先记住：这次 BOT_TOKEN 可能还没从 Prisma 恢复绑不了，重启恢复后靠它自动绑
