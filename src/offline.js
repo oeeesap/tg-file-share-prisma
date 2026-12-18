@@ -190,6 +190,49 @@ module.exports = function createOffline(deps) {
   const notifyAddress = deps.notifyAddressChannel || (async () => false);
   const addressChatId = () => (deps.getAddressChatId ? deps.getAddressChatId() : null);
   const getPrisma = deps.getPrisma;
+  // 双机协调：华盛顿 was 总控，新加坡 sin 第二下载线（全套协议同华盛顿）。
+  // 任务 assigned_worker 定机器，worker_id+lease_until 原子领取防双抢；
+  // worker 模式不发通知（华盛顿统一发）、不抢 webhook/转码/备份/镜像（server 层关）。
+  const WORKER_ID = String(deps.workerId || process.env.WORKER_ID || 'was');
+  const WORKER_MODE = !!(deps.workerMode || process.env.WORKER_MODE === 'download-worker');
+  const LEASE_MS = 3 * 60 * 1000;
+  const routeOf = () => String((deps.getDownloadWorkerRoute && deps.getDownloadWorkerRoute()) || cfg.downloadWorkerRoute || 'auto');
+  async function workerHeartbeat() {
+    const prisma = getPrisma(); if (!prisma) return;
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS app_workers (
+      worker_id TEXT PRIMARY KEY, mode TEXT DEFAULT '', active INTEGER DEFAULT 0,
+      heartbeat_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`).catch(()=>{});
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at) VALUES($1,$2,$3,NOW())
+       ON CONFLICT(worker_id) DO UPDATE SET mode=$2,active=$3,heartbeat_at=NOW()`,
+      WORKER_ID, WORKER_MODE ? 'download-worker' : 'primary', activeTasks.size).catch(()=>{});
+    // 续租自己正在下的任务
+    for (const id of activeTasks)
+      await prisma.$executeRawUnsafe(
+        `UPDATE offline_tasks SET lease_until=NOW()+($2::int * INTERVAL '1 millisecond'), heartbeat_at=NOW()
+         WHERE id=$1 AND worker_id=$3`, id, LEASE_MS, WORKER_ID).catch(()=>{});
+  }
+  async function workerFresh(id) {
+    const prisma = getPrisma(); if (!prisma) return false;
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT active FROM app_workers WHERE worker_id=$1 AND heartbeat_at > NOW() - INTERVAL '2 minutes'`, id).catch(()=>[]);
+    return rows && rows.length ? { active: Number(rows[0].active||0) } : null;
+  }
+  async function assignWorker(kind) {
+    const route = routeOf();
+    if (route === 'sin') return (await workerFresh('sin')) ? 'sin' : 'was';
+    if (route === 'was') return 'was';
+    // 自动：电驴优先分流到新加坡（第二线专长），新加坡不在线回华盛顿；
+    // 其他协议华盛顿忙（有任务在下）且新加坡空闲时也分流，全套功能一致。
+    const sin = await workerFresh('sin');
+    if (!sin) return 'was';
+    if (kind === 'ed2k') return 'sin';
+    return (activeTasks.size >= 1 && sin.active === 0) ? 'sin' : 'was';
+  }
+  const mine = t => {
+    const a = String(t.assignedWorker || '');
+    return !a ? WORKER_ID === 'was' : a === WORKER_ID;
+  };
   const ready = deps.ready; // () => {ok, error}
   const DIR = path.join(DATA_DIR, 'offline');
   const INCOMING = path.join(DIR, 'incoming');
@@ -407,9 +450,9 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         await prisma.$executeRawUnsafe(
-          `INSERT INTO offline_tasks (id,link,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,chunks_json,stream_state,created_at,updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','',$8,0,0,'','',NOW(),NOW())`,
-          t.id, t.link, t.kind, t.name, t.size != null ? BigInt(t.size) : null, t.hash || '', t.status, t.mode || '');
+          `INSERT INTO offline_tasks (id,link,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,chunks_json,stream_state,assigned_worker,created_at,updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','',$8,0,0,'','',$9,NOW(),NOW())`,
+          t.id, t.link, t.kind, t.name, t.size != null ? BigInt(t.size) : null, t.hash || '', t.status, t.mode || '', t.assignedWorker || WORKER_ID);
       } else memTasks.set(t.id, { ...t, progress: 0, error: '', shareCode: '', mode: t.mode || '',
         uploadedBytes: 0, chunkCount: 0, chunksJson: '', streamState: '', createdAt: new Date() });
       return t;
@@ -424,7 +467,7 @@ module.exports = function createOffline(deps) {
           progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
           mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
           chunkCount: Number(r.chunk_count || 0), chunksJson: r.chunks_json || '',
-          streamState: r.stream_state || '', createdAt: r.created_at, updatedAt: r.updated_at }));
+          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at }));
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
     },
@@ -440,7 +483,7 @@ module.exports = function createOffline(deps) {
           progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
           mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
           chunkCount: Number(r.chunk_count || 0), chunksJson: r.chunks_json || '',
-          streamState: r.stream_state || '', createdAt: r.created_at, updatedAt: r.updated_at };
+          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at };
       }
       return memTasks.get(id) || null;
     },
@@ -464,7 +507,7 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name', size: 'size',
-          mode: 'mode', uploadedBytes: 'uploaded_bytes', chunkCount: 'chunk_count', chunksJson: 'chunks_json', streamState: 'stream_state' };
+          mode: 'mode', uploadedBytes: 'uploaded_bytes', chunkCount: 'chunk_count', chunksJson: 'chunks_json', streamState: 'stream_state', assignedWorker: 'assigned_worker', workerId: 'worker_id' };
         // 单条 UPDATE 原子落库：逐列更新时进程重启/断连会撕裂，
         // uploaded_bytes 先落、chunks_json 没落，续传偏移比实际分片记录多一片，
         // 最后分片数对不上（2026-12-16 实测 332/333 片卡 99%）
@@ -535,7 +578,7 @@ module.exports = function createOffline(deps) {
         if (!['queued', 'downloading', 'paused'].includes(t.status)) continue;
         const done = doneByKey.get(taskKey(t));
         if (!done || done.id === t.id) continue;
-        await stopTask(t).catch(() => {});
+        if (mine(t)) await stopTask(t).catch(() => {});
         cooldownUntil.delete(t.id);
         fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true });
         await taskStore.remove(t.id);
@@ -669,7 +712,7 @@ module.exports = function createOffline(deps) {
     if (progress != null) patch.progress = progress;
     await taskStore.update(task.id, patch);
     releaseTask(task.id);
-    const ft = chatId || persistedNotify(task) || notifyId(null);
+    const ft = WORKER_MODE ? null : (chatId || persistedNotify(task) || notifyId(null)); // 失败通知也由华盛顿统一（面板可见状态）
     if (ft) tgSend(ft, `❌ 离线下载失败：${task.name}\n${String(msg).slice(0, 200)}`).catch(() => {});
   }
 
@@ -893,6 +936,7 @@ module.exports = function createOffline(deps) {
     delete st.notifyState; delete st.notifyClaimAt;
   });
   async function notifyDoneOnce(task, text, chatId, attempt = 0) {
+    if (WORKER_MODE) return false; // 第二线只下载转存写账本，完成通知华盛顿统一发（防双发）
     const target = chatId || persistedNotify(task) || notifyId(null) || addressChatId();
     if (!target || !task || !task.id) return false; // 没配置通知对象就不抢占，留待补发
     if (notifySentLocal.has(task.id) || notifyInFlight.has(task.id)) return false;
@@ -1987,7 +2031,7 @@ module.exports = function createOffline(deps) {
         const tasks = await taskStore.list(200).catch(() => []);
         const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
         if (activeBig) break; // 超5GB大文件独占：其余排队
-        const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id))
+        const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && mine(t))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
         const eligible = queued.filter(t => (cooldownUntil.get(t.id) || 0) <= Date.now());
         // 队首是超5GB大文件且还有任务在下：等它独占，不让后面插队挤它
@@ -1996,12 +2040,25 @@ module.exports = function createOffline(deps) {
         const next = eligible.find(t => !(isStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
           && !(isBigTask(t) && activeTasks.size > 0));
         if (!next) break;
+        // 原子领取：只有抢到租约的机器能下，另一台同时调度也抢不到
+        const prisma = getPrisma();
+        if (prisma) {
+          const claimed = await prisma.$executeRawUnsafe(
+            `UPDATE offline_tasks SET status='downloading', worker_id=$2,
+               lease_until=NOW()+($3::int * INTERVAL '1 millisecond'), heartbeat_at=NOW(),
+               error='排队结束，开始下载…', updated_at=NOW()
+             WHERE id=$1 AND status='queued'
+               AND (COALESCE(assigned_worker,'')='' OR assigned_worker=$2)
+               AND (lease_until IS NULL OR lease_until < NOW() OR worker_id=$2)`,
+            next.id, WORKER_ID, LEASE_MS).catch(() => 0);
+          if (!Number(claimed)) continue;
+        }
         activeTasks.add(next.id);
         if (isStreamTask(next)) activeStreamTasks.add(next.id);
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
-        next.status = 'downloading';
-        await taskStore.update(next.id, { status: 'downloading', error: '排队结束，开始下载…' }).catch(() => {});
+        next.status = 'downloading'; next.workerId = WORKER_ID;
+        if (!prisma) await taskStore.update(next.id, { status: 'downloading', error: '排队结束，开始下载…' }).catch(() => {});
         console.log('离线任务出队开始', next.kind, next.name, 'active=' + activeTasks.size);
         // 电驴 startTask 只是把任务加进 njMule 就返回，名额要等 poll 完成/失败才释放；
         // 其他引擎的完成/失败走 finishTask/failTask/doneStreamTask 释放。
@@ -2012,7 +2069,7 @@ module.exports = function createOffline(deps) {
       // 刷新排队备注，让面板/机器人看得出在等
       const tasks = await taskStore.list(200).catch(() => []);
       const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
-      const queued = tasks.filter(t => t.status === 'queued')
+      const queued = tasks.filter(t => t.status === 'queued' && mine(t))
         .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
       for (let i = 0; i < queued.length; i++) {
         const cool = (cooldownUntil.get(queued[i].id) || 0) - Date.now();
@@ -2096,6 +2153,8 @@ module.exports = function createOffline(deps) {
         : size ? Math.min(99, Math.round(dirDiskBytes(dir) / size * 100)) : 0;
       await taskStore.update(failed.id, { status: 'downloading', progress: pct,
         error: failed.mode === 'stream' ? '重试中：从已转存处续传…' : '重试中：续传已下部分…' });
+      failed.assignedWorker = await assignWorker(failed.kind);
+      await taskStore.update(failed.id, { assignedWorker: failed.assignedWorker }).catch(() => {});
       await enqueueTask(failed, req, chatId);
       return { task: failed, retried: true };
     }
@@ -2104,7 +2163,8 @@ module.exports = function createOffline(deps) {
       if (err) throw new Error(err);
     }
     const task = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
-      name: cleanShareName(parsed.name), size: parsed.size, hash: parsed.hash || '', status: 'downloading' };
+      name: cleanShareName(parsed.name), size: parsed.size, hash: parsed.hash || '', status: 'downloading',
+      assignedWorker: await assignWorker(parsed.kind) };
     await taskStore.create(task);
     console.log('离线任务已建', task.kind, task.hash || '', task.name);
     await enqueueTask(task, req, chatId);
@@ -2394,17 +2454,43 @@ module.exports = function createOffline(deps) {
     // 恢复未完成任务：全部先入队，最多 2 个同时下（重启不能一股脑全拉起来把内存撑爆）。
     // 只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
     const tasks = await taskStore.list(50).catch(() => []);
-    for (const t of tasks.filter(t => ['downloading', 'queued', 'uploading'].includes(t.status)
+    for (const t of tasks.filter(t => mine(t) && (['downloading', 'queued', 'uploading'].includes(t.status)
       || (t.status === 'failed' && /引擎安装|引擎启动|安装超时/.test(t.error || ''))
       // 分片校验失败可自动修复（对账补尾片/定位缺口补整片），重启后自动排队重试，
       // 已转存分片不重传；修复再失败就停在 failed 等用户，不循环
       || (t.status === 'failed' && t.mode === 'stream'
-        && /分片数对不上|位置不明|转存大小对不上|合并分片/.test(t.error || '')))) {
+        && /分片数对不上|位置不明|转存大小对不上|合并分片/.test(t.error || ''))))) {
       await taskStore.update(t.id, { status: 'queued',
         error: `排队中：重启后恢复，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
     }
-    // 补发真丢失的完成通知（幂等：已确认 sent 的不再发，见 notifyDoneOnce）
-    await resendLostDoneNotifications().catch(e => console.error('补发完成通知出错:', e.message));
+    // 补发真丢失的完成通知：只华盛顿发（第二线完成也由它统一发，CAS 防双发）
+    if (!WORKER_MODE) {
+      await resendLostDoneNotifications().catch(e => console.error('补发完成通知出错:', e.message));
+      setInterval(() => resendLostDoneNotifications().catch(() => {}), 60000).unref?.();
+    }
+    await workerHeartbeat().catch(() => {});
+    setInterval(() => workerHeartbeat().catch(() => {}), 30000).unref?.();
+    // 指令轮询：面板在华盛顿暂停/取消/删除新加坡任务时，本机看到状态变化停引擎；
+    // 华盛顿看门狗：新加坡租约过期（掉线）的下载中任务收回华盛顿续传
+    setInterval(async () => {
+      try {
+        for (const id of [...activeTasks]) {
+          const cur = await taskStore.get(id).catch(() => null);
+          if (!cur || ['paused', 'cancelled', 'done', 'failed'].includes(cur.status)) {
+            if (cur) await stopTask(cur).catch(() => {});
+            releaseTask(id);
+          }
+        }
+        if (!WORKER_MODE) {
+          const prisma = getPrisma();
+          if (prisma) await prisma.$executeRawUnsafe(
+            `UPDATE offline_tasks SET status='queued', assigned_worker='was', worker_id='',
+               lease_until=NULL, error='新加坡线掉线，华盛顿接管续传…', updated_at=NOW()
+             WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'')='sin'
+               AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => {});
+        }
+      } catch {}
+    }, 15000).unref?.();
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 20000);
@@ -2431,7 +2517,7 @@ module.exports = function createOffline(deps) {
     if (existing) { await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
     // 大种子走边下边转存，不再被卷大小拦
     const task = { id: crypto.randomUUID(), link: pseudo.link,
-      kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading' };
+      kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading', assignedWorker: await assignWorker('torrent') };
     await taskStore.create(task);
     await enqueueTask(task, req, chatId);
     return { task };
@@ -2465,10 +2551,11 @@ module.exports = function createOffline(deps) {
       }
     }
     t.status = 'downloading';
+    t.assignedWorker = await assignWorker(t.kind);
     const pct = t.mode === 'stream' && t.size
       ? Math.min(99, Math.round((t.uploadedBytes || 0) / t.size * 100))
       : t.size ? Math.min(99, Math.round(dirDiskBytes(dir) / t.size * 100)) : 0;
-    await taskStore.update(t.id, { status: 'downloading', progress: pct,
+    await taskStore.update(t.id, { status: 'downloading', progress: pct, assignedWorker: t.assignedWorker,
       error: t.mode === 'stream' ? '重试中：从已转存处续传…' : '重试中：续传已下部分…' });
     await enqueueTask(t, req, chatId);
     return { ok: true, task: t };
@@ -2488,7 +2575,7 @@ module.exports = function createOffline(deps) {
   async function pauseTask(id) {
     const t = (await taskStore.list(50)).find(x => x.id === id);
     if (!t || !['downloading', 'queued', 'uploading'].includes(t.status)) return { ok: false, error: '只有排队/下载中的任务能暂停' };
-    await stopTask(t);
+    if (mine(t)) await stopTask(t);
     await taskStore.update(id, { status: 'paused',
       error: '已暂停。原始地址和已下/已转存部分都保留，点「继续」接着下' });
     releaseTask(id); // 让排队任务顶上
@@ -2502,7 +2589,7 @@ module.exports = function createOffline(deps) {
       const tasks = await taskStore.list(200).catch(() => []);
       for (const t of tasks) {
         if (!['downloading', 'queued', 'uploading'].includes(t.status)) continue;
-        await stopTask(t).catch(() => {});
+        if (mine(t)) await stopTask(t).catch(() => {});
         cooldownUntil.delete(t.id);
         await taskStore.update(t.id, { status: 'paused',
           error: '已一键全部暂停。原始地址和已下/已转存部分都保留，点「一键全部下载」接着下' }).catch(() => {});
@@ -2530,7 +2617,7 @@ module.exports = function createOffline(deps) {
     const t = (await taskStore.list(50)).find(x => x.id === id);
     if (!t) return false;
     if (t.status === 'done') return false;
-    await stopTask(t);
+    if (mine(t)) await stopTask(t);
     // 取消只停下载，任务和原始地址保留（之前非流式任务取消会删记录，网址就没了）
     await taskStore.update(id, { status: 'cancelled',
       error: t.mode === 'stream' && (t.uploadedBytes > 0 || t.chunkCount > 0)
@@ -2543,7 +2630,7 @@ module.exports = function createOffline(deps) {
   async function deleteTask(id) {
     const t = (await taskStore.list(50)).find(x => x.id === id);
     if (!t) return { ok: false, error: '任务不存在' };
-    await stopTask(t);
+    if (mine(t)) await stopTask(t);
     fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true });
     await taskStore.remove(id);
     releaseTask(id);
@@ -2560,7 +2647,7 @@ module.exports = function createOffline(deps) {
       });
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
-    health: () => ({ ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate),
+    health: () => ({ workerId: WORKER_ID, workerMode: WORKER_MODE, downloadWorkerRoute: routeOf(), ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate),
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
@@ -2575,5 +2662,5 @@ module.exports = function createOffline(deps) {
       enqueueTask, scheduleQueue, releaseTask, activeTasks, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
-      cleanupStale } };
+      cleanupStale, assignWorker, mine, WORKER_ID, WORKER_MODE } };
 };

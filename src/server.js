@@ -102,6 +102,10 @@ const NEW_HOST = 'restless-snowflake-j97asogl.was.unikraft.app';
 const LINK_HOST = String(process.env.LINK_HOST || cfg.linkHost || 'yss.xccde.nyc.mn').replace(/^https?:\/\//,'').replace(/\/$/,'');
 const hostOf = req => String(req?.headers?.host || '').split(':')[0].toLowerCase();
 const REDIRECT_ONLY = process.env.REDIRECT_ONLY === '1' || cfg.publicHost === OLD_HOST;
+// 第二下载线（新加坡）：WORKER_MODE=download-worker 时只下载转存写账本，
+// 不绑 webhook、不转码、不备份、不镜像、不开公开面板（华盛顿总控统一做）
+const WORKER_MODE = process.env.WORKER_MODE === 'download-worker';
+const WORKER_ID = String(process.env.WORKER_ID || (WORKER_MODE ? 'sin' : 'was'));
 // 多区域播放线路：was 为源站，其余区域小实例只做反代（PROXY_TO 指回源站）。
 // 区域域名可由环境变量 LINE_SFO/LINE_SIN/LINE_DAL/LINE_FRA 或 cfg.lineHosts 填，
 // 没开通的区域域名为空，页面按钮显示待开通不可点，不留假线路。
@@ -779,7 +783,8 @@ const offline = require('./offline')({
   notifyAddressChannel, getAddressChatId: () => (addressChannel() ? ADDRESS_CHAT_ID : null),
   getBot2NotifyChatId: () => (BOT_TOKEN_2 && BOT2_OWNER_CHAT_ID ? bot2ChatId(BOT2_OWNER_CHAT_ID) : null),
   downloadFetchUrl, getDownloadLineName: () => (downloadLine() ? downloadLine().name : '本机'),
-  getLineProxy,
+  getLineProxy, workerId: WORKER_ID, workerMode: WORKER_MODE,
+  getDownloadWorkerRoute: () => cfg.downloadWorkerRoute || 'auto',
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -795,7 +800,7 @@ const transcode = require('./transcode')({
   inputUrlFor: row => `http://127.0.0.1:${PORT}/p/${row.shortCode}`,
   isDownloadBusy: () => offline.health(),
 });
-onShareSaved = row => transcode.enqueueShare(row);
+onShareSaved = row => { if (!WORKER_MODE) transcode.enqueueShare(row); }; // 转码只华盛顿
 
 // ---------- Prisma 账本预防备份：防 Prisma 被删账本没了、分片对不上号 ----------
 // 每天自动导出全部账本表+机器人配置，管理密码加密后存持久卷并发送到备份频道
@@ -834,7 +839,7 @@ async function runLedgerBackup(reason = 'manual') {
       addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
       webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
       botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '',
-      customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
+      customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
       deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] } });
     const name = ledgerBackup.backupFileName();
     const buf = ledgerBackup.encryptBackup(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD);
@@ -874,6 +879,12 @@ function scheduleLedgerBackup() {
 
 // ---------- Web ----------
 const app = express();
+if (WORKER_MODE) app.use((req, res, next) => {
+  // 第二线不开公开面板：只留健康检查；还没配置时允许 /setup 填 DATABASE_URL 一次
+  if (req.path === '/health' || req.path === '/ping') return next();
+  if (req.path === '/setup' && !BOT_TOKEN) return next();
+  return res.status(404).send('download worker');
+});
 // 区域线路实例（旧金山旧实例 / PROXY_TO 实例）只做反代到华盛顿源站：
 // 保留 path+query+Range，播放拖进度走本区域取片；不绑 webhook、不装引擎、不抢机器人。
 // 旧分享链接经旧金山域名打开也直接可用，不再 302。
@@ -1337,6 +1348,9 @@ app.get('/', requireAuthPage, async (req, res) => {
     <label><small>下载线路（五条自带 + 外部线路都可切换；只对 http/https 直链和视频网站解析生效，磁力/种子/电驴是 P2P 直连本机找源，选线路也不生效）</small></label>
     <select id="dlLine"><optgroup label="自带线路"><option value="local"${downloadLine() ? '' : ' selected'}>华盛顿（本机直连 · 美国）</option>${BUILTIN_LINES.filter(l => l.host).map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}）</option>`).join('')}</optgroup>${customLines().length ? `<optgroup label="外部线路">${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</optgroup>` : ''}</select>
     <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链从这条线路出口取源、视频解析先走这条' : '华盛顿本机直连'}。切换只影响之后新开始/重试的任务，正在下的不断。</small></p>
+    <label><small>下载机器（电驴第二线：华盛顿原线 / 新加坡第二线 / 自动分流；新加坡全套协议边下边转存，通知仍华盛顿统一发）</small></label>
+    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（电驴优先新加坡）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="sin"${cfg.downloadWorkerRoute==='sin'?' selected':''}>新加坡（第二线）</option></select>
+    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡第二线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
@@ -1355,6 +1369,9 @@ app.get('/', requireAuthPage, async (req, res) => {
     <script>const CHUNK=${CHUNK_BYTES};
     const $=id=>document.getElementById(id);
     const f=$('f'),out=$('out'),of=$('of'),tf=$('tf'),oout=$('oout'),otasks=$('otasks'),otaskerr=$('otaskerr'),linkInput=$('linkInput');
+    const dlWorker=$('dlWorker');if(dlWorker)dlWorker.onchange=async()=>{const o=$('dlWorkerOut');o.textContent='保存下载机器…';
+      const r=await fetch('/api/download-worker',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({route:dlWorker.value})});
+      const j=await r.json().catch(()=>({}));o.textContent=j.ok?('✅ 下载机器已切换：'+j.name):('❌ '+(j.error||'保存失败'));}
     const dlLine=$('dlLine');if(dlLine)dlLine.onchange=async()=>{const o=$('dlLineOut');o.textContent='保存下载线路…';
       try{const r=await fetch('/api/download-line',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:dlLine.value})});
       const j=await r.json().catch(()=>({}));o.textContent=j.ok?('✅ 下载线路已切换：'+j.name+'（直链/视频解析生效，磁力/电驴仍本机直连）'):('❌ '+(j.error||'保存失败'));}
@@ -2326,6 +2343,15 @@ app.all('/dl-fetch', async (req, res) => {
   } catch (e) { if (!res.headersSent) res.status(502).send('取源失败：' + e.message); else res.end(); }
 });
 
+app.post('/api/download-worker', (req, res) => {
+  if (!isAuthed(req) || !isUnlockedReq(req)) return res.status(401).json({ error: '先登录' });
+  const route = String(req.body?.route || 'auto');
+  if (!['auto', 'was', 'sin'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
+  cfg.downloadWorkerRoute = route;
+  try { saveCfg(); } catch {}
+  backupConfigToDb().catch(() => {});
+  res.json({ ok: true, route, name: route === 'sin' ? '新加坡第二线' : route === 'was' ? '华盛顿原线' : '自动分流' });
+});
 app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
   if (!webhookDiag.infoAt || Date.now() - Date.parse(webhookDiag.infoAt) > 60000)
@@ -2360,7 +2386,7 @@ app.get('/health', async (req, res) => {
     webhookHost: webhookBoundHost || cfg.publicHost || null,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
-    downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(),
+    downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(), workerId: WORKER_ID, workerMode: WORKER_MODE, downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
     uptimeS: Math.round(process.uptime()),
@@ -3092,8 +3118,13 @@ async function ensureTables() {
       updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
     // 边下边转存状态：模式/已转存字节/片数/分片记录/多文件进度，重启按已转存偏移续传
     for (const col of ['mode TEXT DEFAULT \'\'', 'uploaded_bytes BIGINT DEFAULT 0',
-      'chunk_count INTEGER DEFAULT 0', 'chunks_json TEXT DEFAULT \'\'', 'stream_state TEXT DEFAULT \'\''])
+      'chunk_count INTEGER DEFAULT 0', 'chunks_json TEXT DEFAULT \'\'', 'stream_state TEXT DEFAULT \'\'',
+      'assigned_worker TEXT DEFAULT \'\'', 'worker_id TEXT DEFAULT \'\'',
+      'lease_until TIMESTAMP(3)', 'heartbeat_at TIMESTAMP(3)'])
       await prisma.$executeRawUnsafe(`ALTER TABLE offline_tasks ADD COLUMN IF NOT EXISTS ${col}`);
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS app_workers (
+      worker_id TEXT PRIMARY KEY, mode TEXT DEFAULT '', active INTEGER DEFAULT 0,
+      heartbeat_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
     // 分辨率档位（720/480 转码结果分片记录），重启不丢、生成中状态可恢复排队
     await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS file_variants (
       id TEXT PRIMARY KEY, share_code TEXT NOT NULL, quality INTEGER NOT NULL,
@@ -3114,13 +3145,13 @@ async function ensureTables() {
 
 // 配置备份进 Prisma：实例没挂卷、config.json 丢了时，重填 DATABASE_URL 即可恢复机器人配置
 async function backupConfigToDb() {
-  if (!prisma || !BOT_TOKEN) return;
+  if (WORKER_MODE || !prisma || !BOT_TOKEN) return; // 第二线不写配置备份，防覆盖华盛顿
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
   const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
     backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
     addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
     webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
-    botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local',
+    botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '' });
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
@@ -3145,6 +3176,7 @@ async function syncConfigWithDb() {
         try { saveCfg(); } catch {}
       }
       if (!cfg.downloadLineId && saved?.downloadLineId) cfg.downloadLineId = saved.downloadLineId;
+      if (!cfg.downloadWorkerRoute && saved?.downloadWorkerRoute) cfg.downloadWorkerRoute = saved.downloadWorkerRoute;
       if (!PANEL_PASSWORD_HASH && panelLock.isPanelHash(saved?.panelPasswordHash)) {
         PANEL_PASSWORD_HASH = saved.panelPasswordHash; cfg.panelPasswordHash = PANEL_PASSWORD_HASH;
         try { saveCfg(); } catch {}
@@ -3197,7 +3229,7 @@ async function syncConfigWithDb() {
         Object.assign(cfg, saved);
         PANEL_PASSWORD_HASH = panelLock.isPanelHash(cfg.panelPasswordHash) ? cfg.panelPasswordHash : '';
         ensureSeedCustomLine(); try { saveCfg(); } catch {}
-        backupConfigToDb().catch(() => {}); // 清理后的配置写回 Prisma，退役线路不从备份复活
+        if (!WORKER_MODE) backupConfigToDb().catch(() => {}); // 清理后的配置写回 Prisma（第二线不写）
         console.log('已从 Prisma 恢复机器人配置');
       }
     }
@@ -3210,17 +3242,17 @@ if (require.main === module) {
   const hasConfig = !!(cfg.databaseUrl || process.env.DATABASE_URL || BOT_TOKEN);
   const boot = REDIRECT_ONLY ? Promise.resolve()
     : ensureTables().then(syncConfigWithDb)
-      .then(() => bindWebhook(cfg.publicHost)) // 配置恢复后把 webhook 绑回本域名，旧实例不再收到机器人消息
-      .then(() => bindWebhook2(cfg.publicHost))
+      .then(() => WORKER_MODE ? null : bindWebhook(cfg.publicHost)) // 第二线绝不绑 webhook 抢机器人
+      .then(() => WORKER_MODE ? null : bindWebhook2(cfg.publicHost))
       .then(() => { refreshWebhookInfo().catch(() => {});
         setInterval(() => refreshWebhookInfo().catch(() => {}), 5 * 60 * 1000).unref?.(); });
   boot.then(() => (REDIRECT_ONLY || !hasConfig)
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
       : Promise.all([
           offline.init().catch(e => console.error('offline init:', e.message)),
-          transcode.init().catch(e => console.error('transcode init:', e.message)),
+          WORKER_MODE ? Promise.resolve() : transcode.init().catch(e => console.error('transcode init:', e.message)),
           // 双频道回填：开机 90 秒后扫一轮，之后每 30 分钟补一轮缺的镜像
-          Promise.resolve().then(() => {
+          WORKER_MODE ? Promise.resolve() : Promise.resolve().then(() => {
             setTimeout(() => backfillMirror('boot').catch(() => {}), 90000).unref?.();
             setInterval(() => backfillMirror('periodic').catch(() => {}), 30 * 60 * 1000).unref?.();
             scheduleLedgerBackup();
