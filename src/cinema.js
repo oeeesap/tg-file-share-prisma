@@ -204,7 +204,10 @@ const cinemaScript = `
       if(pingEl){
         const lineNames={was:'华盛顿',sfo:'旧金山',sin:'新加坡',dal:'达拉斯',fra:'法兰克福'};
         let pingSeq=0,pingTimer=null;
-        const curLineId=()=>window.__lineId||localStorage.getItem('play-line')||'was';
+        const curLineId=()=>{if(window.__lineId)return window.__lineId;
+          const sv=localStorage.getItem('play-line');
+          // 记住的线路已被剔除（页面上没这个按钮）时按华盛顿测，不挂旧线路名
+          return (sv&&document.querySelector('[data-line="'+sv+'"]'))?sv:'was';};
         const lineNameOf=id=>{const lb=document.querySelector('[data-line="'+id+'"]');
           return (lb&&lb.dataset.name)||lineNames[id]||id;};
         const showPending=id=>{if(pingTxt)pingTxt.textContent=lineNameOf(id)+' 测速中…';

@@ -132,9 +132,14 @@ function normalizeCustomLine(name, rawHost) {
   const full = host + (u.port ? ':' + u.port : '') + pathPart;
   return { name: n, host: full };
 }
+// 已剔除的外部线路（2026-12-18 用户确认法国VPS隧道已断、剔除出去）：
+// 名字进退役名单后，种子预置/Prisma 备份合并都不会把它加回来，
+// 面板各处也不再显示；只删面板线路，不动那台 VPS 本身。
+const RETIRED_CUSTOM_LINE_NAMES = new Set(['法国VPS']);
+const isRetiredLine = l => RETIRED_CUSTOM_LINE_NAMES.has(String(l?.name || '').trim());
 function customLines() {
   const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
-  return list.filter(l => l && l.id && l.name && l.host)
+  return list.filter(l => l && l.id && l.name && l.host && !isRetiredLine(l))
     .map(l => ({ id: String(l.id), name: String(l.name),
       cc: /^[a-z]{2}$/.test(String(l.cc || '').toLowerCase()) ? String(l.cc).toLowerCase() : '',
       country: String(l.country || '外部线路').slice(0, 30), city: String(l.city || '').slice(0, 30),
@@ -155,9 +160,32 @@ function seedCustomLineSpecs() {
   } catch {}
   return specs;
 }
+// 启动/配置合并后清掉退役线路：从 cfg 移除、host 记入已删种子名单
+// （种子环境变量里就算还留着也不会复活），下载线路若正选它回落本机并持久化。
+function purgeRetiredCustomLines() {
+  const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+  const removed = list.filter(isRetiredLine);
+  let changed = false;
+  if (removed.length) {
+    cfg.customLines = list.filter(l => !isRetiredLine(l));
+    const deleted = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
+    for (const l of removed)
+      if (l.host && !deleted.some(h => String(h).toLowerCase() === String(l.host).toLowerCase()))
+        deleted.push(String(l.host));
+    cfg.deletedSeedCustomLineHosts = deleted;
+    changed = true;
+  }
+  if (cfg.downloadLineId && removed.some(l => String(l.id) === String(cfg.downloadLineId))) {
+    cfg.downloadLineId = 'local'; changed = true;
+  }
+  if (changed) { try { saveCfg(); } catch {} }
+  return removed.length;
+}
 function ensureSeedCustomLine() {
+  purgeRetiredCustomLines();
   let added = false;
   for (const spec of seedCustomLineSpecs()) {
+    if (isRetiredLine(spec)) continue; // 退役线路种子里留着也不加回
     let seed; try { seed = normalizeCustomLine(spec.name, spec.host); } catch { continue; }
     const deleted = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
     if (deleted.some(h => String(h).toLowerCase() === seed.host.toLowerCase())) continue;
@@ -1725,8 +1753,12 @@ app.get('/s/:code', async (req, res) => {
       };
       const saved=localStorage.getItem('play-line');
       // 内联脚本已把记住的线路设为首源时只同步 UI，不再重载一遍
-      if(saved&&saved!=='was')apply(saved,window.__initialLine!==saved);
-      else syncExt();
+      // 记住的线路已被剔除（如法国VPS）时回落华盛顿并清掉旧记录，不卡死
+      if(saved&&saved!=='was'&&apply(saved,window.__initialLine!==saved)){}
+      else{if(saved&&saved!=='was'){localStorage.setItem('play-line','was');
+        window.__lineId='was';window.__lineBase='';
+        if(window.__pingLineChanged)window.__pingLineChanged('was');}
+        syncExt();}
       bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');
         if(b&&!b.disabled)apply(b.dataset.line,true);});
     })();
@@ -2224,6 +2256,7 @@ app.post('/api/lines', async (req, res) => {
   try {
     if (!lineAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再添加）' });
     const { name, host } = normalizeCustomLine(req.body?.name, req.body?.host);
+    if (isRetiredLine({ name })) return res.status(400).json({ error: '这条线路已剔除，不再添加' });
     const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
     if (list.length >= 10) return res.status(400).json({ error: '自定义线路最多 10 条，先删一条再加' });
     if (list.some(l => String(l.host).toLowerCase() === host.toLowerCase()))
@@ -2255,6 +2288,7 @@ app.delete('/api/lines/:id', (req, res) => {
   const next = list.filter(l => String(l.id) !== req.params.id);
   if (next.length === list.length) return res.status(404).json({ error: '这条线路不存在' });
   cfg.customLines = next;
+  if (removed && String(cfg.downloadLineId || '') === String(removed.id)) cfg.downloadLineId = 'local';
   if (removed && String(removed.id).startsWith('custom-seed-')) {
     const deleted = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
     if (!deleted.some(h => String(h).toLowerCase() === String(removed.host).toLowerCase()))
@@ -2962,7 +2996,7 @@ async function syncConfigWithDb() {
         cfg.botToken2 = BOT_TOKEN_2; cfg.bot2Username = BOT2_USERNAME; cfg.bot2OwnerChatId = BOT2_OWNER_CHAT_ID; cfg.webhookSecret2 = WEBHOOK_SECRET_2;
         try { saveCfg(); } catch {}
       }
-      ensureSeedCustomLine();
+      ensureSeedCustomLine(); // 内含退役线路清理，备份回 Prisma 的是清理后的配置
       await backupConfigToDb();
     } else {
       const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
@@ -2989,6 +3023,7 @@ async function syncConfigWithDb() {
         Object.assign(cfg, saved);
         PANEL_PASSWORD_HASH = panelLock.isPanelHash(cfg.panelPasswordHash) ? cfg.panelPasswordHash : '';
         ensureSeedCustomLine(); try { saveCfg(); } catch {}
+        backupConfigToDb().catch(() => {}); // 清理后的配置写回 Prisma，退役线路不从备份复活
         console.log('已从 Prisma 恢复机器人配置');
       }
     }
@@ -3024,4 +3059,4 @@ if (require.main === module) {
       if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
     });
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
+module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };

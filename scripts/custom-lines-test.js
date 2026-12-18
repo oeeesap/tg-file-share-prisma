@@ -29,12 +29,15 @@ const srv = app.listen(0, async () => {
     let html = await (await fetch(base + '/setup')).text();
     assert.ok(html.includes('自定义外部线路') && html.includes('香港VPN') && html.includes('line-test.invalid.example.com'));
     assert.ok(html.includes('VPS线路') && html.includes('seed-line.example.com'));
-    assert.ok(html.includes('法国VPS') && html.includes('flagcdn.com/w40/fr.png') && html.includes('quick tunnel 重启会变址'));
+    // 法国VPS 已退役剔除：种子里留着也不出现、不加回
+    assert.ok(!html.includes('法国VPS') && !html.includes('fr-tunnel.example.com'));
+    assert.ok(!playLines().some(l => l.name === '法国VPS'));
     assert.ok(playLines().some(l => l.name === 'VPS线路' && l.host === 'seed-line.example.com' && l.custom));
     // 配置落盘
     const cfg = JSON.parse(fs.readFileSync('/tmp/tgfs-lines-test/tg-file-share-config.json', 'utf8'));
-    assert.strictEqual(cfg.customLines.length, 3);
-    const fr=playLines().find(l=>l.name==='法国VPS'); assert.ok(fr && fr.cc==='fr' && fr.country==='法国' && fr.note.includes('变址'));
+    assert.strictEqual(cfg.customLines.length, 2);
+    assert.strictEqual(ensureSeedCustomLine(), false); // 退役种子重启不复活
+    assert.ok(!playLines().some(l => l.name === '法国VPS'));
     // 删除要二次确认在前端；API 删除后列表空
     r = await fetch(base + '/api/lines/' + id, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adminPassword: 'testpass123' }) });
     j = await r.json(); assert.strictEqual(j.ok, true);
