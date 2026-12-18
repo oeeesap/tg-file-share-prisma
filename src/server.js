@@ -480,7 +480,7 @@ function recordUpdate(body, unauthorized = false, bot = 'main') {
   try { saveCfg(); } catch {}
 }
 async function bindWebhook(host) {
-  if (!BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // webhook 只绑 unikraft 原域名，yss 等链接域名不绑
+  if (WORKER_MODE || !BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // 第二线绝不绑 webhook；webhook 只绑 unikraft 原域名
   const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined, allowed_updates: ['message', 'channel_post', 'edited_channel_post', 'my_chat_member'] }).catch(() => null);
   if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); refreshWebhookInfo().catch(() => {}); }
   else console.error('webhook 绑定失败:', j?.description || '无响应');
@@ -503,13 +503,14 @@ async function refreshWebhook2Info() {
   }
 }
 async function bindWebhook2(host) {
-  if (!BOT_TOKEN_2 || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null;
+  if (WORKER_MODE || !BOT_TOKEN_2 || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null;
   const j = await tg2('setWebhook', { url: `https://${host}/webhook2`, secret_token: WEBHOOK_SECRET_2 || undefined, allowed_updates: ['message'] }).catch(() => null);
   if (j?.ok) { webhook2BoundHost = host; console.log('第二机器人 webhook 已绑到', host); refreshWebhook2Info().catch(() => {}); }
   else console.error('第二机器人 webhook 绑定失败:', j?.description || '无响应');
   return j;
 }
 function noteHost(req) {
+  if (WORKER_MODE) return; // 第二线不记域名、不绑 webhook
   const host = req?.headers?.host;
   if (!host || host.includes('localhost') || hostOf(req) === OLD_HOST || REDIRECT_ONLY || !hostOf(req).endsWith('.unikraft.app')) return; // 只记 unikraft 原域名，yss 访问不改 publicHost/webhook
   if (cfg.publicHost !== host) { cfg.publicHost = host; try { saveCfg(); } catch {} }
@@ -3181,6 +3182,14 @@ async function syncConfigWithDb() {
         PANEL_PASSWORD_HASH = saved.panelPasswordHash; cfg.panelPasswordHash = PANEL_PASSWORD_HASH;
         try { saveCfg(); } catch {}
       }
+      // 第二线只填了 DATABASE_URL+主 token：主分片频道/通知会话从账本恢复，否则 storageChat=false 转存不了
+      if (!STORAGE_CHAT_ID && saved?.storageChatId) {
+        STORAGE_CHAT_ID = saved.storageChatId; STORAGE_CHAT_TITLE = saved.storageChatTitle || '';
+        STORAGE_CHAT_TYPE = saved.storageChatType || 'channel';
+        cfg.storageChatId = STORAGE_CHAT_ID; cfg.storageChatTitle = STORAGE_CHAT_TITLE; cfg.storageChatType = STORAGE_CHAT_TYPE;
+        try { saveCfg(); } catch {}
+      }
+      if (!OWNER_CHAT_ID && saved?.ownerChatId) { OWNER_CHAT_ID = saved.ownerChatId; cfg.ownerChatId = OWNER_CHAT_ID; try { saveCfg(); } catch {} }
       if (!BACKUP_CHAT_ID && saved?.backupChatId && String(saved.backupChatId) !== String(STORAGE_CHAT_ID)) {
         BACKUP_CHAT_ID = saved.backupChatId; BACKUP_CHAT_TITLE = saved.backupChatTitle || '';
         BACKUP_CHAT_TYPE = saved.backupChatType || 'channel';
@@ -3245,7 +3254,10 @@ if (require.main === module) {
       .then(() => WORKER_MODE ? null : bindWebhook(cfg.publicHost)) // 第二线绝不绑 webhook 抢机器人
       .then(() => WORKER_MODE ? null : bindWebhook2(cfg.publicHost))
       .then(() => { refreshWebhookInfo().catch(() => {});
-        setInterval(() => refreshWebhookInfo().catch(() => {}), 5 * 60 * 1000).unref?.(); });
+        // 看门狗：webhook 被别的实例抢走时华盛顿自动绑回（第二线不参与）
+        setInterval(async () => { await refreshWebhookInfo().catch(() => {});
+          if (!WORKER_MODE && cfg.publicHost && webhookDiag.info?.host && webhookDiag.info.host !== cfg.publicHost) bindWebhook(cfg.publicHost).catch(() => {});
+        }, 60 * 1000).unref?.(); });
   boot.then(() => (REDIRECT_ONLY || !hasConfig)
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
       : Promise.all([

@@ -2430,7 +2430,7 @@ module.exports = function createOffline(deps) {
   }
 
   async function init() {
-    setTimeout(() => installEngines().catch(() => {}), 60000); // 引擎安装(apt)吃内存，推迟到面板和任务稳定后
+    setTimeout(() => installEngines().catch(() => {}), WORKER_MODE ? 5000 : 60000); // 第二线专职下载，引擎尽快装；华盛顿推迟防抢内存
     state.amule = !!njBin();
     state.aria2 = hasBin('aria2c');
     fs.mkdirSync(INCOMING, { recursive: true });
