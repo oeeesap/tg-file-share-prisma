@@ -597,7 +597,10 @@ async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks 
         caption: caption || null,
         chunks: chunks?.length ? JSON.stringify(chunks) : null,
       });
-      if (onShareSaved) onShareSaved(row).catch(() => {});
+      // 钩子在 worker 模式下不转码、可能不返回 Promise：必须包一层，
+      // 直接 .catch 会在新加坡线入库成功后抛错、重试建重复分享行并把任务标失败
+      // （2026-12-19 实测：312 片全转存完，任务却 failed）。
+      if (onShareSaved) Promise.resolve().then(() => onShareSaved(row)).catch(() => {});
       return row;
     } catch (e) { if (i === 4) throw e; } // shortCode 撞了重试
   }
@@ -801,7 +804,7 @@ const transcode = require('./transcode')({
   inputUrlFor: row => `http://127.0.0.1:${PORT}/p/${row.shortCode}`,
   isDownloadBusy: () => offline.health(),
 });
-onShareSaved = row => { if (!WORKER_MODE) transcode.enqueueShare(row); }; // 转码只华盛顿
+onShareSaved = row => (WORKER_MODE ? null : transcode.enqueueShare(row)); // 转码只华盛顿
 
 // ---------- Prisma 账本预防备份：防 Prisma 被删账本没了、分片对不上号 ----------
 // 每天自动导出全部账本表+机器人配置，管理密码加密后存持久卷并发送到备份频道
