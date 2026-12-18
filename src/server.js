@@ -2368,6 +2368,51 @@ app.get('/health', async (req, res) => {
   });
 });
 
+
+// ---------- 海报分片：影视站海报/背景转存电报频道（像文件分片一样持久备份） ----------
+// 影视站不存机器人 token：它把 TMDB 图片地址发来（x-refresh-key 校验，与即时触发同一密钥），
+// 源站下载后 sendDocument 到主频道并自动镜像备份频道（sendChunkToTelegram 双频道），
+// 返回 file_id/chatId/messageId/backup 给影视站记账本；本地缓存仍是热缓存，
+// 卷丢了影视站凭账本记录经 /api/poster-file 取回。只收 image.tmdb.org，防滥用成图床。
+function movieKeyOk(req) {
+  const want = String(process.env.MOVIE_REFRESH_KEY || cfg.movieRefreshKey || '');
+  const got = String(req.headers['x-refresh-key'] || '');
+  if (!want || got.length !== want.length) return false;
+  try { return crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want)); } catch { return false; }
+}
+app.post('/api/poster-store', async (req, res) => {
+  try {
+    if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
+    if (!BOT_TOKEN || !STORAGE_CHAT_ID) return res.status(503).json({ error: '源站机器人/频道未配置' });
+    const u = new URL(String(req.body?.url || ''));
+    if (u.protocol !== 'https:' || u.hostname !== 'image.tmdb.org' || !/^\/t\/p\/(w342|w500|w780|w1280)\//.test(u.pathname))
+      return res.status(400).json({ error: '只收 TMDB 海报/背景图地址' });
+    const r = await fetch(u, { signal: AbortSignal.timeout(30000) });
+    if (!r.ok) return res.status(502).json({ error: 'TMDB 图片下载失败 ' + r.status });
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (!buf.length || buf.length > 4 * 1024 * 1024) return res.status(400).json({ error: '图片大小不对' });
+    const name = 'poster-' + crypto.createHash('sha256').update(u.pathname).digest('hex').slice(0, 16) + '.jpg';
+    const rec = await sendChunkToTelegram(buf, name, 'image/jpeg');
+    res.json({ ok: true, ...rec });
+  } catch (e) { res.status(500).json({ error: String(e.message || e).slice(0, 200) }); }
+});
+app.get('/api/poster-file', async (req, res) => {
+  try {
+    if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
+    const fileId = String(req.query.fileId || '');
+    if (!fileId) return res.status(400).json({ error: '缺 fileId' });
+    let backup = null;
+    try { backup = req.query.backup ? JSON.parse(String(req.query.backup)) : null; } catch {}
+    const r = await fetchTelegramChunk(fileId, req.query.chatId || null,
+      req.query.messageId ? Number(req.query.messageId) : null, backup, null, null);
+    if (!r) return res.status(404).json({ error: '海报分片取不到' });
+    const buf = Buffer.from(await r.arrayBuffer());
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=604800');
+    res.end(buf);
+  } catch (e) { if (!res.headersSent) res.status(500).json({ error: String(e.message || e).slice(0, 200) }); }
+});
+
 // ---------- 自定义外部线路：/setup 填名称+反代域名，分享页/电视台可切换 ----------
 const lineAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk(req.body?.adminPassword);
 app.get('/api/lines', async (req, res) => {
