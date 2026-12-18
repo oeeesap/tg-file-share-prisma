@@ -1499,7 +1499,7 @@ app.post('/api/offline/:id/retry', requireAuthApi, async (req, res) => {
 });
 
 app.get('/s/:code', async (req, res) => {
-  const row = await store.byCode(req.params.code).catch(() => null);
+  const row = await playRow(req.params.code); // 60 秒缓存，免每次打开分享页查一趟 Prisma
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date()))
     return res.status(404).send(page('不存在', '<div class="card">链接不存在或已过期。<br><a href="/">回首页</a></div>'));
   const kind = mediaKind(row.fileName, row.mimeType);
@@ -1508,7 +1508,11 @@ app.get('/s/:code', async (req, res) => {
   if (kind === 'video') transcode.enqueueShare(row, { priority: true }).catch(() => {});
   if (kind === 'video' || kind === 'audio')
     warmChunkPaths(parseChunks(row) || [{ fileId: row.telegramFileId }]);
-  const variants = kind === 'video' ? await transcode.variantsFor(row).catch(() => []) : [];
+  // 档位查询（Prisma）与线路 IP/探活并行，不串行等两趟，分享页首字节更快
+  const [variants, playLines] = await Promise.all([
+    kind === 'video' ? transcode.variantsFor(row).catch(() => []) : [],
+    (kind === 'video' || kind === 'audio') ? playLinesWithIp().catch(() => []) : [],
+  ]);
   const vLabel = v => { const n = v.quality === 1080 ? '兼容档' : `${v.quality}p`;
     return v.status === 'done' ? n
     : v.status === 'skipped' ? (v.quality === 1080 ? '兼容档（原画已兼容）' : `${n}（原画更低）`)
@@ -1520,7 +1524,6 @@ app.get('/s/:code', async (req, res) => {
     <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
     ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" aria-pressed="false" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
     </div>` : '';
-  const playLines = (kind === 'video' || kind === 'audio') ? await playLinesWithIp() : [];
   const lineBar = playLines.length ? `<div class="btnrow region-panel" id="linebar">
     <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${esc(playLines[0].country)}${playLines[0].city ? ' · ' + esc(playLines[0].city) : ''} · ${esc(playLines[0].name)}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
     ${playLines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" data-health="${l.health === false ? '0' : '1'}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}</button>`).join('')}
