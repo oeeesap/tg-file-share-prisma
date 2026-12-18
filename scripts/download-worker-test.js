@@ -13,3 +13,6 @@ assert(serverSrc.includes('山茶手记'), '第二线根路径伪装个人小站
 assert(serverSrc.includes('新加坡（第二线）'), '首页下载机器选择');
 assert(serverSrc.includes('/api/download-worker'), '下载机器保存接口');
 console.log('DOWNLOAD_WORKER_TEST_PASS');
+assert(serverSrc.includes('workerbadge sin') && serverSrc.includes('workerbadge was'), '下载列表机器徽章区分');
+assert(serverSrc.includes("worker: (t.workerId || t.assignedWorker"), '任务接口暴露下载机器');
+assert(serverSrc.includes('flagcdn.com/w40/sg.png') && serverSrc.includes('flagcdn.com/w40/us.png'), '机器国旗图片');
