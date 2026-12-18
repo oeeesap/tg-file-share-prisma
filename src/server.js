@@ -218,12 +218,33 @@ async function lineGeo(ip) {
   lineGeoCache.set(ip, { geo, at: Date.now() });
   return geo;
 }
+// 线路探活：源站后台每 5 分钟探一次各线路 /ping（不挡页面渲染），
+// 探不通的线路按钮标「⚠️连不上」——如法国VPS临时隧道断了时一眼能看出，
+// 不用切过去对着缓冲猜。探活结果只作提示，按钮仍可点（源站视角可能与手机不同）。
+const lineHealthCache = new Map(); // host -> {ok, at}
+let lineHealthRefreshing = false;
+function refreshLineHealth() {
+  if (lineHealthRefreshing) return;
+  const hosts = playLines().filter(l => l.host).map(l => l.host);
+  if (!hosts.some(h => Date.now() - (lineHealthCache.get(h)?.at || 0) > 300000)) return;
+  lineHealthRefreshing = true;
+  Promise.all(hosts.map(async h => {
+    const t0 = Date.now();
+    try {
+      const r = await fetch(`https://${h}/ping?via=healthprobe&r=${t0}`,
+        { signal: AbortSignal.timeout(4000), redirect: 'follow' });
+      lineHealthCache.set(h, { ok: r.ok, at: Date.now() });
+    } catch { lineHealthCache.set(h, { ok: false, at: Date.now() }); }
+  })).finally(() => { lineHealthRefreshing = false; });
+}
 async function playLinesWithIp() {
+  refreshLineHealth();
   return Promise.all(playLines().map(async l => {
+    const health = l.host ? lineHealthCache.get(l.host)?.ok : true;
     const ip = (l.id === 'was' || l.host) ? await lineIp(l.host) : '';
-    if (!l.custom || !ip || l.cc) return { ...l, ip }; // 已标注真实位置的（如隧道线路）不拿边缘 IP 覆盖
+    if (!l.custom || !ip || l.cc) return { ...l, ip, health }; // 已标注真实位置的（如隧道线路）不拿边缘 IP 覆盖
     const geo = await lineGeo(ip).catch(() => null);
-    return geo ? { ...l, ip, cc: geo.cc, country: geo.country || l.country, city: geo.city } : { ...l, ip };
+    return geo ? { ...l, ip, health, cc: geo.cc, country: geo.country || l.country, city: geo.city } : { ...l, ip, health };
   }));
 }
 // 下载线路选择：五条自带线路（华盛顿本机 + 旧金山/新加坡/达拉斯/法兰克福）
@@ -590,6 +611,17 @@ async function fetchTelegramChunk(fileId, chatIdRaw, messageId, backup, range, s
   return null;
 }
 const fetchTelegramFile = row => fetchTelegramChunk(row.telegramFileId, row.chatId, row.messageId);
+// 打开分享页时后台预热前几片的 getFile 下载地址（只拿地址不下载）：
+// 播放器第一下 Range 不用再多等一趟 getFile 往返，首帧更快。
+function warmChunkPaths(chunks, n = 4) {
+  for (const c of (chunks || []).slice(0, n)) {
+    const id = c?.fileId;
+    if (!id || (filePathCache.get(id)?.exp || 0) > Date.now()) continue;
+    tg('getFile', { file_id: id }).then(j => {
+      if (j?.ok) filePathCache.set(id, { path: j.result.file_path, exp: Date.now() + 45 * 60 * 1000 });
+    }).catch(() => {});
+  }
+}
 
 /** copyMessage 镜像一片到目标频道（电报服务端复制，不占源站流量） */
 async function copyChunkTo(fromChatId, messageId, toChatId) {
@@ -844,6 +876,31 @@ app.use((req, res, next) => {
     try { traffic.record(route, rx, tx); } catch {}
   };
   res.on('finish', finish); res.on('close', finish);
+  next();
+});
+// 页面 gzip：分享页内联脚本约 99KB，经慢外部线路打开要拉好几秒；
+// Cloudflare 入口会自己压，但 Deplexo/serv00/IDX 等外部线路不一定。
+// 只压 HTML 页面（/s/ /tv 首页等），视频 /p/ /d/ 绝不碰。
+const zlib = require('zlib');
+app.use((req, res, next) => {
+  const isPage = req.method === 'GET' && /^(\/s\/|\/tv$|\/$|\/login|\/setup|\/unlock)/.test(req.path);
+  if (!isPage || !/gzip/.test(String(req.headers['accept-encoding'] || ''))) return next();
+  const chunks = [];
+  const write = res.write.bind(res), end = res.end.bind(res);
+  res.write = (chunk, enc, cb) => { if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8')); if (typeof enc === 'function') enc(); if (cb) cb(); return true; };
+  res.end = (chunk, enc, cb) => {
+    if (chunk && typeof chunk !== 'function') chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'));
+    const body = Buffer.concat(chunks);
+    const ct = String(res.getHeader('Content-Type') || '');
+    if (body.length > 1024 && /text\/html/.test(ct) && !res.getHeader('Content-Encoding')) {
+      const gz = zlib.gzipSync(body, { level: 6 });
+      res.removeHeader('Content-Length');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      return end(gz, typeof chunk === 'function' ? chunk : cb);
+    }
+    return end(body.length ? body : undefined, typeof chunk === 'function' ? chunk : cb);
+  };
   next();
 });
 const jsonSmall = express.json({ limit: '2mb' });
@@ -1130,7 +1187,7 @@ app.get('/', requireAuthPage, async (req, res) => {
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
   const homeLines = await playLinesWithIp();
   const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
-  const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}`).join(' ')}</small></div></div></div>`;
+  const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}`).join(' ')}</small></div></div></div>`;
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a>${panelSet() ? '<a href="/lock">🔒 锁定</a>' : ''}<a href="/logout">退出</a></nav></div>
     ${lineCard}
@@ -1449,6 +1506,8 @@ app.get('/s/:code', async (req, res) => {
   const pUrl = playUrl(row.shortCode, req);
   // 打开分享页也触发补生成（已有文件/失败重试），后台排队不挡页面
   if (kind === 'video') transcode.enqueueShare(row, { priority: true }).catch(() => {});
+  if (kind === 'video' || kind === 'audio')
+    warmChunkPaths(parseChunks(row) || [{ fileId: row.telegramFileId }]);
   const variants = kind === 'video' ? await transcode.variantsFor(row).catch(() => []) : [];
   const vLabel = v => { const n = v.quality === 1080 ? '兼容档' : `${v.quality}p`;
     return v.status === 'done' ? n
@@ -1464,7 +1523,7 @@ app.get('/s/:code', async (req, res) => {
   const playLines = (kind === 'video' || kind === 'audio') ? await playLinesWithIp() : [];
   const lineBar = playLines.length ? `<div class="btnrow region-panel" id="linebar">
     <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${esc(playLines[0].country)}${playLines[0].city ? ' · ' + esc(playLines[0].city) : ''} · ${esc(playLines[0].name)}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
-    ${playLines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : ''}</button>`).join('')}
+    ${playLines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" data-health="${l.health === false ? '0' : '1'}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}</button>`).join('')}
     </div>` : '';
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
     <span class="qnow" id="syncnow">音画同步：0.0s</span>
@@ -1578,26 +1637,28 @@ app.get('/s/:code', async (req, res) => {
       const code=${JSON.stringify(row.shortCode)};
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
       const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
-      const warmed=new Map();
-      const warm=host=>{
+      const warmed=new Map(),preconnected=new Set();
+      const warm=(host,pingIt)=>{
         if(!host)return;
+        if(!preconnected.has(host)){preconnected.add(host);
+          try{const l=document.createElement('link');l.rel='preconnect';l.href='https://'+host;l.crossOrigin='anonymous';document.head.appendChild(l);}catch(e){}}
+        if(!pingIt)return; // 全部线路只预建连接；ping 预热只给手指碰到的那条，
+        // 11 条一起 ping 会跟正在播的视频抢带宽，反而越切越慢
         const now=Date.now();
         if(now-(warmed.get(host)||0)<60000)return;
         warmed.set(host,now);
-        try{const l=document.createElement('link');l.rel='preconnect';l.href='https://'+host;l.crossOrigin='anonymous';
-          document.head.appendChild(l);}catch(e){}
         try{fetch('https://'+host+'/ping?warm=1',{mode:'no-cors',cache:'no-store',keepalive:true}).catch(()=>{});}catch(e){}
       };
       const warmAll=()=>{let i=0;
         bar.querySelectorAll('[data-line]').forEach(b=>{
-          if(b.dataset.host&&!b.disabled)setTimeout(()=>warm(b.dataset.host),(i++)*120);});};
+          if(b.dataset.host&&!b.disabled)setTimeout(()=>warm(b.dataset.host,false),(i++)*120);});};
       window.__warmLines=warmAll;
       const ctlhead=document.getElementById('ctlhead');
       if(ctlhead)ctlhead.addEventListener('pointerdown',warmAll,{passive:true});
       bar.addEventListener('pointerover',e=>{const b=e.target.closest('.qbtn');
-        if(b)warm(b.dataset.host);},{passive:true});
+        if(b)warm(b.dataset.host,false);},{passive:true});
       bar.addEventListener('pointerdown',e=>{const b=e.target.closest('.qbtn');
-        if(b)warm(b.dataset.host);},{passive:true});
+        if(b)warm(b.dataset.host,true);},{passive:true});
       const extUrl=()=>{
         const base=window.__lineBase||location.origin;
         return base+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'was')
@@ -1628,19 +1689,20 @@ app.get('/s/:code', async (req, res) => {
         bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
           x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
           x.classList.toggle('switching',on&&!!reload);
-          x.innerHTML=(on?(reload?'⏳ ':'✓ '):'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
+          x.innerHTML=(on?(reload?'⏳ ':'✓ '):'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':x.dataset.health==='0'?' ⚠️连不上':'');});
         const ln=document.getElementById('linenow');
         const lineLabel=flag(b.dataset.cc)+escH(b.dataset.country)+(b.dataset.city?' · '+escH(b.dataset.city):'')+' · '+escH(b.dataset.name||id)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
         if(ln)ln.innerHTML=(reload?'⏳ 正在切换到：':'当前线路：')+lineLabel;
         localStorage.setItem('play-line',id);
+        if(window.__pingLineChanged)window.__pingLineChanged(id); // 延迟徽章立即对应新线路
         syncExt();
         if(reload){
-          warm(b.dataset.host);
+          warm(b.dataset.host,true);
           const t=el.currentTime||0,wasPlaying=!el.paused&&!el.ended,rate=el.playbackRate;
           const done=ok=>{
             if(mySeq!==seq)return;
             b.classList.remove('switching');
-            b.innerHTML='✓ '+flag(b.dataset.cc)+escH(b.dataset.name||id);
+            b.innerHTML='✓ '+flag(b.dataset.cc)+escH(b.dataset.name||id)+(b.dataset.health==='0'?' ⚠️连不上':'');
             if(ln)ln.innerHTML=(ok?'当前线路：':'⏳ 线路较慢，仍在缓冲：')+lineLabel;
           };
           const onReady=()=>{
@@ -1962,6 +2024,7 @@ app.all('/p/:code', async (req, res) => {
   }
   res.setHeader('Content-Length', String(end - start + 1));
   if (req.method === 'HEAD') return res.end();
+  try { res.flushHeaders(); } catch {} // 206 头先送到播放器，不等电报取片，切换/拖动反应更快
   // 播放器断开（拖动换 Range/关页面）就取消在途取片，别白占电报连接和带宽
   const ac = new AbortController();
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
@@ -1998,7 +2061,10 @@ app.all('/p/:code', async (req, res) => {
           await new Promise(r => res.once('drain', r));
       }
     };
-    const PREFETCH = 3;
+    // 预取 2 片（当前+预取共 3 条电报连接叠加带宽）；且等当前片第一批
+    // 字节写出后才启动预取——旧版一上来 3 片预取跟当前片抢连接/getFile，
+    // 首字节被拖到 3 秒级，切换线路感觉很慢。先保首帧，再并行攒缓冲。
+    const PREFETCH = 2;
     const pending = new Map();
     const launch = i => {
       if (i < plan.length && !pending.has(i)) {
@@ -2007,9 +2073,12 @@ app.all('/p/:code', async (req, res) => {
         pending.set(i, p);
       }
     };
+    const startPrefetch = pi => {
+      for (let i = pi + 1; i <= Math.min(pi + PREFETCH, plan.length - 1); i++) launch(i);
+    };
     for (let pi = 0; pi < plan.length; pi++) {
       if (res.destroyed) return;
-      for (let i = pi + 1; i <= Math.min(pi + PREFETCH, plan.length - 1); i++) launch(i);
+      if (pi > 0) startPrefetch(pi);
       if (pending.has(pi)) { // 预取好的片直接写
         const buf = await pending.get(pi);
         pending.delete(pi);
@@ -2018,8 +2087,12 @@ app.all('/p/:code', async (req, res) => {
         const part = plan[pi];
         const up = await fetchPart(part);
         if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
+        let firstWrite = true;
         const written = await pipeSlice(up.body.getReader(),
-          up._rangeHonored ? 0 : part.offset, part.length, writeBuf);
+          up._rangeHonored ? 0 : part.offset, part.length, async buf => {
+            await writeBuf(buf);
+            if (firstWrite) { firstWrite = false; startPrefetch(pi); }
+          });
         if (written < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
       }
     }

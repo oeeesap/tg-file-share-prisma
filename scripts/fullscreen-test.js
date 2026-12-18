@@ -51,7 +51,7 @@ assert(!cinemaBarHtml.includes('backdrop-filter:blur(6px)'), 'overlay backdrop b
 assert(cinemaBarHtml.includes('body.hd-sharp .vwrap:fullscreen video'), 'fullscreen should drop svg filter');
 assert(cinemaBarHtml.includes('body.cinema .vwrap:fullscreen::after'), 'fullscreen should drop vignette');
 assert(cinemaScript.includes('requestAnimationFrame') && cinemaScript.includes('translate3d'), 'rAF transform missing');
-assert(cinemaScript.includes('document.fullscreenElement||document.webkitFullscreenElement)return;pinging=true'), 'ping should skip fullscreen');
+assert(cinemaScript.includes('document.fullscreenElement||document.webkitFullscreenElement)return'), 'ping should skip fullscreen');
 assert(cinemaScript.includes('if(fsBusy)return'), 'fs double-tap guard missing');
 // 小锁：左上角、很小、锁定时只剩小锁
 assert(cinemaBarHtml.includes('#fslock{position:absolute;top:8px;left:8px'), 'lock should be top-left');

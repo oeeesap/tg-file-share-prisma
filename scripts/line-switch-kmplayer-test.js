@@ -27,9 +27,9 @@ ok(server.includes('__initialLine'), 'saved line is initial source, no double lo
 ok(!server.includes("apply(saved,true)"), 'saved line not reloaded on open');
 ok(server.includes('同档位不重载'), 'same quality no reload');
 
-// 测速不抢带宽
-ok(cinema.includes('readyState<3'), 'ping defers while buffering');
-ok(cinema.includes('setTimeout(measure,6000)'), 'ping delayed after line switch');
+// 测速对应当前线路（旧版等6秒+缓冲跳过会残留上一条延迟，已改立即清旧值+序号作废）
+ok(cinema.includes('__pingLineChanged'), 'ping badge follows line switch immediately');
+ok(!cinema.includes('setTimeout(measure,6000)'), 'no stale latency delay');
 
 // 电视台切线路
 ok(tv.includes("warm=1") && tv.includes('preconnect'), 'tv line warm');

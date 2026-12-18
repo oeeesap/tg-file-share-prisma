@@ -192,53 +192,74 @@ const cinemaScript = `
         hd=!hd;localStorage.setItem('hd-enhance',hd?'1':'0');hdLabel();
       });
       hdLabel();
-      // 线路延迟小圆点：实测 ping 当前线路 /ping 往返 ms（取 3 次最小），
-      // 切线路后自动重测，每 30 秒刷新；圆点动态闪烁：绿<=400 橙401-1000 红>1000
+      // 线路延迟小圆点：实测 ping 当前线路 /ping 往返 ms（2 次取最小），
+      // 切线路后自动重测，每 30 秒刷新；圆点动态闪烁：绿<=400 橙401-1000 红>1000。
+      // 对应关系铁律（2026-12-18 用户报切到 IDX 还显示 Cloudflare 延迟）：
+      // ①一切换立即把徽章改成「新线路 测速中…」灰点，绝不残留上一条的 ms/名称；
+      // ②每次测速带序号+线路 id，旧测速晚到/中途切走直接作废，不覆盖新结果；
+      // ③不再等 6 秒、不再因缓冲跳过（旧版正是这两条让旧值挂很久），
+      //   ping 只是个小 JSON，900ms 后测 2 次不抢视频带宽。
       const pingEl=document.getElementById('pingnow');
       const pingDot=document.getElementById('pingdot'),pingTxt=document.getElementById('pingtxt');
       if(pingEl){
         const lineNames={was:'华盛顿',sfo:'旧金山',sin:'新加坡',dal:'达拉斯',fra:'法兰克福'};
-        let pinging=false;
+        let pingSeq=0,pingTimer=null;
+        const curLineId=()=>window.__lineId||localStorage.getItem('play-line')||'was';
+        const lineNameOf=id=>{const lb=document.querySelector('[data-line="'+id+'"]');
+          return (lb&&lb.dataset.name)||lineNames[id]||id;};
+        const showPending=id=>{if(pingTxt)pingTxt.textContent=lineNameOf(id)+' 测速中…';
+          if(pingDot){pingDot.style.background='#94a3b8';pingDot.style.boxShadow='0 0 8px #94a3b8';}
+          pingEl.style.color='';pingEl.style.borderColor='';};
         const measure=async()=>{
-          // 全屏观看/页面隐藏时不测延迟：圆点看不见，还跟视频抢网络和主线程，易卡顿
-          // 切线路/刚打开时视频正在抢首帧，测速的 3 次 ping 会跟它抢同一条
-          // 外部线路带宽，把切换拖得更慢；等能播了再测（30 秒轮询会补上）
-          if(el&&!el.paused&&el.readyState<3)return;
-          if(pinging||document.hidden||document.fullscreenElement||document.webkitFullscreenElement)return;pinging=true;
+          if(document.hidden||document.fullscreenElement||document.webkitFullscreenElement)return;
+          const mySeq=++pingSeq;
+          const id=curLineId();
           const base=window.__lineBase||'';
-          const id=localStorage.getItem('play-line')||'was';
-          let best=null;
+          const still=()=>mySeq===pingSeq&&curLineId()===id;
+          let best=null,opaque=false;
           // 外部线路（如 IDX 预览域名）的 /ping 可能不带 CORS 头，普通跨域
           // fetch 会被浏览器拦下报测不到；失败后改 no-cors 不透明请求再测
           // 一次真实往返（读不到响应内容，但往返时间是实测的）。
-          let opaque=false;
-          for(let i=0;i<3;i++){
+          for(let i=0;i<2;i++){
+            if(!still())return;
             const url=base+'/ping?via='+encodeURIComponent(id)+'&r='+Date.now()+'_'+i;
             let t0=performance.now();
             try{await fetch(url,{cache:'no-store',mode:opaque?'no-cors':'cors'});}
             catch{
+              if(!still())return;
               if(opaque)break;
               opaque=true;t0=performance.now();
               try{await fetch(url+'_nc',{cache:'no-store',mode:'no-cors'});}
               catch{break;}
             }
+            if(!still())return; // 测速途中切了线路：旧结果作废，绝不覆盖新线路
             const ms=Math.round(performance.now()-t0);
             if(best===null||ms<best)best=ms;
           }
-          pinging=false;
-          if(best===null){if(pingTxt)pingTxt.textContent='测不到';
+          if(!still())return;
+          if(best===null){if(pingTxt)pingTxt.textContent=lineNameOf(id)+' 测不到';
             if(pingDot){pingDot.style.background='#94a3b8';pingDot.style.boxShadow='0 0 8px #94a3b8';}return;}
-          const lb=document.querySelector('[data-line="'+id+'"]');if(pingTxt)pingTxt.textContent=((lb&&lb.dataset.name)||lineNames[id]||'')+' '+best+' ms';
+          if(pingTxt)pingTxt.textContent=lineNameOf(id)+' '+best+' ms';
           const c=best<=400?'#22c55e':best<=1000?'#f97316':'#ef4444';
           if(pingDot){pingDot.style.background=c;pingDot.style.boxShadow='0 0 10px '+c+',0 0 4px '+c;}
           pingEl.style.color=c;
           pingEl.style.borderColor=c+'88';
         };
         window.__measurePing=measure;
-        setTimeout(measure,3500);
+        // 切线路入口（分享页/电视台 apply 里调用，点按钮的兜底监听也在下面）：
+        // 立即清旧值显示新线路测速中，900ms 后只测新线路。
+        window.__pingLineChanged=id=>{
+          pingSeq++; // 作废在途旧测速
+          showPending(id||curLineId());
+          clearTimeout(pingTimer);
+          pingTimer=setTimeout(measure,900);
+        };
+        showPending(curLineId());
+        setTimeout(measure,1200);
         setInterval(measure,30000);
         document.addEventListener('click',e=>{
-          if(e.target.closest&&e.target.closest('[data-line]'))setTimeout(measure,6000);
+          const b=e.target.closest&&e.target.closest('[data-line]');
+          if(b&&!b.disabled)window.__pingLineChanged(b.dataset.line);
         });
       }
       // 横屏全屏：点按钮进全屏并锁定横屏（安卓 Chrome 支持；iOS 不支持锁方向，

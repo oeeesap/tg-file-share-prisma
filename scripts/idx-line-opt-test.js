@@ -20,7 +20,7 @@ assert.deepStrictEqual(parseRange('bytes=0-65535', total), { start: 0, end: 6553
 const server = fs.readFileSync(path.join(__dirname, '../src/server.js'), 'utf8');
 assert.ok(server.includes("res.setHeader('X-Accel-Buffering', 'no')"), '/p 应禁网关缓冲');
 assert.ok(server.includes('off += 256 * 1024'), '预取片应 256KB 小块流式写');
-assert.ok(server.includes('const PREFETCH = 3'), '预取窗口保持 3 片');
+assert.ok(server.includes('const PREFETCH = 2'), '预取窗口 2 片保首帧');
 
 const tv = fs.readFileSync(path.join(__dirname, '../src/tv.js'), 'utf8');
 assert.ok(tv.includes('startFragPrefetch:true'), 'HLS 应预取首片');
