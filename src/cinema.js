@@ -201,6 +201,9 @@ const cinemaScript = `
         let pinging=false;
         const measure=async()=>{
           // 全屏观看/页面隐藏时不测延迟：圆点看不见，还跟视频抢网络和主线程，易卡顿
+          // 切线路/刚打开时视频正在抢首帧，测速的 3 次 ping 会跟它抢同一条
+          // 外部线路带宽，把切换拖得更慢；等能播了再测（30 秒轮询会补上）
+          if(el&&!el.paused&&el.readyState<3)return;
           if(pinging||document.hidden||document.fullscreenElement||document.webkitFullscreenElement)return;pinging=true;
           const base=window.__lineBase||'';
           const id=localStorage.getItem('play-line')||'was';
@@ -232,10 +235,10 @@ const cinemaScript = `
           pingEl.style.borderColor=c+'88';
         };
         window.__measurePing=measure;
-        setTimeout(measure,600);
+        setTimeout(measure,3500);
         setInterval(measure,30000);
         document.addEventListener('click',e=>{
-          if(e.target.closest&&e.target.closest('[data-line]'))setTimeout(measure,400);
+          if(e.target.closest&&e.target.closest('[data-line]'))setTimeout(measure,6000);
         });
       }
       // 横屏全屏：点按钮进全屏并锁定横屏（安卓 Chrome 支持；iOS 不支持锁方向，

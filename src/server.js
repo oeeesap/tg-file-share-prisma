@@ -1474,17 +1474,31 @@ app.get('/s/:code', async (req, res) => {
     </div>` : '';
   // 播放设置（分辨率/音画同步/音量/家庭影院）折叠式：点标题展开，不占地方，记住开合状态
   const controlsFold = inner => `<div class="btnrow fold-head" id="ctlhead" role="button" tabindex="0" aria-expanded="false"><span class="qnow">⚙️ 播放设置（兼容档/分辨率 · 音画同步 · 音量 · 家庭影院）</span><span class="arrow">▾</span></div><div class="fold-body" id="ctlbody">${inner}</div>`;
+  // 记住的外部线路直接作为首个播放地址：旧版先按华盛顿 preload 再切到记住的
+  // 线路，等于下两遍、首播和切换都慢。内联小脚本在解析到播放器时立刻换源，
+  // 浏览器还没来得及拉华盛顿那份；线路表只含 id->host，不含任何凭据。
+  const lineHosts = Object.fromEntries(playLines.filter(l => l.host).map(l => [l.id, l.host]));
+  const initLineScript = (kind === 'video' || kind === 'audio') && Object.keys(lineHosts).length
+    ? `<script>(function(){try{var id=localStorage.getItem('play-line');var hosts=${JSON.stringify(lineHosts)};
+      if(id&&id!=='was'&&hosts[id]){var el=document.getElementById('player');
+        window.__initialLine=id;el.src='https://'+hosts[id]+'/p/${row.shortCode}?via='+encodeURIComponent(id);}}catch(e){}})();</script>` : '';
   const player = kind === 'video'
-    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="auto" src="/p/${row.shortCode}"></video></div>`
+    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="auto" src="/p/${row.shortCode}"></video></div>${initLineScript}`
     : kind === 'audio'
-    ? `<audio id="player" controls crossorigin="anonymous" preload="auto" src="/p/${row.shortCode}"></audio>`
+    ? `<audio id="player" controls crossorigin="anonymous" preload="auto" src="/p/${row.shortCode}"></audio>${initLineScript}`
     : kind === 'image'
     ? `<img class="preview" alt="${esc(row.fileName)}" src="/p/${row.shortCode}">`
     : '';
+  // KMPlayer（安卓包名 com.kmplayer）用 intent 唤起并把播放直链交给它；
+  // 切线路/画质后 href 由前端同步更新，外部播放器走当前选的线路。
+  const kmIntent = (() => { try { const u = new URL(pUrl);
+    return `intent://${u.host}${u.pathname}${u.search}#Intent;scheme=${u.protocol.replace(':', '')};action=android.intent.action.VIEW;type=${kind === 'audio' ? 'audio/*' : 'video/*'};package=com.kmplayer;end`;
+  } catch { return `kmplayer://${pUrl}`; } })();
   const thirdParty = (kind === 'video' || kind === 'audio') ? `
-    <a class="btn" href="vlc://${esc(pUrl)}">VLC 打开</a>
-    <a class="btn" href="iina://weblink?url=${encodeURIComponent(pUrl)}">IINA 打开</a>
-    <a class="btn" href="potplayer://${esc(pUrl)}">PotPlayer 打开</a>` : '';
+    <a class="btn" id="extKm" href="${esc(kmIntent)}">KMPlayer 打开</a>
+    <a class="btn" id="extVlc" href="vlc://${esc(pUrl)}">VLC 打开</a>
+    <a class="btn" id="extIina" href="iina://weblink?url=${encodeURIComponent(pUrl)}">IINA 打开</a>
+    <a class="btn" id="extPot" href="potplayer://${esc(pUrl)}">PotPlayer 打开</a>` : '';
   res.send(page(row.fileName, `<div class="topbar playhead"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span>${(kind === 'video' || kind === 'audio') ? '<span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span>' : ''}</div></div><div class="card sharecard"><div class="playhead"><h2>📄 ${esc(row.fileName)}</h2>
     <p><small>大小 ${fmtSize(row.sizeBytes)} · 已下载 ${row.downloads} 次 · ${new Date(row.createdAt).toLocaleString('zh-CN')}</small></p>
     ${row.caption ? `<p>${esc(row.caption)}</p>` : ''}</div>
@@ -1496,7 +1510,7 @@ app.get('/s/:code', async (req, res) => {
     </div>
     <p class="meta"><small>播放地址：${esc(pUrl)}<br>分享链接：${esc(shareUrl(row.shortCode, req))}</small></p></div></div>
     <script>document.getElementById('copyPlay').onclick=async e=>{
-      const url=${JSON.stringify(pUrl)};
+      const url=window.__curPlayUrl||${JSON.stringify(pUrl)};
       try{await navigator.clipboard.writeText(url);e.target.textContent='✅ 已复制播放地址';}
       catch{prompt('复制播放地址：',url);}};
     // 正常播放时功能区自动隐藏，点画面/页面任意处重新显示；暂停时保持显示。
@@ -1549,35 +1563,105 @@ app.get('/s/:code', async (req, res) => {
       head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();set(!body.classList.contains('open'));}});
     })();
     ${cinemaScript}
-    // 播放线路选择：五区域按钮，记住选择；切线路保持进度，播放地址切到对应区域域名
+    // 播放线路选择：记住选择；切线路保持进度/播放状态。
+    // 切换慢优化（2026-12-18 用户报外部线路切换全过程反应慢）：
+    // ①打开播放设置/手指碰到线路按钮就预热各线路连接（preconnect+ping），
+    //   点下去时 DNS/TLS 已建好，不再从零握手（外部线路多一跳网关最吃这个）；
+    // ②点同一条线路不重载；③立即给「正在切换」反馈+按钮转圈态；
+    // ④新地址带 #t=进度 且立刻 play，不等 loadedmetadata 才播；
+    // ⑤连点多条线路只认最后一次（序号作废旧回调，不堆监听器）；
+    // ⑥KMPlayer/VLC/IINA/PotPlayer 与复制地址同步跟随当前线路+画质。
     (function(){
       const bar=document.getElementById('linebar'),el=document.getElementById('player');
       window.__lineBase='';window.__curQ='';window.__lineId='was';
       if(!bar||!el)return;
       const code=${JSON.stringify(row.shortCode)};
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+      const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
+      const warmed=new Map();
+      const warm=host=>{
+        if(!host)return;
+        const now=Date.now();
+        if(now-(warmed.get(host)||0)<60000)return;
+        warmed.set(host,now);
+        try{const l=document.createElement('link');l.rel='preconnect';l.href='https://'+host;l.crossOrigin='anonymous';
+          document.head.appendChild(l);}catch(e){}
+        try{fetch('https://'+host+'/ping?warm=1',{mode:'no-cors',cache:'no-store',keepalive:true}).catch(()=>{});}catch(e){}
+      };
+      const warmAll=()=>{let i=0;
+        bar.querySelectorAll('[data-line]').forEach(b=>{
+          if(b.dataset.host&&!b.disabled)setTimeout(()=>warm(b.dataset.host),(i++)*120);});};
+      window.__warmLines=warmAll;
+      const ctlhead=document.getElementById('ctlhead');
+      if(ctlhead)ctlhead.addEventListener('pointerdown',warmAll,{passive:true});
+      bar.addEventListener('pointerover',e=>{const b=e.target.closest('.qbtn');
+        if(b)warm(b.dataset.host);},{passive:true});
+      bar.addEventListener('pointerdown',e=>{const b=e.target.closest('.qbtn');
+        if(b)warm(b.dataset.host);},{passive:true});
+      const extUrl=()=>{
+        const base=window.__lineBase||location.origin;
+        return base+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'was')
+          +(window.__curQ?'&q='+window.__curQ:'');
+      };
+      const syncExt=()=>{
+        const url=extUrl();window.__curPlayUrl=url;
+        const set=(id,href)=>{const a=document.getElementById(id);if(a)a.href=href;};
+        set('extVlc','vlc://'+url);
+        set('extIina','iina://weblink?url='+encodeURIComponent(url));
+        set('extPot','potplayer://'+url);
+        try{const u=new URL(url);
+          set('extKm','intent://'+u.host+u.pathname+u.search
+            +'#Intent;scheme='+u.protocol.replace(':','')
+            +';action=android.intent.action.VIEW;type='
+            +(el.tagName==='AUDIO'?'audio/*':'video/*')
+            +';package=com.kmplayer;end');
+        }catch(e){set('extKm','kmplayer://'+url);}
+      };
+      window.__syncExtPlayers=syncExt;
+      let seq=0;
       const apply=(id,reload)=>{
         const b=bar.querySelector('[data-line="'+id+'"]');
         if(!b||b.disabled)return false;
+        if(reload&&id===window.__lineId&&el.src)return true; // 同线路不重载
+        const mySeq=++seq;
         window.__lineBase=b.dataset.host?'https://'+b.dataset.host:'';window.__lineId=id;
-        const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
         bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
           x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
-          x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
+          x.classList.toggle('switching',on&&!!reload);
+          x.innerHTML=(on?(reload?'⏳ ':'✓ '):'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
         const ln=document.getElementById('linenow');
-        if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+escH(b.dataset.country)+(b.dataset.city?' · '+escH(b.dataset.city):'')+' · '+escH(b.dataset.name||id)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
+        const lineLabel=flag(b.dataset.cc)+escH(b.dataset.country)+(b.dataset.city?' · '+escH(b.dataset.city):'')+' · '+escH(b.dataset.name||id)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
+        if(ln)ln.innerHTML=(reload?'⏳ 正在切换到：':'当前线路：')+lineLabel;
         localStorage.setItem('play-line',id);
+        syncExt();
         if(reload){
-          const t=el.currentTime||0,wasPlaying=!el.paused;
-          el.src=window.__lineBase+'/p/'+code+'?via='+encodeURIComponent(id)+(window.__curQ?'&q='+window.__curQ:'');
-          el.addEventListener('loadedmetadata',function h(){el.removeEventListener('loadedmetadata',h);
-            try{el.currentTime=t;}catch{} if(wasPlaying)el.play().catch(()=>{});});
+          warm(b.dataset.host);
+          const t=el.currentTime||0,wasPlaying=!el.paused&&!el.ended,rate=el.playbackRate;
+          const done=ok=>{
+            if(mySeq!==seq)return;
+            b.classList.remove('switching');
+            b.innerHTML='✓ '+flag(b.dataset.cc)+escH(b.dataset.name||id);
+            if(ln)ln.innerHTML=(ok?'当前线路：':'⏳ 线路较慢，仍在缓冲：')+lineLabel;
+          };
+          const onReady=()=>{
+            if(mySeq!==seq)return;
+            try{if(t>0.5&&Math.abs(el.currentTime-t)>1.5)el.currentTime=t;}catch(e){}
+            el.playbackRate=rate;
+            if(wasPlaying)el.play().catch(()=>{});
+            done(true);
+          };
+          el.addEventListener('canplay',onReady,{once:true});
+          setTimeout(()=>{if(mySeq===seq&&el.readyState<3)done(false);},8000);
+          el.src=extUrl()+(t>0.5?'#t='+t.toFixed(3):'');
           el.load();
+          if(wasPlaying)el.play().catch(()=>{}); // 不等元数据，浏览器边拉边播
         }
         return true;
       };
       const saved=localStorage.getItem('play-line');
-      if(saved&&saved!=='was')apply(saved,true);
+      // 内联脚本已把记住的线路设为首源时只同步 UI，不再重载一遍
+      if(saved&&saved!=='was')apply(saved,window.__initialLine!==saved);
+      else syncExt();
       bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');
         if(b&&!b.disabled)apply(b.dataset.line,true);});
     })();
@@ -1601,7 +1685,9 @@ app.get('/s/:code', async (req, res) => {
       qbar.addEventListener('click',e=>{
         const b=e.target.closest('.qbtn');if(!b||b.disabled)return;
         const q=b.dataset.q,t=player.currentTime||0,wasPlaying=!player.paused;
+        if(q===curQ&&player.src)return; // 同档位不重载
         window.__curQ=q;mark(q);
+        if(window.__syncExtPlayers)window.__syncExtPlayers();
         const qn=document.getElementById('qnow');
         if(qn)qn.textContent='正在切换：'+qName(q)+'…';
         b.classList.add('switching');
@@ -1614,7 +1700,7 @@ app.get('/s/:code', async (req, res) => {
         player.addEventListener('loadedmetadata',finish,{once:true});
         player.addEventListener('canplay',finish,{once:true});
         setTimeout(finish,6000);
-        player.src=(window.__lineBase||'')+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'was')+(q?'&q='+q:'');
+        player.src=(window.__lineBase||'')+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'was')+(q?'&q='+q:'')+(t>0.5?'#t='+t.toFixed(3):'');
         player.load();
         if(wasPlaying)player.play().catch(()=>{});
       });
@@ -1819,7 +1905,7 @@ app.get('/d/:code', async (req, res) => {
   } catch (e) { console.error('download error:', e.message); res.end(); }
 });
 
-// 播放直链：Range + inline，网页播放器拖动进度、VLC/IINA/PotPlayer 等第三方播放器都能直接打开。
+// 播放直链：Range + inline，网页播放器拖动进度、KMPlayer/VLC/IINA/PotPlayer 等第三方播放器都能直接打开。
 // 跨分片定位只取需要的片、片内切片流式输出，不整文件载入内存；/d/ 下载保持原样。
 app.all('/p/:code', async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).send('method not allowed');

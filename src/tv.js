@@ -679,22 +679,43 @@ module.exports = function createTv(deps) {
         if(j.ok)load();};
       // 五区域线路选择（与分享页共用记住的选择 play-line）：代理转发走所选线路，
       // 切线路时正在播的频道自动用新线路重播；直连频道不受影响。
+      // 切线路慢优化：手指碰到/悬停就预热该线路连接（DNS/TLS），点下去清单
+      // 和分片不用从零握手；同线路不重播；立即给「正在切换」反馈。
       (function(){
         const bar=$('tvlinebar');if(!bar)return;
         const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
+        const warmed=new Map();
+        const warm=host=>{if(!host)return;const now=Date.now();
+          if(now-(warmed.get(host)||0)<60000)return;warmed.set(host,now);
+          try{const l=document.createElement('link');l.rel='preconnect';
+            l.href='https://'+host;l.crossOrigin='anonymous';document.head.appendChild(l);}catch(e){}
+          try{fetch('https://'+host+'/ping?warm=1',{mode:'no-cors',cache:'no-store',keepalive:true}).catch(()=>{});}catch(e){}};
+        bar.addEventListener('pointerover',e=>{const b=e.target.closest('.qbtn');
+          if(b)warm(b.dataset.host);},{passive:true});
+        bar.addEventListener('pointerdown',e=>{const b=e.target.closest('.qbtn');
+          if(b)warm(b.dataset.host);},{passive:true});
         const apply=(id,replay)=>{
           const b=bar.querySelector('[data-line="'+id+'"]');
           if(!b||b.disabled)return false;
+          if(replay&&id===lineId)return true;
           lineBase=b.dataset.host?'https://'+b.dataset.host:'';lineId=id;
           window.__lineBase=lineBase;
           lineName=b.dataset.name||id;
           bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
             x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
-            x.innerHTML=(on?'✓ ':'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
+            x.classList.toggle('switching',on&&!!replay);
+            x.innerHTML=(on?(replay?'⏳ ':'✓ '):'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':'');});
           const ln=$('tvlinenow');
-          if(ln)ln.innerHTML='当前线路：'+flag(b.dataset.cc)+escH(b.dataset.country)+(b.dataset.city?' · '+escH(b.dataset.city):'')+' · '+escH(lineName)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
+          if(ln)ln.innerHTML=(replay?'⏳ 正在切换到：':'当前线路：')+flag(b.dataset.cc)+escH(b.dataset.country)+(b.dataset.city?' · '+escH(b.dataset.city):'')+' · '+escH(lineName)+(b.dataset.ip?' · '+escH(b.dataset.ip):'');
           localStorage.setItem('play-line',id);
-          if(replay&&current&&$('useProxy').checked&&!preferDirect(current))play(current,'proxy');
+          const clear=()=>{b.classList.remove('switching');
+            b.innerHTML='✓ '+flag(b.dataset.cc)+escH(lineName);};
+          if(replay&&current&&$('useProxy').checked&&!preferDirect(current)){
+            warm(b.dataset.host);
+            play(current,'proxy');
+            $('player').addEventListener('playing',clear,{once:true});
+            setTimeout(clear,10000);
+          }else if(replay)clear();
           return true;
         };
         const saved=localStorage.getItem('play-line');
