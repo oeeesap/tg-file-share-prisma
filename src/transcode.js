@@ -66,7 +66,7 @@ function ffmpegArgs(inputUrl, quality) {
     '-i', inputUrl,
     '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
     '-vf', `scale=w=-2:h='min(${quality},ih)':flags=bilinear`,
-    '-c:v', 'libx264', '-preset', 'ultrafast', '-x264-params', 'threads=1:lookahead-threads=1:sliced-threads=0', '-profile:v', 'high', '-level', '4.1',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-x264-params', 'threads=1:lookahead-threads=1:sliced-threads=0:ref=1:bframes=0:rc-lookahead=0', '-profile:v', 'high', '-level', '4.1',
     '-pix_fmt', 'yuv420p', '-crf', String(p.crf),
     '-maxrate', p.maxrate, '-bufsize', p.bufsize,
     '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', // 固定关键帧：拖进度/切档位定位准
