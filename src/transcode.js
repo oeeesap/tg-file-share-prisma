@@ -277,7 +277,7 @@ module.exports = function createTranscode(deps) {
     lastWaitReason = '';
     const job = ci > 0 ? queue.splice(ci, 1)[0] : queue.shift();
     queuedKeys.delete(keyOf(job.code, job.quality));
-    running = { code: job.code, quality: job.quality, progress: 0, startedAt: Date.now() };
+    running = { code: job.code, quality: job.quality, progress: 0, startedAt: Date.now(), phase: 'probe', outputBytes: 0 };
     try {
       // 已转好的识别跳过（另一线刚补完同一档位就不重复转）
       const exist = await vstore.get(job.code, job.quality).catch(() => null);
@@ -330,6 +330,7 @@ module.exports = function createTranscode(deps) {
       return;
     }
     if (!regenerate) await vstore.upsert({ shareCode: code, quality, status: 'running', progress: 0, error: '', attempts }).catch(() => {});
+    if (running) running.phase = 'transcoding';
     console.log(`转码开始 ${code} ${quality}p 原画 ${info.width}x${info.height} 时长 ${Math.round(info.durationS)}s`);
     const base = String(row.fileName || 'video').replace(/\.[a-z0-9]+$/i, '');
     const outName = quality === 1080 ? `${base}_兼容档.mp4` : `${base}_${quality}p.mp4`;
@@ -391,6 +392,7 @@ module.exports = function createTranscode(deps) {
       let flushing = Promise.resolve();
       child.stdout.on('data', d => {
         lastOutputAt = Date.now();
+        if (running) running.outputBytes = (running.outputBytes || 0) + d.length;
         pending.push(Buffer.from(d)); pendingBytes += d.length;
         if (pendingBytes >= CHUNK_BYTES && !uploadError) {
           child.stdout.pause();
@@ -465,6 +467,7 @@ module.exports = function createTranscode(deps) {
       nextQuality: queue.length ? (queue.some(j => j.quality === 1080) ? 1080
         : queue.some(j => j.quality === 720) ? 720 : queue[0].quality) : null,
       running: running ? { code: running.code, quality: running.quality, progress: running.progress,
+        phase: running.phase || '', outputMB: Math.round((running.outputBytes || 0) / 1048576 * 10) / 10,
         runningS: Math.round((Date.now() - running.startedAt) / 1000) } : null }),
     _test: { parseProbe, parseProgressTime, ffmpegArgs, vstore, queue },
   };

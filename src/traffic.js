@@ -72,19 +72,31 @@ function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
   const read = readNetDev || (() => parseNetDev(fs.readFileSync('/proc/net/dev', 'utf8')));
   const now = nowFn || Date.now;
   let state = { last: null, days: {}, since: null };
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (raw && typeof raw === 'object') state = { last: raw.last || null, days: raw.days || {}, since: raw.since || null };
-  } catch {}
-  let lastSaveAt = 0, saveDirty = false;
+  // 主文件损坏/丢失时回退 .bak，计数绝不因重启清零（用户规则：所有数据不能随便清除）
+  for (const f of [file, file + '.bak']) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
+      if (raw && typeof raw === 'object' && raw.days) {
+        state = { last: raw.last || null, days: raw.days || {}, since: raw.since || null };
+        break;
+      }
+    } catch {}
+  }
+  let lastSaveAt = 0, saveDirty = false, persistError = null, persistedAt = null;
   function save() {
     lastSaveAt = now(); saveDirty = false;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = file + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
-      fs.renameSync(tmp, file);
-    } catch {}
+      const data = JSON.stringify(state);
+      for (const target of [file, file + '.bak']) {
+        const tmp = target + '.tmp';
+        const fd = fs.openSync(tmp, 'w', 0o600);
+        try { fs.writeSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        fs.renameSync(tmp, target);
+      }
+      try { const dfd = fs.openSync(path.dirname(file), 'r'); fs.fsyncSync(dfd); fs.closeSync(dfd); } catch {}
+      persistError = null; persistedAt = now();
+    } catch (e) { persistError = String(e && e.message || e).slice(0, 160); }
   }
   function sample() {
     let cur = null;
@@ -161,7 +173,7 @@ function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
     const t = now();
     const today = dayKey(t);
     return {
-      since: state.since,
+      since: state.since, persistedAt, persistError,
       today: sumRange(today, today),
       week: sumRange(weekStartKey(t), today),
       month: sumRange(today.slice(0, 8) + '01', today),
