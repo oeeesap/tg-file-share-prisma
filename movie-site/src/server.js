@@ -552,10 +552,10 @@ ${item.meta && item.meta.cast && item.meta.cast.length ? `<p class="meta">主演
 var CODE=${JSON.stringify(item.code)}, LINES=${linesJson}, AUTO_QUALITY=${JSON.stringify(item.autoQuality || '')};
 var MEDIA_INFO=${JSON.stringify({sizeBytes:item.sizeBytes||0,ext:item.ext||'',codec:item.codec||'',fileName:item.fileName||''}).replace(/</g,'\\u003c')};
 var lineIdx=0; try{var saved=localStorage.getItem('movie-line'); LINES.forEach(function(l,i){if(l.name===saved)lineIdx=i;});}catch(e){}
-var quality=AUTO_QUALITY; try{var mq=localStorage.getItem('movie-quality'); if(mq!==null)quality=mq;}catch(e){}
-// MKV/HEVC 等不兼容文件：别处手动选过的「原画」不能盖掉兼容档（2026-12-20 MKV 一直闪），
-// 否则手机浏览器解不了原画、错误重试连环闪。手动选 720/480 仍尊重。
-if(AUTO_QUALITY==='1080'&&quality==='')quality='1080';
+// 画质按本片自动选开播，不跨片继承保存值（2026-12-20 回归：MKV 手动选过兼容档后，
+// 正常 MP4 也跟着跳兼容版）。正常 MP4 原画开播；MKV/HEVC 兼容档开播。页内手动切换仍有效。
+var quality=AUTO_QUALITY;
+var INCOMPATIBLE=AUTO_QUALITY==='1080';
 var player=videojs('player',{controls:true,poster:${JSON.stringify('/backdrop/'+item.code+'?v=2')},playbackRates:[0.5,0.75,1,1.25,1.5,2],fluid:false,inactivityTimeout:4000,html5:{nativeControlsForTouch:false}});
 try{player.el().querySelector('.vjs-tech').controls=false;}catch(e){} // Video.js 接管后关原生控件防重叠；初始化失败时原生兜底仍可见可播
 player.on('playing',function(){document.body.classList.add('is-playing');});
@@ -775,7 +775,7 @@ fetch('/api/line-traffic',{cache:'no-store'}).then(function(r){return r.json();}
   var cur=lineCapLevel[LINES[lineIdx]&&LINES[lineIdx].name];
   if(cur&&cur.level==='over')showLineToast(LINES[lineIdx].name+' 今日流量已达上限 '+cur.dailyPct+'%，自动选线将避开'+(manualLine?'（手动锁定，按你的选择继续）':''));
   else if(cur&&cur.level==='warn')showLineToast(LINES[lineIdx].name+' 今日流量已用 '+cur.dailyPct+'%，接近上限');
-  if(!manualLine&&cur&&cur.level==='over'){var b=bestUntriedLine();if(b>=0)switchLine(b,'线路流量达上限，自动切到',true);}
+  // 流量上限只影响自动选线候选，不打断正在播的当前线（防开播即被切走的不稳定）
 }).catch(function(){});
 function lineOverCap(i){var l=lineCapLevel[LINES[i]&&LINES[i].name];return !!(l&&l.level==='over');}
 function bestUntriedLine(){
@@ -795,13 +795,17 @@ try{ ${fxScript} }catch(e){ if(window.console)console.error('effects extras fail
 var stallCount=0,lastStallAt=0;
 player.on('waiting',function(){
   var now=Date.now();
-  if(now<switchingUntil||now-lastStallAt<5000)return; lastStallAt=now; stallCount++;
-  if(stallCount===2||stallCount===4){
-    if(now-lastSwitchAt>12000&&switchLine(bestUntriedLine(),'缓冲慢，自动切到'))return;
-    if(stallCount===2){setLatBadgeStatus('缓冲慢，自动重连线路…');applySrc(true);return;}
+  if(now<switchingUntil||now-lastStallAt<8000)return;
+  var vv=player.el().querySelector('video');
+  if(vv&&vv.readyState>=3)return; // 还能播的 waiting 是假卡顿，不计数
+  lastStallAt=now; stallCount++;
+  // 迟滞（2026-12-20 不稳定回归）：切线冷却 30 秒、卡顿 3 次才切，防来回跳
+  if(stallCount===3){
+    if(now-lastSwitchAt>30000&&switchLine(bestUntriedLine(),'缓冲慢，自动切到'))return;
+    setLatBadgeStatus('缓冲慢，自动重连线路…');applySrc(true);return;
   }
-  if(manualLine&&stallCount>=8){showLineToast('当前线路较慢，已按你的选择锁定不自动切换');stallCount=0;return;}
-  if(stallCount>=6){
+  if(manualLine&&stallCount>=10){showLineToast('当前线路较慢，已按你的选择锁定不自动切换');stallCount=0;return;}
+  if(stallCount>=9&&now-lastSwitchAt>60000){
     var order=['','1080','720'],idx=order.indexOf(quality);
     if(idx>=0&&idx<order.length-1){quality=order[idx+1];stallCount=0;
       qBar.querySelectorAll('.chip').forEach(function(c){c.classList.toggle('on',c.textContent===({'':'原画','1080':'兼容档','720':'720p'})[quality]);});
@@ -810,13 +814,14 @@ player.on('waiting',function(){
   }
 });
 var stallResetTimer=null;
-player.on('playing',function(){if(stallResetTimer)return;stallResetTimer=setTimeout(function(){stallResetTimer=null;stallCount=0;},20000);});
+player.on('playing',function(){if(stallResetTimer)return;stallResetTimer=setTimeout(function(){stallResetTimer=null;stallCount=0;},8000);});
 var qBar=document.getElementById('qBar');
 [['','原画'],['1080','兼容档'],['720','720p'],['480','480p']].forEach(function(pair){
   var b=document.createElement('button');b.className='chip'+(pair[0]===quality?' on':'');b.textContent=pair[1];
   b.onclick=function(){ if(pair[0]===quality)return; quality=pair[0]; try{localStorage.setItem('movie-quality',quality);}catch(e){}
     qBar.querySelectorAll('.chip').forEach(function(c){c.classList.remove('on');});b.classList.add('on');
     if(quality!=='1080')setPlayStatus(''); // 原画/其他档播放时不盖兼容版横幅
+    if(quality==='1080'){try{player.muted(false);if(player.volume()===0)player.volume(1);}catch(e){}} // 兼容档 AAC 双声道，防误静音
     applySrc(true); };
   qBar.appendChild(b);
 });
@@ -899,30 +904,44 @@ function pollVariant(){
   tick();
 }
 player.on('playing',function(){playErrCount=0;setPlayStatus('');});
-// 原画有画面没声音（AC3/DTS/EAC3 浏览器不支持，如 02 Episode 2）：播 4 秒后查音轨，
-// 没音轨/音频解码字节为 0 就自动切兼容档（AAC 双声道），不让用户干看默片
+// 原画有画面没声音（AC3/DTS/EAC3 浏览器不支持，如 02 Episode 2）才切兼容档。
+// 2026-12-20 回归修复：正常 MP4（H.264+AAC，AUTO_QUALITY=''）绝不跑无声检测、
+// 绝不自动跳兼容版——audioTracks 为空/音频字节为 0 在部分浏览器缓冲期是假阳性。
+// 只对已知不兼容容器/编码（INCOMPATIBLE）且用户手动切回原画时检测，且要两次
+// 间隔确认、多条件同时成立才切；拿不准只提示手动切，不误跳。
 var audioCheckDone=false;
 player.on('playing',function(){
-  if(audioCheckDone||quality!=='')return; audioCheckDone=true;
-  setTimeout(function(){
+  if(audioCheckDone||quality!==''||!INCOMPATIBLE)return; audioCheckDone=true;
+  var strikes=0;
+  function probe(){
     if(quality!==''||player.paused())return;
     var v=player.el().querySelector('video'); if(!v)return;
-    var noTrack=v.audioTracks&&v.audioTracks.length===0;
-    var noBytes=('webkitAudioDecodedByteCount' in v)&&v.webkitAudioDecodedByteCount===0&&v.currentTime>3;
-    if(noTrack||noBytes){
+    if(v.muted||v.volume===0)return; // 用户自己静音不算无声
+    if(v.readyState<3||v.currentTime<6)return; // 还在缓冲/刚起播，证据不足
+    var hasTrackApi=!!v.audioTracks, noTrack=hasTrackApi&&v.audioTracks.length===0;
+    var hasByteApi=('webkitAudioDecodedByteCount' in v);
+    var noBytes=hasByteApi&&v.webkitAudioDecodedByteCount===0;
+    var silent=(hasTrackApi&&hasByteApi)?(noTrack&&noBytes)
+      :(hasTrackApi?noTrack:(hasByteApi&&v.currentTime>12&&noBytes));
+    if(!silent){strikes=0;return;}
+    strikes++;
+    if(strikes>=2){
       quality='1080'; markQualityChips();
+      try{player.muted(false);if(player.volume()===0)player.volume(1);}catch(e){}
       showLineToast('原画音频浏览器不支持，自动切兼容档（有声音）');
       applySrc(true);
-    }
-  },4000);
+    }else setTimeout(probe,6000); // 第二次确认，防单次假阳性
+  }
+  setTimeout(probe,6000);
 });
 player.on('error',function(){
   lineErrorCount++; playErrCount++;
-  if(quality===''){ // 原画解不了：自动切兼容档，不切线乱闪
+  if(quality===''&&INCOMPATIBLE){ // 不兼容原画解不了：自动切兼容档，不切线乱闪
     quality='1080'; markQualityChips();
     showLineToast('原画浏览器不支持，自动切兼容档');
     applySrc(true); return;
   }
+  if(quality===''){handleLineError();return;} // 正常 MP4 出错是线路问题，换线/重连，不跳兼容版
   if(quality==='1080'){
     // 先分清是兼容版没生成好（404）还是线路问题：查状态，没好就停下等，不重试闪
     fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'})
@@ -972,16 +991,17 @@ function startAutoPing(){
   pingAll(function(results){
   var best=lineIdx,bestMs=Infinity;
   results.forEach(function(r,i){ if(r.ms!==null&&r.ms<bestMs&&!lineOverCap(i)){bestMs=r.ms;best=i;} });
-  // 明显更快且刚开播才切换，避免中途打断
+  // 迟滞：已顺畅开播就不中途切线；只有当前线测不到/很慢且候选快一倍以上才切
   var cur=results[lineIdx]&&results[lineIdx].ms;
-  if(!manualLine&&best!==lineIdx&&player.currentTime()<30&&(cur===null||bestMs<cur*0.7)){
+  if(!manualLine&&best!==lineIdx&&player.currentTime()<15
+    &&(cur===null||(cur>800&&bestMs<cur*0.5))){
     switchLine(best,'自动选最快线路');
   }
   });
 }
-player.one('playing',function(){setTimeout(startAutoPing,1500);});
-setTimeout(startAutoPing,3000); // 没自动播放也测，延迟图标尽快出来
-setInterval(function(){if(document.hidden)return;pingLine();},30000); // 延迟自动监测：当前线路每30秒刷新
+player.one('playing',function(){setTimeout(startAutoPing,8000);}); // 先让首屏缓冲站稳再测速，不抢带宽
+setTimeout(startAutoPing,12000); // 没自动播放也测，延迟图标尽快出来
+setInterval(function(){if(document.hidden)return;pingLine();},60000); // 延迟自动监测：当前线路每60秒刷新
 setInterval(function(){if(document.hidden||!player.paused())return;pingAll(function(){});},120000); // 全线路测速只在暂停时跑，不跟播放抢带宽
 // 播放器下方功能折叠+自动隐藏（用户 2026-12-18 23:16）：默认收起（记住手动展开），
 // 播放中无操作自动收起不挡画面，暂停/结束/点按画面自动展开；正在面板里操作
