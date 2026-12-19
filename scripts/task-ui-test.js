@@ -12,9 +12,13 @@ for (const cls of ['downloading', 'uploading', 'queued', 'paused', 'failed', 'ca
   assert.ok(src.includes('.stbadge.' + cls) || src.includes('.stbadge.failed,.stbadge.cancelled'), '状态徽章 ' + cls);
   assert.ok(src.includes('.row.task-' + cls) || src.includes('.row.task-failed,.row.task-cancelled'), '行左边框 ' + cls);
 }
-// 下载中动态流动 + 脉冲点；排队虚线灰
+// 下载中动态流动 + 脉冲点；排队紫色闪烁；出错红色 XXX
 assert.ok(src.includes('@keyframes pflow'), '下载中进度条流动动画');
+assert.ok(src.includes('.pfill.downloading,.pfill.uploading{background:linear-gradient(90deg,#0284c7,#38bdf8)'), '下载中蓝条不变');
 assert.ok(src.includes('.pfill.queued{') && src.includes('#8b5cf6') && src.includes('qblink'), '排队紫色闪烁动态条');
+assert.ok(src.includes('.pfill.failed{width:100%!important') && src.includes('#dc2626'), '出错红色满条');
+assert.ok(src.includes('.pfill.failed::after{content:"XXX'), '出错进度条带 XXX');
+assert.ok(src.includes("failed:'XXX 出错'") && src.includes("t.status==='failed'?'XXX 出错'"), '出错徽章/标签带 XXX');
 assert.ok(src.includes('.pfill.paused{background:linear-gradient(90deg,#475569'), '暂停灰条');
 assert.ok(src.includes('@keyframes stpulse'), '下载中脉冲点');
 // 排队序号/前面几个/分配线路
@@ -42,4 +46,31 @@ tasks.filter(t => t.status === 'queued')
   .sort((x, y) => new Date(x.createdAt) - new Date(y.createdAt))
   .forEach(t => { byLine[t.assignedWorker] = (byLine[t.assignedWorker] || 0) + 1; queuePos[t.id] = byLine[t.assignedWorker]; });
 assert.deepStrictEqual(queuePos, { a: 1, b: 1, c: 2 }, '排队序号按线计算');
+// 排序模拟：与页面 sortedTasks 同逻辑，正在下载 5 条置顶
+assert.ok(src.includes('const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5}'), '状态排序映射');
+assert.ok(src.includes('const active=sortedTasks.filter'), '活动列表使用排序后任务');
+const taskStatusRank = { downloading: 0, uploading: 0, queued: 1, paused: 2, failed: 3, cancelled: 4, done: 5 };
+const taskLineRank = { was: 0, sin: 1, 'vps-us': 2 };
+const sortTasks = rows => [...rows].sort((a, b) =>
+  ((taskStatusRank[a.status] ?? 6) - (taskStatusRank[b.status] ?? 6))
+  || ((taskLineRank[a.worker || a.assignedWorker] ?? 0) - (taskLineRank[b.worker || b.assignedWorker] ?? 0))
+  || (new Date(a.createdAt || 0) - new Date(b.createdAt || 0))
+  || String(a.id).localeCompare(String(b.id)));
+const mixed = [
+  { id: 'done1', status: 'done', worker: 'was', createdAt: '2026-12-20T00:00:01Z' },
+  { id: 'q-vps', status: 'queued', worker: 'vps-us', createdAt: '2026-12-20T00:00:02Z' },
+  { id: 'd-vps2', status: 'downloading', worker: 'vps-us', createdAt: '2026-12-20T00:00:07Z' },
+  { id: 'failed1', status: 'failed', worker: 'was', createdAt: '2026-12-20T00:00:03Z' },
+  { id: 'd-sin2', status: 'downloading', worker: 'sin', createdAt: '2026-12-20T00:00:06Z' },
+  { id: 'paused1', status: 'paused', worker: 'sin', createdAt: '2026-12-20T00:00:04Z' },
+  { id: 'd-was', status: 'downloading', worker: 'was', createdAt: '2026-12-20T00:00:08Z' },
+  { id: 'q-was', status: 'queued', worker: 'was', createdAt: '2026-12-20T00:00:09Z' },
+  { id: 'd-vps1', status: 'uploading', worker: 'vps-us', createdAt: '2026-12-20T00:00:05Z' },
+  { id: 'd-sin1', status: 'downloading', worker: 'sin', createdAt: '2026-12-20T00:00:05Z' },
+  { id: 'cancelled1', status: 'cancelled', worker: 'was', createdAt: '2026-12-20T00:00:10Z' },
+];
+assert.deepStrictEqual(sortTasks(mixed).map(t => t.id),
+  ['d-was', 'd-sin1', 'd-sin2', 'd-vps1', 'd-vps2', 'q-was', 'q-vps', 'paused1', 'failed1', 'cancelled1', 'done1'],
+  '下载/转存5条置顶，其后排队/暂停/失败/取消/完成，同状态线路+创建时间稳定');
+assert.deepStrictEqual(sortTasks([...mixed].reverse()).map(t => t.id), sortTasks(mixed).map(t => t.id), '输入顺序变化不跳动');
 console.log('TASK_UI_TEST_PASS');

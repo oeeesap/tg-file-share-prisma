@@ -1228,7 +1228,8 @@ small{color:#9db8d6}
 .row.task-downloading,.row.task-uploading{border-left:5px solid #38bdf8;background:rgba(14,116,233,.13)}
 .row.task-queued{border-left:5px solid #a78bfa;background:rgba(139,92,246,.09)}
 .row.task-paused{border-left:5px solid #64748b;opacity:.85}
-.row.task-failed,.row.task-cancelled{border-left:5px solid #ef4444}
+.row.task-failed{border-left:5px solid #ef4444;background:rgba(220,38,38,.12)}
+.row.task-cancelled{border-left:5px solid #ef4444}
 .row.task-done{border-left:5px solid #22c55e}
 .stbadge{display:inline-flex;align-items:center;gap:5px;padding:1px 9px;margin-right:6px;border-radius:999px;font-size:11px;font-weight:800;vertical-align:1px;white-space:nowrap}
 .stbadge.downloading,.stbadge.uploading{color:#e0f2fe;background:linear-gradient(145deg,rgba(2,132,199,.75),rgba(14,165,233,.55));border:1px solid #7dd3fc;box-shadow:0 0 10px rgba(56,189,248,.5)}
@@ -1237,7 +1238,8 @@ small{color:#9db8d6}
 .stbadge.queued{color:#ede9fe;background:linear-gradient(145deg,rgba(109,40,217,.72),rgba(139,92,246,.55));border:1px solid #c4b5fd;box-shadow:0 0 10px rgba(139,92,246,.5);animation:qblink 1.2s ease-in-out infinite}
 @keyframes qblink{0%,100%{filter:brightness(1)}50%{filter:brightness(1.45)}}
 .stbadge.paused{color:#e2e8f0;background:rgba(100,116,139,.35);border:1px solid #94a3b8}
-.stbadge.failed,.stbadge.cancelled{color:#fee2e2;background:rgba(220,38,38,.32);border:1px solid #f87171}
+.stbadge.failed{color:#fff;background:linear-gradient(145deg,rgba(185,28,28,.9),rgba(220,38,38,.72));border:1px solid #fca5a5;box-shadow:0 0 10px rgba(239,68,68,.55);letter-spacing:.06em}
+.stbadge.cancelled{color:#fee2e2;background:rgba(220,38,38,.32);border:1px solid #f87171}
 .stbadge.done{color:#dcfce7;background:rgba(22,163,74,.35);border:1px solid #4ade80}
 /* 正在下载进度条不变（用户定）：原蓝色实条，只改排队为紫色闪烁 */
 .pfill.downloading,.pfill.uploading{background:linear-gradient(90deg,#0284c7,#38bdf8);box-shadow:0 0 10px rgba(56,189,248,.55)}
@@ -1245,7 +1247,10 @@ small{color:#9db8d6}
 .pbar.queued{height:12px;background:rgba(139,92,246,.14);border:1px solid rgba(196,181,253,.65)}
 .pfill.queued{width:100%!important;background:repeating-linear-gradient(45deg,#7c3aed 0 14px,#8b5cf6 14px 28px,#c4b5fd 28px 42px);background-size:60px 100%;box-shadow:0 0 12px rgba(139,92,246,.65);animation:pflow 1s linear infinite,qblink 1.2s ease-in-out infinite}
 .pbar.paused{border:1px solid rgba(148,163,184,.55)}.pfill.paused{background:linear-gradient(90deg,#475569,#94a3b8);box-shadow:none}
-.pbar.failed,.pbar.cancelled{border:1px solid rgba(248,113,113,.55)}
+.pbar.failed{height:14px;background:rgba(127,29,29,.35);border:1px solid #f87171}
+.pfill.failed{width:100%!important;background:repeating-linear-gradient(45deg,#991b1b 0 14px,#dc2626 14px 28px,#f87171 28px 42px);box-shadow:0 0 12px rgba(239,68,68,.65);animation:qblink 1.2s ease-in-out infinite}
+.pfill.failed::after{content:"XXX   XXX   XXX   XXX";display:flex;align-items:center;justify-content:center;height:100%;color:#fff;font-size:10px;line-height:1;font-weight:900;letter-spacing:.18em;text-shadow:0 1px 3px rgba(0,0,0,.65);white-space:nowrap}
+.pbar.cancelled{border:1px solid rgba(248,113,113,.55)}
 .pbar.done{border:1px solid rgba(74,222,128,.5)}
 .plabel{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;font-weight:700}
 .plabel.downloading,.plabel.uploading{color:#7dd3fc}.plabel.queued{color:#c4b5fd}.plabel.paused{color:#a8b8cc}
@@ -1590,7 +1595,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     initFold('fold-odone','odoneHead','odone');
     initFold('fold-recent','recentHead','recentList');
     const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-    const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'❌ 失败',cancelled:'🚫 已取消',paused:'⏸️ 已暂停'};
+    const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'XXX 出错',cancelled:'🚫 已取消',paused:'⏸️ 已暂停'};
     async function loadRecent(){try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
       if(!Array.isArray(rows))return;
       $('recentCnt').textContent=rows.length;
@@ -1621,9 +1626,18 @@ app.get('/', requireAuthPage, async (req, res) => {
           +rrow('','⚙️ 当前服务器其他（找源下载/转存电报等）',rt.other)
           +'<small>'+wm('本周',j.traffic.week)+'；'+wm('本月',j.traffic.month)
           +'。经线路的流量同时经过源站，已含在上方总量里，不重复加；识别从今天上线后开始累计。</small></div>';}
+      // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
+      // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
+      const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
+      const taskLineRank={was:0,sin:1,'vps-us':2};
+      const sortedTasks=[...j.tasks].sort((a,b)=>
+        ((taskStatusRank[a.status]??6)-(taskStatusRank[b.status]??6))
+        ||((taskLineRank[a.worker||a.assignedWorker]??0)-(taskLineRank[b.worker||b.assignedWorker]??0))
+        ||(new Date(a.createdAt||0)-new Date(b.createdAt||0))
+        ||String(a.id).localeCompare(String(b.id)));
       // 排队序号：按分配线路内创建时间排，前面还有几个一目了然
       const queuePos={};{const byLine={};
-        j.tasks.filter(t=>t.status==='queued')
+        sortedTasks.filter(t=>t.status==='queued')
           .sort((a,b)=>new Date(a.createdAt||0)-new Date(b.createdAt||0))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
       const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':'华盛顿线';
@@ -1638,7 +1652,7 @@ app.get('/', requireAuthPage, async (req, res) => {
           :t.status==='downloading'?'⬇️ 正在下载 · '+lineName(t.worker)
           :t.status==='uploading'?'📤 转存中 · '+lineName(t.worker)
           :t.status==='paused'?'⏸️ 已暂停':t.status==='done'?'✅ 已完成'
-          :t.status==='failed'?'❌ 失败':'🚫 已取消')
+          :t.status==='failed'?'XXX 出错':'🚫 已取消')
         +'</span><span>'+Math.round(pct)+'%</span></div>';
       const stBadge='<span class="stbadge '+stCls+'">'
         +(['downloading','uploading'].includes(t.status)?'<i></i>':'')
@@ -1660,9 +1674,9 @@ app.get('/', requireAuthPage, async (req, res) => {
       +(['downloading','queued','uploading','paused'].includes(t.status)?'<option value="cancel">🚫 取消</option>':'')
       +(t.link?'<option value="copy">📋 复制原始地址</option>':'')
       +'<option value="delete">🗑️ 删除任务</option></select></span></div>'};
-      const active=j.tasks.filter(t=>t.status!=='done'),done=j.tasks.filter(t=>t.status==='done');
-      if(!window.__bulkBusy){const rn=j.tasks.filter(t=>['paused','cancelled','failed'].includes(t.status)).length;
-      const pn=j.tasks.filter(t=>['downloading','queued','uploading'].includes(t.status)).length;
+      const active=sortedTasks.filter(t=>t.status!=='done'),done=sortedTasks.filter(t=>t.status==='done');
+      if(!window.__bulkBusy){const rn=sortedTasks.filter(t=>['paused','cancelled','failed'].includes(t.status)).length;
+      const pn=sortedTasks.filter(t=>['downloading','queued','uploading'].includes(t.status)).length;
       const rb=$('resumeAllBtn'),pb=$('pauseAllBtn');
       if(rb){rb.textContent='▶️ 一键全部下载（'+rn+'）';rb.disabled=!rn;}
       if(pb){pb.textContent='⏸️ 一键全部暂停（'+pn+'）';pb.disabled=!pn;}}
