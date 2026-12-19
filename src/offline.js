@@ -687,6 +687,29 @@ module.exports = function createOffline(deps) {
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
     },
+    // 完成通知巡检专用：直接按 done+最近更新查，不走 list(200) 创建时间窗口，
+    // 否则排队任务一多，老完成任务会被挤出前 200，通知永远补不到。
+    async listRecentDone(limit = 200) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT id,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,
+             assigned_worker,worker_id,lease_until,created_at,updated_at,speed_kbs,'' AS link,
+             CASE WHEN stream_state LIKE '{%' THEN (stream_state::jsonb - 'torrentB64')::text ELSE stream_state END AS stream_state
+           FROM offline_tasks
+           WHERE status='done' AND COALESCE(share_code,'')<>''
+             AND updated_at > NOW() - INTERVAL '7 days'
+           ORDER BY updated_at ASC LIMIT $1`, limit).catch(() => []);
+        return rows.map(r => ({ id: r.id, link: '', kind: r.kind, name: r.name,
+          size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
+          progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
+          mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
+          chunkCount: Number(r.chunk_count || 0), chunksJson: '', _light: true,
+          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at, speedKbs: Number(r.speed_kbs || 0) }));
+      }
+      return [...memTasks.values()].filter(t => t.status === 'done' && t.shareCode)
+        .sort((a, b) => new Date(a.updatedAt || a.createdAt) - new Date(b.updatedAt || b.createdAt)).slice(0, limit);
+    },
     async get(id) {
       const prisma = getPrisma();
       if (prisma) {
@@ -1585,17 +1608,16 @@ module.exports = function createOffline(deps) {
     // 完成处再发✅、重启再补发，一次完成收到多条，2026-12-16 实测）
     return row;
   }
-  // ---------- 完成通知只发一条（幂等） ----------
-  // 旧版重复根因（2026-12-16 实测一次完成收到多条）：
-  // 1) 转存处发📥、完成处发✅，本身就是两条；
-  // 2) aria2/fetch/ed2k 路径发完不打 notifiedDone 标记，重启补发再发一条；
-  // 3) 标记写库失败被吞错（update/saveStreamState 都 catch 掉），下次重启再补发；
-  // 4) 标记基于内存旧 streamState 整段覆盖，可能冲掉/被冲掉。
-  // 新版：所有完成路径统一走 notifyDoneOnce——先 CAS 抢占落库（notifyState=claiming），
-  // 抢到才发送，发送成功再 CAS 确认（sent）；发送失败释放抢占，补发/重试可再发一次；
-  // 抢占后进程崩溃的，抢占过期（5 分钟）后补发一次。已确认 sent 的永不再发。
+  // ---------- 完成通知：双私聊都确认才算 sent（幂等） ----------
+  // 2026-12-20 05:19 实测又丢 5 条：旧版只确认第一个 target 就标 sent，
+  // 第二机器人副本 fire-and-forget 吞错；target 若落到频道/群，主私聊甚至
+  // 根本没发，health 还显示 pending=0。新版把主机器人私聊 + 第二机器人
+  // 私聊都列为必需目标，逐个 await、逐个把 ok/messageId/error 落库，
+  // 任一必需私聊失败绝不标 sent，巡检/重试只补失败的那个，不重复已成功的。
+  // 地址频道是可选副本，同样记录结果，但不阻塞双私聊确认。
   const NOTIFY_CLAIM_TTL_MS = 5 * 60 * 1000;
-  const NOTIFY_KEYS = ['notifyState', 'notifyClaimAt', 'notifiedDone', 'notifiedDoneAt'];
+  const NOTIFY_KEYS = ['notifyState', 'notifyClaimAt', 'notifiedDone', 'notifiedDoneAt',
+    'notifyTargets', 'notifyResend20261220StartedAt', 'notifyResend20261220At', 'backlogResentAt'];
   const notifyInFlight = new Set();
   const notifySentLocal = new Set();
   const sleepMs = ms => new Promise(r => setTimeout(r, ms));
@@ -1603,6 +1625,48 @@ module.exports = function createOffline(deps) {
     : st.notifyState === 'claiming' ? 'claiming' : '';
   const claimFresh = st => notifyStateOf(st) === 'claiming'
     && Date.now() - (Number(st.notifyClaimAt) || 0) < NOTIFY_CLAIM_TTL_MS;
+  const isPrivateNotifyId = id => {
+    if (id == null || id === '') return false;
+    const v = String(id);
+    if (v.startsWith('bot2:')) return /^\d+$/.test(v.slice(5));
+    if (/^-?\d+$/.test(v)) return !v.startsWith('-'); // 负数是频道/群，不是私聊
+    return true; // 测试/非数字别名按私聊处理
+  };
+  function requiredNotifyTargets(source) {
+    const targets = [];
+    const add = (label, id) => {
+      if (id == null || id === '' || targets.some(t => String(t.id) === String(id))) return;
+      targets.push({ label, id });
+    };
+    const main = notifyId(null);
+    if (isPrivateNotifyId(main)) add('main', main);
+    const bot2 = deps.getBot2NotifyChatId ? deps.getBot2NotifyChatId() : null;
+    if (bot2) add('bot2', bot2);
+    // 来源是另一个私聊时也必须回它；来源是频道/群时不拿它冒充私聊确认。
+    if (isPrivateNotifyId(source)) add(String(source).startsWith('bot2:') ? 'bot2' : 'source', source);
+    if (!targets.length && addressChatId()) add('address', addressChatId());
+    return targets;
+  }
+  const notifyTargetsComplete = (st, targets) => {
+    const got = st.notifyTargets || {};
+    return targets.length > 0 && targets.every(t => got[t.label]?.ok);
+  };
+  // 已标 sent 的只看明确失败记录：第二机器人后来才配置时，不能把历史完成
+  // 全补发一遍；发送当时失败的会落 ok:false，巡检据此只补那个。
+  const notifyTargetsFailed = (st, targets) => {
+    const got = st.notifyTargets || {};
+    return targets.some(t => got[t.label] && !got[t.label].ok);
+  };
+  function noteNotifyResult(task, results, complete) {
+    const entry = { at: new Date().toISOString(), task: String(task.id).slice(-6),
+      shareCode: task.shareCode || null, complete,
+      targets: Object.fromEntries(Object.entries(results).map(([k, v]) =>
+        [k, { ok: !!v.ok, messageId: v.messageId || null, error: v.error || null }])) };
+    const prev = state.notifyBacklog || { pending: 0, oldestMin: 0, lastSweepAt: null, lastSent: 0 };
+    state.notifyBacklog = { ...prev, lastResults: [entry, ...(prev.lastResults || [])].slice(0, 10),
+      lastError: complete ? null : entry };
+    console.log('完成通知结果', task.name, JSON.stringify(entry.targets), complete ? '双私聊确认' : '未确认待重试');
+  }
   // 基于库里最新 streamState 合并修改并 CAS 落库；mutate 返回 'skip' 表示不用写。
   async function transitionNotifyState(task, mutate) {
     for (let a = 0; a < 4; a++) {
@@ -1619,27 +1683,35 @@ module.exports = function createOffline(deps) {
     }
     return { ok: false, skipped: false };
   }
-  const claimDoneNotify = task => transitionNotifyState(task, st => {
-    if (notifyStateOf(st) === 'sent' || claimFresh(st)) return 'skip';
+  const claimDoneNotify = (task, targets) => transitionNotifyState(task, st => {
+    if (claimFresh(st)) return 'skip';
+    // 旧版 sent 且没有逐目标记录：默认已发，避免升级后把历史完成全重发；
+    // 新版 sent 但必需目标不全（或新加了第二机器人）：重新抢占只补缺的。
+    if (notifyStateOf(st) === 'sent' && !notifyTargetsFailed(st, targets)) return 'skip';
     st.notifyState = 'claiming'; st.notifyClaimAt = Date.now(); delete st.notifiedDone;
   });
-  const confirmDoneNotify = task => transitionNotifyState(task, st => {
-    if (notifyStateOf(st) === 'sent') return 'skip';
+  const recordNotifyTarget = (task, label, result) => transitionNotifyState(task, st => {
+    st.notifyTargets = { ...(st.notifyTargets || {}), [label]: result };
+  });
+  const confirmDoneNotify = (task, results) => transitionNotifyState(task, st => {
+    st.notifyTargets = { ...(st.notifyTargets || {}), ...results };
     st.notifyState = 'sent'; st.notifiedDone = true; st.notifiedDoneAt = Date.now();
     delete st.notifyClaimAt;
   });
-  const releaseDoneNotify = task => transitionNotifyState(task, st => {
-    if (notifyStateOf(st) !== 'claiming') return 'skip';
+  const releaseDoneNotify = (task, results) => transitionNotifyState(task, st => {
+    if (results) st.notifyTargets = { ...(st.notifyTargets || {}), ...results };
+    if (notifyStateOf(st) !== 'claiming') return results ? undefined : 'skip';
     delete st.notifyState; delete st.notifyClaimAt;
   });
   async function notifyDoneOnce(task, text, chatId, attempt = 0) {
     if (WORKER_MODE) return false; // 第二线只下载转存写账本，完成通知华盛顿统一发（防双发）
-    const target = chatId || persistedNotify(task) || notifyId(null) || addressChatId();
-    if (!target || !task || !task.id) return false; // 没配置通知对象就不抢占，留待补发
-    if (notifySentLocal.has(task.id) || notifyInFlight.has(task.id)) return false;
+    const source = chatId || persistedNotify(task) || null;
+    const targets = requiredNotifyTargets(source);
+    if (!targets.length || !task || !task.id) return false; // 没必需私聊就不抢占，留待补发
+    if (notifyInFlight.has(task.id)) return false;
     notifyInFlight.add(task.id);
     try {
-      const claim = await claimDoneNotify(task);
+      const claim = await claimDoneNotify(task, targets);
       if (!claim.ok) {
         if (!claim.skipped) {
           console.error('完成通知抢占落库失败，稍后重试（不先发，防重启重复）', task.name);
@@ -1647,25 +1719,37 @@ module.exports = function createOffline(deps) {
         }
         return false;
       }
-      const sent = await tgSend(target, text).catch(() => null);
-      if (sent?.ok) {
-        // 同步一份到地址频道：不 await 阻塞确认落库，失败不重试整条
-        // （私聊已发成功，重试会让私聊重复；地址频道漏一条可看私聊补）
-        notifyAddress(text, target).catch(() => {});
-        // 双发备份：主机器人和第二入口(xlooop)都收一份完成地址，哪个入口发的都一样
-        // （2026-12-18 用户：主机器人收到、xlooop 没收到）。副本失败不重试整条，防主发重复。
-        const bot2Target = deps.getBot2NotifyChatId ? deps.getBot2NotifyChatId() : null;
-        const copyTo = String(target).startsWith('bot2:') ? notifyId(null)
-          : (bot2Target && String(bot2Target) !== String(target) ? bot2Target : null);
-        if (copyTo) tgSend(copyTo, text).catch(() => {});
+      const results = { ...(claim.state?.notifyTargets || {}) };
+      for (const target of targets) {
+        if (results[target.label]?.ok) continue; // 已确认的私聊绝不重发
+        const sent = await tgSend(target.id, text).catch(e => ({ ok: false, error: e.message }));
+        results[target.label] = sent?.ok
+          ? { ok: true, at: Date.now(), messageId: sent.result?.message_id || null }
+          : { ok: false, at: Date.now(), error: String(sent?.error || sent?.description || '发送失败').slice(0, 200) };
+        const rec = await recordNotifyTarget(task, target.label, results[target.label]);
+        if (!rec.ok && !rec.skipped)
+          console.error('完成通知单目标结果落库失败', task.name, target.label, results[target.label].ok ? '已发' : '未发');
+      }
+      // 地址频道可选副本：await 并记录，失败不拖双私聊，但不再静默吞掉。
+      const addr = addressChatId();
+      if (addr && !targets.some(t => String(t.id) === String(addr)) && !results.address?.ok) {
+        const sent = await notifyAddress(text, null).catch(() => false);
+        results.address = sent === true || sent?.ok
+          ? { ok: true, at: Date.now(), messageId: sent?.result?.message_id || null }
+          : { ok: false, at: Date.now(), error: '地址频道发送失败' };
+        await recordNotifyTarget(task, 'address', results.address).catch(() => {});
+      }
+      const complete = targets.every(t => results[t.label]?.ok);
+      noteNotifyResult(task, results, complete);
+      if (complete) {
         notifySentLocal.add(task.id);
-        const confirmed = await confirmDoneNotify(task);
+        const confirmed = await confirmDoneNotify(task, results);
         if (!confirmed.ok && !confirmed.skipped)
-          console.error('完成通知已发但确认标记落库失败，抢占过期后可能补发一条', task.name);
+          console.error('完成通知双私聊已发但确认标记落库失败，巡检会按逐目标记录补确认不重发', task.name);
         return true;
       }
-      await releaseDoneNotify(task);
-      console.error('完成通知发送失败，已释放抢占，稍后重试/重启补发', task.name);
+      await releaseDoneNotify(task, results);
+      console.error('完成通知必需私聊未全成功，已保留逐目标结果，稍后只补失败的', task.name);
       scheduleNotifyRetry(task, text, chatId, attempt);
       return false;
     } finally { notifyInFlight.delete(task.id); }
@@ -1675,15 +1759,18 @@ module.exports = function createOffline(deps) {
     const timer = setTimeout(() => notifyDoneOnce(task, text, chatId, attempt + 1).catch(() => {}), 60000);
     if (timer.unref) timer.unref();
   }
-  // 完成通知防丢（重要：没地址全完蛋，2026-12-19 用户强调）：
-  // 新加坡/美国线完成靠华盛顿巡检补发。旧版每轮只补最新一条、其余直接标记
-  // sent，多条同时完成时其余地址被吞（2026-12-19 下午实测三点后没收到分享）。
-  // 新版：巡检每分钟扫，7 天内未确认 sent 的全部逐条补发（间隔防电报限流），
-  // 发送失败保留未标记、下一轮继续重试，永不静默标记丢弃；积压超 10 分钟告警。
-  // 一次性积压补发：2026-12-19 15:00–20:10（北京时间）完成的任务旧版可能已
-  // 误标记 sent，窗口内逐条补发一次（backlogResentAt 防重复），窗口外不受影响。
-  const NOTIFY_BACKLOG_FROM = Date.parse('2026-12-19T07:00:00Z');
-  const NOTIFY_BACKLOG_TO = Date.parse('2026-12-19T12:10:00Z');
+  // 完成通知防丢（重要：没地址全完蛋）：巡检每分钟按 done 最近 7 天查，
+  // 未确认/必需私聊不全的全部逐条补发；失败保留逐目标结果下一轮只补缺的。
+  // 一次性补发 2026-12-20 05:19 用户圈出的 5 条（旧版误标 sent、双私聊都没收到）：
+  // 按文件名片段精确匹配、每片段只取最新一条，notifyResend20261220At 防重复。
+  const NOTIFY_RESEND_20261220 = [
+    /The\.Institute\.S02E04/i, /16\.Episode\.16/i, /Lanterns\.1x02/i,
+    /Lanterns\.1x01/i, /^19[ ._-].*2160p/i,
+  ];
+  const resend20261220Key = t => {
+    const i = NOTIFY_RESEND_20261220.findIndex(re => re.test(String(t.name || '')));
+    return i < 0 ? null : i;
+  };
   let resendTimer = null;
   let resendRunning = false;
   let lastNotifyAlertAt = 0;
@@ -1691,61 +1778,78 @@ module.exports = function createOffline(deps) {
     if (resendRunning) return;
     resendRunning = true;
     try {
-      const tasks = await taskStore.list(200).catch(() => []);
+      const tasks = await taskStore.listRecentDone(200).catch(() => []);
       const doneAt = t => new Date(t.updatedAt || t.createdAt).getTime() || 0;
+      // 每片段只留最新一条，避免同名重复任务把补发刷成多条。
+      const exactByKey = new Map();
+      for (const t of tasks) {
+        const k = resend20261220Key(t);
+        if (k == null) continue;
+        const prev = exactByKey.get(k);
+        if (!prev || doneAt(t) > doneAt(prev)) exactByKey.set(k, t);
+      }
+      const exactIds = new Set([...exactByKey.values()].map(t => t.id));
       const pending = tasks.filter(t => {
         if (t.status !== 'done' || !t.shareCode) return false;
         const st = parseJsonSafe(t.streamState, {});
-        const inBacklogWindow = doneAt(t) >= NOTIFY_BACKLOG_FROM && doneAt(t) <= NOTIFY_BACKLOG_TO
-          && !st.backlogResentAt;
-        if (inBacklogWindow) return true;
-        return notifyStateOf(st) !== 'sent' && Date.now() - doneAt(t) < 7 * 24 * 3600 * 1000;
-      }).sort((a, b) => doneAt(a) - doneAt(b)); // 按完成先后补发
+        if (exactIds.has(t.id) && !st.notifyResend20261220At) return true;
+        if (Date.now() - doneAt(t) >= 7 * 24 * 3600 * 1000) return false;
+        if (notifyStateOf(st) !== 'sent') return true;
+        // 新版已标 sent 但必需私聊记录不全：仍算积压，只补缺的那个。
+        return notifyTargetsFailed(st, requiredNotifyTargets(persistedNotify(t)));
+      }).sort((a, b) => doneAt(a) - doneAt(b));
+      const prevBacklog = state.notifyBacklog || {};
       state.notifyBacklog = { pending: pending.length,
         oldestMin: pending.length ? Math.round((Date.now() - doneAt(pending[0])) / 60000) : 0,
-        lastSweepAt: new Date().toISOString(), lastSent: state.notifyBacklog?.lastSent || 0 };
+        lastSweepAt: new Date().toISOString(), lastSent: prevBacklog.lastSent || 0,
+        lastResults: prevBacklog.lastResults || [], lastError: prevBacklog.lastError || null,
+        resend20261220: { matched: exactIds.size,
+          done: [...exactByKey.values()].filter(t => parseJsonSafe(t.streamState, {}).notifyResend20261220At).length } };
       if (!pending.length) return;
-      if (!notifyId(null) && !addressChatId()) {
-        console.log('有未通知的完成任务', pending.length, '条，但通知对象未配置，暂不标记');
+      if (!requiredNotifyTargets(null).length) {
+        console.log('有未通知的完成任务', pending.length, '条，但必需私聊未配置，暂不标记');
         return;
       }
       let waitMs = 0, sentNow = 0;
       for (const t of pending) {
         const st = parseJsonSafe(t.streamState, {});
-        if (claimFresh(st)) { // 刚抢占，可能正在发送或刚崩溃，等过期再决定
+        if (claimFresh(st)) {
           waitMs = Math.max(waitMs, NOTIFY_CLAIM_TTL_MS - (Date.now() - (Number(st.notifyClaimAt) || 0)) + 5000);
           continue;
         }
-        const inBacklogWindow = doneAt(t) >= NOTIFY_BACKLOG_FROM && doneAt(t) <= NOTIFY_BACKLOG_TO
-          && !st.backlogResentAt;
-        if (inBacklogWindow && notifySentLocal.has(t.id)) {
-          // 本进程已亲自发过这条，不用补发，只打标记防重复
-          await transitionNotifyState(t, s => { s.backlogResentAt = Date.now(); });
+        const exact = exactIds.has(t.id) && !st.notifyResend20261220At;
+        if (exact && st.notifyResend20261220StartedAt
+            && notifyStateOf(st) === 'sent'
+            && notifyTargetsComplete(st, requiredNotifyTargets(persistedNotify(t)))) {
+          // 上轮双私聊已确认、只差补发标记落库：补标记即可，绝不重发。
+          await transitionNotifyState(t, s => { s.notifyResend20261220At = Date.now(); });
+          sentNow++;
           continue;
         }
-        if (inBacklogWindow && notifyStateOf(st) === 'sent') {
-          // 误标记 sent 的积压：先清标记再走正常抢占发送，成功后打补发标记
+        if (exact && !st.notifyResend20261220StartedAt) {
+          // 一次性补发：清旧 sent/逐目标记录后双私聊重发；StartedAt 防崩溃后整批重刷。
           await transitionNotifyState(t, s => {
-            delete s.notifyState; delete s.notifiedDone; delete s.notifiedDoneAt;
+            s.notifyResend20261220StartedAt = Date.now();
+            delete s.notifyState; delete s.notifiedDone; delete s.notifiedDoneAt; delete s.notifyTargets;
           });
+          notifySentLocal.delete(t.id);
         }
         const ok = await notifyDoneOnce(t,
           `✅ 离线下载完成：${t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`, persistedNotify(t));
-        console.log('补发完成通知', t.name, ok ? '成功' : '未发（发送失败，下一轮继续重试）');
+        console.log('补发完成通知', t.name, ok ? '双私聊成功' : '未全成功（下一轮只补失败私聊）');
         if (ok) {
           sentNow++;
-          if (inBacklogWindow) await transitionNotifyState(t, s => { s.backlogResentAt = Date.now(); });
+          if (exact) await transitionNotifyState(t, s => { s.notifyResend20261220At = Date.now(); });
         }
         await sleepMs(1200); // 逐条间隔，防电报限流把整批打失败
       }
       state.notifyBacklog.lastSent = sentNow;
-      // 积压告警：还有未发且最老超 10 分钟，每小时最多告警一次
       const still = pending.length - sentNow;
       if (still > 0 && state.notifyBacklog.oldestMin >= 10
         && Date.now() - lastNotifyAlertAt > 3600 * 1000 && notifyId(null)) {
         lastNotifyAlertAt = Date.now();
         await tgSend(notifyId(null),
-          `⚠️ 完成通知积压：还有 ${still} 条下载完成地址没发出去（最老已等 ${state.notifyBacklog.oldestMin} 分钟），后台每分钟自动重试补发，地址在面板「已下载完成」里也能看到。`).catch(() => {});
+          `⚠️ 完成通知积压：还有 ${still} 条下载完成地址没双私聊确认（最老已等 ${state.notifyBacklog.oldestMin} 分钟），后台每分钟自动只补失败的私聊，地址在面板「已下载完成」里也能看到。`).catch(() => {});
       }
       if (waitMs && !resendTimer) {
         resendTimer = setTimeout(() => { resendTimer = null; resendLostDoneNotifications().catch(() => {}); }, waitMs);

@@ -475,13 +475,16 @@ async function tgSend(chatId, text, replyTo) {
   // bot2:<id> 是第二入口机器人私聊：完成/失败通知用它的 token 发回去
   const viaBot2 = isBot2ChatId(chatId);
   const realChatId = stripBot2ChatId(chatId);
+  let lastError = '无响应';
   for (let a = 0; a < 3; a++) {
     const j = await (viaBot2 ? tg2 : tg)('sendMessage', { chat_id: realChatId, text, reply_to_message_id: replyTo, disable_web_page_preview: true }).catch(e => ({ ok: false, description: e.message }));
     if (j?.ok) return j;
-    console.error('tgSend 失败', a + 1, j?.description || '无响应');
+    lastError = j?.description || '无响应';
+    console.error('tgSend 失败', a + 1, lastError);
     await new Promise(r => setTimeout(r, 2000 * (a + 1)));
   }
-  return null;
+  // 带回失败原因供完成通知逐目标落库/health 诊断，不能只回 null 被吞。
+  return { ok: false, error: lastError };
 }
 // webhook 必须绑到当前实例域名：换实例/重启恢复配置后若不重绑，机器人消息还会发到旧实例
 // （2026-12-16 实测：新实例 setup 保存时 BOT_TOKEN 还没从 Prisma 恢复，webhook 没绑，机器人一直回旧实例的错）

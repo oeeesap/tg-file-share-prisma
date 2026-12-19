@@ -17,6 +17,7 @@ const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'tgfs-notify-'));
 const sent = [];
 let sendOk = true;
 let bot2Target = null;
+let failChatId = null;
 const deps = {
   DATA_DIR, MAX_MB: 2048, CHUNK_BYTES: 4 * 1024 * 1024,
   fmtSize: n => (Number(n) / 1048576).toFixed(1) + 'MB',
@@ -25,7 +26,7 @@ const deps = {
   sendChunkToTelegram: async () => { throw new Error('unused'); },
   notifyStorageAddress: async () => { throw new Error('离线路径不应再发📥地址消息'); },
   tgSend: async (chatId, text) => {
-    if (!sendOk) return null;
+    if (!sendOk || chatId === failChatId) return { ok: false, error: '模拟失败' };
     sent.push({ chatId, text });
     return { ok: true };
   },
@@ -131,7 +132,7 @@ const stateOf = async id => JSON.parse((await taskStore.get(id)).streamState || 
   assert.strictEqual(await notifyDoneOnce(t7, '✅ 完成7', null), true);
   await new Promise(r => setTimeout(r, 50));
   assert.strictEqual(sent.length, 8, 'xlooop 主发 + 主机器人副本');
-  assert.strictEqual(sent[6].chatId, 'bot2:999', '应发回 xlooop 私聊');
+  assert.deepStrictEqual(sent.slice(6, 8).map(x => x.chatId), ['owner-chat', 'bot2:999'], '主+xlooop 双私聊');
   assert.strictEqual((await stateOf(t7.id)).notifyChatId, 'bot2:999', '标记合并不能冲掉通知目标');
   console.log('7. bot2 通知目标落库 ok');
 
@@ -144,8 +145,56 @@ const stateOf = async id => JSON.parse((await taskStore.get(id)).streamState || 
   const t9 = await makeDoneTask({ notifyChatId: 'bot2:999' });
   assert.strictEqual(await notifyDoneOnce(t9, '✅ 完成9', null), true);
   await new Promise(r => setTimeout(r, 50));
-  assert.deepStrictEqual(sent.slice(10).map(x => x.chatId), ['bot2:999', 'owner-chat']);
+  assert.deepStrictEqual(sent.slice(10).map(x => x.chatId), ['owner-chat', 'bot2:999']);
   console.log('8. 主+xlooop 双发 ok');
+
+  // 9. 第二私聊失败：不得标 sent；重试只补 bot2，主私聊不重复
+  const before9 = sent.length;
+  const t10 = await makeDoneTask({});
+  failChatId = 'bot2:999';
+  assert.strictEqual(await notifyDoneOnce(t10, '✅ 完成10', 'owner-chat'), false);
+  let st10 = await stateOf(t10.id);
+  assert.notStrictEqual(st10.notifyState, 'sent', 'bot2 失败不得标 sent');
+  assert.strictEqual(st10.notifyTargets.main.ok, true);
+  assert.strictEqual(st10.notifyTargets.bot2.ok, false);
+  failChatId = null;
+  assert.strictEqual(await notifyDoneOnce(t10, '✅ 完成10', 'owner-chat'), true);
+  assert.deepStrictEqual(sent.slice(before9).map(x => x.chatId), ['owner-chat', 'bot2:999'],
+    '重试只补失败的 bot2，主私聊不重复');
+  st10 = await stateOf(t10.id);
+  assert.strictEqual(st10.notifyState, 'sent');
+  assert.strictEqual(st10.notifyTargets.bot2.ok, true);
+  console.log('9. bot2 失败不标 sent、只补失败目标 ok');
+
+  // 10. 来源落到频道（负数 id）：频道不能冒充私聊确认，必须双私聊都发
+  const before10 = sent.length;
+  const t11 = await makeDoneTask({ notifyChatId: '-100123456' });
+  assert.strictEqual(await notifyDoneOnce(t11, '✅ 完成11', null), true);
+  assert.deepStrictEqual(sent.slice(before10).map(x => x.chatId), ['owner-chat', 'bot2:999'],
+    '频道来源也要双私聊');
+  console.log('10. 频道来源双私聊 ok');
+
+  // 11. 2026-12-20 圈出的 5 条：旧 sent 也一次性双私聊补发，之后不重复
+  const names = ['The.Institute.S02E04.1080p.mp4', '16.Episode.16.1080p.mkv',
+    'Lanterns.1x02.1080p.mkv', 'Lanterns.1x01.1080p.mkv', '19 2160p.HD.mkv'];
+  const exactTasks = [];
+  for (const name of names) {
+    const t = await makeDoneTask({ notifyState: 'sent', notifiedDone: true });
+    await taskStore.update(t.id, { name });
+    exactTasks.push(t);
+  }
+  const before11 = sent.length;
+  await resendLostDoneNotifications();
+  assert.strictEqual(sent.length - before11, 10, '5 条各双私聊补发');
+  for (const t of exactTasks) {
+    const st = await stateOf(t.id);
+    assert.ok(st.notifyResend20261220At, '补发标记落库');
+    assert.strictEqual(st.notifyTargets.main.ok, true);
+    assert.strictEqual(st.notifyTargets.bot2.ok, true);
+  }
+  await resendLostDoneNotifications();
+  assert.strictEqual(sent.length - before11, 10, '补发后不重复');
+  console.log('11. 2026-12-20 五条一次性补发 ok');
 
   console.log('notify-dedupe-test 全部通过，共发送', sent.length, '条');
 })().catch(e => { console.error(e); process.exit(1); });
