@@ -1286,9 +1286,7 @@ const server = http.createServer(async (req, res) => {
       const q = String(url.searchParams.get('q') || '').trim().slice(0, 60);
       const { err, items, works } = await worksAndItems();
       let shownWorks = works;
-      if (q) { const n = q.toLowerCase(); shownWorks = works.filter(w =>
-        w.title.toLowerCase().includes(n) || (w.meta && (w.meta.originalTitle || '').toLowerCase().includes(n)) ||
-        w.versions.some(v => v.fileName.toLowerCase().includes(n))); }
+      if (q) shownWorks = movieSite.searchWorks(works, q);
       return send(req, res, 200, 'text/html; charset=utf-8',
         movieSite.renderCinemaPage({ items, works: shownWorks, heroWork: automation.pickHero(works), logo: LOGO, cat, q, sourceBase: SOURCE_BASE, notice: err }),
         { 'Cache-Control': 'private, no-cache' });
@@ -1328,7 +1326,7 @@ const server = http.createServer(async (req, res) => {
     const detailM = p.match(/^\/detail\/([A-Za-z0-9_-]+)$/);
     if (detailM) {
       const { works } = await worksAndItems();
-      const work = works.find(w => w.id === detailM[1]);
+      const work = works.find(w => w.id === detailM[1] || (w.codes || []).includes(detailM[1]) || (w.primary && w.primary.code === detailM[1]));
       if (!work) return send(req, res, 404, 'text/html; charset=utf-8', shell('没找到', '<div class="card"><p>这部片不在片库里了。</p><p><a href="/">回影视站</a></p></div>'));
       return send(req, res, 200, 'text/html; charset=utf-8',
         movieSite.renderDetailPage({ work, logo: LOGO, sourceBase: SOURCE_BASE }),

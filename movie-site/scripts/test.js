@@ -215,3 +215,21 @@ for(const k of ['filterPanel','分类：','类型：','地区：','年代：','d
   assert(fhtml.includes(k),'filter missing: '+k);
 new vm.Script(fhtml.slice(fhtml.indexOf('<script>')+8,fhtml.lastIndexOf('</script>')));
 console.log('FILTER_TEST_PASS');
+
+// 搜索精准+详情 id 不丢失（2026-12-19 搜索结果点进 /detail/ not found）
+const sw=[
+ {id:'W1',cat:'movie',title:'沙丘2',year:'2024',primary:{code:'C1',fileName:'沙丘2.Dune.Part.Two.2024.mkv'},versions:[{code:'C1',fileName:'沙丘2.Dune.Part.Two.2024.mkv'}],meta:{originalTitle:'Dune: Part Two',rating:8.2,cast:['提莫西'],genres:['科幻']},episodeCount:0},
+ {id:'W2',cat:'movie',title:'沙漠之花',year:'2009',primary:{code:'C2',fileName:'沙漠之花.mkv'},versions:[{code:'C2',fileName:'沙漠之花.mkv'}],meta:{originalTitle:'Desert Flower'},episodeCount:0},
+ {id:'W3',cat:'series',title:'奇思妙探',year:'2024',primary:{code:'C3',fileName:'奇思妙探.S04E08.mkv'},versions:[{code:'C3',fileName:'奇思妙探.S04E08.mkv'}],meta:{originalTitle:'Elsbeth'},episodeCount:1},
+];
+assert.deepStrictEqual(m.searchWorks(sw,'沙丘').map(w=>w.id),['W1']);
+assert.deepStrictEqual(m.searchWorks(sw,'Dune Part').map(w=>w.id),['W1']);
+assert.deepStrictEqual(m.searchWorks(sw,'elsbeth').map(w=>w.id),['W3']);
+assert.deepStrictEqual(m.searchWorks(sw,'不存在的片').map(w=>w.id),[]);
+const shtml=m.renderCinemaPage({items:[{code:'C1',fileName:'x.mkv',title:'沙丘2',kind:'video'}],works:m.searchWorks(sw,'沙丘'),logo:'data:,',q:'沙丘',sourceBase:'https://example.invalid'});
+assert(shtml.includes('href="/detail/W1"'),'search card detail id kept');
+assert(!shtml.includes('href="/detail/"'),'search card must not lose detail id');
+assert(!shtml.includes('奇思妙探'),'search results only relevant works');
+const ehtml=m.renderCinemaPage({items:[],works:[],logo:'data:,',q:'不存在的片',sourceBase:'https://example.invalid'});
+assert(ehtml.includes('0 个结果')&&ehtml.includes('没找到相关片子'),'empty search state');
+console.log('SEARCH_TEST_PASS');

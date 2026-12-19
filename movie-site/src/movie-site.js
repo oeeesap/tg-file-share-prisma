@@ -130,6 +130,46 @@ function filterFacets(workList){
   return {cats,genres,regions,years};
 }
 
+
+// ---------- 精准搜索：标题/原名/文件名优先，相关度排序 ----------
+function normSearch(s){return String(s||'').normalize('NFKC').toLowerCase().replace(/[\s\-_·:：,，.。!！?？'"“”‘’()（）\[\]【】\/\\|]+/g,'');}
+function isSubseq(q,t){let i=0;for(const ch of t){if(ch===q[i])i++;if(i>=q.length)return true;}return i>=q.length;}
+function searchWorks(workList,q){
+  const raw=String(q||'').trim(); if(!raw)return workList.slice();
+  const nq=normSearch(raw); if(!nq)return [];
+  const tokens=raw.toLowerCase().split(/[\s\-_·:：,，.。\/\\|]+/).map(normSearch).filter(Boolean);
+  const scored=[];
+  for(const w of workList||[]){
+    const meta=w.meta||{};
+    const fields=[
+      [normSearch(w.title),70],[normSearch(meta.title),70],[normSearch(meta.originalTitle),55],
+      ...((w.versions||[]).map(v=>[normSearch(v.fileName),38])),
+      [normSearch(w.primary&&w.primary.fileName),38],
+      [normSearch((meta.cast||[]).join(' ')),22],
+      [normSearch((meta.genres||[]).join(' ')),14],
+      [normSearch(w.year),18],
+      ...(nq.length>=3?[[normSearch(meta.overview),6]]:[]),
+    ].filter(([t])=>t);
+    const combined=fields.map(f=>f[0]).join(' ');
+    let score=0;
+    for(const [t,weight] of fields){
+      if(t===nq)score=Math.max(score,weight+80);
+      else if(t.startsWith(nq))score=Math.max(score,weight+45);
+      else if(t.includes(nq))score=Math.max(score,weight+25);
+    }
+    if(tokens.length>1){
+      if(!tokens.every(t=>combined.includes(t)))continue;
+      score+=35+tokens.reduce((a,t)=>a+(fields.some(([f])=>f.includes(t))?8:0),0);
+    }else if(!score){
+      // 模糊子序列只作兜底（如漏字/顺序略差），排在精确包含之后
+      if(nq.length>=2&&fields.slice(0,6).some(([t])=>isSubseq(nq,t)))score=12;
+      else continue;
+    }
+    if(score)scored.push({w,score});
+  }
+  return scored.sort((a,b)=>b.score-a.score||((b.w.meta&&b.w.meta.rating)||0)-((a.w.meta&&a.w.meta.rating)||0)).map(x=>x.w);
+}
+
 /**
 * items: [{code,fileName,title,year,quality,episode,cat,kind,sizeLabel,createdAt}]
 * cat: home|movie|series|library; q: 搜索词
@@ -139,7 +179,7 @@ const tvHref = '/tv'; // 新版电视台在本站（用户 2026-12-19），旧�
 const homeHref = sourceBase ? sourceBase.replace(/\/+$/, '') + '/' : '#';
 const videos = items.filter(i => i.kind === 'video');
 // works 为合并后作品（同剧多集/同电影多版本只一张卡）；没传时退化为逐文件
-const workList = works && works.length ? works : videos.map(i => ({ id: i.code, cat: i.cat, title: i.title, year: i.year, quality: i.quality, primary: i, meta: i.meta || null, episodeCount: i.episode ? 1 : 0, codes: [i.code] }));
+const workList = Array.isArray(works) ? works : videos.map(i => ({ id: i.code, cat: i.cat, title: i.title, year: i.year, quality: i.quality, primary: i, meta: i.meta || null, episodeCount: i.episode ? 1 : 0, codes: [i.code] }));
 const movies = workList.filter(w => w.cat === 'movie');
 const series = workList.filter(w => w.cat === 'series');
 const hero = heroWork || workList[0] || null;
@@ -152,7 +192,7 @@ const shown = searching? workList
 
 const card = w => { const i = w.primary || w; const meta = w.meta || i.meta || null;
 const rating = meta && meta.rating ? '★ ' + meta.rating : '';
-return `<a class="poster" data-fcat="${esc(workCategory(w))}" data-fgenre="${esc(normGenres(meta).join(','))}" data-fregion="${esc(workRegions(w).join(','))}" data-fyear="${esc(workYearBucket(w))}" href="/detail/${esc(w.id)}" title="${esc(w.title)}">
+return `<a class="poster" data-fcat="${esc(workCategory(w))}" data-fgenre="${esc(normGenres(meta).join(','))}" data-fregion="${esc(workRegions(w).join(','))}" data-fyear="${esc(workYearBucket(w))}" href="/detail/${esc(w.id || i.code || w.code)}" title="${esc(w.title)}">
 <span class="ph"><span class="ph-title">${esc(w.title)}</span>
 <img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=2&s=card" onerror="this.remove()">
 ${w.quality? `<span class="qbadge">${esc(w.quality)}</span>`: ''}
@@ -207,7 +247,7 @@ ${fRow('分类','cat',facets.cats)}${fRow('类型','genre',facets.genres)}${fRow
 <section class="rowsec" id="filterResult" hidden><div class="rowhead"><h2>筛选结果</h2><small id="filterResultCount"></small></div><div class="grid" id="filterGrid"></div><div class="empty" id="filterEmpty" hidden>这个组合下还没有片子，换个条件试试。</div></section>`:'';
 
 const body = searching
-? `<section class="rowsec"><div class="rowhead"><h2>搜索「${esc(q)}」</h2><small>${shown.length} 个结果</small></div>${grid(items)}</section>`
+? `<section class="rowsec"><div class="rowhead"><h2>搜索「${esc(q)}」</h2><small>${shown.length} 个结果</small></div>${shown.length?grid(shown):'<div class="empty">没找到相关片子，换个片名试试。</div>'}</section>`
 : cat === 'home'
 ? (workList.length
 ? row('热门电影', '最近完成', movies) + row('热播剧集', '正在追', series)
@@ -474,4 +514,4 @@ if(j.ok)setTimeout(()=>location.reload(),2500);};
 </script></body></html>`;
 }
 
-module.exports = { classify, episodeLabel, yearOf, qualityOf, cleanTitle, placeholderSvg, renderCinemaPage, renderDetailPage, hueOf, normGenres, workCategory, workRegions, workYearBucket, filterFacets};
+module.exports = { classify, episodeLabel, yearOf, qualityOf, cleanTitle, placeholderSvg, renderCinemaPage, renderDetailPage, hueOf, normGenres, workCategory, workRegions, workYearBucket, filterFacets, searchWorks, normSearch};
