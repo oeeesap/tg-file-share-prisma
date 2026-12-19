@@ -731,8 +731,7 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         // 任务名常是中文标题、分享文件名才是英文原名：补发匹配必须带分享文件名
-        const rows = await prisma.$queryRawUnsafe(
-          `SELECT ${TASK_LIST_COLS.replaceAll('stream_state', 'o.stream_state')
+          `SELECT ${taskListCols('o.')},
               .replace(/(id|kind|name|size|hash|status|progress|error|share_code|mode|uploaded_bytes|chunk_count|assigned_worker|worker_id|lease_until|created_at|updated_at|speed_kbs|link)/g, 'o.$1')},
              f."fileName" AS share_name
            FROM offline_tasks o
