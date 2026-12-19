@@ -854,6 +854,20 @@ module.exports = function createTv(deps) {
       try { await seedIfEmpty(); res.json({ ok: true, channels: await listChannels(), proxyToken: proxyToken() }); }
       catch (e) { res.status(500).json({ error: '频道读取失败：' + e.message }); }
     });
+    // 影视站新版电视台收藏写回（2026-12-19 实时同步）：共享密钥校验，
+    // 显式设 favorite 值（防两边同时点互相抵消）；旧版页面行为不动。
+    app.post('/api/tv/channels-shared/:id/favorite', async (req, res) => {
+      if (!sharedKeyOk || !sharedKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
+      try {
+        const fav = !!(req.body && req.body.favorite);
+        const prisma = getPrisma();
+        if (!prisma) { const c = mem.find(c => c.id === req.params.id); if (!c) return res.status(404).json({ error: '频道不存在' }); c.favorite = fav; return res.json({ ok: true, favorite: fav }); }
+        await ensureTable();
+        const n = await prisma.$executeRawUnsafe('UPDATE tv_channels SET favorite=$2 WHERE id=$1', req.params.id, fav);
+        if (!Number(n)) return res.status(404).json({ error: '频道不存在' });
+        res.json({ ok: true, favorite: fav });
+      } catch (e) { res.status(500).json({ error: '收藏保存失败：' + e.message }); }
+    });
     app.get('/api/tv/channels', requireAuthApi, async (req, res) => {
       try { await seedIfEmpty(); res.json({ ok: true, channels: await listChannels() }); }
       catch (e) { res.status(500).json({ error: '频道读取失败：' + e.message }); }
