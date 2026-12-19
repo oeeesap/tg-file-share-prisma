@@ -567,7 +567,7 @@ function lineBad(l){var h=pingCache[l.name];return !!(h&&h.bad&&Date.now()-h.at<
 
 // 手动点线先探活（用户 2026-12-19）：失效线（如 IDX 掉线）不切过去再跳回、不打断播放；
 // 当场置灰标「失效」并提示留在当前线路，2 分钟后自动重新测，恢复后可点（IDX 只标记不唤醒）。
-var probingLine='', badRetestTimers={};
+var probingLine='', badRetestTimers={}, manualLockAt=0, lineErrorCount=0;
 function showLineToast(msg){
   var t=document.getElementById('linetoast');
   if(!t){t=document.createElement('div');t.id='linetoast';t.setAttribute('role','status');document.body.appendChild(t);}
@@ -635,18 +635,19 @@ function scheduleBadRetest(l){
   },120000);
 }
 function manualSwitchLine(i,doSwitch){
-  var l=LINES[i]; if(!l||i===lineIdx||probingLine)return;
-  probingLine=l.name; renderLineBar();
-  showLineToast('正在探活 '+l.name+'…');
+  var l=LINES[i]; if(!l||i===lineIdx)return;
+  // 用户手动选线优先（2026-12-19）：立即切换并锁定，探活只做后台提示，
+  // 不阻塞、不跳回、不被自动选线/卡顿自救抢走（真失败多次才自救）。
+  manualLine=true; manualLockAt=Date.now(); lastSwitchAt=Date.now();
+  stallCount=0; lineErrorCount=0; triedLines={};
+  try{localStorage.setItem('movie-line',l.name);localStorage.setItem('movie-line-manual','1');}catch(e){}
+  doSwitch(i,l); renderLineBar();
+  showLineToast('已切换到 '+l.name);
   probeLineRetry(l).then(function(r){
-    if(r.ok){probingLine='';noteLineOk(l,null);doSwitch(i,l);renderLineBar();return;}
-    // 服务端探活两次失败但手机能ping通（如IDX只对手机路径通）：宽容切换，不标失效，播不了有卡顿自救
+    if(r.ok){noteLineOk(l,null);return;}
     return phonePing(l,4000).then(function(ms){
-      probingLine='';
-      if(ms!=null){noteLineOk(l,ms);doSwitch(i,l);}
-      else{markLineBad(l);var msg=l.name+'失效，已留在当前线路';
-        showLineToast(msg);setLatBadgeStatus(msg);}
-      renderLineBar();
+      if(ms!=null)noteLineOk(l,ms);
+      else showLineToast(l.name+' 探活未通过，已按你的选择保留');
     });
   });
 }
@@ -658,6 +659,7 @@ function renderLineBar(){
   renderLineBarTimer=setTimeout(function(){renderLineBarTimer=null;renderLineBarNow();},250);
 }
 function renderLineBarNow(){
+  var keepScroll=lineBar.scrollLeft;
   lineBar.querySelectorAll('.chip').forEach(function(c){c.remove();});
   LINES.forEach(function(l,i){
     var ms=lineMs(l), col=latColor(ms);
@@ -672,6 +674,7 @@ function renderLineBarNow(){
       renderLineBar(); applySrc(true); }); };
     lineBar.appendChild(b);
   });
+  lineBar.scrollLeft=keepScroll;
   var ln=document.getElementById('linenow'), cur=LINES[lineIdx], cms=lineMs(cur), ccol=latColor(cms);
   if(ln)ln.innerHTML='当前线路：'+flagHtml(cur)+escH(lineLabel(cur))
     +' <span class="latdot" style="background:'+ccol+';box-shadow:0 0 8px '+ccol+'"></span> '
@@ -695,8 +698,9 @@ function prewarmLine(i){ // 切线预热：提前建连下一条候选线
   if(i<0||!LINES[i])return;
   try{fetch(LINES[i].base+'/ping',{cache:'no-store',mode:'no-cors'}).catch(function(){});}catch(e){}
 }
-function switchLine(i,msg){
+function switchLine(i,msg,force){
   if(i<0||i===lineIdx||i>=LINES.length)return false;
+  if(manualLine&&!force)return false; // 手动锁定期间自动逻辑不抢线
   triedLines[lineIdx]=true; lineIdx=i; lastSwitchAt=Date.now();
   renderLineBar();
   setLatBadgeStatus(msg+' '+LINES[i].name+'（进度保留）');
@@ -724,6 +728,10 @@ player.on('waiting',function(){
   if(stallCount===2||stallCount===4){
     if(now-lastSwitchAt>12000&&switchLine(bestUntriedLine(),'缓冲慢，自动切到'))return;
     if(stallCount===2){setLatBadgeStatus('缓冲慢，自动重连线路…');applySrc(true);return;}
+  }
+  if(manualLine&&stallCount>=8&&now-lastSwitchAt>30000){
+    manualLine=false;
+    if(switchLine(bestUntriedLine(),'缓冲多次失败，自动切到',true)){stallCount=0;return;}
   }
   if(stallCount>=6){
     var order=['','1080','720'],idx=order.indexOf(quality);
@@ -784,7 +792,11 @@ function pingAll(cb){
   one();
 }
 player.on('error',function(){
-  switchLine(bestUntriedLine(),'线路掉线，自动切到');
+  lineErrorCount++;
+  if(manualLine&&lineErrorCount<3){ // 手动线真失败多次才自救，先原线重连
+    setLatBadgeStatus('当前线路出错，自动重连…');applySrc(true);return;}
+  manualLine=false;
+  switchLine(bestUntriedLine(),'线路掉线，自动切到',true);
 });
 // 先播不等测速；<source> 已指向当前线路+画质时不重设 src，避免首屏加载两次卡顿
 if(lineIdx!==0||quality!==AUTO_QUALITY)applySrc(false);

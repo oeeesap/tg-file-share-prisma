@@ -181,7 +181,7 @@ function lineBad(l){var h=pingCache[l.name];return !!(h&&h.bad&&Date.now()-h.at<
 
 // 手动点线先探活（用户 2026-12-19）：失效线（如 IDX 掉线）不切过去再跳回、不打断播放；
 // 当场置灰标「失效」并提示留在当前线路，2 分钟后自动重新测，恢复后可点（IDX 只标记不唤醒）。
-var probingLine='', badRetestTimers={};
+var probingLine='', badRetestTimers={}, manualLockAt=0, lineErrorCount=0;
 function showLineToast(msg){
   var t=document.getElementById('linetoast');
   if(!t){t=document.createElement('div');t.id='linetoast';t.setAttribute('role','status');document.body.appendChild(t);}
@@ -251,18 +251,19 @@ function scheduleBadRetest(l){
   },120000);
 }
 function manualSwitchLine(i,doSwitch){
-  var l=LINES[i]; if(!l||i===lineIdx||probingLine)return;
-  probingLine=l.name; renderLineBar();
-  showLineToast('正在探活 '+l.name+'…');
+  var l=LINES[i]; if(!l||i===lineIdx)return;
+  // 用户手动选线优先（2026-12-19）：立即切换并锁定，探活只做后台提示，
+  // 不阻塞、不跳回、不被自动选线/卡顿自救抢走（真失败多次才自救）。
+  manualLine=true; manualLockAt=Date.now(); lastSwitchAt=Date.now();
+  stallCount=0; lineErrorCount=0; triedLines={};
+  try{localStorage.setItem('movie-line',l.name);localStorage.setItem('movie-line-manual','1');}catch(e){}
+  doSwitch(i,l); renderLineBar();
+  showLineToast('已切换到 '+l.name);
   probeLineRetry(l).then(function(r){
-    if(r.ok){probingLine='';noteLineOk(l,null);doSwitch(i,l);renderLineBar();return;}
-    // 服务端探活两次失败但手机能ping通（如IDX只对手机路径通）：宽容切换，不标失效，播不了有卡顿自救
+    if(r.ok){noteLineOk(l,null);return;}
     return phonePing(l,4000).then(function(ms){
-      probingLine='';
-      if(ms!=null){noteLineOk(l,ms);doSwitch(i,l);}
-      else{markLineBad(l);var msg=l.name+'失效，已留在当前线路';
-        showLineToast(msg);setLatBadgeStatus(msg);}
-      renderLineBar();
+      if(ms!=null)noteLineOk(l,ms);
+      else showLineToast(l.name+' 探活未通过，已按你的选择保留');
     });
   });
 }
@@ -273,6 +274,7 @@ var renderTimer=null;
 function renderLineBar(){if(renderTimer)return;renderTimer=setTimeout(function(){renderTimer=null;renderLineBarNow();},250);}
 function renderLineBarNow(){
   var bar=$('lineScroll'); if(!bar)return;
+  var keepScroll=bar.scrollLeft;
   bar.querySelectorAll('.chip').forEach(function(c){c.remove();});
   LINES.forEach(function(l,i){
     var ms=lineMs(l),col=latColor(ms);
@@ -287,6 +289,7 @@ function renderLineBarNow(){
       renderLineBar(); pingLine(); prewarmLine(bestUntriedLine()); if(current&&curMode==='proxy')play(current,'proxy');});};
     bar.appendChild(b);
   });
+  bar.scrollLeft=keepScroll;
   var cur=LINES[lineIdx]; if(!cur)return;
   var cms=lineMs(cur),ccol=latColor(cms);
   $('linenow').innerHTML='当前线路：'+flagHtml(cur)+escH(lineLabel(cur))
@@ -359,8 +362,9 @@ function prewarmLine(i){ // 切线预热：提前建连下一条候选线，切�
   if(i<0||!LINES[i])return;
   try{fetch(LINES[i].base+'/ping',{cache:'no-store',mode:'no-cors'}).catch(function(){});}catch(e){}
 }
-function switchLine(i,msg){
+function switchLine(i,msg,force){
   if(i<0||i===lineIdx||i>=LINES.length)return false;
+  if(manualLine&&!force)return false; // 手动锁定期间自动逻辑不抢线
   triedLines[lineIdx]=true;lineIdx=i;lastSwitchAt=Date.now();
   try{localStorage.setItem('movie-line',LINES[i].name);}catch(e){}
   renderLineBar();pingLine();
@@ -398,6 +402,10 @@ player.on('waiting',function(){
   }
   if(stallCount===4&&now-lastSwitchAt>12000){
     if(switchLine(bestUntriedLine(),'缓冲慢，自动切到'))return;
+  }
+  if(manualLine&&stallCount>=8&&now-lastSwitchAt>30000){
+    manualLine=false;
+    if(switchLine(bestUntriedLine(),'缓冲多次失败，自动切到',true)){stallCount=0;return;}
   }
   if(stallCount>=6&&hls){
     try{hls.nextLevel=Math.max(0,(hls.currentLevel||1)-1);}catch(e){}
@@ -616,9 +624,12 @@ function play(c,mode,tried){
   var fallback=function(why){
     if(seq!==playSeq||started)return;
     // 代理拉不到先换一条外部线路（坏线标记跳过），都试过再直连
+    if(mode==='proxy'&&manualLine&&lineErrorCount<2){
+      lineErrorCount++;play(c,'proxy',tried);return;}
     if(mode==='proxy'&&tried.indexOf('lines')<0){
+      manualLine=false;
       var ni=bestUntriedLine();
-      if(ni>=0&&switchLine(ni,'线路拉不到流，自动切到'))return;
+      if(ni>=0&&switchLine(ni,'线路拉不到流，自动切到',true))return;
       tried=tried.concat(['lines']);
     }
     var other=mode==='proxy'?'direct':'proxy';
