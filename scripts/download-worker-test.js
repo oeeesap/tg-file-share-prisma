@@ -18,7 +18,7 @@ assert(serverSrc.includes('worker:'), '任务接口暴露下载机器');
 assert(serverSrc.includes('flagcdn.com/w40/sg.png') && serverSrc.includes('flagcdn.com/w40/us.png'), '机器国旗图片');
 
 assert(offlineSrc.includes('isHeavyStreamTask'), '电驴不占重流式名额可双任务');
-assert(offlineSrc.includes('const MAX_CONCURRENT = 2'), '总并发2');
+assert(offlineSrc.includes('WORKER_CAPS = { was: 1, sin: 2') && offlineSrc.includes("'vps-us': 2"), '每线并发华盛顿1新加坡2VPS2共5');
 assert(offlineSrc.includes('自动均衡') && offlineSrc.includes('workerLoads') && offlineSrc.includes('pendingAssign'), '三线按queued+下载总负载均衡分配不堆满一台');
 assert(offlineSrc.includes('activeDetails') && offlineSrc.includes('调度清理幽灵占位'), 'health可见每线任务+幽灵占位清理');
 assert(offlineSrc.includes('activeTaskInfo') && offlineSrc.includes('reconcileActiveTasks'), '跨线剔除靠快照停本机引擎');

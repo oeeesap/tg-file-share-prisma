@@ -334,14 +334,15 @@ module.exports = function createOffline(deps) {
   const state = { amule: false, amuleRunning: false, aria2: false, error: '' };
   const memTasks = new Map();
   const running = new Map(); // id -> child process (aria2/fetch)
-  // 排队机制：最多 2 个任务同时下载，第三个起 queued 等前面完成/失败/取消后自动开始。
-  // 1GB 内存实例上电驴+磁力+大文件流式全并发会 OOM 崩溃循环（2026-12-16 实测），重启恢复也走队列。
-  const MAX_CONCURRENT = 2;
-  // 找源不占下载名额（用户 2026-12-19）：冷门磁力卡在找源/拿元数据 0% 时占满名额，
-  // 后面 18 个排队干等。每台最多 5 个任务同时找源/下载，重流式仍只 1 个、超5GB仍独占，
-  // 真正在下文件的 aria2/电驴多开几个内存可控，找源慢的自然被轮换挤下去。
-  const MAX_ACTIVE_WITH_PROBING = 5;
-  const MAX_STREAM_CONCURRENT = 1; // 流式(WebTorrent)最吃内存，同时只跑 1 个，另一个名额留给电驴/aria2
+  // 每线同时下载数（用户 2026-12-20 定）：华盛顿本机1 + 新加坡2 + 美国VPS2，
+  // 三线同时共5个任务下载，其余排队分三线。华盛顿还要跑面板/转码/通知，
+  // 只下1个保内存；新加坡/VPS专职下载各2个。找源任务也算在 cap 内
+  // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
+  // 重流式每线仍只1个（WebTorrent最吃内存），超5GB仍本线独占。
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2 };
+  const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] || 1;
+  const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
+  const MAX_STREAM_CONCURRENT = 1; // 流式(WebTorrent)最吃内存，每线同时只跑 1 个
   const activeTasks = new Set(); // 占着下载名额的任务 id（含电驴，电驴不在 running 里）
   const activeTaskInfo = new Map(); // 本机正在下任务的快照：另一条线把重复任务剔除删行后，靠快照停本机引擎
   const activeStreamTasks = new Set(); // 其中走边下边转存的任务 id
@@ -806,6 +807,36 @@ module.exports = function createOffline(deps) {
       return removed;
     } catch (e) { console.error('跨线去重失败:', e.message); return removed; }
     finally { deduping = false; }
+  }
+  // 排队重复立马剔除（不占名额也剔）：华盛顿 cap=1 时重复行排在 keeper
+  // 后面，领取判定要等名额空才轮到它；调度每轮用已拉的列表顺手删掉
+  // 后到 queued 重复，只保留最早/已完成那条（重要指令）。
+  async function dedupeQueuedDuplicates(tasks) {
+    const byKey = new Map();
+    for (const t of tasks || []) {
+      if (!['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)) continue;
+      const k = taskKey(t); if (!k) continue;
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push(t);
+    }
+    let removed = 0;
+    const byAgeThenId = (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+      || String(a.id).localeCompare(String(b.id));
+    for (const group of byKey.values()) {
+      if (group.length < 2) continue;
+      const keeper = group.filter(t => t.status === 'done').sort(byAgeThenId)[0]
+        || group.slice().sort(byAgeThenId)[0];
+      for (const t of group) {
+        if (t.id === keeper.id || t.status !== 'queued') continue;
+        cooldownUntil.delete(t.id);
+        try { fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true }); } catch {}
+        await taskStore.remove(t.id).catch(() => {});
+        noteDedupe(t, keeper, 'queued-scan');
+        removed++;
+        console.log('排队去重：已剔除重复排队任务', t.name, '保留:', keeper.name || keeper.id, keeper.status);
+      }
+    }
+    return removed;
   }
 
   // ---------- njMule（电驴引擎，headless 静态包） ----------
@@ -1827,6 +1858,35 @@ module.exports = function createOffline(deps) {
   }
 
   // ---------- aria2 / fetch（磁力、直链） ----------
+  // 退出码13「文件已经存在」自动处理：残留完整文件直接当下载完成转存；
+  // 残留不完整/大小不明就把冲突文件改名保留（不删），重试一次重新下。
+  // 已转存电报的分片不在本地目录，绝不触碰。
+  function recoverAria2Exit13(task, dir) {
+    const files = [];
+    const walk = d => { try {
+      fs.readdirSync(d, { withFileTypes: true }).forEach(e => {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (!e.name.endsWith('.aria2') && e.name !== 'task.torrent'
+          && !e.name.includes('.residual-') && fs.statSync(p).size > 0)
+          files.push({ path: p, name: e.name, size: fs.statSync(p).size });
+      });
+    } catch {} };
+    walk(dir);
+    const total = files.reduce((a, f) => a + f.size, 0);
+    if (task.size && total >= task.size && files.length)
+      return { action: 'complete', files: files.map(({ path: p, name }) => ({ path: p, name })) };
+    let moved = 0;
+    for (const f of files) {
+      try { fs.renameSync(f.path, f.path + '.residual-' + Date.now()); moved++; } catch {}
+    }
+    // 控制文件也改名保留，避免 aria2 拿旧控制文件对新文件
+    try {
+      for (const n of fs.readdirSync(dir))
+        if (n.endsWith('.aria2')) fs.renameSync(path.join(dir, n), path.join(dir, n + '.residual-' + Date.now()));
+    } catch {}
+    return { action: moved ? 'retry' : 'fail', moved };
+  }
   function runAria2(task, req, chatId, opts = {}) {
     const dir = path.join(INCOMING, task.id);
     fs.mkdirSync(dir, { recursive: true });
@@ -1847,7 +1907,10 @@ module.exports = function createOffline(deps) {
       fs.writeFileSync(input, Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64'));
     }
     const args = ['--dir=' + dir, '--seed-time=0', '--max-connection-per-server=8', '--split=8',
-      '--min-split-size=1M', '--continue=true', '--auto-file-renaming=false', '--follow-torrent=true',
+      // allow-overwrite+continue：残留文件无 .aria2 控制文件时续传/校验，
+      // 不再退出码13「文件已经存在」白失败（2026-12-20 VPS 三集实测）
+      '--min-split-size=1M', '--continue=true', '--allow-overwrite=true',
+      '--auto-file-renaming=false', '--follow-torrent=true',
       // 不预分配：aria2 默认 prealloc 会先把整个文件占满 1GB 持久卷，文件稍大就退出码 9 磁盘不足
       '--file-allocation=none', '--disk-cache=8M', '--bt-save-metadata=true',
       '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=0'];
@@ -2010,6 +2073,21 @@ module.exports = function createOffline(deps) {
         if (stallFailMsg === '__REQUEUE_STALLED__') return requeueStalled(task, req, chatId, 'aria2 强行重试 2 分钟仍无进度');
         if (stallFailMsg) throw new Error(stallFailMsg);
         if (spaceFailMsg) throw new Error(spaceFailMsg);
+        if (code === 13 && !opts.recovered13) {
+          // 文件已经存在：完整残留直接转存，不完整改名保留后自动重试一次
+          const rec = recoverAria2Exit13(task, dir);
+          console.log('aria2 退出码13自动处理', task.name, rec.action);
+          if (rec.action === 'retry') {
+            await taskStore.update(task.id, { progress: 0,
+              error: '发现残留文件，已改名保留并自动重新下载（已转存分片不受影响）' }).catch(() => {});
+            return runAria2(task, req, chatId, { ...opts, recovered13: true });
+          }
+          if (rec.action !== 'complete') throw new Error(aria2ErrorZh(code, task, dir, tail));
+          const row13 = await finishTask(task, rec.files, req);
+          await notifyDoneOnce(task, `✅ 离线下载完成：${row13.fileName}（${fmtSize(row13.sizeBytes)}）\n▶️ 播放地址：${playUrl(row13.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(row13.shortCode, req)}\n🔗 分享页：${shareUrl(row13.shortCode, req)}`, chatId);
+          fs.rmSync(dir, { recursive: true, force: true });
+          return;
+        }
         if (code !== 0) {
           console.error('aria2 退出', code, task.kind, tail.slice(-300));
           throw new Error(aria2ErrorZh(code, task, dir, tail));
@@ -2413,6 +2491,8 @@ module.exports = function createOffline(deps) {
       // 免得 active 虚高看着在干活、实际引擎早停了还堵着排队任务（2026-12-19 实测）
       {
         const all = await taskStore.list(200).catch(() => null);
+        // 排队重复立马剔除（cap 满也剔，不等名额轮到它）
+        if (all) await dedupeQueuedDuplicates(all).catch(() => {});
         if (all) for (const id of [...activeTasks]) {
           const cur = all.find(t => t.id === id);
           if (!cur || ['done', 'failed', 'paused', 'cancelled'].includes(cur.status)
@@ -3018,9 +3098,12 @@ module.exports = function createOffline(deps) {
     await dedupeDoneDuplicates().catch(() => {});
     // 恢复未完成任务：全部先入队，最多 2 个同时下（重启不能一股脑全拉起来把内存撑爆）。
     // 只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
-    const tasks = await taskStore.list(50).catch(() => []);
+    const tasks = await taskStore.list(200).catch(() => []);
     for (const t of tasks.filter(t => mine(t) && (['downloading', 'queued', 'uploading'].includes(t.status)
       || (t.status === 'failed' && /引擎安装|引擎启动|安装超时/.test(t.error || ''))
+      // 退出码13残留文件白失败（VPS S01E07/08/09 实测）：重启自动重新排队，
+      // 新版 allow-overwrite+自动改名重试处理，不用用户逐个点重试
+      || (t.status === 'failed' && /文件已经存在|退出码 ?13/.test(t.error || ''))
       // 分片校验失败可自动修复（对账补尾片/定位缺口补整片），重启后自动排队重试，
       // 已转存分片不重传；修复再失败就停在 failed 等用户，不循环
       || (t.status === 'failed' && t.mode === 'stream'
@@ -3209,7 +3292,8 @@ module.exports = function createOffline(deps) {
     health: () => ({ workerId: WORKER_ID, workerMode: WORKER_MODE, downloadWorkerRoute: routeOf(), ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate),
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
-      active: activeTasks.size, maxConcurrent: MAX_CONCURRENT,
+      active: activeTasks.size, cap: MAX_CONCURRENT, maxConcurrent: MAX_CONCURRENT,
+      workerCaps: WORKER_CAPS, totalCap: 5,
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
@@ -3230,5 +3314,5 @@ module.exports = function createOffline(deps) {
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
-      cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil } };
+      cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil } };
 };

@@ -171,7 +171,7 @@ async function testSameTimestamp() {
 // ---------- 7. 两线同时领取竞态：并发调度只领1条同地址 + 紧接着领不同地址 ----------
 async function testConcurrentClaim() {
   for (let round = 0; round < 10; round++) {
-    const off = makeOffline();
+    const off = makeOffline('sin'); // 新加坡 cap=2：剔除后紧接着领下一个
     const { scheduleQueue, activeTasks, running, activeTaskInfo } = off._test;
     await off._test.dedupeDoneDuplicates(true); // 占节流，走领取判定
     // 3 条同地址 queued 分属三线 + 1 条不同地址

@@ -1224,6 +1224,33 @@ small{color:#9db8d6}
 .pfill.done{background:linear-gradient(90deg,#16a34a,#4ade80)}.pfill.failed{background:linear-gradient(90deg,#dc2626,#f87171)}
 .pfill.searching{width:35%!important;background:repeating-linear-gradient(45deg,#0284c7 0 12px,#38bdf8 12px 24px);animation:pslide 1.1s linear infinite}
 @keyframes pslide{from{transform:translateX(-60%)}to{transform:translateX(260%)}}
+/* 任务状态一目了然（用户定）：下载中醒目动态、排队灰虚线等待、暂停/失败/完成不混淆 */
+.row.task-downloading,.row.task-uploading{border-left:5px solid #38bdf8;background:rgba(14,116,233,.13)}
+.row.task-queued{border-left:5px solid #f97316;background:rgba(249,115,22,.08)}
+.row.task-paused{border-left:5px solid #64748b;opacity:.85}
+.row.task-failed,.row.task-cancelled{border-left:5px solid #ef4444}
+.row.task-done{border-left:5px solid #22c55e}
+.stbadge{display:inline-flex;align-items:center;gap:5px;padding:1px 9px;margin-right:6px;border-radius:999px;font-size:11px;font-weight:800;vertical-align:1px;white-space:nowrap}
+.stbadge.downloading,.stbadge.uploading{color:#e0f2fe;background:linear-gradient(145deg,rgba(2,132,199,.75),rgba(14,165,233,.55));border:1px solid #7dd3fc;box-shadow:0 0 10px rgba(56,189,248,.5)}
+.stbadge.downloading i,.stbadge.uploading i{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80;animation:stpulse 1s ease-in-out infinite}
+@keyframes stpulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.75)}}
+.stbadge.queued{color:#ffedd5;background:linear-gradient(145deg,rgba(234,88,12,.8),rgba(249,115,22,.6));border:1px solid #fdba74;box-shadow:0 0 10px rgba(249,115,22,.55);animation:qblink 1.2s ease-in-out infinite}
+@keyframes qblink{0%,100%{filter:brightness(1)}50%{filter:brightness(1.45)}}
+.stbadge.paused{color:#e2e8f0;background:rgba(100,116,139,.35);border:1px solid #94a3b8}
+.stbadge.failed,.stbadge.cancelled{color:#fee2e2;background:rgba(220,38,38,.32);border:1px solid #f87171}
+.stbadge.done{color:#dcfce7;background:rgba(22,163,74,.35);border:1px solid #4ade80}
+/* 正在下载进度条不变（用户定）：原蓝色实条，只改排队为橙色闪烁 */
+.pfill.downloading,.pfill.uploading{background:linear-gradient(90deg,#0284c7,#38bdf8);box-shadow:0 0 10px rgba(56,189,248,.55)}
+@keyframes pflow{from{background-position:0 0}to{background-position:60px 0}}
+.pbar.queued{height:12px;background:rgba(249,115,22,.14);border:1px solid rgba(253,186,116,.7)}
+.pfill.queued{width:100%!important;background:repeating-linear-gradient(45deg,#ea580c 0 14px,#f97316 14px 28px,#fdba74 28px 42px);background-size:60px 100%;box-shadow:0 0 12px rgba(249,115,22,.75);animation:pflow 1s linear infinite,qblink 1.2s ease-in-out infinite}
+.pbar.paused{border:1px solid rgba(148,163,184,.55)}.pfill.paused{background:linear-gradient(90deg,#475569,#94a3b8);box-shadow:none}
+.pbar.failed,.pbar.cancelled{border:1px solid rgba(248,113,113,.55)}
+.pbar.done{border:1px solid rgba(74,222,128,.5)}
+.plabel{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;font-weight:700}
+.plabel.downloading,.plabel.uploading{color:#7dd3fc}.plabel.queued{color:#fdba74}.plabel.paused{color:#a8b8cc}
+.plabel.failed,.plabel.cancelled{color:#fca5a5}.plabel.done{color:#86efac}
+@media(max-width:560px){.pbar{min-width:120px}.plabel{font-size:12.5px}.stbadge{font-size:11.5px;padding:2px 9px}}
 video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background:#000;margin:10px 0;border:1px solid rgba(140,190,255,.25)}
 .btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.btnrow .btn,.btnrow button{padding:9px 15px;min-height:40px;font-size:14px}
 .qbtn{background:rgba(255,255,255,.05);border:1px solid rgba(140,190,255,.45);color:#bcd7f5;box-shadow:none;font-weight:600}
@@ -1594,12 +1621,31 @@ app.get('/', requireAuthPage, async (req, res) => {
           +rrow('','⚙️ 当前服务器其他（找源下载/转存电报等）',rt.other)
           +'<small>'+wm('本周',j.traffic.week)+'；'+wm('本月',j.traffic.month)
           +'。经线路的流量同时经过源站，已含在上方总量里，不重复加；识别从今天上线后开始累计。</small></div>';}
+      // 排队序号：按分配线路内创建时间排，前面还有几个一目了然
+      const queuePos={};{const byLine={};
+        j.tasks.filter(t=>t.status==='queued')
+          .sort((a,b)=>new Date(a.createdAt||0)-new Date(b.createdAt||0))
+          .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
+      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
-      const bar='<div class="pbar"><div class="pfill '+((searching||queued)?'searching':t.status==='done'?'done':['failed','cancelled'].includes(t.status)?'failed':'')+'" style="width:'+pct+'%"></div></div>';
+      const stCls=['downloading','uploading','queued','paused','failed','cancelled','done'].includes(t.status)?t.status:'queued';
+      const pos=queuePos[t.id]||1;
+      const bar='<div class="pbar '+stCls+'"><div class="pfill '+(searching?'searching':stCls)+'" style="width:'+pct+'%"></div></div>'
+        +'<div class="plabel '+stCls+'"><span>'
+        +(queued?'⏳ 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+          :searching?'🔎 找源中 · '+lineName(t.worker)
+          :t.status==='downloading'?'⬇️ 正在下载 · '+lineName(t.worker)
+          :t.status==='uploading'?'📤 转存中 · '+lineName(t.worker)
+          :t.status==='paused'?'⏸️ 已暂停':t.status==='done'?'✅ 已完成'
+          :t.status==='failed'?'❌ 失败':'🚫 已取消')
+        +'</span><span>'+Math.round(pct)+'%</span></div>';
+      const stBadge='<span class="stbadge '+stCls+'">'
+        +(['downloading','uploading'].includes(t.status)?'<i></i>':'')
+        +(queued?'⏳ 排队第'+pos+'位':stTxt[t.status]||t.status)+'</span>';
       const wb=t.worker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':t.worker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
-      return '<div class="row"><div style="flex:1;min-width:0">'+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
-      +(queued?'⏳ 排队中（前面完成自动开始）· '+Math.round(pct)+'%':searching?'🔎 找源/获取文件信息中（还没开始下文件）· 0%'
+      return '<div class="row task-'+stCls+'"><div style="flex:1;min-width:0">'+stBadge+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
+      +(queued?'⏳ 排队中（前面完成自动开始）· '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位':searching?'🔎 找源/获取文件信息中（还没开始下文件）'
         :(stTxt[t.status]||t.status)+' · 已下 '+Math.round(pct)+'%')
       +(t.mode==='stream'&&t.status!=='done'?' · 边下边转存':'')
       +(t.uploadedBytes>0&&t.status!=='done'?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
@@ -1794,6 +1840,8 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
       : (KIND_SOURCE[t.kind] || t.kind),
     error: t.error, shareCode: t.shareCode, mode: t.mode,
     worker: ['sin', 'vps-us'].includes(t.workerId || t.assignedWorker) ? (t.workerId || t.assignedWorker) : 'was',
+    assignedWorker: ['sin', 'vps-us'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
+    createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
     link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',

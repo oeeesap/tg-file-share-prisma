@@ -11,7 +11,7 @@ const offline = createOffline({
   sendChunkToTelegram: async () => ({}), notifyStorageAddress: async () => {},
   tgSend: async () => {}, downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
   cfg: {}, saveCfg: () => {}, getNotifyChatId: () => null,
-  getPrisma: () => null, ready: () => ({ ok: true }), workerId: 'was',
+  getPrisma: () => null, ready: () => ({ ok: true }), workerId: 'sin', // 新加坡 cap=2：剔除后紧接着领下一个
 });
 const { taskStore, scheduleQueue, reconcileActiveTasks, activeTasks, activeTaskInfo,
   running, dedupeDoneDuplicates, findDuplicateKeeper } = offline._test;

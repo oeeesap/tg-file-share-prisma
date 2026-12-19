@@ -131,9 +131,14 @@ async function testDedupeThenClaimNext() {
   await Promise.all([scheduleQueue(), scheduleQueue(), scheduleQueue()]);
   const ids = (await taskStore.list(100)).map(t => t.id);
   assert.deepStrictEqual(ids.filter(id => ['d1', 'd2', 'd3'].includes(id)), ['d1'],
-    '同地址只保留1条: ' + ids);
+    '同地址只保留1条（cap满也立马剔除排队重复）: ' + ids);
+  // 华盛顿 cap=1，d1 占名额时 next 排队；d1 完成释放后立刻补领 next
+  assert.strictEqual(activeTasks.size, 1, '华盛顿同时只下1个');
+  await taskStore.update('d1', { status: 'done' });
+  off._test.releaseTask('d1');
+  await new Promise(r => setTimeout(r, 1200));
   const next = (await taskStore.list(100)).find(t => t.id === 'next');
-  assert.ok(next && next.status !== 'queued', '重复剔除后补领不同地址');
+  assert.ok(next && next.status !== 'queued', '重复剔除+完成释放后补领不同地址');
   for (const id of [...activeTasks]) {
     const h = running.get(id); if (h && h.kill) try { h.kill(); } catch {}
     running.delete(id); activeTasks.delete(id); activeTaskInfo.delete(id);
