@@ -164,6 +164,27 @@ results.forEach((r, i) => { if (r.ms!= null && r.ms < bestMs) { bestMs = r.ms; b
 return best >= 0? best: 0;
 }
 
+// ---------- 地区自动识别（TMDB 国家代码→中文；未匹配按文件名语言兜底） ----------
+const COUNTRY_CN={US:'美国',GB:'英国',CN:'中国',HK:'香港',TW:'台湾',JP:'日本',KR:'韩国',FR:'法国',DE:'德国',IT:'意大利',ES:'西班牙',CA:'加拿大',AU:'澳大利亚',IN:'印度',RU:'俄罗斯',BR:'巴西',MX:'墨西哥',TR:'土耳其',TH:'泰国',SG:'新加坡',MY:'马来西亚',ID:'印度尼西亚',PH:'菲律宾',VN:'越南',NL:'荷兰',SE:'瑞典',DK:'丹麦',NO:'挪威',FI:'芬兰',PL:'波兰',CZ:'捷克',HU:'匈牙利',AT:'奥地利',CH:'瑞士',BE:'比利时',IE:'爱尔兰',NZ:'新西兰',ZA:'南非',AR:'阿根廷',CL:'智利',CO:'哥伦比亚',EG:'埃及',IR:'伊朗',IL:'以色列',AE:'阿联酋',UA:'乌克兰',GR:'希腊',PT:'葡萄牙',RO:'罗马尼亚',BG:'保加利亚',HR:'克罗地亚',RS:'塞尔维亚',IS:'冰岛',LU:'卢森堡',MT:'马耳他',CY:'塞浦路斯',EE:'爱沙尼亚',LV:'拉脱维亚',LT:'立陶宛',SK:'斯洛伐克',SI:'斯洛文尼亚',BA:'波黑',ME:'黑山',MK:'北马其顿',AL:'阿尔巴尼亚',GE:'格鲁吉亚',AM:'亚美尼亚',KZ:'哈萨克斯坦',UZ:'乌兹别克斯坦',PK:'巴基斯坦',BD:'孟加拉国',LK:'斯里兰卡',NP:'尼泊尔',MM:'缅甸',KH:'柬埔寨',LA:'老挝',BN:'文莱',QA:'卡塔尔',SA:'沙特阿拉伯',KW:'科威特',OM:'阿曼',JO:'约旦',LB:'黎巴嫩',IQ:'伊拉克',NG:'尼日利亚',KE:'肯尼亚',GH:'加纳',MA:'摩洛哥',DZ:'阿尔及利亚',TN:'突尼斯',PE:'秘鲁',VE:'委内瑞拉',UY:'乌拉圭',PY:'巴拉圭',BO:'玻利维亚',EC:'厄瓜多尔',CU:'古巴',JM:'牙买加',PR:'波多黎各',DO:'多米尼加',GT:'危地马拉',CR:'哥斯达黎加',PA:'巴拿马'};
+function countriesOf(detail,hit){
+  const codes=[];
+  const push=c=>{c=String(c||'').toUpperCase();if(c&&!codes.includes(c))codes.push(c);};
+  (detail.origin_country||hit.origin_country||[]).forEach(push);
+  (detail.production_countries||[]).forEach(c=>push(c.iso_3166_1));
+  if(detail.production_countries&&detail.production_countries[0]&&detail.production_countries[0].name&&!codes.length)
+    return [detail.production_countries[0].name];
+  return codes.map(c=>COUNTRY_CN[c]||c);
+}
+function fallbackRegions(fileName){
+  const s=String(fileName||'');
+  if(/粤语|港产|港片/.test(s))return['香港'];
+  if(/台配|台剧/.test(s))return['台湾'];
+  if(/国语|国配|国产|华语/.test(s))return['中国'];
+  if(/日语|日剧|日漫|番剧/.test(s))return['日本'];
+  if(/韩语|韩剧/.test(s))return['韩国'];
+  return['其他'];
+}
+
 // ---------- TMDB ----------
 const TMDB_IMG = 'https://image.tmdb.org/t/p/';
 function tmdbScore(result, parsed) {
@@ -273,6 +294,7 @@ year: String(detail.release_date || detail.first_air_date || '').slice(0, 4),
 overview: detail.overview || '',
 rating: detail.vote_average? Math.round(detail.vote_average * 10) / 10: null,
 genres: (detail.genres || []).map(g => g.name).filter(Boolean),
+countries: countriesOf(detail, hit.r),
 cast,
 posterPath: detail.poster_path || hit.r.poster_path || '',
 backdropPath: detail.backdrop_path || hit.r.backdrop_path || '',
@@ -359,7 +381,8 @@ if (override.title) parsed.title = override.title;
 const key = workKeyOf(parsed);
 const entry = state.entries[code];
 // 已匹配跳过；未匹配定期自动重匹配（旧条目无 nextRematchAt → 部署后首扫强制重试）
-const rematchDue = entry && entry.status === 'done' && !entry.matched && tmdb.enabled
+const backfillDue = entry && entry.status === 'done' && entry.matched && entry.meta && !Array.isArray(entry.meta.countries) && tmdb.enabled;
+const rematchDue = (backfillDue || (entry && entry.status === 'done' && !entry.matched)) && tmdb.enabled
 && (entry.nextRematchAt == null || Math.min(entry.nextRematchAt, (entry.at || 0) + 600e3) <= now);
 if (entry && entry.status === 'done' && !override.rematch && !rematchDue) { stats.skipped++; continue;}
 if (entry && entry.status === 'failed' && entry.nextRetryAt > now &&!override.rematch) { stats.skipped++; continue;}
@@ -379,6 +402,7 @@ catch { /* 图片下次扫描补缓存 */}
 }
 workDone.set(key, meta);
 }
+if (backfillDue && !(meta && meta.matched)) meta = {...entry.meta, countries: []}; // 回填失败保留原海报
 const matched =!!(meta && meta.matched);
 if (matched) stats.matched++; else stats.unmatched++;
 state.entries[code] = {
@@ -432,5 +456,5 @@ module.exports = {
 parseFileName, normKey, workKeyOf, workIdOf, groupWorks, pickHero, pickQuality, pickFastestLine,
 tmdbScore, chooseTmdbMatch, TMDB_THRESHOLD, createTmdbClient,
 loadState, saveState, cacheImage, cachedImagePath, pruneImageCache,
-scanOnce, enrichItems, QUALITY_RANK,
+scanOnce, enrichItems, QUALITY_RANK, countriesOf, fallbackRegions, COUNTRY_CN,
 };

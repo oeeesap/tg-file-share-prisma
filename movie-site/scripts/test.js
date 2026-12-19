@@ -191,3 +191,23 @@ const fsCssSrc = require('fs').readFileSync(__dirname + '/../src/fullscreen.js',
 assert(!/\.eq i\{animation-play-state:paused/.test(fsCssSrc), 'eq dots must not be paused');
 assert(tvHtml.includes('animation:eqbounce') && tvHtml.includes('animation-play-state:running!important'), 'tv eq must bounce while playing');
 console.log('EQ_DOTS_TEST_PASS');
+
+// 自动分类筛选：TMDB 类型/地区/年份自动识别，未匹配文件名兜底
+const fw=[
+ {id:'1',cat:'movie',title:'甲',year:'2025',primary:{code:'A1',fileName:'甲.2025.mkv'},meta:{genres:['科幻','冒险'],countries:['美国']},episodeCount:0},
+ {id:'2',cat:'series',title:'乙',year:'2024',primary:{code:'A2',fileName:'乙.S01E01.mkv'},meta:{genres:['动画'],countries:['日本']},episodeCount:12},
+ {id:'3',cat:'series',title:'丙',year:'',primary:{code:'A3',fileName:'丙.韩语.S01E01.mkv'},meta:null,episodeCount:8},
+ {id:'4',cat:'movie',title:'丁',year:'2009',primary:{code:'A4',fileName:'丁.2009.mkv'},meta:{genres:['纪录'],countries:['英国']},episodeCount:0},
+];
+assert.strictEqual(m.workCategory(fw[0]),'电影');
+assert.strictEqual(m.workCategory(fw[1]),'动漫');
+assert.strictEqual(m.workCategory(fw[3]),'纪录片');
+assert.deepStrictEqual(m.workRegions(fw[2]),['韩国']);
+assert.strictEqual(m.workYearBucket(fw[3]),'更早');
+const facets=m.filterFacets(fw);
+assert(facets.cats.includes('动漫')&&facets.genres.includes('科幻')&&facets.regions.includes('美国')&&facets.years.includes('2025'));
+const fhtml=m.renderCinemaPage({items:[],works:fw,heroWork:fw[0],logo:'data:,',cat:'library',sourceBase:'https://example.invalid'});
+for(const k of ['filterPanel','分类：','类型：','地区：','年代：','data-fcat="动漫"','data-fregion="韩国"','清除筛选','筛选结果'])
+  assert(fhtml.includes(k),'filter missing: '+k);
+new vm.Script(fhtml.slice(fhtml.indexOf('<script>')+8,fhtml.lastIndexOf('</script>')));
+console.log('FILTER_TEST_PASS');

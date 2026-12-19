@@ -81,6 +81,55 @@ const p = n => String(n).padStart(2, '0');
 return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())} ${p(t.getHours())}:${p(t.getMinutes())}`;
 }
 
+
+// ---------- 自动分类筛选（TMDB 类型/地区/年份自动识别，未匹配按文件名兜底，不需人工区分） ----------
+const GENRE_SPLIT={'动作冒险':['动作','冒险'],'科幻奇幻':['科幻','奇幻'],'战争政治':['战争'],'儿童':['家庭'],'新闻':['纪录']};
+function normGenres(meta){
+  const out=[];
+  for(const g of (meta&&meta.genres)||[]){
+    for(const x of (GENRE_SPLIT[g]||[g])) if(x&&!out.includes(x)) out.push(x);
+  }
+  return out;
+}
+function workCategory(w){
+  const g=normGenres(w.meta);
+  if(g.includes('动画'))return '动漫';
+  if(g.includes('纪录'))return '纪录片';
+  if(g.includes('真人秀')||g.includes('脱口秀'))return '综艺';
+  return w.cat==='series'?'剧集':'电影';
+}
+function workRegions(w){
+  const c=w.meta&&Array.isArray(w.meta.countries)?w.meta.countries.filter(Boolean):[];
+  if(c.length)return c;
+  const fn=(w.primary&&w.primary.fileName)||w.title||'';
+  if(/粤语|港产|港片/.test(fn))return['香港'];
+  if(/台配|台剧/.test(fn))return['台湾'];
+  if(/国语|国配|国产|华语/.test(fn))return['中国'];
+  if(/日语|日剧|日漫|番剧/.test(fn))return['日本'];
+  if(/韩语|韩剧/.test(fn))return['韩国'];
+  return['其他'];
+}
+function workYearBucket(w){
+  const y=parseInt(w.year,10);
+  if(!y)return '更早';
+  return y>=2015?String(y):'更早';
+}
+function filterFacets(workList){
+  const count=(fn)=>{const m=new Map();for(const w of workList)for(const v of fn(w))m.set(v,(m.get(v)||0)+1);return m;};
+  const byCount=m=>[...m.entries()].sort((a,b)=>b[1]-a[1]).map(e=>e[0]);
+  const cats=['电影','剧集','动漫','纪录片','综艺'].filter(c=>workList.some(w=>workCategory(w)===c));
+  const genres=byCount(count(w=>normGenres(w.meta)));
+  const regionOrder=['美国','中国','香港','台湾','英国','韩国','日本','法国','德国','加拿大','澳大利亚','印度','泰国','新加坡'];
+  const regions=byCount(count(workRegions)).sort((a,b)=>{
+    const ia=regionOrder.indexOf(a),ib=regionOrder.indexOf(b);
+    if(a==='其他')return 1; if(b==='其他')return -1;
+    return (ia<0?99:ia)-(ib<0?99:ib);
+  });
+  const years=[...new Set(workList.map(workYearBucket))].sort((a,b)=>
+    a==='更早'?1:b==='更早'?-1:+b-+a);
+  return {cats,genres,regions,years};
+}
+
 /**
 * items: [{code,fileName,title,year,quality,episode,cat,kind,sizeLabel,createdAt}]
 * cat: home|movie|series|library; q: 搜索词
@@ -103,7 +152,7 @@ const shown = searching? workList
 
 const card = w => { const i = w.primary || w; const meta = w.meta || i.meta || null;
 const rating = meta && meta.rating ? '★ ' + meta.rating : '';
-return `<a class="poster" href="/detail/${esc(w.id)}" title="${esc(w.title)}">
+return `<a class="poster" data-fcat="${esc(workCategory(w))}" data-fgenre="${esc(normGenres(meta).join(','))}" data-fregion="${esc(workRegions(w).join(','))}" data-fyear="${esc(workYearBucket(w))}" href="/detail/${esc(w.id)}" title="${esc(w.title)}">
 <span class="ph"><span class="ph-title">${esc(w.title)}</span>
 <img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=2" onerror="this.remove()">
 ${w.quality? `<span class="qbadge">${esc(w.quality)}</span>`: ''}
@@ -148,6 +197,14 @@ const recentHtml =!searching && cat === 'home' && recent.length? `<section class
 const menu = [['home', '首页', '/'], ['movie', '电影', '/?cat=movie'],
 ['series', '剧集', '/?cat=series'], ['tv', '电视直播', tvHref], ['library', '我的片库', '/?cat=library']]
 .map(([k, label, href]) => `<a href="${href}" class="${!searching && cat === k? 'on': ''}">${label}</a>`).join('');
+
+
+const facets=filterFacets(workList);
+const fRow=(label,key,vals)=>vals.length?`<div class="frow"><span class="flab">${label}：</span><div class="fopts"><button type="button" class="fopt on" data-fkey="${key}" data-fval="">全部</button>${vals.map(v=>`<button type="button" class="fopt" data-fkey="${key}" data-fval="${esc(v)}">${esc(v)}</button>`).join('')}</div></div>`:'';
+const filterHtml=workList.length?`<section class="fpanel" id="filterPanel" aria-label="自动分类筛选">
+${fRow('分类','cat',facets.cats)}${fRow('类型','genre',facets.genres)}${fRow('地区','region',facets.regions)}${fRow('年代','year',facets.years)}
+<div class="fbar"><span id="filterCount"></span><button type="button" class="fopt" id="filterReset">清除筛选</button></div></section>
+<section class="rowsec" id="filterResult" hidden><div class="rowhead"><h2>筛选结果</h2><small id="filterResultCount"></small></div><div class="grid" id="filterGrid"></div><div class="empty" id="filterEmpty" hidden>这个组合下还没有片子，换个条件试试。</div></section>`:'';
 
 const body = searching
 ? `<section class="rowsec"><div class="rowhead"><h2>搜索「${esc(q)}」</h2><small>${shown.length} 个结果</small></div>${grid(items)}</section>`
@@ -232,6 +289,17 @@ a{color:#7cc4ff;text-decoration:none}
 .rinfo small{color:#9db8d6}
 .done{color:#4ade80;font-size:12.5px;font-weight:700;white-space:nowrap}
 .empty{text-align:center;color:#cfe6ff;padding:56px 16px;border:1px dashed rgba(140,190,255,.35);border-radius:18px;line-height:2.2}
+
+.fpanel{margin:18px 0 4px;padding:14px 16px;border-radius:16px;border:1px solid rgba(140,190,255,.28);background:linear-gradient(135deg,rgba(10,31,68,.72),rgba(8,47,86,.55));box-shadow:0 10px 28px rgba(0,0,0,.28)}
+.frow{display:flex;align-items:flex-start;gap:8px;padding:7px 0}
+.frow+.frow{border-top:1px solid rgba(140,190,255,.12)}
+.flab{flex:0 0 52px;color:#9db8d6;font-size:14px;font-weight:700;padding-top:7px}
+.fopts{display:flex;flex-wrap:wrap;gap:7px}
+.fopt{padding:7px 14px;border-radius:999px;border:1px solid rgba(140,190,255,.32);background:rgba(2,20,45,.45);color:#dbeafe;font-size:14px;cursor:pointer;min-height:36px}
+.fopt.on{background:linear-gradient(92deg,#0284c7,#38bdf8);color:#fff;font-weight:800;border-color:rgba(186,230,253,.85);box-shadow:0 0 12px rgba(56,189,248,.65)}
+.fbar{display:flex;align-items:center;gap:12px;margin-top:8px;color:#9db8d6;font-size:13px}
+.fbar .fopt{margin-left:auto}
+@media(max-width:560px){.fpanel{padding:10px 12px}.flab{flex-basis:44px;font-size:13px}.fopt{padding:6px 11px;font-size:13px}}
 @media(max-width:820px){.menu{display:none}.search input{width:130px}.hero h1{font-size:32px}.hero-in{padding:24px 20px}.hero{min-height:280px}}
 @media(orientation:landscape) and (max-height:620px){
 .topbar{gap:12px;padding-top:calc(6px + env(safe-area-inset-top));padding-bottom:6px}
@@ -258,8 +326,9 @@ a{color:#7cc4ff;text-decoration:none}
 <div class="nowline"><h2>正在播放</h2><span class="eq"><i></i><i></i><i></i><i></i></span></div>
 ${notice ? `<div class="empty" style="padding:18px;margin-bottom:16px">${esc(notice)}</div>` : ''}
 ${heroHtml}
-${body}
-${recentHtml}
+${filterHtml}
+<div id="filterHome">${body}
+${recentHtml}</div>
 </main>
 <script>
 (function(){
@@ -289,6 +358,45 @@ document.getElementById('continueFill').style.width=Math.min(100,best.p.t/best.p
 box.hidden=false;
 }
 })();
+// 自动分类筛选：四行组合实时过滤海报墙（分类/类型/地区/年代，全部=不限）
+(function(){
+var panel=document.getElementById('filterPanel');if(!panel)return;
+var sel={cat:'',genre:'',region:'',year:''};
+var cards=[].slice.call(document.querySelectorAll('#filterHome .poster'));
+var seen={};cards=cards.filter(function(c){var h=c.getAttribute('href');if(seen[h])return false;seen[h]=1;return true;});
+var result=document.getElementById('filterResult'),grid=document.getElementById('filterGrid'),
+empty=document.getElementById('filterEmpty'),home=document.getElementById('filterHome'),
+hero=document.getElementById('hero'),count=document.getElementById('filterCount'),
+rcount=document.getElementById('filterResultCount');
+function match(c){
+  if(sel.cat&&c.dataset.fcat!==sel.cat)return false;
+  if(sel.genre&&(c.dataset.fgenre||'').split(',').indexOf(sel.genre)<0)return false;
+  if(sel.region&&(c.dataset.fregion||'').split(',').indexOf(sel.region)<0)return false;
+  if(sel.year&&c.dataset.fyear!==sel.year)return false;
+  return true;
+}
+function apply(){
+  var active=sel.cat||sel.genre||sel.region||sel.year;
+  var hit=cards.filter(match);
+  count.textContent=active?('已选 '+[sel.cat,sel.genre,sel.region,sel.year].filter(Boolean).join(' · ')):'自动识别分类，点选即筛';
+  if(!active){result.hidden=true;home.hidden=false;if(hero)hero.hidden=false;return;}
+  grid.innerHTML='';hit.forEach(function(c){grid.appendChild(c.cloneNode(true));});
+  rcount.textContent=hit.length+' 部';empty.hidden=hit.length>0;grid.hidden=!hit.length;
+  result.hidden=false;home.hidden=true;if(hero)hero.hidden=true;
+}
+panel.addEventListener('click',function(e){
+  var b=e.target.closest?e.target.closest('.fopt'):null;if(!b)return;
+  if(b.id==='filterReset'){sel={cat:'',genre:'',region:'',year:''};
+    panel.querySelectorAll('.fopt[data-fkey]').forEach(function(x){x.classList.toggle('on',x.dataset.fval==='');});
+    apply();return;}
+  var k=b.dataset.fkey;if(!k)return;
+  sel[k]=b.dataset.fval;
+  panel.querySelectorAll('.fopt[data-fkey="'+k+'"]').forEach(function(x){x.classList.toggle('on',x===b);});
+  apply();
+});
+apply();
+})();
+
 </script></body></html>`;
 }
 
@@ -366,4 +474,4 @@ if(j.ok)setTimeout(()=>location.reload(),2500);};
 </script></body></html>`;
 }
 
-module.exports = { classify, episodeLabel, yearOf, qualityOf, cleanTitle, placeholderSvg, renderCinemaPage, renderDetailPage, hueOf};
+module.exports = { classify, episodeLabel, yearOf, qualityOf, cleanTitle, placeholderSvg, renderCinemaPage, renderDetailPage, hueOf, normGenres, workCategory, workRegions, workYearBucket, filterFacets};
