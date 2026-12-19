@@ -2056,9 +2056,14 @@ module.exports = function createOffline(deps) {
   const BIG_BYTES = 5 * 1024 * 1024 * 1024;
   const isBigTask = t => Number(t && t.size) > BIG_BYTES;
   let scheduling = false;
+  let scheduleGen = 0;
   let bulkPausing = false; // 一键全部暂停期间禁止出队，免得停一个顶上一个
   async function scheduleQueue() {
-    if (scheduling || bulkPausing) return;
+    if (bulkPausing) return;
+    // 调度防卡死：上一轮超 90 秒没结束（账本慢/网络挂）就强制接管，
+    // 免得 scheduling 标志永远 true、整条线不再领活看着偷懒（2026-12-19 华盛顿实测）
+    if (scheduling && Date.now() - (state.lastScheduleAt || 0) < 90000) return;
+    const gen = ++scheduleGen;
     scheduling = true;
     state.lastScheduleAt = Date.now();
     try {
@@ -2139,17 +2144,17 @@ module.exports = function createOffline(deps) {
         .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
       for (let i = 0; i < queued.length; i++) {
         const cool = (cooldownUntil.get(queued[i].id) || 0) - Date.now();
-        await taskStore.update(queued[i].id,
-          { error: cool > 0
+        const note = cool > 0
             ? `连接超 5 分钟没进展，已排下一个先下，这个约 ${Math.ceil(cool / 60000)} 分钟后自动重试`
             : activeBig
               ? `排队中：第 ${i + 1} 位，超5GB大文件独占下载中，下完自动开始`
               : isBigTask(queued[i]) && activeTasks.size > 0
                 ? `排队中：第 ${i + 1} 位，超5GB大文件等正在下的下完后独占下载`
-                : `排队中：第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）` }).catch(() => {});
+                : `排队中：第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）`;
+        if (queued[i].error !== note) await taskStore.update(queued[i].id, { error: note }).catch(() => {});
       }
     } catch (e) { console.error('scheduleQueue:', e.message); }
-    finally { scheduling = false; }
+    finally { if (gen === scheduleGen) scheduling = false; }
   }
   // 入队：先标 queued 再调度，有空位立刻开始，没空位排队等
   async function enqueueTask(task, req, chatId) {
