@@ -112,25 +112,26 @@ const stateOf = async id => JSON.parse((await taskStore.get(id)).streamState || 
   assert.strictEqual(sent.length, 4, '标记被覆盖场景下补发仍不应重复');
   console.log('5. 标记不被覆盖 ok');
 
-  // 6. 多个未标记完成任务：只补最近一条，更早的只标记不发
+  // 6. 多个未标记完成任务：全部逐条补发（旧版只补最新一条、其余误标记 sent，
+  // 2026-12-19 下午多条完成地址被吞，防丢改版后一条都不能少）
   const tOld = await makeDoneTask({});
-  tOld.updatedAt = new Date(Date.now() - 60 * 1000);
   const tNew = await makeDoneTask({});
-  // list 按 createdAt 倒序，tNew 更新；补发应只发 tNew 一条
   await resendLostDoneNotifications();
-  assert.strictEqual(sent.length, 5, '多个未标记只补最近一条');
-  assert.ok(sent[4].text.includes(tNew.name));
-  assert.strictEqual((await stateOf(tOld.id)).notifyState, 'sent', '更早的应标记不刷屏');
+  assert.strictEqual(sent.length, 6, '多个未标记应全部补发');
+  assert.ok(sent.some(s => s.text.includes(tOld.name)), '较早的也要补发');
+  assert.ok(sent.some(s => s.text.includes(tNew.name)), '最新的也要补发');
+  assert.strictEqual((await stateOf(tOld.id)).notifyState, 'sent');
+  assert.strictEqual((await stateOf(tNew.id)).notifyState, 'sent');
   await resendLostDoneNotifications();
-  assert.strictEqual(sent.length, 5);
-  console.log('6. 只补最近一条 ok');
+  assert.strictEqual(sent.length, 6, '补发后不重复');
+  console.log('6. 多条积压全部补发 ok');
 
   // 7. 通知目标落库：排队期间重启 chatId 丢了（传 null），仍发回来源 bot2 私聊，不回落主机器人
   const t7 = await makeDoneTask({ notifyChatId: 'bot2:999' });
   assert.strictEqual(await notifyDoneOnce(t7, '✅ 完成7', null), true);
   await new Promise(r => setTimeout(r, 50));
-  assert.strictEqual(sent.length, 7, 'xlooop 主发 + 主机器人副本');
-  assert.strictEqual(sent[5].chatId, 'bot2:999', '应发回 xlooop 私聊');
+  assert.strictEqual(sent.length, 8, 'xlooop 主发 + 主机器人副本');
+  assert.strictEqual(sent[6].chatId, 'bot2:999', '应发回 xlooop 私聊');
   assert.strictEqual((await stateOf(t7.id)).notifyChatId, 'bot2:999', '标记合并不能冲掉通知目标');
   console.log('7. bot2 通知目标落库 ok');
 
@@ -139,11 +140,11 @@ const stateOf = async id => JSON.parse((await taskStore.get(id)).streamState || 
   const t8 = await makeDoneTask({});
   assert.strictEqual(await notifyDoneOnce(t8, '✅ 完成8', 'owner-chat'), true);
   await new Promise(r => setTimeout(r, 50));
-  assert.deepStrictEqual(sent.slice(7).map(x => x.chatId), ['owner-chat', 'bot2:999']);
+  assert.deepStrictEqual(sent.slice(8).map(x => x.chatId), ['owner-chat', 'bot2:999']);
   const t9 = await makeDoneTask({ notifyChatId: 'bot2:999' });
   assert.strictEqual(await notifyDoneOnce(t9, '✅ 完成9', null), true);
   await new Promise(r => setTimeout(r, 50));
-  assert.deepStrictEqual(sent.slice(9).map(x => x.chatId), ['bot2:999', 'owner-chat']);
+  assert.deepStrictEqual(sent.slice(10).map(x => x.chatId), ['bot2:999', 'owner-chat']);
   console.log('8. 主+xlooop 双发 ok');
 
   console.log('notify-dedupe-test 全部通过，共发送', sent.length, '条');

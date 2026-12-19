@@ -1038,37 +1038,83 @@ module.exports = function createOffline(deps) {
     const timer = setTimeout(() => notifyDoneOnce(task, text, chatId, attempt + 1).catch(() => {}), 60000);
     if (timer.unref) timer.unref();
   }
-  // 重启补发真丢失的完成通知：done 但未确认 sent 的，只补最近一条（3 小时内），
-  // 更早的直接标记 sent 不刷屏；新鲜抢占（可能正在发送）等过期后再查一次。
+  // 完成通知防丢（重要：没地址全完蛋，2026-12-19 用户强调）：
+  // 新加坡/美国线完成靠华盛顿巡检补发。旧版每轮只补最新一条、其余直接标记
+  // sent，多条同时完成时其余地址被吞（2026-12-19 下午实测三点后没收到分享）。
+  // 新版：巡检每分钟扫，7 天内未确认 sent 的全部逐条补发（间隔防电报限流），
+  // 发送失败保留未标记、下一轮继续重试，永不静默标记丢弃；积压超 10 分钟告警。
+  // 一次性积压补发：2026-12-19 15:00–20:10（北京时间）完成的任务旧版可能已
+  // 误标记 sent，窗口内逐条补发一次（backlogResentAt 防重复），窗口外不受影响。
+  const NOTIFY_BACKLOG_FROM = Date.parse('2026-12-19T07:00:00Z');
+  const NOTIFY_BACKLOG_TO = Date.parse('2026-12-19T12:10:00Z');
   let resendTimer = null;
+  let resendRunning = false;
+  let lastNotifyAlertAt = 0;
   async function resendLostDoneNotifications() {
-    const tasks = await taskStore.list(50).catch(() => []);
-    const done = tasks.filter(t => t.status === 'done' && t.shareCode
-      && notifyStateOf(parseJsonSafe(t.streamState, {})) !== 'sent')
-      .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
-    if (!done.length) return;
-    if (!notifyId(null) && !addressChatId()) { console.log('有未通知的完成任务，但通知对象未配置，暂不标记，配置好后重启补发'); return; }
-    let waitMs = 0;
-    for (let i = 0; i < done.length; i++) {
-      const t = done[i];
-      const st = parseJsonSafe(t.streamState, {});
-      if (claimFresh(st)) { // 刚抢占，可能正在发送或刚崩溃，等过期再决定
-        waitMs = Math.max(waitMs, NOTIFY_CLAIM_TTL_MS - (Date.now() - (Number(st.notifyClaimAt) || 0)) + 5000);
-        continue;
+    if (resendRunning) return;
+    resendRunning = true;
+    try {
+      const tasks = await taskStore.list(200).catch(() => []);
+      const doneAt = t => new Date(t.updatedAt || t.createdAt).getTime() || 0;
+      const pending = tasks.filter(t => {
+        if (t.status !== 'done' || !t.shareCode) return false;
+        const st = parseJsonSafe(t.streamState, {});
+        const inBacklogWindow = doneAt(t) >= NOTIFY_BACKLOG_FROM && doneAt(t) <= NOTIFY_BACKLOG_TO
+          && !st.backlogResentAt;
+        if (inBacklogWindow) return true;
+        return notifyStateOf(st) !== 'sent' && Date.now() - doneAt(t) < 7 * 24 * 3600 * 1000;
+      }).sort((a, b) => doneAt(a) - doneAt(b)); // 按完成先后补发
+      state.notifyBacklog = { pending: pending.length,
+        oldestMin: pending.length ? Math.round((Date.now() - doneAt(pending[0])) / 60000) : 0,
+        lastSweepAt: new Date().toISOString(), lastSent: state.notifyBacklog?.lastSent || 0 };
+      if (!pending.length) return;
+      if (!notifyId(null) && !addressChatId()) {
+        console.log('有未通知的完成任务', pending.length, '条，但通知对象未配置，暂不标记');
+        return;
       }
-      const recent = Date.now() - new Date(t.updatedAt || t.createdAt).getTime() < 3 * 3600 * 1000;
-      if (i === 0 && recent) {
+      let waitMs = 0, sentNow = 0;
+      for (const t of pending) {
+        const st = parseJsonSafe(t.streamState, {});
+        if (claimFresh(st)) { // 刚抢占，可能正在发送或刚崩溃，等过期再决定
+          waitMs = Math.max(waitMs, NOTIFY_CLAIM_TTL_MS - (Date.now() - (Number(st.notifyClaimAt) || 0)) + 5000);
+          continue;
+        }
+        const inBacklogWindow = doneAt(t) >= NOTIFY_BACKLOG_FROM && doneAt(t) <= NOTIFY_BACKLOG_TO
+          && !st.backlogResentAt;
+        if (inBacklogWindow && notifySentLocal.has(t.id)) {
+          // 本进程已亲自发过这条，不用补发，只打标记防重复
+          await transitionNotifyState(t, s => { s.backlogResentAt = Date.now(); });
+          continue;
+        }
+        if (inBacklogWindow && notifyStateOf(st) === 'sent') {
+          // 误标记 sent 的积压：先清标记再走正常抢占发送，成功后打补发标记
+          await transitionNotifyState(t, s => {
+            delete s.notifyState; delete s.notifiedDone; delete s.notifiedDoneAt;
+          });
+        }
         const ok = await notifyDoneOnce(t,
           `✅ 离线下载完成：${t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`, persistedNotify(t));
-        console.log('补发完成通知', t.name, ok ? '成功' : '未发（已通知过或发送失败待重试）');
-      } else {
-        await confirmDoneNotify(t); // 更早的标记已通知，不重复刷屏
+        console.log('补发完成通知', t.name, ok ? '成功' : '未发（发送失败，下一轮继续重试）');
+        if (ok) {
+          sentNow++;
+          if (inBacklogWindow) await transitionNotifyState(t, s => { s.backlogResentAt = Date.now(); });
+        }
+        await sleepMs(1200); // 逐条间隔，防电报限流把整批打失败
       }
-    }
-    if (waitMs && !resendTimer) {
-      resendTimer = setTimeout(() => { resendTimer = null; resendLostDoneNotifications().catch(() => {}); }, waitMs);
-      if (resendTimer.unref) resendTimer.unref();
-    }
+      state.notifyBacklog.lastSent = sentNow;
+      // 积压告警：还有未发且最老超 10 分钟，每小时最多告警一次
+      const still = pending.length - sentNow;
+      if (still > 0 && state.notifyBacklog.oldestMin >= 10
+        && Date.now() - lastNotifyAlertAt > 3600 * 1000 && notifyId(null)) {
+        lastNotifyAlertAt = Date.now();
+        await tgSend(notifyId(null),
+          `⚠️ 完成通知积压：还有 ${still} 条下载完成地址没发出去（最老已等 ${state.notifyBacklog.oldestMin} 分钟），后台每分钟自动重试补发，地址在面板「已下载完成」里也能看到。`).catch(() => {});
+      }
+      if (waitMs && !resendTimer) {
+        resendTimer = setTimeout(() => { resendTimer = null; resendLostDoneNotifications().catch(() => {}); }, waitMs);
+        if (resendTimer.unref) resendTimer.unref();
+      }
+    } finally { resendRunning = false; }
   }
   async function doneStreamTask(task, rows, req, chatId) {
     await taskStore.update(task.id, { status: 'done', progress: 100,
@@ -2670,7 +2716,7 @@ module.exports = function createOffline(deps) {
     // 补发真丢失的完成通知：只华盛顿发（第二线完成也由它统一发，CAS 防双发）
     if (!WORKER_MODE) {
       await resendLostDoneNotifications().catch(e => console.error('补发完成通知出错:', e.message));
-      setInterval(() => resendLostDoneNotifications().catch(() => {}), 300000).unref?.();
+      setInterval(() => resendLostDoneNotifications().catch(() => {}), 60000).unref?.();
     }
     await workerHeartbeat().catch(() => {});
     setInterval(() => workerHeartbeat().catch(() => {}), 60000).unref?.();
@@ -2854,6 +2900,7 @@ module.exports = function createOffline(deps) {
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
       streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0,
+      notifyBacklog: state.notifyBacklog || { pending: 0, oldestMin: 0, lastSweepAt: null, lastSent: 0 },
       // 本机实际在干的任务（不露文件名/地址）：kind/状态/进度/已转存/年龄，看得出谁在偷懒
       activeDetails: [...activeTasks].map(id => { const t = activeTaskInfo.get(id) || {};
         const h = running.get(id);
