@@ -781,10 +781,10 @@ if(startAt>1)player.one('loadedmetadata',function(){player.currentTime(startAt);
 }
 
 // 新版电视台频道：经源站共享密钥只读接口取频道+代理令牌（令牌 12 小时，
-// 缓存 10 分钟）；接口没通时账本 tv_channels 兜底出列表（无令牌则只能直连）。
+// 实时同步（2026-12-19：缓存只防抖 10 秒，打开/刷新立刻拉最新）；接口没通时账本 tv_channels 兜底出列表（无令牌则只能直连）。
 let tvCache = { at: 0, data: null };
-async function tvData() {
-  if (tvCache.data && Date.now() - tvCache.at < 600000) return tvCache.data;
+async function tvData(force) {
+  if (!force && tvCache.data && Date.now() - tvCache.at < 10000) return tvCache.data;
   let data = null;
   if (SOURCE_BASE && cfg('REFRESH_KEY')) {
     try {
@@ -792,7 +792,7 @@ async function tvData() {
         { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(8000) });
       const j = r.ok ? await r.json().catch(() => null) : null;
       if (j && j.ok && Array.isArray(j.channels))
-        data = { channels: j.channels, proxyToken: j.proxyToken || '', error: '' };
+        data = { channels: j.channels, proxyToken: j.proxyToken || '', error: '', syncedAt: Date.now() };
     } catch {}
   }
   if (!data && DATABASE_URL) {
@@ -801,11 +801,11 @@ async function tvData() {
         'SELECT id,name,url,logo,group_name,favorite FROM tv_channels ORDER BY favorite DESC, group_name, sort, created_at');
       data = { channels: rows.map(r => ({ id: r.id, name: r.name, url: r.url, logo: r.logo || '',
         group: r.group_name || '未分组', favorite: !!r.favorite })), proxyToken: '',
-        error: '源站频道接口没通，先用账本列表；代理令牌没拿到，默认直连，代理可能要先登录旧版电视台。' };
+        error: '源站频道接口没通，先用账本列表；代理令牌没拿到，默认直连，代理可能要先登录旧版电视台。', syncedAt: Date.now() };
     } catch {}
   }
   if (!data) data = { channels: [], proxyToken: '',
-    error: '频道没取到：确认源站地址和即时触发密钥已填（/setup），或稍后刷新。' };
+    error: '频道没取到：确认源站地址和即时触发密钥已填（/setup），或稍后刷新。', syncedAt: 0 };
   tvCache = { at: Date.now(), data };
   return data;
 }
@@ -956,8 +956,29 @@ const server = http.createServer(async (req, res) => {
     if (p === '/tv') {
       const tv = await tvData().catch(() => ({ channels: [], proxyToken: '', error: '频道读取失败，稍后刷新。' }));
       return send(req, res, 200, 'text/html; charset=utf-8',
-        tvPage({ channels: tv.channels, proxyToken: tv.proxyToken, lines: playLines(), logo: LOGO, error: tv.error }),
+        tvPage({ channels: tv.channels, proxyToken: tv.proxyToken, lines: playLines(), logo: LOGO, error: tv.error, syncedAt: tv.syncedAt || 0 }),
         { 'Cache-Control': 'private, no-cache' });
+    }
+    if (p === '/api/tv/channels') {
+      const tv = await tvData().catch(() => ({ channels: [], proxyToken: '', error: '频道读取失败', syncedAt: 0 }));
+      return send(req, res, 200, 'application/json',
+        JSON.stringify({ ok: !tv.error, channels: tv.channels, proxyToken: tv.proxyToken, error: tv.error, syncedAt: tv.syncedAt || 0 }),
+        { 'Cache-Control': 'private, no-store' });
+    }
+    if (p === '/api/tv/favorite' && req.method === 'POST') {
+      const j = JSON.parse(await readBody(req) || '{}');
+      if (!j.id) return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '缺频道 id' }));
+      try {
+        const r = await fetch(SOURCE_BASE + '/api/tv/channels-shared/' + encodeURIComponent(j.id) + '/favorite',
+          { method: 'POST', headers: { 'x-refresh-key': cfg('REFRESH_KEY'), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ favorite: !!j.favorite }), signal: AbortSignal.timeout(8000) });
+        const out = await r.json().catch(() => ({}));
+        if (!r.ok || !out.ok) throw new Error(out.error || ('源站 HTTP ' + r.status));
+        tvCache = { at: 0, data: null }; // 写回后下一次拉取必是最新
+        return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, favorite: !!out.favorite }));
+      } catch (e) {
+        return send(req, res, 502, 'application/json', JSON.stringify({ ok: false, error: '收藏同步失败：' + String(e.message || e).slice(0, 100) }));
+      }
     }
     if (p === '/api/line-geo') {
       const lines = await lineGeoInfo().catch(() => []);

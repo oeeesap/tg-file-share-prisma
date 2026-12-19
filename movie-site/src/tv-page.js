@@ -11,8 +11,8 @@ const { fsCss, fsBarHtml, fsScript } = require('./fullscreen');
 const { fxCss, fxBarHtml, fxScript } = require('./effects');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-function tvPage({ channels = [], proxyToken = '', lines = [], logo = '', error = '' }) {
-  const data = JSON.stringify({ channels, proxyToken, lines }).replace(/</g, '\\u003c');
+function tvPage({ channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0 }) {
+  const data = JSON.stringify({ channels, proxyToken, lines, syncedAt }).replace(/</g, '\\u003c');
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/webp" href="${logo}"><title>电视直播 · 影视站</title>
@@ -82,9 +82,9 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chcard{display:flex;flex-direction:column;gap:3px;text-align:left;padding:13px 14px;border-radius:14px;border:1px solid rgba(140,190,255,.28);background:rgba(2,20,45,.5);color:#eaf2ff;cursor:pointer;font-size:15px}
 .chcard small{color:#9db8d6;font-size:12px}
 .chcard{flex-direction:row;align-items:center;gap:11px}
-.chlogo{flex:0 0 auto;width:46px;height:46px;border-radius:12px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:rgba(255,255,255,.92);border:1px solid rgba(140,190,255,.4)}
-.chlogo img{width:100%;height:100%;object-fit:contain;padding:4px}
-.chlogo.badge{color:#fff;font-weight:800;font-size:16px;letter-spacing:.02em;text-shadow:0 1px 3px rgba(0,0,0,.45);border-color:rgba(186,230,253,.5)}
+.chlogo{flex:0 0 auto;width:76px;height:50px;border-radius:13px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:linear-gradient(160deg,#ffffff,#e8eef7);border:1px solid rgba(160,205,255,.55);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.9),inset 0 0 0 1px rgba(10,40,90,.06)}
+.chlogo img{width:100%;height:100%;object-fit:contain;padding:5px 7px;filter:drop-shadow(0 1px 2px rgba(10,30,70,.18))}
+.chlogo.badge{color:#fff;font-weight:800;font-size:19px;letter-spacing:.04em;text-shadow:0 1px 3px rgba(0,0,0,.45);border-color:rgba(186,230,253,.6);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.35)}
 .chtext{display:flex;flex-direction:column;gap:3px;min-width:0}
 .chtext span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .grpsec{margin:0 0 12px;border:1px solid rgba(140,190,255,.25);border-radius:16px;background:rgba(2,16,36,.45);overflow:hidden}
@@ -102,6 +102,9 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chcard::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#38bdf8,#a855f7)}
 .chcard.on{border-color:rgba(125,211,252,.9);background:linear-gradient(140deg,rgba(2,64,120,.85),rgba(8,74,140,.6));box-shadow:0 0 16px rgba(56,189,248,.5)}
 .empty{padding:28px;text-align:center;color:#9db8d6}
+.favbtn{flex:0 0 auto;margin-left:auto;font-size:19px;line-height:1;padding:6px 4px;color:#64748b;cursor:pointer}
+.favbtn.on{color:#fbbf24;text-shadow:0 0 10px rgba(251,191,36,.7)}
+#syncState{color:#7dd3fc;font-size:12.5px;white-space:nowrap}
 @media(orientation:landscape) and (max-height:620px){
 body{overflow-x:hidden}.topbar{display:none}
 .wrap{max-width:none;padding:0 0 calc(36px + env(safe-area-inset-bottom))}
@@ -144,9 +147,10 @@ ${fxBarHtml}
 <input type="search" id="q" placeholder="搜索频道">
 <label><input type="checkbox" id="favOnly"> 只看收藏</label>
 <span class="lab" id="chCount" style="color:#9db8d6;font-size:13px"></span>
+<span id="syncState" title="与旧版电视台实时同步：旧版加台/删台/收藏，这里自动更新">同步中…</span>
 </div>
 <div id="chSecs"></div>
-<p class="meta" style="margin-top:18px">频道与旧版电视台同一份列表（源站维护），这里是新版播放器；切台、切线路不刷新页面。</p>
+<p class="meta" style="margin-top:18px">频道与旧版电视台实时同步（加台/删台/改名/收藏两边一致，每 60 秒自动对一次）；这里是新版播放器，切台、切线路不刷新页面。</p>
 </main>
 <script src="/vendor/video.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
@@ -235,15 +239,15 @@ function hdScore(c){
   if(/720/.test(t))return 1;
   return 2;
 }
-(function(){
+function normalizeChannels(list){
   var byBase={};
-  CHANNELS.forEach(function(c){
+  (list||[]).forEach(function(c){
     var base=c.name.replace(/\s*[（(][^）)]*[）)]\s*/g,'').replace(/高清|hd|1080p|720p|4k/gi,'').trim().toLowerCase();
     if(!byBase[base]||hdScore(c)>hdScore(byBase[base]))byBase[base]=c;
   });
-  CHANNELS=Object.keys(byBase).map(function(k){return byBase[k];});
+  var out=Object.keys(byBase).map(function(k){return byBase[k];});
   var order={'华语频道':0,'电影频道':1,'音乐频道':2};
-  CHANNELS.sort(function(a,b){
+  out.sort(function(a,b){
     var oa=order[catOf(a)],ob=order[catOf(b)];
     oa=oa==null?3:oa;ob=ob==null?3:ob;
     if(oa!==ob)return oa-ob;
@@ -251,8 +255,11 @@ function hdScore(c){
     if(hdScore(b)!==hdScore(a))return hdScore(b)-hdScore(a);
     return a.name.localeCompare(b.name,'zh');
   });
-})();
-var groups=[]; CHANNELS.forEach(function(c){var g=catOf(c);if(groups.indexOf(g)<0)groups.push(g);});
+  return out;
+}
+CHANNELS=normalizeChannels(CHANNELS);
+var groups=[]; function recomputeGroups(){groups=[];CHANNELS.forEach(function(c){var g=catOf(c);if(groups.indexOf(g)<0)groups.push(g);});}
+recomputeGroups();
 // 台标：频道自带 logo 优先（真实台标），加载失败/没有则首字徽章兜底，绝不破图。
 function badgeText(c){
   var n=(c.name||'?').replace(/^(CGTN|BBC|DW|NHK|CNA|AMC|Sony|Vevo|Stingray|Trace|Qello|Qwest|Hallmark|Reuters|Bloomberg|France|Kartoon|Moonbug|MagellanTV|History|Tennis|FUEL|LiveNOW|NBC|GB|CBC|Scripps|beIN|Runtime|FilmRise|GREAT|Maverick|MyTime|Popcorn|Scares|ScreamIN|Cine|Now|China|Discovering|Close-Up|TV)\b.*/i,'$1');
@@ -301,7 +308,8 @@ function renderChannels(){
       +rows.map(function(c){
         return '<button type="button" class="chcard'+(current&&current.id===c.id?' on':'')+'" data-id="'+escH(c.id)+'">'
           +logoHtml(c)
-          +'<span class="chtext"><span>'+(c.favorite?'⭐ ':'')+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span></button>';
+          +'<span class="chtext"><span>'+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span>'
+          +'<span class="favbtn'+(c.favorite?' on':'')+'" data-fav="'+escH(c.id)+'" title="收藏（与旧版电视台同步）">'+(c.favorite?'★':'☆')+'</span></button>';
       }).join('')
       +'</div></div></section>';
   });
@@ -315,12 +323,70 @@ function renderChannels(){
     };
   });
   $('chSecs').querySelectorAll('.chcard').forEach(function(el){
-    el.onclick=function(){var c=CHANNELS.find(function(x){return x.id===el.dataset.id;});if(c)play(c);};
+    el.onclick=function(ev){
+      var favEl=ev.target.closest('[data-fav]');
+      var c=CHANNELS.find(function(x){return x.id===el.dataset.id;});
+      if(!c)return;
+      if(favEl){ev.stopPropagation();toggleFav(c);return;}
+      play(c);
+    };
   });
 }
 $('q').addEventListener('input',renderChannels);
 $('favOnly').addEventListener('change',renderChannels);
 renderChannels();
+// ---- 实时同步（用户 2026-12-19：电视台必须实时同步）----
+// 打开页面服务端已实时拉最新；开着时每 60 秒后台对一次，有变化才更新列表，
+// 不打断播放、不动搜索词/折叠状态/滚动位置；收藏写回源站与旧版一致。
+function syncSig(list){return JSON.stringify((list||[]).map(function(c){
+  return [c.id,c.name,c.url,c.group,c.logo||'',!!c.favorite];}));}
+var lastSig=syncSig(CHANNELS), syncBusy=false;
+function setSync(txt){var el=$('syncState');if(el)el.textContent=txt;}
+function syncTime(ts){var d=new Date(ts||Date.now());
+  function p2(n){return (n<10?'0':'')+n;}
+  return p2(d.getHours())+':'+p2(d.getMinutes())+':'+p2(d.getSeconds());}
+setSync(TV.syncedAt?'已同步 '+syncTime(TV.syncedAt):'同步中…');
+function syncNow(){
+  if(syncBusy||document.hidden)return;
+  syncBusy=true;
+  fetch('/api/tv/channels',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+    syncBusy=false;
+    if(!j||!Array.isArray(j.channels))throw new Error('bad');
+    if(j.proxyToken)PROXY_TOK=j.proxyToken;
+    var next=normalizeChannels(j.channels),sig=syncSig(next);
+    if(sig===lastSig){setSync('已同步 '+syncTime(j.syncedAt));return;}
+    lastSig=sig;
+    var y=window.scrollY;
+    CHANNELS=next;recomputeGroups();
+    if(current&&!CHANNELS.find(function(c){return c.id===current.id;})){
+      $('perr').textContent='⚠️ 正在播放的「'+current.name+'」已在旧版电视台被删除，当前播放不中断，换台后列表以最新为准。';
+    }else if(current){
+      current=CHANNELS.find(function(c){return c.id===current.id;})||current;
+    }
+    renderChannels();
+    window.scrollTo(0,y);
+    setSync('已同步 '+syncTime(j.syncedAt));
+  }).catch(function(){syncBusy=false;setSync('同步失败，60 秒后重试');});
+}
+setInterval(syncNow,60000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)syncNow();});
+if(!TV.syncedAt)syncNow();
+function toggleFav(c){
+  var want=!c.favorite;
+  c.favorite=want;lastSig=syncSig(CHANNELS);renderChannels();
+  setSync('收藏同步中…');
+  fetch('/api/tv/favorite',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id:c.id,favorite:want})})
+    .then(function(r){return r.json();}).then(function(j){
+      if(!j||!j.ok)throw new Error((j&&j.error)||'fail');
+      c.favorite=!!j.favorite;lastSig=syncSig(CHANNELS);renderChannels();
+      setSync('已同步 '+syncTime());
+    }).catch(function(e){
+      c.favorite=!want;lastSig=syncSig(CHANNELS);renderChannels();
+      setSync('收藏同步失败，已还原');
+      $('perr').textContent='⚠️ 收藏没同步上：'+e.message;
+    });
+}
 // ---- 取流方式（同旧版：preferDirect 默认直连，其余代理；失败自动互切一次）----
 var userMode='proxy';
 try{userMode=localStorage.getItem('tv-mode')||'proxy';}catch(e){}
