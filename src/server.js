@@ -15,7 +15,8 @@ const express = require('express');
 const multer = require('multer');
 const { MAX_RANGE_BYTES, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
 const { createTraffic, classifyRoute } = require('./traffic');
-const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel } = require('./dual');
+const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel } = require('./dual');
+const { extractDownloadLinksDetailed } = require('./links');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
 const ledgerBackup = require('./backup');
 const panelLock = require('./panel-lock');
@@ -841,6 +842,43 @@ const offline = require('./offline')({
     : { ok: true },
 });
 
+// 一条消息多地址全部入队（无数量上限）：四入口共用，单地址保持原回复，
+// 多地址回汇总（展示可截断，入队不截断）。自家 /p//s//d/ 只跳过该条。
+const ownHosts = () => [LINK_HOST, NEW_HOST, cfg.publicHost].filter(Boolean);
+const submitBatch = (text, req, chatId) =>
+  offline.createTasks(text, req, chatId, { ownHosts: ownHosts() });
+function batchResultLabel(r) {
+  if (r.skippedOwn) return '⏭️ 自家地址跳过';
+  if (r.batchDuplicate) return '⏳ 批内重复';
+  if (r.error) return '❌ 错误';
+  if (r.alreadyDone) return '✅ 已完成';
+  if (r.duplicate) return '⏳ 已在下载';
+  if (r.retried) return '⚡ 失败重试';
+  if (r.task && r.task.status === 'queued') return '⏳ 已排队';
+  return '⚡ 开始下载';
+}
+function batchSummaryText(batch, footer = '') {
+  const s = batch.summary;
+  const parts = [`共 ${s.total} 个地址`];
+  if (s.started) parts.push(`开始 ${s.started}`);
+  if (s.queued) parts.push(`排队 ${s.queued}`);
+  if (s.duplicate) parts.push(`重复 ${s.duplicate}`);
+  if (s.alreadyDone) parts.push(`已完成 ${s.alreadyDone}`);
+  if (s.retried) parts.push(`失败重试 ${s.retried}`);
+  if (s.skippedOwn) parts.push(`自家跳过 ${s.skippedOwn}`);
+  if (s.errors) parts.push(`错误 ${s.errors}`);
+  const lines = [`📥 多地址入队汇总：${parts.join('，')}`];
+  const show = batch.results.slice(0, 30);
+  for (const r of show) {
+    const name = String((r.task && r.task.name) || r.link || '').slice(0, 70);
+    lines.push(`${batchResultLabel(r)}：${name}${r.error && !r.batchDuplicate ? '（' + String(r.error).slice(0, 100) + '）' : ''}`);
+  }
+  if (batch.results.length > show.length)
+    lines.push(`…还有 ${batch.results.length - show.length} 个已处理，队列里看全部`);
+  if (footer) lines.push(footer);
+  return lines.join('\n').slice(0, 3800);
+}
+
 // ---------- 分辨率档位转码：原画 + 720 + 480，后台排队生成 ----------
 const transcode = require('./transcode')({
   DATA_DIR, CHUNK_BYTES, sendChunkToTelegram, mediaKind,
@@ -1430,7 +1468,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <label><small>下载机器（华盛顿原线 / 新加坡第二线 / 美国VPS第三线 / 自动分流；三条线全套协议边下边转存，通知仍华盛顿统一发）</small></label>
     <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（电驴优先新加坡）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="sin"${cfg.downloadWorkerRoute==='sin'?' selected':''}>新加坡（第二线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option></select>
     <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡第二线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
-    <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="2" placeholder="把地址粘贴到这里：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
+    <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="4" placeholder="把地址粘贴到这里，可一次粘多个（无数量上限，换行或空格分隔，全部入队）：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
     <p><small id="odisk"></small></p>
@@ -1579,13 +1617,15 @@ app.get('/', requireAuthPage, async (req, res) => {
       const btn=$('offlineBtn');btn.disabled=true;btn.textContent='提交中…';
       oout.textContent='⏳ 提交中…磁力提交后先找源，0% 是在等源。';
       oout.scrollIntoView({block:'center',behavior:'smooth'});
-      try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),30000);
+      try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),600000); // 多地址无上限，逐个入队可能较久
       const r=await fetch('/api/offline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link}),signal:ctl.signal});
       clearTimeout(timer);
       const j=await r.json().catch(()=>({}));
-      // 提交成功清空输入框（用户要求）；失败保留地址方便改了再提交
-      if(j.ok)linkInput.value='';
-      oout.textContent=j.ok?(j.alreadyDone?('✅ 这个地址已经下载完成了，不重复下载：'+j.task.name+'，看下面「已下载完成」播放/下载'):j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):j.retried?('✅ 之前失败的任务已重新开始：'+j.task.name+'，已下部分续传，看下面任务列表进度'):(j.task.status==='queued'?('⏳ 已排队：'+j.task.name+'，前面任务完成自动开始（最多2个同时下载），下好后机器人会回下载地址'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址')))
+      // 提交成功清空输入框（用户要求）；有错误保留地址方便改了再提交（重复的会自动去重）
+      if(j.ok&&!(j.summary&&j.summary.errors))linkInput.value='';
+      oout.style.whiteSpace='pre-line';
+      oout.textContent=(j.total>1||(j.summary&&(j.summary.errors||j.summary.skippedOwn)))&&j.summaryText?j.summaryText
+        :j.ok?(j.alreadyDone?('✅ 这个地址已经下载完成了，不重复下载：'+j.task.name+'，看下面「已下载完成」播放/下载'):j.duplicate?('ℹ️ 这个地址已经在下载了：'+j.task.name+'，看下面任务列表进度（找源中 0% 正常）'):j.retried?('✅ 之前失败的任务已重新开始：'+j.task.name+'，已下部分续传，看下面任务列表进度'):(j.task.status==='queued'?('⏳ 已排队：'+j.task.name+'，前面任务完成自动开始（最多2个同时下载），下好后机器人会回下载地址'):('✅ 已提交离线下载：'+j.task.name+'，正在找源（0% 正常），下好后机器人会回下载地址')))
         :('❌ 提交失败：'+(j.error||'服务器返回 '+r.status)+'。地址还留在框里，可以再点一次。');
       }catch(err){oout.textContent='❌ 提交失败：'+(err.name==='AbortError'?'等太久没回应':err.message)+'。地址还留在框里，可以再点一次。';}
       btn.disabled=false;btn.textContent='开始离线下载';
@@ -1675,9 +1715,22 @@ app.post('/api/upload', requireAuthApi, upload.single('file'), async (req, res) 
 
 app.post('/api/offline', requireAuthApi, async (req, res) => {
   try {
-    const { task, duplicate, retried, alreadyDone } = await offline.createTask(req.body?.link, req, notifyChatId());
-    res.json({ ok: true, duplicate: !!duplicate, retried: !!retried, alreadyDone: !!alreadyDone,
-      task: { id: task.id, name: task.name, kind: task.kind, status: task.status, shareCode: task.shareCode || '' } });
+    const batch = await submitBatch(req.body?.link, req, notifyChatId());
+    if (!batch.total)
+      return res.status(400).json({ error: '不认识这个地址。支持：ed2k 电驴、magnet 磁力、http/https/ftp 直链、全球视频网站播放页（只公开无DRM）、thunder 迅雷、qqdl、flashget 快车', total: 0 });
+    const first = batch.results[0] || {};
+    const accepted = batch.results.some(r => !r.error && !r.skippedOwn);
+    const body = { ok: accepted, total: batch.total, summary: batch.summary,
+      summaryText: batchSummaryText(batch, '看下面任务列表进度，下好后机器人会回下载地址。'),
+      results: batch.results.map(r => ({ name: (r.task && r.task.name) || '', status: (r.task && r.task.status) || '',
+        duplicate: !!r.duplicate, retried: !!r.retried, alreadyDone: !!r.alreadyDone,
+        skippedOwn: !!r.skippedOwn, error: r.error || '' })),
+      // 单地址旧字段兼容
+      duplicate: !!first.duplicate, retried: !!first.retried, alreadyDone: !!first.alreadyDone,
+      task: first.task ? { id: first.task.id, name: first.task.name, kind: first.task.kind,
+        status: first.task.status, shareCode: first.task.shareCode || '' } : null,
+      error: first.error || (batch.summary.skippedOwn === batch.total ? '这是自家播放/下载地址，不重复下载' : '') };
+    res.status(accepted ? 200 : 400).json(body);
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 const uploadTorrent = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
@@ -2917,7 +2970,11 @@ app.post('/webhook2', async (req, res) => {
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
     if (action === 'link') {
-      const { task, duplicate, retried, alreadyDone } = await offline.createTask(text, req, bot2ChatId(chatId));
+      const batch = await submitBatch(text, req, bot2ChatId(chatId));
+      if (batch.total !== 1) return void send2(batchSummaryText(batch, '下好我回你下载地址。/offline 看进度。'), msg.message_id);
+      const { task, duplicate, retried, alreadyDone, error, skippedOwn } = batch.results[0];
+      if (skippedOwn) return void send2('⏭️ 这是自家播放/下载地址，不重复下载。', msg.message_id);
+      if (error) return void send2('❌ ' + error, msg.message_id);
       return void send2(alreadyDone
         ? `✅ 这个地址已经下载完成了，不重复下载：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
         : duplicate ? `⏳ 这个已经在离线下载了：${task.name}，下好我回你下载地址。`
@@ -3042,7 +3099,7 @@ app.post('/webhook', async (req, res) => {
     // （能收到 channel_post 说明机器人已是管理员），频道名带地址或帖子
     // 是下载地址/种子，就认领为地址频道并接着处理这条帖子。
     if (isChannelPost && !addressChannel()) {
-      const adoptLink = queueLinkFromText(msg.text || msg.caption || '', [LINK_HOST, NEW_HOST, cfg.publicHost]);
+      const adoptLink = queueLinksFromText(msg.text || msg.caption || '', ownHosts()).links[0];
       const adoptFile = extractFile(msg);
       const hasQueue = !!adoptLink || !!(adoptFile && /\.torrent$/i.test(adoptFile.fileName));
       if (shouldAdoptAddressChannel(
@@ -3059,17 +3116,23 @@ app.post('/webhook', async (req, res) => {
     // 地址频道也能发地址排队下载：在频道里发下载地址/种子文件，自动进离线队列，
     // 完成地址回地址频道（同时照常发私聊）。机器人自己发的完成消息不算指令，防循环。
     if (isChannelPost && addressChannel() && String(msg.chat.id) === String(ADDRESS_CHAT_ID)) {
-      const link = queueLinkFromText(msg.text || msg.caption || '', [LINK_HOST, NEW_HOST, cfg.publicHost]);
+      const queueLinks = queueLinksFromText(msg.text || msg.caption || '', ownHosts());
       const chanFile = extractFile(msg);
       try {
-        if (link) {
-          const { task, duplicate, retried, alreadyDone } = await offline.createTask(link, req, null);
+        if (queueLinks.links.length) {
+          const batch = await submitBatch(msg.text || msg.caption || '', req, null);
+          if (batch.total !== 1) {
+            await tgSend(ADDRESS_CHAT_ID, batchSummaryText(batch, '下好地址回这里。'), msg.message_id);
+          } else {
+          const { task, duplicate, retried, alreadyDone, error } = batch.results[0];
+          if (error) throw new Error(error);
           await tgSend(ADDRESS_CHAT_ID, alreadyDone
             ? `✅ 这个地址已经下载完成了，不重复下载：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
             : duplicate ? `⏳ 这个已经在离线下载了：${task.name}，下好地址回这里。`
             : retried ? `⚡ 之前失败的任务已重新开始：${task.name}，已下部分续传，下好地址回这里。`
             : task.status === 'queued' ? `⏳ 已排队：${task.name}，前面任务完成自动开始（最多2个同时下载），下好地址回这里。`
             : `⚡ 开始离线下载：${task.name}${task.size ? '（' + fmtSize(task.size) + '）' : ''}，下好地址回这里。`, msg.message_id);
+          }
         } else if (chanFile && /\.torrent$/i.test(chanFile.fileName)) {
           const up = await fetchTelegramFile({ telegramFileId: chanFile.fileId, chatId: msg.chat.id, messageId: msg.message_id });
           if (!up) throw new Error('种子文件取回失败');
@@ -3120,9 +3183,14 @@ app.post('/webhook', async (req, res) => {
         `${(t.workerId||t.assignedWorker)==='sin'?'🇸🇬 新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'🇺🇸 美国VPS第三线':'🇺🇸 华盛顿原线'} · ${t.kind === 'video' ? videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label + ' · ' : ''}${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
-    if (/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(text)) {
+    if (extractDownloadLinksDetailed(text, { ownHosts: ownHosts() }).links.length
+        || extractDownloadLinksDetailed(text, { ownHosts: ownHosts() }).skippedOwn.length) {
       try {
-        const { task, duplicate, retried, alreadyDone } = await offline.createTask(text, req, chatId);
+        const batch = await submitBatch(text, req, chatId);
+        if (batch.total !== 1) return void tgSend(chatId, batchSummaryText(batch, '下好我回你下载地址。/offline 看进度。'), msg.message_id);
+        const { task, duplicate, retried, alreadyDone, error, skippedOwn } = batch.results[0];
+        if (skippedOwn) return void tgSend(chatId, '⏭️ 这是自家播放/下载地址，不重复下载。', msg.message_id);
+        if (error) return void tgSend(chatId, '❌ ' + error, msg.message_id);
         return void tgSend(chatId, alreadyDone
           ? `✅ 这个地址已经下载完成了，不重复下载，已自动剔除重复排队：${task.name}${task.shareCode ? '\n▶️ 播放地址：' + playUrl(task.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(task.shareCode, req) + '\n🔗 分享页：' + shareUrl(task.shareCode, req) : ''}`
           : duplicate

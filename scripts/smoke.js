@@ -27,7 +27,7 @@ const srv = app.listen(0, async () => {
     const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
     assert.ok(cookie.startsWith('tgfs_auth='));
     const home = await (await fetch(base + '/', { headers: { cookie } })).text();
-    assert.ok(home.includes('文件分享'));
+    assert.ok(home.includes('极速影音中心'));
     const health = await (await fetch(base + '/health')).json();
     assert.strictEqual(health.ok, true);
     // webhook：模拟电报发文件（BOT_TOKEN 未配，回复会失败但记录应入库）
@@ -46,5 +46,6 @@ const srv = app.listen(0, async () => {
     const notFound = await fetch(base + '/s/nope1234');
     assert.strictEqual(notFound.status, 404);
     console.log('smoke ok:', files[0].url);
+    process.exit(0); // server 定时器会挂住进程，断言全过后直接退出
   } finally { srv.close(); }
 });

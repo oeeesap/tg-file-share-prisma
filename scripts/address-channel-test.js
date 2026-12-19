@@ -67,8 +67,8 @@ assert.ok(src.includes('await notifyAddressChannel(doneText, chatId)'), 'direct 
 assert.ok(src.includes('String(ADDRESS_CHAT_ID)]'), 'address channel posts ignored');
 assert.ok(off.includes('notifyAddress(text, target)'), 'offline done syncs address');
 assert.ok(off.includes('notifyId(null) || addressChatId()'), 'address-only notify fallback');
-assert.ok(src.includes('queueLinkFromText(msg.text'), 'address channel link queues download');
-assert.ok(src.includes('offline.createTask(link, req, null)'), 'channel task notifies owner+address');
+assert.ok(src.includes('queueLinksFromText(msg.text'), 'address channel links queue download');
+assert.ok(src.includes('submitBatch(msg.text || msg.caption'), 'channel tasks notify owner+address');
 assert.ok(src.includes('offline.createTorrentTask(buf, chanFile.fileName, req, null)'), 'channel torrent queues');
 // 地址频道绝不能进分片路径（分片/镜像函数体内不出现地址频道）
 const chunkFns = src.slice(src.indexOf('async function copyChunkTo'), src.indexOf('// ---------- 离线下载'));

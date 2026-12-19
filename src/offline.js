@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 const videoSite = require('./video-site');
+const { extractDownloadLinks, extractDownloadLinksDetailed } = require('./links');
 
 const MIME_BY_EXT = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mov: 'video/quicktime',
@@ -32,10 +33,12 @@ const b64decode = s => {
 /** 解析各种地址，返回 {kind:'ed2k'|'magnet-bt'|'http', url, name, size, hash} 或抛错 */
 function parseLink(raw, depth = 0) {
   let link = String(raw || '').trim();
-  // TikTok/X 等分享文案是「文字 + 链接」，自动提取里面第一个地址
-  if (depth === 0 && /\s/.test(link) && !/^(ed2k:\/\/|magnet:\?)/i.test(link)) {
-    const m = link.match(/(https?:\/\/[^\s]+|magnet:\?[^\s]+|ed2k:\/\/[^\s]+|thunder:\/\/[^\s]+)/i);
-    if (m) link = m[1].replace(/[。．，,；;）)】\]]+$/, '');
+  // 一条文本可能夹多个地址/分享文案：单地址解析只取第一个且不吞后面的；
+  // 全部入队走 createTasks 逐个提取。ed2k 以 |/ 结尾、magnet 带 & 参数都由
+  // extractDownloadLinks 正确切分（旧逻辑整串当一个 ed2k，后面的地址全丢）。
+  if (depth === 0) {
+    const found = extractDownloadLinks(link);
+    if (found.length) link = found[0];
   }
   if (!link) throw new Error('地址是空的');
   if (depth > 3) throw new Error('地址嵌套太深，解不开');
@@ -2375,6 +2378,48 @@ module.exports = function createOffline(deps) {
     await enqueueTask(task, req, chatId);
     return { task };
   }
+  /**
+   * 一条文本里的全部地址逐个入队（无数量上限，用户定）。
+   * 顺序处理保证批内/跨线/已完成去重判定准确；某一条坏地址只记它自己的
+   * 错误，不阻止其他地址。自家 /p//s//d/ 地址只跳过该条（skippedOwn）。
+   * 返回 { total, results, summary }，results 与提取顺序一致：
+   * { link, task?, duplicate?, retried?, alreadyDone?, skippedOwn?, error? }
+   */
+  async function createTasks(rawText, req, chatId, opts = {}) {
+    const { links, skippedOwn } = extractDownloadLinksDetailed(rawText, { ownHosts: opts.ownHosts || [] });
+    const results = [];
+    const seen = new Map(); // 批内去重：canonical key -> 第一条结果
+    for (const link of links) {
+      const key = taskKey({ link });
+      if (key && seen.has(key)) {
+        const first = seen.get(key);
+        results.push({ link, task: first.task || null, duplicate: true, batchDuplicate: true,
+          alreadyDone: !!first.alreadyDone, error: first.error || undefined });
+        continue;
+      }
+      let result;
+      try {
+        result = { link, ...(await createTask(link, req, chatId)) };
+      } catch (e) {
+        result = { link, error: e.message };
+      }
+      if (key) seen.set(key, result);
+      results.push(result);
+    }
+    for (const link of skippedOwn) results.push({ link, skippedOwn: true });
+    const summary = { total: results.length, started: 0, queued: 0, duplicate: 0,
+      alreadyDone: 0, retried: 0, skippedOwn: 0, errors: 0 };
+    for (const r of results) {
+      if (r.skippedOwn) summary.skippedOwn++;
+      else if (r.error && !r.batchDuplicate) summary.errors++;
+      else if (r.alreadyDone) summary.alreadyDone++;
+      else if (r.duplicate) summary.duplicate++;
+      else if (r.retried) summary.retried++;
+      else if (r.task && r.task.status === 'queued') summary.queued++;
+      else summary.started++;
+    }
+    return { total: results.length, links, results, summary };
+  }
   async function startTask(task, req, chatId) {
     if (task._light) { const full = await taskStore.get(task.id).catch(() => null); if (full) Object.assign(task, full); }
     if (task.kind === 'video') {
@@ -2881,7 +2926,7 @@ module.exports = function createOffline(deps) {
     return { ok: true };
   }
 
-  return { parseLink, parseTorrent, createTask, createTorrentTask,
+  return { parseLink, parseTorrent, createTask, createTasks, extractDownloadLinks, createTorrentTask,
     listTasks: async () => { const ts = await taskStore.list(200); // 200条：只取30条时新任务会把旧的已完成挤出面板，看着像地址丢了
       state.taskDiag = ts.filter(t => t.mode === 'stream').map(t => {
         const cs = parseJsonSafe(t.chunksJson, []);

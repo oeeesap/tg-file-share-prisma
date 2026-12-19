@@ -18,7 +18,8 @@ const { taskStore, ChunkUploader, shouldStream, overMax, MAX_LABEL, activeTasks 
   assert.ok(!overMax(5.29 * 1024 ** 3) && !overMax(100 * 1024 ** 3), '无上限不拦大文件');
   assert.ok(shouldStream(5.29 * 1024 ** 3), '大文件走边下边转存');
   // 超5GB独占：已有 1 个在下时大文件排队等独占，后面的小文件不许插队挤它
-  activeTasks.add('fake1');
+  await taskStore.create({ id: 'fake1', link: 'https://example.com/fake.mp4', kind: 'http', name: 'fake.mp4', size: 100, hash: '', status: 'downloading' });
+  activeTasks.add('fake1'); // 幽灵清理会清掉账本里不存在的占位，假任务也要落账本
   const ed2k = 'ed2k://|file|big.mp4|5684293553|0123456789abcdef0123456789abcdef|/';
   const r1 = await offline.createTask(ed2k, null, null);
   assert.strictEqual(r1.task.status, 'queued', '5.29GB 电驴应排队而非被上限拦: ' + r1.task.status);

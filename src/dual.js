@@ -1,4 +1,5 @@
 'use strict';
+const { extractDownloadLinksDetailed } = require('./links');
 /**
  * 双频道备份（防封一个）：
  * - 分片先发主频道，再用 copyMessage 在电报服务端镜像一份到第二频道
@@ -103,20 +104,19 @@ async function mirrorRecord(rec, backupId, copyFn, opts = {}) {
   return false;
 }
 
-/** 地址频道里发的消息是不是「排队下载」指令：第一行是下载地址才算。
+/** 地址频道里发的消息是不是「排队下载」指令：含下载地址就算，全部提取。
  *  机器人自己发到地址频道的完成消息（✅/📥 开头、含播放地址）绝不能
  *  被当成新任务，不然完成一条就自己再排一条，循环刷屏。
- *  自己分享页/播放/下载直链也不排（那是已完成文件的地址）。 */
-function queueLinkFromText(text, ownHosts = []) {
+ *  自己分享页/播放/下载直链只跳过该条（skippedOwn），混在多地址里
+ *  不影响其他地址入队（只拦自家域名，不误伤外站直链）。 */
+function queueLinksFromText(text, ownHosts = []) {
   const t = String(text || '').trim();
-  if (!t || t.includes('播放地址') || t.includes('离线下载完成')) return null;
-  const first = t.split(/\r?\n/)[0].trim();
-  if (!/^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(first)) return null;
-  const link = first.split(/\s+/)[0];
-  // 自家 /p/ /s/ /d/ 地址不重复下载（只拦自家域名，不误伤外站直链）
-  const m = link.match(/^https?:\/\/([^/]+)\/[psd]\//i);
-  if (m && ownHosts.some(h => h && m[1].toLowerCase() === String(h).toLowerCase())) return null;
-  return link;
+  if (!t || t.includes('播放地址') || t.includes('离线下载完成'))
+    return { links: [], skippedOwn: [] };
+  return extractDownloadLinksDetailed(t, { ownHosts });
+}
+function queueLinkFromText(text, ownHosts = []) {
+  return queueLinksFromText(text, ownHosts).links[0] || null;
 }
 
 /** 地址频道自动认领（2026-12-18 实测坑）：用户在地址功能部署前就把机器人
@@ -133,4 +133,4 @@ function shouldAdoptAddressChannel({ primaryId, backupId, addressId }, chatId, t
   return isAddressTitle(title) || !!hasQueueLink;
 }
 
-module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, shouldAdoptAddressChannel };
+module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel };

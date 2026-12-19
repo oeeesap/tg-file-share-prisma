@@ -20,8 +20,9 @@ const bot2ChatId = id => BOT2_PREFIX + String(id);
 const isBot2ChatId = id => typeof id === 'string' && id.startsWith(BOT2_PREFIX);
 const stripBot2ChatId = id => isBot2ChatId(id) ? id.slice(BOT2_PREFIX.length) : id;
 
-const DOWNLOAD_LINK_RE = /^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i;
-const isDownloadLink = text => DOWNLOAD_LINK_RE.test(String(text || '').trim());
+const { extractDownloadLinks } = require('./links');
+// 一条消息可含多个地址，也可夹在分享文案里，任一地址出现就算下载指令
+const isDownloadLink = text => extractDownloadLinks(String(text || '')).length > 0;
 
 /** 第二机器人收到一条私聊消息时该怎么处理（纯判定，方便测试） */
 function decideBot2Action(msg) {
