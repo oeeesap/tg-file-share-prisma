@@ -789,6 +789,7 @@ var qBar=document.getElementById('qBar');
   var b=document.createElement('button');b.className='chip'+(pair[0]===quality?' on':'');b.textContent=pair[1];
   b.onclick=function(){ if(pair[0]===quality)return; quality=pair[0]; try{localStorage.setItem('movie-quality',quality);}catch(e){}
     qBar.querySelectorAll('.chip').forEach(function(c){c.classList.remove('on');});b.classList.add('on');
+    if(quality!=='1080')setPlayStatus(''); // 原画/其他档播放时不盖兼容版横幅
     applySrc(true); };
   qBar.appendChild(b);
 });
@@ -854,6 +855,7 @@ function variantStatusText(v){
 function pollVariant(){
   if(variantPollTimer)return;
   var tick=function(){
+    if(quality!=='1080'){variantPollTimer=null;setPlayStatus('');return;}
     fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'})
       .then(function(r){return r.json();})
       .then(function(j){
@@ -862,7 +864,7 @@ function pollVariant(){
         var fb=j&&j.variants&&j.variants.filter(function(x){return (x.quality===720||x.quality===480)&&x.status==='done';})[0];
         if(fb&&quality==='1080'){variantPollTimer=null;quality=String(fb.quality);markQualityChips();setPlayStatus('');playErrCount=0;showLineToast('兼容档生成中，先播 '+fb.quality+'p');applySrc(true);return;}
         if(v&&v.status==='skipped'){variantPollTimer=null;quality='';markQualityChips();setPlayStatus('');applySrc(true);return;}
-        setPlayStatus(variantStatusText(v));
+        if(quality==='1080')setPlayStatus(variantStatusText(v));else setPlayStatus('');
         variantPollTimer=setTimeout(tick,15000);
       })
       .catch(function(){variantPollTimer=setTimeout(tick,15000);});
