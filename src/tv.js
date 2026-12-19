@@ -214,6 +214,80 @@ const PRESET_CHANNELS_V8 = [
   { name: 'Stingray DJAZZ 爵士（1080p）', url: 'https://lotus.stingray.com/manifest/djazz-djaads-montreal/samsungtvplus/master.m3u8', group: '音乐频道', logo: '' },
 ];
 
+// 全球扩充预置（2026-12-19 用户要求至少新增 60 个，实测新增 66 个）：
+// 只收官方/授权公开流（电视台官方 CDN、CGTN+/大爱/新唐人/美国之音中文、
+// Amagi/Wurl/Roku/Rakuten 等官方 FAST、Stingray/Vevo 音乐），逐个实测
+// 清单 200+子清单+分片可取；华语优先、HD 优先（仅 720 的官方源标注 720p），
+// 其次电影、音乐，再新闻/纪录/体育/儿童。候选 270 个实测 225 通，精选 66。
+const PRESET_CHANNELS_V9 = [
+  { name: "CGTN Global Biz 全球财经（1080p）", url: "https://fastlive.cctvplus.com/out/v1/2b3d8a0c805d437f9dc85b764c2ac599/index.m3u8", group: "华语频道", logo: '' },
+  { name: "China Travel 中国旅游（1080p）", url: "https://fastlive.cctvplus.com/out/v1/ca6f9297b7314a63959435028af287fc/index.m3u8", group: "华语频道", logo: '' },
+  { name: "Discovering China 发现中国（1080p）", url: "https://fastlive.cctvplus.com/out/v1/8442c3bfd4c64a3984389328f6087879/index.m3u8", group: "华语频道", logo: '' },
+  { name: "Close-Up China 近观中国（1080p）", url: "https://fastlive.cctvplus.com/out/v1/8b4721e0e55f41c0b6dc1f62a79f4a2d/index.m3u8", group: "华语频道", logo: '' },
+  { name: "浙江国际频道（1080p）", url: "https://ali-m-l.cztv.com/channels/lantian/channel10/1080p.m3u8", group: "华语频道", logo: '' },
+  { name: "广州电视台综合（高清）", url: "https://tencentplaybusiness.gztv.com/live/zonghes.m3u8", group: "华语频道", logo: '' },
+  { name: "广东电视台美洲台（高清）", url: "https://h5cul1yar48um3t.wcetv.com/hls/gdtv.m3u8", group: "华语频道", logo: '' },
+  { name: "哈尔滨影视频道（高清）", url: "https://stream.hrbtv.net/yspd/playlist.m3u8", group: "华语频道", logo: '' },
+  { name: "哈尔滨新闻综合（高清）", url: "https://stream.hrbtv.net/xwzh/playlist.m3u8?_upt=ef41dd531755913594", group: "华语频道", logo: '' },
+  { name: "兰州新闻综合（高清）", url: "https://liveplus.lzr.com.cn/xwzh/HD/live.m3u8", group: "华语频道", logo: '' },
+  { name: "兰州文化旅游（高清）", url: "https://liveplus.lzr.com.cn/wlpd/HD/live.m3u8", group: "华语频道", logo: '' },
+  { name: "宜昌三峡综合（高清）", url: "https://liveplay.ycrmt.cn/sxgd/zhpd.m3u8", group: "华语频道", logo: '' },
+  { name: "宜昌三峡旅游生活（高清）", url: "https://liveplay.ycrmt.cn/sxgd/lysh.m3u8", group: "华语频道", logo: '' },
+  { name: "台湾原住民族电视台（720p）", url: "https://streamipcfapp.akamaized.net/live/_definst_/live_720/key_b1500.m3u8", group: "华语频道", logo: '' },
+  { name: "新唐人电视台（1080p）", url: "https://ntd02.akamaized.net/HD-NY/index.m3u8", group: "华语频道", logo: '' },
+  { name: "美国之音中文电视（1080p）", url: "https://voa-ingest.akamaized.net/hls/live/2033878/tvmc08/playlist.m3u8", group: "华语频道", logo: '' },
+  { name: "大爱电视台 HD（高清）", url: "https://pull.daaiplus.com/live-DAAIPLUS/live-DAAIPLUS_HD.m3u8", group: "华语频道", logo: '' },
+  { name: "TV BRICS 中文（1080p）", url: "https://chibrics.mediacdn.ru/cdn/brics/chinese/playlist.m3u8", group: "华语频道", logo: '' },
+  { name: "MovieSphere 电影（英国·1080p）", url: "https://moviesphereuk-samsunguk.amagi.tv/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "GREAT! movies 电影（1080p）", url: "https://amg01753-narrativeuk-amg01753c3-lg-gb-1833.playouts.now.amagi.tv/playlist/amg01753-narrativeuk-greatmovies-lggb/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "GREAT! romance 爱情电影（1080p）", url: "https://amg01753-narrativeuk-amg01753c2-lg-gb-1832.playouts.now.amagi.tv/playlist/amg01753-narrativeuk-greatchristmas-lggb/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "Maverick Black Cinema 电影（1080p）", url: "https://maverick-maverick-black-cinema-3-us.roku.wurl.tv/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "MyTime 电影（英国·1080p）", url: "https://appletree-mytimeuk-rakuten.amagi.tv/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "MyTime 电影（西班牙·1080p）", url: "https://appletree-mytimespain-rakuten.amagi.tv/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "MyTime 电影（澳洲·1080p）", url: "https://appletree-mytimeau-samsung.amagi.tv/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "Popcorn Central 电影（1080p）", url: "https://oly-ftvpc.otteravision.com/oly/ftvpc/ftvpc.m3u8", group: "全球电影", logo: '' },
+  { name: "AMC Thrillers 惊悚电影（1080p）", url: "https://amc-rushbyamc-1-us.vizio.wurl.tv/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "Scares by Shudder 恐怖电影（1080p）", url: "https://aka-live1050.delivery.roku.com/bf4fff9b-e81f-4dcb-baaf-71b75e091599/t2-origin/out/v1/live.m3u8", group: "全球电影", logo: '' },
+  { name: "ScreamIN 恐怖电影（1080p）", url: "https://rakutenaa-zylo-screamin-rakuten-p11ej.amagi.tv/playlist/rakutenAA-zylo-screamin-rakuten/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "Sony One 动作电影（1080p）", url: "https://5098a8b860504a3690fd2e7c0a18d68f.mediatailor.us-west-2.amazonaws.com/v1/master/ba62fe743df0fe93366eba3a257d792884136c7f/LINEAR-817-FR-SONYONEHITSACTION-LG_FR/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "Cine Western 西部电影（1080p）", url: "https://amg00711-zylo-amg00711c8-rakuten-uk-2686.playouts.now.amagi.tv/playlist/amg00711-zylofast-cinewestern-rakutenuk/playlist.m3u8", group: "全球电影", logo: '' },
+  { name: "Hallmark Movies 电影（720p）", url: "https://dbrb49pjoymg4.cloudfront.net/v1/master/3fec3e5cac39a52b2132f9c66c83dae043dc17d4/prod_default_xumo-ams-aws/master.m3u8?ads.xumo_channelId=99991709", group: "全球电影", logo: '' },
+  { name: "Stingray 电影音乐 CMusic（1080p）", url: "https://lotus.stingray.com/manifest/cmusic-cme004-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 经典摇滚（1080p）", url: "https://lotus.stingray.com/manifest/ose-101ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 轻松聆听（1080p）", url: "https://lotus.stingray.com/manifest/ose-137ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 80年代金曲（1080p）", url: "https://lotus.stingray.com/manifest/ose-128ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 70年代金曲（1080p）", url: "https://lotus.stingray.com/manifest/ose-115ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 热门乡村（1080p）", url: "https://lotus.stingray.com/manifest/ose-108ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 怀旧点唱机（1080p）", url: "https://lotus.stingray.com/manifest/ose-021ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 90年代金曲（1080p）", url: "https://lotus.stingray.com/manifest/ose-142ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 另类摇滚（1080p）", url: "https://lotus.stingray.com/manifest/ose-102ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 轻爵士（1080p）", url: "https://lotus.stingray.com/manifest/ose-140ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 灵魂乐（1080p）", url: "https://lotus.stingray.com/manifest/ose-134ads-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Stingray 卡拉OK（720p）", url: "https://lotus.stingray.com/manifest/karaoke-kar000-montreal/samsungtvplus/master.m3u8", group: "音乐频道", logo: '' },
+  { name: "Now 80s 音乐（1080p）", url: "https://lightningnow80-samsungau.amagi.tv/playlist.m3u8", group: "音乐频道", logo: '' },
+  { name: "Now 90s00s 音乐（1080p）", url: "https://amg01076-amg01076c19-rakuten-gb-8653.playouts.now.amagi.tv/playlist/amg01076-lightning-now90s00s-rakutengb/playlist.m3u8", group: "音乐频道", logo: '' },
+  { name: "Vevo Pop 流行音乐（1080p）", url: "https://amg00056-amg00056c9-rakuten-fr-3243.playouts.now.amagi.tv/playlist/amg00056-vevotvfast-vevopopfr-rakutenfr/playlist.m3u8", group: "音乐频道", logo: '' },
+  { name: "Qwest TV 爵士音乐（1080p）", url: "https://samsungau-qwestjazz-samsungtv-zw2jc.amagi.tv/playlist/samsungau-qwestjazz-samsungtv/playlist.m3u8", group: "音乐频道", logo: '' },
+  { name: "NBC News NOW 新闻（1080p）", url: "https://d1si3n1st4nkgb.cloudfront.net/10502/88896001/hls/master.m3u8?ads.xumo_channelId=88896001", group: "新闻", logo: '' },
+  { name: "LiveNOW from FOX 新闻（1080p）", url: "https://aka-live1050.delivery.roku.com/eaf7d889-16e0-4c14-a299-a2932df9f467/t2-origin/out/v1/live.m3u8", group: "新闻", logo: '' },
+  { name: "Reuters TV 路透新闻（1080p）", url: "https://amg00453-reuters-amg00453c1-rakuten-uk-2110.playouts.now.amagi.tv/playlist/amg00453-reuters-reuters-rakutenuk/playlist.m3u8", group: "新闻", logo: '' },
+  { name: "GB News 英国新闻（1080p）", url: "https://amg01076-lightningintern-gbnewsau-samsungau-et7fz.amagi.tv/playlist/amg01076-lightningintern-gbnewsau-samsungau/playlist.m3u8", group: "新闻", logo: '' },
+  { name: "CBC News 加拿大新闻（1080p）", url: "https://aka-live1050.delivery.roku.com/0c24a9ef-e9c3-485c-bf68-3f1ae5ef3e85/t2-origin/out/v1/live.m3u8", group: "新闻", logo: '' },
+  { name: "Scripps News 新闻（720p）", url: "https://aka-live1050.delivery.roku.com/a48b72c9-5755-4ede-9dac-9e51e4ca5cc8/t2-origin/out/v1/live.m3u8", group: "新闻", logo: '' },
+  { name: "BBC Earth 地球纪录（1080p）", url: "https://amg00793-amg00793c6-vizio-us-2670.playouts.now.amagi.tv/playlist/amg00793-bbcstudios-bbcearthaall-vizious/playlist.m3u8", group: "纪录", logo: '' },
+  { name: "Documentary+ 纪录片（1080p）", url: "https://ef79b15c8c7c46c7a9de9d33001dbd07.mediatailor.us-west-2.amazonaws.com/v1/master/ba62fe743df0fe93366eba3a257d792884136c7f/LINEAR-859-DOCUMENTARYPLUS-DOCUMENTARYPLUS/mt/documentaryplus/859/hls/master/playlist.m3u8", group: "纪录", logo: '' },
+  { name: "MagellanTV 纪录（1080p）", url: "https://amg00376-magellan-amg00376c5-samsung-au-1708.playouts.now.amagi.tv/playlist/amg00376-magellantv-magellantvnowww-samsungau/playlist.m3u8", group: "纪录", logo: '' },
+  { name: "Love The Planet 自然纪录（1080p）", url: "https://amg01821-lovetvchannels-lovetheplanetuksamsung-samsunguk-apopw.amagi.tv/playlist/amg01821-lovetvchannels-lovetheplanetuksamsung-samsunguk/playlist.m3u8", group: "纪录", logo: '' },
+  { name: "History Hit 历史纪录（1080p）", url: "https://lds-timeline-rakuten.amagi.tv/playlist.m3u8", group: "纪录", logo: '' },
+  { name: "beIN SPORTS XTRA 体育（1080p）", url: "https://bein-xtra-bein.amagi.tv/playlist.m3u8", group: "体育", logo: '' },
+  { name: "Tennis Channel 网球（1080p）", url: "https://cdn-ue1-prod.tsv2.amagi.tv/linear/amg01444-tennischannelth-tennischannelnl-samsungnl/playlist.m3u8", group: "体育", logo: '' },
+  { name: "NBC Sports NOW 体育（1080p）", url: "https://d4whmvwm0rdvi.cloudfront.net/10007/99993008/hls/master.m3u8?ads.xumo_channelId=99993008", group: "体育", logo: '' },
+  { name: "FUEL TV 极限运动（1080p）", url: "https://amg01074-fueltv-fueltvemeaen-rakuten-b6j62.amagi.tv/hls/amagi_hls_data_rakutenAA-fueltvemeaen/CDN/master.m3u8", group: "体育", logo: '' },
+  { name: "Kartoon Channel 儿童卡通（1080p）", url: "https://lightning-fnf-samsungaus.amagi.tv/playlist.m3u8", group: "儿童", logo: '' },
+  { name: "Moonbug Kids 儿童（1080p）", url: "https://moonbug-rokuus.amagi.tv/playlist.m3u8", group: "儿童", logo: '' },
+  { name: "憨豆先生动画（1080p）", url: "https://amg00627-amg00627c23-samsung-au-4110.playouts.now.amagi.tv/playlist.m3u8", group: "儿童", logo: '' },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -387,7 +461,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -535,6 +609,18 @@ module.exports = function createTv(deps) {
           }
         } else if (!mem.some(c => c.group === '音乐频道')) {
           await addChannels(PRESET_CHANNELS_V8);
+        }
+        // 全球扩充 66 台预置只补一次，规则同上
+        if (prisma) {
+          const doneGlobal = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v13_global66'");
+          if (!doneGlobal.length) {
+            await addChannels(PRESET_CHANNELS_V9);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v13_global66','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.name === '浙江国际频道（1080p）')) {
+          await addChannels(PRESET_CHANNELS_V9);
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
