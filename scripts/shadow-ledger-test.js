@@ -1,0 +1,38 @@
+'use strict';
+const assert = require('assert');
+const fs = require('fs'); const path = require('path');
+const sh = require('../src/shadow-ledger');
+(async () => {
+  const prod = 'postgres://u:p@prod.example:5432/db?sslmode=require';
+  const shadow = 'postgres://avnadmin:secret@tg-ledger.example.aivencloud.com:15515/defaultdb?sslmode=require';
+  assert.throws(() => sh.assertShadowUrl(prod, prod), /同一个/);
+  assert.strictEqual(sh.assertShadowUrl(shadow, prod), shadow);
+  assert(sh.withPoolLimit(shadow).includes('connection_limit=3'));
+  const enc = sh.encryptUrl(shadow, 'adminpw');
+  assert(!enc.includes('secret') && !enc.includes('aivencloud'));
+  assert.strictEqual(sh.decryptUrl(enc, 'adminpw'), shadow);
+  const tables = { FileShare: [{ id: '1', shortCode: 'abc', chunks: JSON.stringify([{ messageId: 9, size: 4 }]) }],
+    offline_tasks: [{ id: 't1', status: 'done', share_code: 'abc', chunks_json: '[]' }],
+    file_variants: [], tv_channels: [{ id: 'tv1' }], tv_meta: [{ key: 'k', value: 'v' }] };
+  const sum = sh.summarizeTables(tables);
+  assert.strictEqual(sum.counts.FileShare, 1); assert.strictEqual(sum.shareChunks.chunks, 1);
+  // mock shadow db: 记录 SQL，验证 upsert+prune 只动影子表
+  const sqls = [];
+  const cols = { FileShare: ['id','shortCode','chunks'], offline_tasks: ['id','status','share_code','chunks_json'],
+    file_variants: ['id'], tv_channels: ['id'], tv_meta: ['key','value'] };
+  const db = {
+    $executeRawUnsafe: async sql => { sqls.push(sql); return sql.startsWith('DELETE') ? 1 : 1; },
+    $queryRawUnsafe: async (sql, schema, table) => (cols[table] || []).map(c => ({ column_name: c, data_type: 'text' })),
+  };
+  const r = await sh.syncSnapshot(db, { tables });
+  assert.strictEqual(r.FileShare.upserted, 1); assert.strictEqual(r.tv_meta.upserted, 1);
+  assert(sqls.some(s => s.includes('ON CONFLICT') && s.includes('DO UPDATE')));
+  assert(sqls.some(s => s.startsWith('DELETE FROM')));
+  const server = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+  for (const n of ['createShadowLedger', 'shadowLedger: shadowLedger.health()', '/api/shadow-ledger',
+    'Aiven 影子账本（不切生产）', 'shadowLedger.init()'])
+    assert(server.includes(n), 'server 缺接线 ' + n);
+  const vps = fs.readFileSync(path.join(__dirname, '..', 'deploy', 'vps-postgres-hot-standby.sh'), 'utf8');
+  assert(vps.includes("listen_addresses = 'localhost'") && vps.includes('read -r -s'));
+  console.log('SHADOW_LEDGER_TEST_PASS');
+})().catch(e => { console.error(e); process.exit(1); });

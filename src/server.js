@@ -20,6 +20,7 @@ const { createShardLock, singleFlight } = require('./shard-lock');
 const { extractDownloadLinksDetailed } = require('./links');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
 const ledgerBackup = require('./backup');
+const { createShadowLedger } = require('./shadow-ledger');
 const panelLock = require('./panel-lock');
 const videoSite = require('./video-site');
 const lineProxyMod = require('./line-proxy');
@@ -962,6 +963,10 @@ const BACKUP_INTERVAL_MS = Math.max(1, Number(process.env.LEDGER_BACKUP_HOURS ||
 const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null,
   lastFile: cfg.ledgerBackupLastFile || null, lastCounts: cfg.ledgerBackupCounts || null,
   lastError: '', channelOk: null, channels: null };
+// Aiven 影子账本（不切生产）：/setup 填连接串加密存卷，导入快照+只读回放，health 看状态
+const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
+  getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
+  getAdminPassword: () => ADMIN_PASSWORD, cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE });
 async function sendBackupToChannel(buf, name, caption) {
   // 主频道+备份频道各发一份，防任一频道被冻结；并行发送（顺序发两遍容易
   // 拖过代理超时，前端只看到「备份失败」），一边失败不影响另一边，
@@ -2695,6 +2700,7 @@ app.get('/health', async (req, res) => {
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     traffic: traffic.sample(),
+    shadowLedger: shadowLedger.health(),
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
       running: backupState.running, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
@@ -2818,7 +2824,7 @@ app.get('/setup', async (req, res) => {
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
-    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(panelSet(), '面板第二层锁：' + (panelSet() ? '已启用（登录后还要输第二层密码）' : '未启用（在下面设置）'))}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(panelSet(), '面板第二层锁：' + (panelSet() ? '已启用（登录后还要输第二层密码）' : '未启用（在下面设置）'))}${st(shadowLedger.health().configured, 'Aiven 影子账本：' + shadowLedger.health().state + (shadowLedger.health().verifyOk ? '，校验通过' : ''))}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
@@ -2856,6 +2862,11 @@ app.get('/setup', async (req, res) => {
       <input type="file" name="bkFile" accept=".tgfsbak">
       <button type="button" id="bkrestore">上传并恢复账本</button>
     </form><p id="bkout"></p></div>
+    <div class="card"><div class="sec"><span class="chip">🪞</span>Aiven 影子账本（不切生产）</div>
+    <p><small>把 Aiven Free PostgreSQL 的 Service URI 填这里（和上面生产连接串分开，千万别填错格）。加密存服务器持久卷、不回显；保存后点“导入/同步快照”，优先用本地最新账本备份导入，不烧 Supabase 流量；校验行数/shareCode/分片后，每 5 分钟只读回放压测。连接池固定 3，未来三线+影视总计不超过 12。生产账本不动。</small></p>
+    <form id="shf"><label><small>管理密码（已登录可留空）</small></label><input type="password" name="shPassword" autocomplete="current-password">
+    <label><small>Aiven 影子连接串（留空=不改；填 clear=清除影子配置）</small></label><input type="password" name="shadowDatabaseUrl" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
+    <button type="button" id="shsave">保存影子连接串</button><button type="button" id="shimport">导入/同步快照并校验</button><button type="button" id="shcheck">立即只读回放检查</button></form><p id="shout"></p></div>
     <div class="card"><div class="sec"><span class="chip">🌐</span>自定义外部线路</div>
     <p><small>把外部节点（比如 VPN 服务器上跑的反代）的域名加进来，保存后分享页和电视台的线路列表里就能切换，延迟真实实测。外部节点要先做好 HTTP 反代转发到源站 https://${LINK_HOST}（保留 Range 和路径，/ping、/p/、/tv/proxy 都要能通）；只有 VPN 没有反代是接不进来的。</small></p>
     <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}${l.note ? ' · ' + esc(l.note) : ''}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
@@ -2870,6 +2881,10 @@ app.get('/setup', async (req, res) => {
     </form><p id="lout"></p></div>
     <script>
 
+    const shCall=async action=>{shout.textContent='影子账本处理中…别重复点';
+      const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,adminPassword:document.querySelector('[name=shPassword]').value,shadowDatabaseUrl:document.querySelector('[name=shadowDatabaseUrl]').value})});
+      const j=await r.json().catch(()=>({}));shout.textContent=j.ok?('✅ 影子账本 '+j.shadow.state+'，校验 '+(j.shadow.verifyOk?'通过':'未通过/未导入')+'，文件 '+(j.shadow.counts&&j.shadow.counts.FileShare)+' 条，任务 '+(j.shadow.counts&&j.shadow.counts.offline_tasks)+' 条'):('❌ '+(j.error||'失败'));};
+    shsave.onclick=()=>shCall('save');shimport.onclick=()=>shCall('import');shcheck.onclick=()=>shCall('check');
     const bkPw=()=>document.querySelector('[name=bkPassword]').value;
     bknow.onclick=async()=>{bkout.textContent='备份中…（导出账本+双频道发送，可能要几十秒，别重复点）';
       try{
@@ -3078,6 +3093,22 @@ app.post('/setup', async (req, res) => {
 
 // ---------- 账本备份：手动备份 / 下载 / 恢复（管理密码或已登录） ----------
 const backupAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk(req.body?.adminPassword);
+app.post('/api/shadow-ledger', async (req, res) => {
+  try {
+    if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再操作）' });
+    if (PASSIVE) return res.status(400).json({ error: '影子账本只在华盛顿总控跑' });
+    const action = String(req.body?.action || '');
+    let shadow;
+    if (action === 'save') {
+      const v = String(req.body?.shadowDatabaseUrl || '').trim();
+      if (!v) return res.status(400).json({ error: '先填 Aiven 影子连接串' });
+      shadow = v.toLowerCase() === 'clear' ? await shadowLedger.clear() : await shadowLedger.save(v);
+    } else if (action === 'import') shadow = await shadowLedger.importSnapshot();
+    else if (action === 'check') shadow = await shadowLedger.replayCheck();
+    else return res.status(400).json({ error: '动作不对' });
+    res.json({ ok: true, shadow });
+  } catch (e) { res.status(400).json({ error: sanitizeDbError(e.message, req.body?.shadowDatabaseUrl) }); }
+});
 app.post('/api/backup-now', async (req, res) => {
   try {
     if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再备份）' });
@@ -3623,7 +3654,7 @@ if (require.main === module) {
           PASSIVE ? Promise.resolve() : Promise.resolve().then(() => {
             setTimeout(() => backfillMirror('boot').catch(() => {}), 90000).unref?.();
             setInterval(() => backfillMirror('periodic').catch(() => {}), 6 * 3600 * 1000).unref?.(); // 镜像回填降频：每轮拉 chunks，30分钟一轮太烧账本流量
-            scheduleLedgerBackup();
+            scheduleLedgerBackup(); shadowLedger.init().catch(() => {});
           }),
         ]))
     .finally(() => {

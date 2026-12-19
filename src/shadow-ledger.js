@@ -1,0 +1,261 @@
+'use strict';
+/** Aiven 影子账本：只导入/只读回放，不切生产、不写生产。
+ * 连接串由管理员在 /setup 填，AES-256-GCM(scrypt(管理密码)) 加密存持久卷 cfg，
+ * 不回显、不进日志/GitHub。连接池固定 3；未来三线+影视总预算 <=12。 */
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const ledgerBackup = require('./backup');
+
+const POOL_LIMIT = 3;
+const TABLES = ledgerBackup.TABLES;
+const PK = { FileShare: 'id', offline_tasks: 'id', file_variants: 'id', tv_channels: 'id', tv_meta: 'key' };
+const q = n => '"' + String(n).replace(/"/g, '""') + '"';
+
+function normalizeUrl(raw) {
+  let u = String(raw || '').trim().replace(/^(SHADOW_DATABASE_URL|DATABASE_URL)\s*=\s*/i, '').trim();
+  if ((u.startsWith('"') && u.endsWith('"')) || (u.startsWith("'") && u.endsWith("'"))) u = u.slice(1, -1).trim();
+  return u;
+}
+function urlFingerprint(raw) {
+  const u = new URL(normalizeUrl(raw));
+  return [u.protocol, u.hostname.toLowerCase(), u.port || '5432', decodeURIComponent(u.pathname), decodeURIComponent(u.username)].join('|');
+}
+function assertShadowUrl(raw, productionUrl) {
+  const u = normalizeUrl(raw);
+  if (!/^postgres(ql)?:\/\//i.test(u)) throw new Error('影子连接串格式不对，应以 postgres:// 开头');
+  let parsed; try { parsed = new URL(u); } catch { throw new Error('影子连接串解析不了，检查是否复制完整'); }
+  if (!parsed.hostname || !parsed.username || !parsed.password) throw new Error('影子连接串不完整（缺主机/用户/密码）');
+  if (productionUrl && urlFingerprint(u) === urlFingerprint(productionUrl))
+    throw new Error('影子库不能和生产库是同一个，已拒绝');
+  return u;
+}
+function withPoolLimit(raw, limit = POOL_LIMIT) {
+  const u = new URL(normalizeUrl(raw));
+  u.searchParams.set('connection_limit', String(Math.max(1, Math.min(3, Number(limit) || POOL_LIMIT))));
+  u.searchParams.set('pool_timeout', '10');
+  if (!u.searchParams.get('sslmode')) u.searchParams.set('sslmode', 'require');
+  return u.toString();
+}
+function encryptUrl(url, password) {
+  if (!password) throw new Error('先设管理密码，影子连接串才能加密保存');
+  const salt = crypto.randomBytes(16), iv = crypto.randomBytes(12);
+  const key = crypto.scryptSync(String(password), salt, 32);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const body = Buffer.concat([c.update(String(url), 'utf8'), c.final()]);
+  return JSON.stringify({ v: 1, kdf: 'scrypt', salt: salt.toString('base64'), iv: iv.toString('base64'),
+    tag: c.getAuthTag().toString('base64'), body: body.toString('base64') });
+}
+function decryptUrl(enc, password) {
+  const h = JSON.parse(String(enc || ''));
+  const key = crypto.scryptSync(String(password || ''), Buffer.from(h.salt, 'base64'), 32);
+  const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(h.iv, 'base64'));
+  d.setAuthTag(Buffer.from(h.tag, 'base64'));
+  return Buffer.concat([d.update(Buffer.from(h.body, 'base64')), d.final()]).toString('utf8');
+}
+const sanitize = (msg, url) => String(msg || '').split(url || '\0').join('[影子连接串]')
+  .replace(/postgres(ql)?:\/\/\S+/gi, '[影子连接串]').slice(0, 300);
+const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, 16);
+function chunkStats(rows, field) {
+  let chunks = 0, bytes = 0; const parts = [];
+  for (const r of rows || []) {
+    let arr = []; try { arr = JSON.parse(r[field] || '[]'); } catch {}
+    if (!Array.isArray(arr)) arr = [];
+    chunks += arr.length;
+    for (const c of arr) { bytes += Number(c.size || 0) || 0; parts.push(`${r.shortCode || r.share_code || r.id}:${c.messageId || ''}:${c.size || ''}`); }
+  }
+  return { chunks, bytes, hash: sha(parts.sort().join('\n')) };
+}
+function summarizeTables(tables) {
+  const shares = tables.FileShare || [], tasks = tables.offline_tasks || [];
+  return {
+    counts: Object.fromEntries(TABLES.map(t => [t, (tables[t] || []).length])),
+    shareCodeHash: sha(shares.map(r => r.shortCode).sort().join('\n')),
+    shareChunks: chunkStats(shares, 'chunks'),
+    taskChunks: chunkStats(tasks, 'chunks_json'),
+    taskStatus: tasks.reduce((m, r) => (m[r.status] = (m[r.status] || 0) + 1, m), {}),
+  };
+}
+async function ensureShadowTables(db) {
+  const ddl = [
+    `CREATE TABLE IF NOT EXISTS "FileShare" ("id" TEXT NOT NULL,"shortCode" TEXT NOT NULL,"fileName" TEXT NOT NULL,"mimeType" TEXT,"sizeBytes" BIGINT,"telegramFileId" TEXT NOT NULL,"telegramFileUniqueId" TEXT,"chatId" TEXT,"messageId" INTEGER,"uploaderId" TEXT,"caption" TEXT,"downloads" INTEGER NOT NULL DEFAULT 0,"isPublic" BOOLEAN NOT NULL DEFAULT true,"expiresAt" TIMESTAMP(3),"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"chunks" TEXT,"downloadWorker" TEXT,CONSTRAINT "FileShare_pkey" PRIMARY KEY ("id"))`,
+    'CREATE UNIQUE INDEX IF NOT EXISTS "FileShare_shortCode_key" ON "FileShare"("shortCode")',
+    `CREATE TABLE IF NOT EXISTS offline_tasks (id TEXT PRIMARY KEY,link TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,size BIGINT,hash TEXT,status TEXT NOT NULL DEFAULT 'downloading',progress DOUBLE PRECISION NOT NULL DEFAULT 0,error TEXT DEFAULT '',share_code TEXT DEFAULT '',created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,mode TEXT DEFAULT '',uploaded_bytes BIGINT DEFAULT 0,chunk_count INTEGER DEFAULT 0,chunks_json TEXT DEFAULT '',stream_state TEXT DEFAULT '',assigned_worker TEXT DEFAULT '',worker_id TEXT DEFAULT '',speed_kbs DOUBLE PRECISION DEFAULT 0,lease_until TIMESTAMP(3),heartbeat_at TIMESTAMP(3))`,
+    `CREATE TABLE IF NOT EXISTS file_variants (id TEXT PRIMARY KEY,share_code TEXT NOT NULL,quality INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'queued',progress DOUBLE PRECISION NOT NULL DEFAULT 0,size BIGINT,chunks_json TEXT DEFAULT '',error TEXT DEFAULT '',attempts INTEGER NOT NULL DEFAULT 0,created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,UNIQUE(share_code,quality))`,
+    `CREATE TABLE IF NOT EXISTS tv_channels (id TEXT PRIMARY KEY,name TEXT NOT NULL,url TEXT NOT NULL,logo TEXT DEFAULT '',group_name TEXT DEFAULT '未分组',favorite BOOLEAN DEFAULT FALSE,sort INT DEFAULT 0,created_at TIMESTAMPTZ DEFAULT NOW())`,
+    'CREATE TABLE IF NOT EXISTS tv_meta (key TEXT PRIMARY KEY,value TEXT)',
+    `CREATE TABLE IF NOT EXISTS shard_locks (lock_key TEXT PRIMARY KEY,owner_id TEXT NOT NULL,expires_at TIMESTAMP(3) NOT NULL,updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+  ];
+  for (const sql of ddl) await db.$executeRawUnsafe(sql);
+}
+// 影子同步：upsert + 删除影子多余行（只动影子库；调用前已校验 != 生产）
+async function syncSnapshot(db, data) {
+  await ensureShadowTables(db);
+  const result = {};
+  for (const t of TABLES) {
+    const rows = Array.isArray(data.tables?.[t]) ? data.tables[t] : [];
+    const cols = await db.$queryRawUnsafe(
+      'SELECT column_name,data_type FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2', 'public', t);
+    const typeOf = Object.fromEntries(cols.map(c => [c.column_name, c.data_type]));
+    let upserted = 0, failed = 0; const errors = [];
+    for (const row of rows) {
+      const keys = Object.keys(row).filter(k => k in typeOf);
+      if (!keys.length || !keys.includes(PK[t])) { failed++; continue; }
+      const updates = keys.filter(k => k !== PK[t]);
+      const sql = `INSERT INTO ${q(t)} (${keys.map(q).join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')})`
+        + ` ON CONFLICT (${q(PK[t])}) DO ${updates.length ? 'UPDATE SET ' + updates.map(k => `${q(k)}=EXCLUDED.${q(k)}`).join(',') : 'NOTHING'}`;
+      try { await db.$executeRawUnsafe(sql, ...keys.map(k => ledgerBackup.coerceValue(row[k], typeOf[k]))); upserted++; }
+      catch (e) { failed++; if (errors.length < 3) errors.push(String(e.message || e).slice(0, 160)); }
+    }
+    const ids = rows.map(r => r[PK[t]]).filter(v => v != null).map(String);
+    let pruned = 0;
+    if (ids.length) pruned = Number(await db.$executeRawUnsafe(
+      `DELETE FROM ${q(t)} WHERE ${q(PK[t])}::text <> ALL($1::text[])`, ids)) || 0;
+    else pruned = Number(await db.$executeRawUnsafe(`DELETE FROM ${q(t)}`)) || 0;
+    result[t] = { total: rows.length, upserted, pruned, failed, ...(errors.length ? { errors } : {}) };
+  }
+  return result;
+}
+async function readTables(db) {
+  const tables = {};
+  for (const t of TABLES) tables[t] = ledgerBackup.encodeRows(await db.$queryRawUnsafe(`SELECT * FROM ${q(t)}`).catch(() => []));
+  // encodeRows 打标后 chunks 仍是字符串；summarize 需要原样，解开标
+  for (const t of TABLES) tables[t] = tables[t].map(r => Object.fromEntries(Object.entries(r).map(([k, v]) =>
+    [k, v && typeof v === 'object' && '$bigint' in v ? v.$bigint : v && typeof v === 'object' && '$date' in v ? v.$date : v])));
+  return tables;
+}
+
+function createShadowLedger(deps) {
+  const { getProductionPrisma, getProductionUrl, getAdminPassword, cfg, saveCfg, backupDir, passive } = deps;
+  const state = { configured: false, state: 'unconfigured', poolLimit: POOL_LIMIT, startedAt: null,
+    lastSyncAt: cfg.shadowLastSyncAt || null, lastCheckAt: null, lastOkAt: null, checks: 0, failures: 0,
+    lastLatencyMs: null, p95LatencyMs: null, counts: cfg.shadowCounts || null, verify: cfg.shadowVerify || null,
+    source: cfg.shadowSource || null, lastError: '' };
+  let db = null, url = '', timer = null, syncTimer = null, busy = false;
+  const latencies = [];
+  function persist() {
+    cfg.shadowLastSyncAt = state.lastSyncAt; cfg.shadowCounts = state.counts;
+    cfg.shadowVerify = state.verify; cfg.shadowSource = state.source;
+    try { saveCfg(); } catch {}
+  }
+  async function connect(raw) {
+    const checked = assertShadowUrl(raw, getProductionUrl());
+    const pooled = withPoolLimit(checked);
+    const { PrismaClient } = require('@prisma/client');
+    const client = new PrismaClient({ datasources: { db: { url: pooled } } });
+    try {
+      await Promise.race([client.$queryRawUnsafe('SELECT 1'),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('影子库连接超时（15秒）')), 15000))]);
+    } catch (e) { await client.$disconnect().catch(() => {}); throw new Error('影子库连不上：' + sanitize(e.message, checked)); }
+    if (db) await db.$disconnect().catch(() => {});
+    db = client; url = checked; state.configured = true; state.state = 'connected';
+    state.startedAt = state.startedAt || new Date().toISOString(); state.lastError = '';
+    return true;
+  }
+  async function save(raw) {
+    const checked = assertShadowUrl(raw, getProductionUrl());
+    await connect(checked);
+    cfg.shadowDatabaseUrlEnc = encryptUrl(checked, getAdminPassword());
+    state.source = 'setup-encrypted'; persist(); startTimers();
+    return health();
+  }
+  async function clear() {
+    if (timer) clearInterval(timer); if (syncTimer) clearInterval(syncTimer);
+    timer = syncTimer = null;
+    if (db) await db.$disconnect().catch(() => {});
+    db = null; url = ''; delete cfg.shadowDatabaseUrlEnc;
+    Object.assign(state, { configured: false, state: 'unconfigured', lastError: '' }); persist();
+    return health();
+  }
+  async function snapshotFromLocalBackup() {
+    try {
+      const files = fs.readdirSync(backupDir).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
+      if (!files.length) return null;
+      const plain = ledgerBackup.decryptBackup(fs.readFileSync(path.join(backupDir, files[0])), getAdminPassword());
+      const data = JSON.parse(plain.toString());
+      return { data, source: 'local-backup:' + files[0] };
+    } catch { return null; }
+  }
+  async function importSnapshot() {
+    if (!db) throw new Error('先在 /setup 保存影子连接串');
+    if (busy) throw new Error('影子同步正在跑');
+    busy = true; state.state = 'syncing';
+    try {
+      let snap = await snapshotFromLocalBackup();
+      if (!snap) {
+        const prod = getProductionPrisma();
+        if (!prod) throw new Error('生产账本未连接且没有本地备份');
+        snap = { data: await ledgerBackup.exportLedger(prod), source: 'production-snapshot-once' };
+      }
+      delete snap.data.config; // 影子库不存机器人 token/配置
+      const expected = summarizeTables(snap.data.tables);
+      const result = await syncSnapshot(db, snap.data);
+      const actual = summarizeTables(await readTables(db));
+      const ok = JSON.stringify(expected.counts) === JSON.stringify(actual.counts)
+        && expected.shareCodeHash === actual.shareCodeHash
+        && expected.shareChunks.hash === actual.shareChunks.hash
+        && expected.taskChunks.hash === actual.taskChunks.hash;
+      state.lastSyncAt = new Date().toISOString(); state.counts = actual.counts;
+      state.verify = { ok, at: state.lastSyncAt, expected, actual, result };
+      state.source = snap.source; state.state = ok ? 'verified' : 'verify-failed';
+      state.lastError = ok ? '' : '影子校验不一致，看 health.shadowLedger.verify';
+      persist();
+      return health();
+    } catch (e) {
+      state.state = 'error'; state.lastError = sanitize(e.message, url); throw new Error(state.lastError);
+    } finally { busy = false; }
+  }
+  async function replayCheck() {
+    if (!db || busy) return health();
+    const t0 = Date.now();
+    try {
+      // 只读回放真实节奏的轻量查询：队列计数/排队快照/分享列表/单码/电视台
+      await db.$queryRawUnsafe("SELECT status,count(*)::int AS n FROM offline_tasks GROUP BY status");
+      await db.$queryRawUnsafe("SELECT id,status,progress,share_code FROM offline_tasks WHERE status IN ('queued','downloading','uploading') ORDER BY created_at LIMIT 200");
+      await db.$queryRawUnsafe('SELECT "shortCode","fileName","sizeBytes" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 200');
+      await db.$queryRawUnsafe('SELECT "shortCode",length(COALESCE(chunks,\'\'))::int AS chunk_bytes FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 1');
+      await db.$queryRawUnsafe('SELECT count(*)::int AS n FROM tv_channels');
+      const ms = Date.now() - t0;
+      latencies.push(ms); if (latencies.length > 288) latencies.shift();
+      const sorted = [...latencies].sort((a, b) => a - b);
+      state.checks++; state.lastLatencyMs = ms;
+      state.p95LatencyMs = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+      state.lastCheckAt = state.lastOkAt = new Date().toISOString();
+      if (state.state === 'connected' || state.state === 'error') state.state = state.verify?.ok ? 'verified' : 'replaying';
+      state.lastError = '';
+    } catch (e) {
+      state.checks++; state.failures++; state.lastCheckAt = new Date().toISOString();
+      state.state = 'error'; state.lastError = sanitize(e.message, url);
+    }
+    return health();
+  }
+  function startTimers() {
+    if (passive || timer) return;
+    timer = setInterval(() => replayCheck().catch(() => {}), 5 * 60 * 1000); timer.unref?.();
+    // 增量/快照同步默认不自动全量拉生产（防 Supabase egress）；只做只读回放保活。
+    // 需要追平时管理员在 /setup 点“导入/同步快照”（优先本地备份，不烧生产流量）。
+  }
+  async function init() {
+    if (passive) return health();
+    try {
+      if (process.env.SHADOW_DATABASE_URL) { await connect(process.env.SHADOW_DATABASE_URL); state.source = 'env'; }
+      else if (cfg.shadowDatabaseUrlEnc) { await connect(decryptUrl(cfg.shadowDatabaseUrlEnc, getAdminPassword())); state.source = 'setup-encrypted'; }
+      else return health();
+      await ensureShadowTables(db); startTimers(); replayCheck().catch(() => {});
+    } catch (e) { state.configured = true; state.state = 'error'; state.lastError = sanitize(e.message, url); }
+    return health();
+  }
+  function health() {
+    return { configured: state.configured, state: state.state, poolLimit: state.poolLimit,
+      poolBudget: 'was3+sin3+vps3+movie2<=12', startedAt: state.startedAt,
+      lastSyncAt: state.lastSyncAt, lastCheckAt: state.lastCheckAt, lastOkAt: state.lastOkAt,
+      checks: state.checks, failures: state.failures, lastLatencyMs: state.lastLatencyMs,
+      p95LatencyMs: state.p95LatencyMs, counts: state.counts,
+      verifyOk: state.verify ? !!state.verify.ok : null, source: state.source,
+      ...(state.lastError ? { lastError: state.lastError } : {}) };
+  }
+  return { init, save, clear, importSnapshot, replayCheck, health };
+}
+
+module.exports = { POOL_LIMIT, normalizeUrl, assertShadowUrl, withPoolLimit, encryptUrl, decryptUrl,
+  summarizeTables, ensureShadowTables, syncSnapshot, createShadowLedger };
