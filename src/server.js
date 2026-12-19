@@ -811,11 +811,11 @@ const transcode = require('./transcode')({
 onShareSaved = row => (PASSIVE ? null : transcode.enqueueShare(row)); // 转码只华盛顿
 
 // ---------- Prisma 账本预防备份：防 Prisma 被删账本没了、分片对不上号 ----------
-// 每天自动导出全部账本表+机器人配置，管理密码加密后存持久卷并发送到备份频道
+// 每 12 小时自动导出全部账本表+机器人配置，管理密码加密后存持久卷并发送到备份频道
 // （没接备份频道就发主存档频道）。Prisma 真没了时：新库填 /setup 保存建表后，
 // 在 /setup 账本备份卡上传频道里的备份文件+管理密码恢复，只补缺失不覆盖。
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
-const BACKUP_INTERVAL_MS = Math.max(1, Number(process.env.LEDGER_BACKUP_HOURS || 24)) * 3600000;
+const BACKUP_INTERVAL_MS = Math.max(1, Number(process.env.LEDGER_BACKUP_HOURS || 12)) * 3600000;
 const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null,
   lastFile: cfg.ledgerBackupLastFile || null, lastCounts: cfg.ledgerBackupCounts || null,
   lastError: '', channelOk: null };
@@ -853,7 +853,7 @@ async function runLedgerBackup(reason = 'manual') {
     const buf = ledgerBackup.encryptBackup(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
     fs.writeFileSync(path.join(BACKUP_DIR, name), buf, { mode: 0o600 });
-    for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 7))
+    for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 14))
       fs.unlinkSync(path.join(BACKUP_DIR, old));
     const countsText = `文件记录 ${data.counts.FileShare} · 离线任务 ${data.counts.offline_tasks} · 转码档 ${data.counts.file_variants} · 电视台 ${data.counts.tv_channels}`;
     let channelOk = null;
@@ -882,7 +882,7 @@ function scheduleLedgerBackup() {
       runLedgerBackup('auto').catch(() => {});
   };
   setTimeout(tick, 120000).unref?.(); // 开机 2 分钟后查：从没备份/超期就先备一份
-  setInterval(tick, 3600000).unref?.();
+  setInterval(tick, 1800000).unref?.();
 }
 
 // ---------- Web ----------
@@ -2541,7 +2541,7 @@ app.get('/setup', async (req, res) => {
     </form><p id="out"></p>
     <p><small>保存后会自动建表、自动把 webhook 绑到本域名。之后给机器人发文件，它就回分享链接。</small></p></div>
     <div class="card"><div class="sec"><span class="chip">🗄️</span>账本备份（防 Prisma 出事）</div>
-    <p><small>每天自动把 Prisma 账本（文件/分片记录、离线任务、转码档、电视台）和机器人配置加密备份一份，存服务器持久卷并发送到备份频道。Prisma 被删时：新开一个 Prisma 库，把直连串填到上面保存（自动建表），再在这里上传频道里的备份文件恢复，只补缺失、不覆盖现有记录。备份用管理密码加密，<b>管理密码忘了备份解不开</b>，密码要记牢；频道里的备份文件别删。</small></p>
+    <p><small>每 12 小时自动把账本（文件/分片记录、离线任务、转码档、电视台）和机器人配置加密备份一份，存服务器持久卷并发送到备份频道。Prisma 被删时：新开一个 Prisma 库，把直连串填到上面保存（自动建表），再在这里上传频道里的备份文件恢复，只补缺失、不覆盖现有记录。备份用管理密码加密，<b>管理密码忘了备份解不开</b>，密码要记牢；频道里的备份文件别删。</small></p>
     <p><small id="bkst">${backupState.lastOkAt ? '上次备份：' + esc(backupState.lastFile || '') + '（' + esc(backupState.lastOkAt.slice(0, 16).replace('T', ' ')) + ' UTC）' : '还没备份过，开机 2 分钟后会自动备第一份，也可以现在手动备。'}</small></p>
     <form id="bkf">
       <label><small>管理密码（已登录可留空）</small></label>
