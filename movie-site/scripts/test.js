@@ -17,7 +17,7 @@ const items = [
 const html = m.renderCinemaPage({ items, logo: 'data:,', cat: 'home', q: '', sourceBase: 'https://example.invalid' });
 for (const k of ['极速影音中心', '首页', '电影', '剧集', '电视直播', '我的片库', '正在播放',
   '今日推荐', '立即播放', '热门电影', '热播剧集', '最近下载完成', '/watch/AAA', '/poster/AAA',
-  'https://example.invalid/tv', 'watch-progress'])
+  'href="/tv"', 'watch-progress'])
   assert(html.includes(k), 'missing: ' + k);
 assert.strictEqual((html.match(/class="eq"/g) || []).length, 1, 'four dots only once');
 assert(!html.includes('/cinema'), 'no washington /cinema links in standalone');
@@ -135,3 +135,27 @@ for (const k of ['hdsharpen', '✨ HD 增强', 'hd-enhance', 'body.hd-sharp', 'c
   assert(src.includes(k), 'effects missing: ' + k);
 for (const k of ['id="hdbtn"', 'id="cinemabtn"', 'id="dolbybtn"', 'id="volslider"', 'id="linenow"', 'latdot'])
   assert(watchHtml.includes(k), 'watch page effects/latency missing: ' + k);
+
+// 新版电视台 /tv（2026-12-19）：本站页面、播放器整套移植、频道分组、四圆点一处
+const { tvPage } = require('../src/tv-page');
+const tvHtml = tvPage({
+  channels: [
+    { id: 'c1', name: '湖南卫视高清', url: 'https://example.invalid/hn.m3u8', logo: '', group: '卫视', favorite: true },
+    { id: 'c2', name: 'BBC News HD', url: 'https://example.invalid/bbc.m3u8', logo: '', group: '五国HD', favorite: false },
+  ],
+  proxyToken: 'tok123',
+  lines: [{ name: '华盛顿', base: 'https://example.invalid', cc: 'us', country: '美国', city: '华盛顿' }],
+  logo: 'data:,', error: '',
+});
+for (const k of ['电视直播', '湖南卫视高清', '五国HD', 'videojs(', 'hls.js', 'Hls.isSupported',
+  '/tv/proxy?u=', 'proxyToken', 'tok123', 'lineBar', 'latbadge', '播放功能', 'HD 增强',
+  '家庭影音', '杜比音效', '📊 详情', 'flagcdn.com', 'allow-hide', 'showUi', 'preferDirect',
+  'class="eq"', 'href="/tv" class="on"', '只看收藏', '搜索频道'])
+  assert(tvHtml.includes(k), 'tv missing: ' + k);
+assert.strictEqual((tvHtml.match(/class="eq"/g) || []).length, 1, 'tv four dots only once');
+for (const m of tvHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(m[1]);
+const tvEmpty = tvPage({ channels: [], proxyToken: '', lines: [], logo: 'data:,', error: '频道没取到' });
+assert(tvEmpty.includes('频道没取到') && tvEmpty.includes('电视直播'), 'tv empty state ok');
+for (const k of ['华语频道','电影频道','音乐频道','catOf','hdScore','tv-hero','华语优先'])
+  assert(tvHtml.includes(k), 'tv sort missing: ' + k);
+console.log('TV_PAGE_TEST_PASS');

@@ -16,6 +16,7 @@ const automation = require('./automation');
 const LOGO = require('./logo');
 const { fsCss, fsBarHtml, fsScript } = require('./fullscreen');
 const { fxCss, fxBarHtml, fxScript } = require('./effects');
+const { tvPage } = require('./tv-page');
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR0 = process.env.DATA_DIR || '/tmp/movie-site-data';
@@ -779,6 +780,36 @@ if(startAt>1)player.one('loadedmetadata',function(){player.currentTime(startAt);
 </script></body></html>`;
 }
 
+// 新版电视台频道：经源站共享密钥只读接口取频道+代理令牌（令牌 12 小时，
+// 缓存 10 分钟）；接口没通时账本 tv_channels 兜底出列表（无令牌则只能直连）。
+let tvCache = { at: 0, data: null };
+async function tvData() {
+  if (tvCache.data && Date.now() - tvCache.at < 600000) return tvCache.data;
+  let data = null;
+  if (SOURCE_BASE && cfg('REFRESH_KEY')) {
+    try {
+      const r = await fetch(SOURCE_BASE + '/api/tv/channels-shared',
+        { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(8000) });
+      const j = r.ok ? await r.json().catch(() => null) : null;
+      if (j && j.ok && Array.isArray(j.channels))
+        data = { channels: j.channels, proxyToken: j.proxyToken || '', error: '' };
+    } catch {}
+  }
+  if (!data && DATABASE_URL) {
+    try {
+      const { rows } = await getPool().query(
+        'SELECT id,name,url,logo,group_name,favorite FROM tv_channels ORDER BY favorite DESC, group_name, sort, created_at');
+      data = { channels: rows.map(r => ({ id: r.id, name: r.name, url: r.url, logo: r.logo || '',
+        group: r.group_name || '未分组', favorite: !!r.favorite })), proxyToken: '',
+        error: '源站频道接口没通，先用账本列表；代理令牌没拿到，默认直连，代理可能要先登录旧版电视台。' };
+    } catch {}
+  }
+  if (!data) data = { channels: [], proxyToken: '',
+    error: '频道没取到：确认源站地址和即时触发密钥已填（/setup），或稍后刷新。' };
+  tvCache = { at: Date.now(), data };
+  return data;
+}
+
 function setupPage() {
   const has = k => fileCfg[k] || process.env[k] ? '（已填，留空不改）' : '';
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -922,6 +953,12 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(302, { Location: '/login?next=' + encodeURIComponent(p + url.search) });
       return res.end();
     }
+    if (p === '/tv') {
+      const tv = await tvData().catch(() => ({ channels: [], proxyToken: '', error: '频道读取失败，稍后刷新。' }));
+      return send(req, res, 200, 'text/html; charset=utf-8',
+        tvPage({ channels: tv.channels, proxyToken: tv.proxyToken, lines: playLines(), logo: LOGO, error: tv.error }),
+        { 'Cache-Control': 'private, no-cache' });
+    }
     if (p === '/api/line-geo') {
       const lines = await lineGeoInfo().catch(() => []);
       return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, lines }), { 'Cache-Control': 'private, no-store' });
@@ -1017,4 +1054,4 @@ if (require.main === module) {
     setInterval(async () => { cache.at = 0; const r = await listRows(); runScan(r.rows); }, SCAN_INTERVAL_MS).unref();
   });
 }
-module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, getAutoState: () => autoState };
+module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, getAutoState: () => autoState };

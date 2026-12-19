@@ -86,7 +86,7 @@ return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())} ${p(t.getHou
 * cat: home|movie|series|library; q: 搜索词
 */
 function renderCinemaPage({ items, works, heroWork, logo, cat = 'home', q = '', sourceBase = '', notice = ''}) {
-const tvHref = sourceBase ? sourceBase.replace(/\/+$/, '') + '/tv' : '#';
+const tvHref = '/tv'; // 新版电视台在本站（用户 2026-12-19），旧版源站 /tv 不动
 const homeHref = sourceBase ? sourceBase.replace(/\/+$/, '') + '/' : '#';
 const videos = items.filter(i => i.kind === 'video');
 // works 为合并后作品（同剧多集/同电影多版本只一张卡）；没传时退化为逐文件
