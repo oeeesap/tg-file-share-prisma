@@ -259,8 +259,11 @@ module.exports = function createTranscode(deps) {
     const active = typeof busy === 'object' ? (busy.active || 0) : busy;
     // 1080 兼容档 > 720 > 480：播不了时先有能播的档。旧版只挑 1080，
     // 1080 失败后队头 480 被 download-busy 挡死，720 兜底也转不出来（2026-12-20 scz）
-    let ci = queue.findIndex(j => j.quality === 1080);
-    if (ci < 0) ci = queue.findIndex(j => j.quality === 720);
+    const eligible = j => !j.lockSkipUntil || j.lockSkipUntil < Date.now();
+    let ci = queue.findIndex(j => j.quality === 1080 && eligible(j));
+    if (ci < 0) ci = queue.findIndex(j => j.quality === 720 && eligible(j));
+    if (ci < 0) ci = queue.findIndex(eligible);
+    if (ci < 0) { lastWaitReason = 'shard-lock-held-by-other-line'; schedulePump(30000); return; }
     const nextQuality = ci >= 0 ? queue[ci].quality : queue[0].quality;
     const rssMB = process.memoryUsage().rss / 1048576;
     // 华盛顿流式下载长期占 1 条（排队几十个），streaming>0 就无限等则永远转不出来。
@@ -282,13 +285,15 @@ module.exports = function createTranscode(deps) {
         console.log('转码跳过：这一档已补好，不重复转', job.code, job.quality);
       } else {
         const r = await shardLock.withLock(`transcode:${job.code}:${job.quality}`,
-          30 * 60 * 1000, () => runJob(job));
+          5 * 60 * 1000, () => runJob(job));
         if (r.skipped) {
           console.log('转码跳过：另一条线正在补同一档位，等顺序接管', job.code, job.quality);
           if (!queuedKeys.has(keyOf(job.code, job.quality))) {
             queue.push(job); queuedKeys.add(keyOf(job.code, job.quality));
           }
-          schedulePump(60000);
+          job.lockSkipUntil = Date.now() + 60000;
+          lastWaitReason = 'shard-lock-held-by-other-line';
+          schedulePump(2000); // 先让后面的档位跑，不队头饿死
         }
       }
     } catch (e) { console.error('transcode job:', e.message); }
@@ -449,6 +454,7 @@ module.exports = function createTranscode(deps) {
       } catch (e) { console.error('transcode init scan:', e.message); }
     }, 45000).unref?.();
     schedulePump(60000); // 面板和下载先稳定，再开始吃 CPU
+    setInterval(() => { if (queue.length && !running) schedulePump(1000); }, 20000).unref?.();
   }
 
   return {

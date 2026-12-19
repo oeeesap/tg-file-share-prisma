@@ -14,7 +14,8 @@ const crypto = require('crypto');
 
 const sharedMem = new Map(); // 无账本兜底：同进程多实例共享，模拟账本锁
 function createShardLock({ getPrisma, ownerId } = {}) {
-  const owner = String(ownerId || 'line') + ':' + process.pid + ':'
+  const lineId = String(ownerId || 'line');
+  const owner = lineId + ':' + process.pid + ':'
     + crypto.randomBytes(4).toString('hex');
   const mem = sharedMem;
   let tableReady = false;
@@ -39,7 +40,7 @@ function createShardLock({ getPrisma, ownerId } = {}) {
     const prisma = getPrisma && getPrisma();
     if (!prisma) {
       const cur = mem.get(key);
-      if (cur && cur.expiresAt > Date.now()) return false;
+      if (cur && cur.expiresAt > Date.now() && !cur.owner.startsWith(lineId + ':')) return false;
       mem.set(key, { owner, expiresAt: Date.now() + ttlMs });
       return true;
     }
@@ -49,8 +50,8 @@ function createShardLock({ getPrisma, ownerId } = {}) {
        VALUES ($1, $2, now() + ($3::int * INTERVAL '1 millisecond'), now())
        ON CONFLICT (lock_key) DO UPDATE
          SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at, updated_at = now()
-         WHERE shard_locks.expires_at < now()
-       RETURNING owner`, key, owner, Math.round(ttlMs));
+         WHERE shard_locks.expires_at < now() OR shard_locks.owner LIKE $4
+       RETURNING owner`, key, owner, Math.round(ttlMs), lineId + ':%');
     return !!(rows && rows.length && rows[0].owner === owner);
   }
 
