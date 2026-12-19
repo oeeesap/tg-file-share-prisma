@@ -1226,7 +1226,7 @@ small{color:#9db8d6}
 @keyframes pslide{from{transform:translateX(-60%)}to{transform:translateX(260%)}}
 /* 任务状态一目了然（用户定）：下载中醒目动态、排队灰虚线等待、暂停/失败/完成不混淆 */
 .row.task-downloading,.row.task-uploading{border-left:5px solid #38bdf8;background:rgba(14,116,233,.13)}
-.row.task-queued{border-left:5px solid #f97316;background:rgba(249,115,22,.08)}
+.row.task-queued{border-left:5px solid #a78bfa;background:rgba(139,92,246,.09)}
 .row.task-paused{border-left:5px solid #64748b;opacity:.85}
 .row.task-failed,.row.task-cancelled{border-left:5px solid #ef4444}
 .row.task-done{border-left:5px solid #22c55e}
@@ -1234,21 +1234,21 @@ small{color:#9db8d6}
 .stbadge.downloading,.stbadge.uploading{color:#e0f2fe;background:linear-gradient(145deg,rgba(2,132,199,.75),rgba(14,165,233,.55));border:1px solid #7dd3fc;box-shadow:0 0 10px rgba(56,189,248,.5)}
 .stbadge.downloading i,.stbadge.uploading i{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80;animation:stpulse 1s ease-in-out infinite}
 @keyframes stpulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.75)}}
-.stbadge.queued{color:#ffedd5;background:linear-gradient(145deg,rgba(234,88,12,.8),rgba(249,115,22,.6));border:1px solid #fdba74;box-shadow:0 0 10px rgba(249,115,22,.55);animation:qblink 1.2s ease-in-out infinite}
+.stbadge.queued{color:#ede9fe;background:linear-gradient(145deg,rgba(109,40,217,.72),rgba(139,92,246,.55));border:1px solid #c4b5fd;box-shadow:0 0 10px rgba(139,92,246,.5);animation:qblink 1.2s ease-in-out infinite}
 @keyframes qblink{0%,100%{filter:brightness(1)}50%{filter:brightness(1.45)}}
 .stbadge.paused{color:#e2e8f0;background:rgba(100,116,139,.35);border:1px solid #94a3b8}
 .stbadge.failed,.stbadge.cancelled{color:#fee2e2;background:rgba(220,38,38,.32);border:1px solid #f87171}
 .stbadge.done{color:#dcfce7;background:rgba(22,163,74,.35);border:1px solid #4ade80}
-/* 正在下载进度条不变（用户定）：原蓝色实条，只改排队为橙色闪烁 */
+/* 正在下载进度条不变（用户定）：原蓝色实条，只改排队为紫色闪烁 */
 .pfill.downloading,.pfill.uploading{background:linear-gradient(90deg,#0284c7,#38bdf8);box-shadow:0 0 10px rgba(56,189,248,.55)}
 @keyframes pflow{from{background-position:0 0}to{background-position:60px 0}}
-.pbar.queued{height:12px;background:rgba(249,115,22,.14);border:1px solid rgba(253,186,116,.7)}
-.pfill.queued{width:100%!important;background:repeating-linear-gradient(45deg,#ea580c 0 14px,#f97316 14px 28px,#fdba74 28px 42px);background-size:60px 100%;box-shadow:0 0 12px rgba(249,115,22,.75);animation:pflow 1s linear infinite,qblink 1.2s ease-in-out infinite}
+.pbar.queued{height:12px;background:rgba(139,92,246,.14);border:1px solid rgba(196,181,253,.65)}
+.pfill.queued{width:100%!important;background:repeating-linear-gradient(45deg,#7c3aed 0 14px,#8b5cf6 14px 28px,#c4b5fd 28px 42px);background-size:60px 100%;box-shadow:0 0 12px rgba(139,92,246,.65);animation:pflow 1s linear infinite,qblink 1.2s ease-in-out infinite}
 .pbar.paused{border:1px solid rgba(148,163,184,.55)}.pfill.paused{background:linear-gradient(90deg,#475569,#94a3b8);box-shadow:none}
 .pbar.failed,.pbar.cancelled{border:1px solid rgba(248,113,113,.55)}
 .pbar.done{border:1px solid rgba(74,222,128,.5)}
 .plabel{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;font-weight:700}
-.plabel.downloading,.plabel.uploading{color:#7dd3fc}.plabel.queued{color:#fdba74}.plabel.paused{color:#a8b8cc}
+.plabel.downloading,.plabel.uploading{color:#7dd3fc}.plabel.queued{color:#c4b5fd}.plabel.paused{color:#a8b8cc}
 .plabel.failed,.plabel.cancelled{color:#fca5a5}.plabel.done{color:#86efac}
 @media(max-width:560px){.pbar{min-width:120px}.plabel{font-size:12.5px}.stbadge{font-size:11.5px;padding:2px 9px}}
 video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background:#000;margin:10px 0;border:1px solid rgba(140,190,255,.25)}

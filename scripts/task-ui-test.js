@@ -14,7 +14,7 @@ for (const cls of ['downloading', 'uploading', 'queued', 'paused', 'failed', 'ca
 }
 // 下载中动态流动 + 脉冲点；排队虚线灰
 assert.ok(src.includes('@keyframes pflow'), '下载中进度条流动动画');
-assert.ok(src.includes('.pfill.queued{') && src.includes('#f97316') && src.includes('qblink'), '排队橙色闪烁动态条');
+assert.ok(src.includes('.pfill.queued{') && src.includes('#8b5cf6') && src.includes('qblink'), '排队紫色闪烁动态条');
 assert.ok(src.includes('.pfill.paused{background:linear-gradient(90deg,#475569'), '暂停灰条');
 assert.ok(src.includes('@keyframes stpulse'), '下载中脉冲点');
 // 排队序号/前面几个/分配线路
