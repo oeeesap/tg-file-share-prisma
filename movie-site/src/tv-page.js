@@ -45,6 +45,11 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chip{padding:8px 15px;border-radius:999px;border:1px solid rgba(140,190,255,.35);background:rgba(2,20,45,.42);color:#dbeafe;font-size:14px;cursor:pointer}
 .chip.on{background:linear-gradient(92deg,#0284c7,#38bdf8);color:#fff;font-weight:700;border-color:rgba(186,230,253,.85);box-shadow:0 0 14px rgba(56,189,248,.75),inset 0 1px 0 rgba(255,255,255,.55);animation:chipglow 1.5s ease-in-out infinite}
 @keyframes chipglow{0%,100%{filter:brightness(1)}50%{filter:brightness(1.28) saturate(1.25)}}
+.chip.bad{opacity:.42;filter:grayscale(1);border-style:dashed;border-color:rgba(148,163,184,.55);box-shadow:none;animation:none}
+.chip.bad .latms{color:#fca5a5;font-weight:800}
+.chip.probing{opacity:.72;cursor:wait}
+#linetoast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(14px);z-index:9999;max-width:88vw;padding:11px 18px;border-radius:999px;background:rgba(8,26,56,.96);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:14px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .25s ease,transform .25s ease;text-align:center}
+#linetoast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #lineBar{overflow:hidden!important}
 .line-scroll{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:8px;align-items:center;scrollbar-width:none;position:relative;z-index:2;padding:2px}
 .line-scroll::-webkit-scrollbar{display:none}
@@ -173,6 +178,75 @@ function flagHtml(l){return l.cc?'<img class="flagimg" src="https://flagcdn.com/
 function latColor(ms){return ms==null?'#94a3b8':ms<=400?'#22c55e':ms<=800?'#f97316':'#ef4444';}
 function lineMs(l){var h=pingCache[l.name];if(!h||Date.now()-h.at>120000)return null;return h.ms;}
 function lineBad(l){var h=pingCache[l.name];return !!(h&&h.bad&&Date.now()-h.at<120000);}
+
+// 手动点线先探活（用户 2026-12-19）：失效线（如 IDX 掉线）不切过去再跳回、不打断播放；
+// 当场置灰标「失效」并提示留在当前线路，2 分钟后自动重新测，恢复后可点（IDX 只标记不唤醒）。
+var probingLine='', badRetestTimers={};
+function showLineToast(msg){
+  var t=document.getElementById('linetoast');
+  if(!t){t=document.createElement('div');t.id='linetoast';t.setAttribute('role','status');document.body.appendChild(t);}
+  t.textContent=msg; t.classList.add('show');
+  clearTimeout(showLineToast.timer);
+  showLineToast.timer=setTimeout(function(){t.classList.remove('show');},3600);
+}
+function lineProbeUrl(l){var c=(typeof current!=='undefined'&&current)||CHANNELS[0];
+  if(c&&PROXY_TOK)return {url:l.base+'/tv/proxy?u='+encodeURIComponent(c.url)+'&t='+encodeURIComponent(PROXY_TOK),range:false};
+  return {url:l.base+'/ping',range:false,ping:true};} // 电视台探活走真实 /tv/proxy 拉清单
+function probeLineOnce(l,timeoutMs){
+  // 测实际播放路径不只 /ping（2026-12-19 IDX：后端转发进程死了，网关快速回 503 HTML，
+  // no-cors ping 误判延迟正常、点播放无效）。cors 模式查状态码+内容类型，HTML/JSON 错误页算失效。
+  return new Promise(function(resolve){
+    var t0=performance.now(), done=false;
+    var ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+    var timer=setTimeout(function(){finish(false); if(ctl)try{ctl.abort();}catch(e){}},timeoutMs||5000);
+    function finish(ok){if(done)return;done=true;clearTimeout(timer);
+      resolve({ok:ok,ms:ok?Math.round(performance.now()-t0):null});}
+    try{
+      var p=lineProbeUrl(l);
+      var opt={cache:'no-store',mode:'cors',headers:{}}; if(ctl)opt.signal=ctl.signal;
+      if(p.range)opt.headers.Range='bytes=0-1023';
+      fetch(p.url,opt).then(function(r){
+        var ct=((r.headers&&r.headers.get('content-type'))||'').toLowerCase();
+        var ok=(r.status===200||r.status===206)&&ct.indexOf('text/html')<0&&(p.ping||ct.indexOf('application/json')<0);
+        try{if(r.body&&r.body.cancel)r.body.cancel();}catch(e){}
+        finish(ok);
+      }).catch(function(){finish(false);});
+    }catch(e){finish(false);}
+  });
+}
+function markLineBad(l){
+  pingCache[l.name]={ms:null,bad:true,at:Date.now()};
+  scheduleBadRetest(l); renderLineBar();
+}
+function scheduleBadRetest(l){
+  if(!l||badRetestTimers[l.name])return;
+  badRetestTimers[l.name]=setTimeout(function(){
+    delete badRetestTimers[l.name];
+    if(document.hidden){scheduleBadRetest(l);return;}
+    probeLineOnce(l,5000).then(function(r){
+      if(r.ok){pingCache[l.name]={ms:r.ms,at:Date.now()};renderLineBar();
+        showLineToast(l.name+'已恢复，可切换');}
+      else markLineBad(l);
+    });
+  },120000);
+}
+function manualSwitchLine(i,doSwitch){
+  var l=LINES[i]; if(!l||i===lineIdx||probingLine)return;
+  probingLine=l.name; renderLineBar();
+  showLineToast('正在探活 '+l.name+'…');
+  probeLineOnce(l,5000).then(function(r){
+    probingLine='';
+    if(r.ok){
+      pingCache[l.name]={ms:r.ms,at:Date.now()};
+      doSwitch(i,l);
+    }else{
+      markLineBad(l);
+      var msg=l.name+'失效，已留在当前线路';
+      showLineToast(msg); setLatBadgeStatus(msg);
+    }
+    renderLineBar();
+  });
+}
 function lineLabel(l){return [l.country,l.city].filter(Boolean).join(' · ')+(l.country||l.city?' · ':'')+l.name+(l.ip?' · '+l.ip:'');}
 function setLatBadgeStatus(msg){var t=$('latbadgeTxt');if(t)t.textContent=msg;}
 var renderTimer=null;
@@ -182,15 +256,15 @@ function renderLineBarNow(){
   bar.querySelectorAll('.chip').forEach(function(c){c.remove();});
   LINES.forEach(function(l,i){
     var ms=lineMs(l),col=latColor(ms);
-    var b=document.createElement('button');b.className='chip'+(i===lineIdx?' on':'');
+    var b=document.createElement('button');b.className='chip'+(i===lineIdx?' on':'')+(lineBad(l)?' bad':'')+(probingLine===l.name?' probing':'');
     b.setAttribute('aria-pressed',i===lineIdx?'true':'false');
     b.title=lineLabel(l)+(l.note?'（'+l.note+'）':'');
     b.innerHTML=(i===lineIdx?'✓ ':'')+flagHtml(l)+escH(l.name)
       +'<span class="latdot" style="background:'+col+';box-shadow:0 0 8px '+col+'"></span>'
-      +'<span class="latms">'+(lineBad(l)?'失效':ms==null?'-- ms':ms+' ms')+'</span>';
-    b.onclick=function(){if(i===lineIdx)return;lineIdx=i;
-      try{localStorage.setItem('movie-line',l.name);localStorage.setItem('movie-line-manual','1');}catch(e){}
-      renderLineBar(); pingLine(); prewarmLine(bestUntriedLine()); if(current&&curMode==='proxy')play(current,'proxy');};
+      +'<span class="latms">'+(probingLine===l.name?'探活中…':lineBad(l)?'失效':ms==null?'-- ms':ms+' ms')+'</span>';
+    b.onclick=function(){manualSwitchLine(i,function(idx,line){lineIdx=idx;
+      try{localStorage.setItem('movie-line',line.name);localStorage.setItem('movie-line-manual','1');}catch(e){}
+      renderLineBar(); pingLine(); prewarmLine(bestUntriedLine()); if(current&&curMode==='proxy')play(current,'proxy');});};
     bar.appendChild(b);
   });
   var cur=LINES[lineIdx]; if(!cur)return;
@@ -208,11 +282,11 @@ function pingLine(){
   if(hit&&Date.now()-hit.at<15000){renderLineBar();return;}
   var t0=performance.now();
   setLatBadgeStatus(name+' 测速中…'); // 切线立即显示测速中，不留旧线延迟（徽章竞态修复）
-  fetch(LINES[lineIdx].base+'/ping',{cache:'no-store',mode:'no-cors'}).then(function(){
+  fetch(LINES[lineIdx].base+'/ping',{cache:'no-store',mode:'cors'}).then(function(r){if(!r.ok)throw new Error('ping '+r.status);
     if(seq!==pingLine.seq)return;
     pingCache[name]={ms:Math.round(performance.now()-t0),at:Date.now()};renderLineBar();
   }).catch(function(){if(seq!==pingLine.seq)return;
-    pingCache[name]={ms:null,bad:true,at:Date.now()};renderLineBar();});
+    markLineBad(LINES[lineIdx]);});
 }
 pingLine.seq=0;
 renderLineBar(); pingLine();
@@ -239,14 +313,14 @@ function pingAll(cb){
     function fin(){if(finished)return;finished=true;clearTimeout(timer);
       if(++done===LINES.length){if(cb)cb(results);}else setTimeout(one,120);}
     var timer=setTimeout(function(){
-      pingCache[l.name]={ms:null,bad:true,at:Date.now()};renderLineBar();fin();},2500);
-    fetch(l.base+'/ping',{cache:'no-store',mode:'no-cors'}).then(function(){
+      markLineBad(l);fin();},2500);
+    fetch(l.base+'/ping',{cache:'no-store',mode:'cors'}).then(function(r){if(!r.ok)throw new Error('ping '+r.status);
       results[i].ms=Math.round(performance.now()-t0);
       lineScores[i]=results[i].ms;
       pingCache[l.name]={ms:results[i].ms,at:Date.now()};
       renderLineBar();fin();
     }).catch(function(){
-      pingCache[l.name]={ms:null,bad:true,at:Date.now()};renderLineBar();fin();});
+      markLineBad(l);fin();});
   }
   for(var k=0;k<Math.min(2,LINES.length);k++)one();
 }
