@@ -67,11 +67,11 @@ for (const k of ['/vendor/video.min.js', '/vendor/video-js.min.css', 'videojs(',
   'nativeLockBtn', '🔒 小锁', 'lockAfterFs', 'lockAfterNativeExit'])
   assert(src.includes(k), 'server missing: ' + k);
 assert(!/postgres:\/\/[^\s"']+:[^\s"']+@/.test(src), 'no real db string in code');
-for (const k of ['bestUntriedLine', 'switchLine', 'lineScores', '缓冲慢，自动切到', '限并发 2 条', 'switchingUntil', '进度保留'])
+for (const k of ['bestUntriedLine', 'switchLine', 'lineScores', '缓冲慢，自动切到', '限并发1条顺序测', 'switchingUntil', '进度保留'])
   assert(src.includes(k), 'stall line-switch missing: ' + k);
 // 手动点失效线先探活（2026-12-19 IDX 掉线）：不切过去再跳回、不打断播放，置灰+提示+2分钟重测
 for (const k of ['manualSwitchLine', 'probeLineOnce', 'markLineBad', 'scheduleBadRetest',
-  '失效，已留在当前线路', '已恢复，可切换', '.chip.bad', 'grayscale(1)', 'linetoast', '探活中…', '120000', 'lineProbeUrl', "'/p/'+CODE", 'bytes=0-1023', "mode:'cors'"])
+  '失效，已留在当前线路', '已恢复，可切换', '.chip.bad', 'grayscale(1)', 'linetoast', '探活中…', '120000', 'lineProbeUrl', "'/p/'+CODE", 'bytes=0-1023', '/api/line-probe', 'serverProbe', 'phonePing', 'probeLineRetry', 'noteLineFail', 'lineFails', '连续3次才标失效'])
   assert(src.includes(k), 'manual bad-line probe missing: ' + k);
 assert(!src.includes('fscustombar') && !src.includes('fs-custom'), 'custom mode removed');
 assert(!src.includes("data-fsmode=\"custom\""), 'custom button removed');
@@ -170,6 +170,6 @@ for (const k of ['chlogo', 'badgeText', 'badgeHue', 'grpsec', 'grphead', 'grpbod
 for (const k of ['syncNow', 'setInterval(syncNow,60000)', '/api/tv/channels', '/api/tv/favorite',
   'toggleFav', 'data-fav', 'syncState', '已同步 ', 'normalizeChannels', 'visibilitychange'])
   assert(tvHtml.includes(k), 'tv sync missing: ' + k);
-for (const k of ['manualSwitchLine','probeLineOnce','markLineBad','scheduleBadRetest','失效，已留在当前线路','.chip.bad','linetoast','lineProbeUrl','/tv/proxy?u='])
+for (const k of ['manualSwitchLine','probeLineOnce','markLineBad','scheduleBadRetest','失效，已留在当前线路','.chip.bad','linetoast','lineProbeUrl','/tv/proxy?u=','/api/line-probe','probeLineRetry','noteLineFail'])
   assert(tvHtml.includes(k), 'tv manual bad-line probe missing: ' + k);
 console.log('TV_PAGE_TEST_PASS');

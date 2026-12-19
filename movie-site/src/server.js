@@ -549,14 +549,11 @@ function pingLine(){
   var name=LINES[lineIdx].name, seq=++pingLine.seq;
   var hit=pingCache[name];
   if(hit&&Date.now()-hit.at<15000){renderLineBar();return;}
-  var t0=performance.now();
   setLatBadgeStatus(name+' 测速中…'); // 切线立即显示测速中，不留旧线延迟（徽章竞态修复）
-  fetch(LINES[lineIdx].base+'/ping',{cache:'no-store',mode:'cors'}).then(function(r){if(!r.ok)throw new Error('ping '+r.status);
+  phonePing(LINES[lineIdx],4000).then(function(ms){
     if(seq!==pingLine.seq)return;
-    var ms=Math.round(performance.now()-t0); pingCache[name]={ms:ms,at:Date.now()};
-    renderLineBar();
-  }).catch(function(){ if(seq!==pingLine.seq)return;
-    markLineBad(LINES[lineIdx]); });
+    if(ms!=null)noteLineOk(LINES[lineIdx],ms); else noteLineFail(LINES[lineIdx]);
+  });
 }
 pingLine.seq=0;
 var lineBar=document.getElementById('lineScroll');
@@ -578,31 +575,52 @@ function showLineToast(msg){
   clearTimeout(showLineToast.timer);
   showLineToast.timer=setTimeout(function(){t.classList.remove('show');},3600);
 }
-function lineProbeUrl(l){return {url:l.base+'/p/'+CODE+(quality?'?q='+quality:''),range:true};} // 影视页探活走真实 /p/ Range
-function probeLineOnce(l,timeoutMs){
-  // 测实际播放路径不只 /ping（2026-12-19 IDX：后端转发进程死了，网关快速回 503 HTML，
-  // no-cors ping 误判延迟正常、点播放无效）。cors 模式查状态码+内容类型，HTML/JSON 错误页算失效。
+function lineProbeUrl(l){return {url:l.base+'/p/'+CODE+(quality?'?q='+quality:''),range:true};}
+var lineFails={};
+function noteLineOk(l,ms){lineFails[l.name]=0;var old=pingCache[l.name];
+  pingCache[l.name]={ms:(ms!=null?ms:(old?old.ms:null)),at:Date.now()};renderLineBar();}
+function noteLineFail(l){ // 宽容判定（2026-12-19 IDX误判）：一次失败不标失效、不清延迟，连续3次才标
+  lineFails[l.name]=(lineFails[l.name]||0)+1;
+  if(lineFails[l.name]>=3){markLineBad(l);return;}
+  var old=pingCache[l.name];
+  if(old&&old.ms!=null)pingCache[l.name]={ms:old.ms,at:Date.now()};
+  renderLineBar();}
+function phonePing(l,timeoutMs){ // 手机实测延迟：no-cors（IDX等外部线/ping不带CORS头，cors会被浏览器拦下误判，旧版即如此）
   return new Promise(function(resolve){
-    var t0=performance.now(), done=false;
+    var t0=performance.now(),done=false;
     var ctl=(typeof AbortController!=='undefined')?new AbortController():null;
-    var timer=setTimeout(function(){finish(false); if(ctl)try{ctl.abort();}catch(e){}},timeoutMs||5000);
+    var timer=setTimeout(function(){finish(null);if(ctl)try{ctl.abort();}catch(e){}},timeoutMs||4000);
+    function finish(ms){if(done)return;done=true;clearTimeout(timer);resolve(ms);}
+    try{var opt={cache:'no-store',mode:'no-cors'};if(ctl)opt.signal=ctl.signal;
+      fetch(l.base+'/ping?r='+Date.now(),opt).then(function(){finish(Math.round(performance.now()-t0));})
+      .catch(function(){finish(null);});
+    }catch(e){finish(null);}
+  });}
+function serverProbe(l,path,timeoutMs){ // 真实路径探活走本站服务端（无CORS问题，能看状态码分辨503网关页）
+  return new Promise(function(resolve){
+    var t0=performance.now(),done=false;
+    var ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+    var timer=setTimeout(function(){finish(false);if(ctl)try{ctl.abort();}catch(e){}},timeoutMs||6000);
     function finish(ok){if(done)return;done=true;clearTimeout(timer);
       resolve({ok:ok,ms:ok?Math.round(performance.now()-t0):null});}
-    try{
-      var p=lineProbeUrl(l);
-      var opt={cache:'no-store',mode:'cors',headers:{}}; if(ctl)opt.signal=ctl.signal;
-      if(p.range)opt.headers.Range='bytes=0-1023';
-      fetch(p.url,opt).then(function(r){
-        var ct=((r.headers&&r.headers.get('content-type'))||'').toLowerCase();
-        var ok=(r.status===200||r.status===206)&&ct.indexOf('text/html')<0&&(p.ping||ct.indexOf('application/json')<0);
-        try{if(r.body&&r.body.cancel)r.body.cancel();}catch(e){}
-        finish(ok);
-      }).catch(function(){finish(false);});
+    try{var opt={cache:'no-store'};if(ctl)opt.signal=ctl.signal;
+      fetch('/api/line-probe?name='+encodeURIComponent(l.name)+'&path='+encodeURIComponent(path),opt)
+      .then(function(r){return r.json();}).then(function(j){finish(!!(j&&j.ok));})
+      .catch(function(){finish(false);});
     }catch(e){finish(false);}
-  });
+  });}
+function probeLineOnce(l,timeoutMs){
+  var p=lineProbeUrl(l);
+  return serverProbe(l,p.url.slice(l.base.length),timeoutMs||6000);
 }
+function probeLineRetry(l){ // 探活失败先重试一次，连续两次失败才算失效
+  return probeLineOnce(l,6000).then(function(r){
+    if(r.ok)return r;
+    return new Promise(function(res){setTimeout(res,800);}).then(function(){return probeLineOnce(l,6000);});
+  });}
 function markLineBad(l){
-  pingCache[l.name]={ms:null,bad:true,at:Date.now()};
+  var old=pingCache[l.name];
+  pingCache[l.name]={ms:(old?old.ms:null),bad:true,at:Date.now()};
   scheduleBadRetest(l); renderLineBar();
 }
 function scheduleBadRetest(l){
@@ -610,9 +628,8 @@ function scheduleBadRetest(l){
   badRetestTimers[l.name]=setTimeout(function(){
     delete badRetestTimers[l.name];
     if(document.hidden){scheduleBadRetest(l);return;}
-    probeLineOnce(l,5000).then(function(r){
-      if(r.ok){pingCache[l.name]={ms:r.ms,at:Date.now()};renderLineBar();
-        showLineToast(l.name+'已恢复，可切换');}
+    probeLineRetry(l).then(function(r){
+      if(r.ok){noteLineOk(l,null);showLineToast(l.name+'已恢复，可切换');}
       else markLineBad(l);
     });
   },120000);
@@ -621,19 +638,19 @@ function manualSwitchLine(i,doSwitch){
   var l=LINES[i]; if(!l||i===lineIdx||probingLine)return;
   probingLine=l.name; renderLineBar();
   showLineToast('正在探活 '+l.name+'…');
-  probeLineOnce(l,5000).then(function(r){
-    probingLine='';
-    if(r.ok){
-      pingCache[l.name]={ms:r.ms,at:Date.now()};
-      doSwitch(i,l);
-    }else{
-      markLineBad(l);
-      var msg=l.name+'失效，已留在当前线路';
-      showLineToast(msg); setLatBadgeStatus(msg);
-    }
-    renderLineBar();
+  probeLineRetry(l).then(function(r){
+    if(r.ok){probingLine='';noteLineOk(l,null);doSwitch(i,l);renderLineBar();return;}
+    // 服务端探活两次失败但手机能ping通（如IDX只对手机路径通）：宽容切换，不标失效，播不了有卡顿自救
+    return phonePing(l,4000).then(function(ms){
+      probingLine='';
+      if(ms!=null){noteLineOk(l,ms);doSwitch(i,l);}
+      else{markLineBad(l);var msg=l.name+'失效，已留在当前线路';
+        showLineToast(msg);setLatBadgeStatus(msg);}
+      renderLineBar();
+    });
   });
 }
+
 function lineLabel(l){return [l.country,l.city].filter(Boolean).join(' · ')+(l.country||l.city?' · ':'')+l.name+(l.ip?' · '+l.ip:'');}
 var renderLineBarTimer=null;
 function renderLineBar(){
@@ -745,25 +762,26 @@ player.on('pause',saveProg); player.on('ended',saveProg);
 // 自动选线：没手动选过就真实 ping 全部线路选最快；掉线（播放错误）自动切下一条
 var manualLine=false; try{manualLine=localStorage.getItem('movie-line-manual')==='1';}catch(e){}
 function pingAll(cb){
-  // 限并发 2 条轮测+间隔：11 条同时 ping 会跟视频抢连接/带宽，宽屏播放感觉卡
+  // 限并发1条顺序测+间隔（旧版只测当前线；新版全线测速不能把IDX等小代理冲垮）：
+  // 手机no-cors测真实延迟，服务端探/ping状态码分辨503；失败宽容计数，连续3次才标失效不清延迟
   var results=LINES.map(function(l){return {name:l.name,ms:null};}), done=0, next=0;
-  if(!LINES.length)return cb(results);
+  if(!LINES.length)return cb&&cb(results);
   function one(){
     if(next>=LINES.length)return;
     var i=next++, l=LINES[i];
-    var t0=performance.now(), finished=false;
-    function fin(){ if(finished)return; finished=true; clearTimeout(timer);
-      if(++done===LINES.length)cb(results); else setTimeout(one,120); }
-    var timer=setTimeout(function(){markLineBad(l);fin();},2500);
-    fetch(l.base+'/ping',{cache:'no-store',mode:'cors'}).then(function(r){if(!r.ok)throw new Error('ping '+r.status);
-      results[i].ms=Math.round(performance.now()-t0);
-      lineScores[i]=results[i].ms;
-      pingCache[l.name]={ms:results[i].ms,at:Date.now()};
-      renderLineBar();
-      fin();
-    }).catch(function(){markLineBad(l);fin();});
+    function fin(){ if(++done===LINES.length){if(cb)cb(results);} else setTimeout(one,200); }
+    phonePing(l,4000).then(function(ms){
+      if(ms==null){noteLineFail(l);fin();return;}
+      serverProbe(l,'/ping',5000).then(function(r){
+        if(r.ok){results[i].ms=ms;lineScores[i]=ms;noteLineOk(l,ms);fin();return;}
+        setTimeout(function(){serverProbe(l,'/ping',5000).then(function(r2){
+          if(r2.ok){results[i].ms=ms;lineScores[i]=ms;noteLineOk(l,ms);}
+          else noteLineFail(l);
+          fin();});},600);
+      });
+    });
   }
-  for(var k=0;k<Math.min(2,LINES.length);k++)one();
+  one();
 }
 player.on('error',function(){
   switchLine(bestUntriedLine(),'线路掉线，自动切到');
@@ -1063,6 +1081,40 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/line-geo') {
       const lines = await lineGeoInfo().catch(() => []);
       return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, lines }), { 'Cache-Control': 'private, no-store' });
+    }
+    if (p === '/api/line-probe') {
+      // 线路真实路径探活（2026-12-19 IDX误判）：外部线/ping不带CORS头，浏览器cors测速会被拦下
+      // 误判失效（旧版no-cors才稳）；改服务端探活看状态码，503网关页与真通能分辨。只探已配置线路+白名单路径。
+      const name = url.searchParams.get('name') || '';
+      const line = playLines().find(l => l.name === name);
+      if (!line) return send(req, res, 404, 'application/json', JSON.stringify({ ok: false, error: '未知线路' }));
+      const pathParam = url.searchParams.get('path') || '/ping';
+      let probePath = '', range = false;
+      if (pathParam === '/ping') probePath = '/ping';
+      else if (/^\/p\/[A-Za-z0-9_-]+(\?q=[A-Za-z0-9_-]+)?$/.test(pathParam)) { probePath = pathParam; range = true; }
+      else if (pathParam.startsWith('/tv/proxy?')) {
+        const inner = new URLSearchParams(pathParam.slice('/tv/proxy?'.length));
+        const u = inner.get('u') || '', t = inner.get('t') || '';
+        if (!/^https?:\/\//.test(u) || !/^[A-Za-z0-9._-]+$/.test(t))
+          return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '探活路径不合法' }));
+        probePath = '/tv/proxy?u=' + encodeURIComponent(u) + '&t=' + encodeURIComponent(t);
+      } else return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '探活路径不合法' }));
+      try {
+        const r = await fetch(line.base + probePath, {
+          headers: range ? { Range: 'bytes=0-1023' } : {},
+          signal: AbortSignal.timeout(6000), redirect: 'follow',
+        });
+        const ct = String(r.headers.get('content-type') || '').toLowerCase();
+        const ok = (r.status === 200 || r.status === 206) && !ct.includes('text/html')
+          && (probePath === '/ping' || !ct.includes('application/json'));
+        try { if (r.body) await r.body.cancel(); } catch {}
+        return send(req, res, 200, 'application/json', JSON.stringify({ ok, status: r.status }),
+          { 'Cache-Control': 'private, no-store' });
+      } catch (e) {
+        return send(req, res, 200, 'application/json',
+          JSON.stringify({ ok: false, error: String((e && e.message) || e).slice(0, 80) }),
+          { 'Cache-Control': 'private, no-store' });
+      }
     }
     if (p === '/') {
       const cat = ['movie', 'series', 'library'].includes(url.searchParams.get('cat')) ? url.searchParams.get('cat') : 'home';
