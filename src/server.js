@@ -3158,6 +3158,12 @@ async function ensureTables() {
       created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE (share_code, quality))`);
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS tv_channels (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
+      logo TEXT DEFAULT '', group_name TEXT DEFAULT '未分组',
+      favorite BOOLEAN DEFAULT FALSE, sort INT DEFAULT 0,
+      created_at TIMESTAMPTZ DEFAULT NOW())`);
+    await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS tv_meta (key TEXT PRIMARY KEY, value TEXT)');
     await prisma.$queryRawUnsafe('SELECT 1 FROM "FileShare" LIMIT 1');
     prismaError = '';
     console.log('Prisma 已连上，表就绪');
