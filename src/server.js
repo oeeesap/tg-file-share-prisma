@@ -392,12 +392,40 @@ const store = {
     return mem.get(code) || null;
   },
   async list(limit = 50) {
-    if (prisma) return prisma.fileShare.findMany({ orderBy: { createdAt: 'desc' }, take: limit, select: SHARE_LIST_SELECT });
-    return [...mem.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+    // 列表去重（2026-12-19）：旧版完成钩子报错重试建了重复分享行，
+    // 同名同大小只显示最早一条；账本行/分享地址不删，byCode 直达不受影响
+    const rows = prisma
+      ? await prisma.fileShare.findMany({ orderBy: { createdAt: 'asc' }, take: Math.min(limit * 10, 2000), select: SHARE_LIST_SELECT })
+      : [...mem.values()].sort((a, b) => a.createdAt - b.createdAt);
+    const seen = new Set(); const out = [];
+    for (const r of rows) {
+      const k = `${r.fileName}|${r.sizeBytes ?? ''}`;
+      if (seen.has(k)) continue;
+      seen.add(k); out.push(r);
+    }
+    return out.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, limit);
   },
   async listByUploader(uid, limit = 20) {
-    if (prisma) return prisma.fileShare.findMany({ where: { uploaderId: String(uid) }, orderBy: { createdAt: 'desc' }, take: limit, select: SHARE_LIST_SELECT });
-    return [...mem.values()].filter(r => r.uploaderId === String(uid)).slice(0, limit);
+    const rows = prisma
+      ? await prisma.fileShare.findMany({ where: { uploaderId: String(uid) }, orderBy: { createdAt: 'asc' }, take: Math.min(limit * 10, 500), select: SHARE_LIST_SELECT })
+      : [...mem.values()].filter(r => r.uploaderId === String(uid)).sort((a, b) => a.createdAt - b.createdAt);
+    const seen = new Set(); const out = [];
+    for (const r of rows) {
+      const k = `${r.fileName}|${r.sizeBytes ?? ''}`;
+      if (seen.has(k)) continue;
+      seen.add(k); out.push(r);
+    }
+    return out.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, limit);
+  },
+  async dupStats() {
+    if (!prisma) return null;
+    if (store._dupCache && Date.now() - store._dupCache.at < 60000) return store._dupCache.v;
+    const rows = await prisma.$queryRawUnsafe(
+      'SELECT COUNT(*)::int AS groups, COALESCE(SUM(c-1),0)::int AS extra FROM (SELECT COUNT(*) c FROM "FileShare" GROUP BY "fileName","sizeBytes" HAVING COUNT(*)>1) t')
+      .catch(() => null);
+    const v = rows?.[0] ? { dupGroups: rows[0].groups, extraRows: rows[0].extra } : null;
+    store._dupCache = { at: Date.now(), v };
+    return v;
   },
   async incDownloads(code) {
     if (prisma) return prisma.fileShare.update({ where: { shortCode: code }, data: { downloads: { increment: 1 } } }).catch(() => null);
@@ -592,6 +620,13 @@ let onShareSaved = null; // 转码模块挂钩：视频下好/上传后后台排
 async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks }) {
   if (!file?.fileId) throw new Error('没拿到电报文件 id，换个文件再试');
   const ext = EXT_BY_MIME[file.mimeType] || 'bin';
+  // 入库幂等：同一电报文件重试入库直接返回已有行，不再建重复分享
+  if (prisma && file.fileId) {
+    const exist = await prisma.fileShare.findFirst({
+      where: { telegramFileId: file.fileId, fileName: cleanShareName(file.fileName, ext) },
+      orderBy: { createdAt: 'asc' }, select: SHARE_LIST_SELECT }).catch(() => null);
+    if (exist) return exist;
+  }
   for (let i = 0; i < 5; i++) {
     try {
       const row = await store.create({
@@ -824,25 +859,34 @@ const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null
   lastFile: cfg.ledgerBackupLastFile || null, lastCounts: cfg.ledgerBackupCounts || null,
   lastError: '', channelOk: null, channels: null };
 async function sendBackupToChannel(buf, name, caption) {
-  // 主频道+备份频道各发一份，防任一频道被冻结；一边失败不影响另一边
+  // 主频道+备份频道各发一份，防任一频道被冻结；并行发送（顺序发两遍容易
+  // 拖过代理超时，前端只看到「备份失败」），一边失败不影响另一边，
+  // 失败原因带回 health/前端，不再无细节。
   const targets = [
     { key: 'primary', chatId: STORAGE_CHAT_ID },
     { key: 'backup', chatId: BACKUP_CHAT_ID },
   ].filter((t, i, a) => t.chatId && a.findIndex(x => String(x.chatId) === String(t.chatId)) === i);
-  const result = { primary: null, backup: null };
-  for (const { key, chatId } of targets) {
+  const result = { primary: null, backup: null, errors: {} };
+  await Promise.all(targets.map(async ({ key, chatId }) => {
     try {
       const fd = new FormData();
       fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
       fd.append('caption', caption);
       fd.append('document', new Blob([buf], { type: 'application/octet-stream' }), name);
       const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
-        { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) }).catch(() => null);
-      const j = r ? await r.json().catch(() => null) : null;
+        { method: 'POST', body: fd, signal: AbortSignal.timeout(90000) });
+      const j = await r.json().catch(() => null);
       result[key] = !!j?.ok;
-      if (!j?.ok) console.error('账本备份发频道失败', key, j?.description || r?.status || '无响应');
-    } catch (e) { result[key] = false; console.error('账本备份发频道失败', key, e.message); }
-  }
+      if (!j?.ok) {
+        result.errors[key] = String(j?.description || ('HTTP ' + r.status)).slice(0, 200);
+        console.error('账本备份发频道失败', key, result.errors[key]);
+      }
+    } catch (e) {
+      result[key] = false;
+      result.errors[key] = String(e.message || e).slice(0, 200);
+      console.error('账本备份发频道失败', key, result.errors[key]);
+    }
+  }));
   return result;
 }
 async function runLedgerBackup(reason = 'manual') {
@@ -867,6 +911,11 @@ async function runLedgerBackup(reason = 'manual') {
     for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 14))
       fs.unlinkSync(path.join(BACKUP_DIR, old));
     const countsText = `文件记录 ${data.counts.FileShare} · 离线任务 ${data.counts.offline_tasks} · 转码档 ${data.counts.file_variants} · 电视台 ${data.counts.tv_channels}`;
+    backupState.lastOkAt = new Date().toISOString(); backupState.lastFile = name;
+    backupState.lastCounts = data.counts; backupState.lastError = '';
+    backupState.channelOk = null; backupState.channels = null;
+    cfg.ledgerBackupLastOkAt = backupState.lastOkAt; cfg.ledgerBackupLastFile = name;
+    cfg.ledgerBackupCounts = data.counts; try { saveCfg(); } catch {}
     let channels = null;
     if (BOT_TOKEN && (BACKUP_CHAT_ID || STORAGE_CHAT_ID))
       channels = await sendBackupToChannel(buf, name,
@@ -2412,7 +2461,7 @@ app.get('/health', async (req, res) => {
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
       running: backupState.running, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
-    transcode: transcode.health(),
+    transcode: transcode.health(), shareDup: await store.dupStats().catch(() => null),
     webhookHost: webhookBoundHost || cfg.publicHost || null,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
@@ -2580,10 +2629,15 @@ app.get('/setup', async (req, res) => {
     <script>
 
     const bkPw=()=>document.querySelector('[name=bkPassword]').value;
-    bknow.onclick=async()=>{bkout.textContent='备份中…';
-      const r=await fetch('/api/backup-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
-      const j=await r.json().catch(()=>({}));
-      bkout.textContent=j.ok?('✅ 已备份 '+j.file+'，文件记录 '+(j.counts&&j.counts.FileShare)+' 条'+(j.channelOk?'，已发送到频道':'，频道没发上（持久卷里有）')):'❌ '+(j.error||'备份失败');};
+    bknow.onclick=async()=>{bkout.textContent='备份中…（导出账本+双频道发送，可能要几十秒，别重复点）';
+      try{
+        const r=await fetch('/api/backup-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
+        const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
+        const ch=j.channels||{};
+        const chText='主频道'+(ch.primary?'✅':'❌'+(ch.errors&&ch.errors.primary?'（'+ch.errors.primary+'）':''))+' 备份频道'+(ch.backup?'✅':'❌'+(ch.errors&&ch.errors.backup?'（'+ch.errors.backup+'）':''));
+        bkout.textContent=j.ok?('✅ 已备份 '+j.file+'，文件记录 '+(j.counts&&j.counts.FileShare)+' 条，'+chText)
+          :('❌ 备份失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。刷新页面看上次备份时间，刚更新过就是已备好、只是响应没回来。');
+      }catch(e){bkout.textContent='❌ 备份请求中断：'+e.message+'。刷新页面看上次备份时间，刚更新过就是已备好；没更新再点一次。';}};
     bkdl.onclick=async()=>{bkout.textContent='下载中…';
       const r=await fetch('/api/backup-download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
       if(!r.ok){const j=await r.json().catch(()=>({}));bkout.textContent='❌ '+(j.error||'下载失败');return;}
@@ -2783,9 +2837,11 @@ app.post('/setup', async (req, res) => {
 // ---------- 账本备份：手动备份 / 下载 / 恢复（管理密码或已登录） ----------
 const backupAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk(req.body?.adminPassword);
 app.post('/api/backup-now', async (req, res) => {
-  if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再备份）' });
-  const r = await runLedgerBackup('manual');
-  res.status(r.ok ? 200 : 400).json(r);
+  try {
+    if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再备份）' });
+    const r = await runLedgerBackup('manual');
+    res.status(r.ok ? 200 : 400).json(r);
+  } catch (e) { console.error('backup-now error:', e); res.status(500).json({ error: String((e && e.message) || e || '备份失败，未知错误') }); }
 });
 app.post('/api/backup-download', async (req, res) => {
   if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再下载）' });
