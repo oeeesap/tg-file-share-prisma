@@ -186,3 +186,8 @@ console.log('TV_RELAY_TEST_PASS');
 
 assert((src.match(/manualLine=false/g)||[]).length===1&&(tvHtml.match(/manualLine=false/g)||[]).length===1,'manual lock must never auto-clear');
 assert(src.includes('_oldChips')&&tvHtml.includes('_oldChips'),'chips must be reused not recreated');
+// 四圆点播放时必须闪烁跳动（2026-12-19 全屏优化误暂停动画）
+const fsCssSrc = require('fs').readFileSync(__dirname + '/../src/fullscreen.js', 'utf8');
+assert(!/\.eq i\{animation-play-state:paused/.test(fsCssSrc), 'eq dots must not be paused');
+assert(tvHtml.includes('animation:eqbounce') && tvHtml.includes('animation-play-state:running!important'), 'tv eq must bounce while playing');
+console.log('EQ_DOTS_TEST_PASS');

@@ -27,7 +27,7 @@ a{color:#7cc4ff;text-decoration:none}
 .nowplay{display:inline-flex;align-items:center;gap:9px;font-size:13px;color:#dbeafe}
 .eq{display:inline-flex;gap:9px;align-items:flex-end;height:18px}
 .eq i{width:11px;height:11px;border-radius:50%;background:#64748b}
-body.is-playing .eq i{animation:eqbounce 1s ease-in-out infinite}
+body.is-playing .eq i{animation:eqbounce 1s ease-in-out infinite;animation-play-state:running!important}
 .eq i:nth-child(1){--c:#ef4444}.eq i:nth-child(2){--c:#f97316;animation-delay:.15s!important}
 .eq i:nth-child(3){--c:#22c55e;animation-delay:.3s!important}.eq i:nth-child(4){--c:#a855f7;animation-delay:.45s!important}
 body.is-playing .eq i{background:var(--c);box-shadow:0 0 12px var(--c),0 0 22px var(--c)}

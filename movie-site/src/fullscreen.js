@@ -43,11 +43,9 @@ const fsCss = `
 .vwrap.fs-wide .vjs-tech:fullscreen,.vwrap.fs-wide .vjs-tech:-webkit-full-screen,
 .vwrap.fs-stretch .vjs-tech:fullscreen,.vwrap.fs-stretch .vjs-tech:-webkit-full-screen{object-fit:fill}
 /* 原生全屏/播放中：页面背后动画与毛玻璃全停，GPU 只伺候视频 */
-body.native-fs .eq i,body.is-playing .eq i{animation-play-state:paused!important}
 body.native-fs .topbar,body.is-playing .topbar{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
 body.native-fs .vwrap{box-shadow:none!important}
 body.native-overlay .vjs-control-bar{display:none!important}
-body.native-overlay .eq i{animation-play-state:paused!important}
 body.native-overlay .topbar{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
 .video-js .vjs-control-bar{padding-left:var(--overscan-left,0px);padding-right:var(--overscan-right,0px)}
 .vwrap.fs-locked .vjs-control-bar{display:none!important}
