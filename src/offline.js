@@ -977,8 +977,10 @@ module.exports = function createOffline(deps) {
           console.log('跨线去重：已剔除重复任务', t.name, '保留:', keeper.name, keeper.shareCode || keeper.status);
         }
       }
-      if (removed) state.dedupedDone = (state.dedupedDone || 0) + removed;
-      return removed;
+      const hist = await auditHistoricalDuplicates(force).catch(() => null);
+      const totalRemoved = removed + (hist ? hist.removed : 0);
+      if (totalRemoved) state.dedupedDone = (state.dedupedDone || 0) + totalRemoved;
+      return totalRemoved;
     } catch (e) { console.error('跨线去重失败:', e.message); return removed; }
     finally { deduping = false; }
   }
@@ -1011,6 +1013,115 @@ module.exports = function createOffline(deps) {
       }
     }
     return removed;
+  }
+
+
+  // ---------- 历史库剔除（用户2026-12-20重要指令） ----------
+  // 已分片下载好/影视站已上传好的旧历史，一律不再下载。历史来源：
+  // done任务 + FileShare分享行（影视站目录正是由FileShare生成）。
+  // 可靠键：规范化地址/hash；或规范化文件名+精确大小。不同集数文件名不同，
+  // 不同hash且文件名/大小不同不会命中；同名不同大小不命中，避免误删。
+  const normalizeHistoryName = name => {
+    let n = safeDecode(String(name || '')).split(/[\\/]/).pop().normalize('NFKC').toLowerCase();
+    n = cleanShareName(n).replace(/\.(part\d*|!ut|crdownload)$/i, '');
+    return n.replace(/[\s._\-+[\](){}【】（）]+/g, ' ').trim();
+  };
+  const historyFileKey = (name, size) => {
+    const n = normalizeHistoryName(name), z = Number(size) || 0;
+    if (!z || n.length < 4 || ['magnet download','torrent download','download','file'].includes(n)) return null;
+    return `file:${z}:${n}`;
+  };
+  let historyIndexCache = null, historyIndexAt = 0;
+  async function historicalIndex(force = false) {
+    if (!force && historyIndexCache && Date.now() - historyIndexAt < 120000) return historyIndexCache;
+    const byAddress = new Map(), byFile = new Map();
+    let doneTasks = [], shares = [];
+    const prisma = getPrisma();
+    if (prisma) {
+      const rows = await prisma.$queryRawUnsafe(
+        `SELECT id,kind,name,size,hash,share_code,created_at,
+          CASE WHEN COALESCE(hash,'')<>'' THEN '' WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link) ELSE link END AS link
+         FROM offline_tasks WHERE status='done' ORDER BY created_at ASC LIMIT 1000`).catch(() => null);
+      if (!rows) return historyIndexCache || { byAddress, byFile, doneCount: 0, shareCount: 0, unavailable: true };
+      doneTasks = rows.map(r => ({ id: r.id, kind: r.kind, name: r.name, size: r.size != null ? Number(r.size) : null,
+        hash: r.hash, link: r.link, shareCode: r.share_code || '', status: 'done', createdAt: r.created_at }));
+      const srows = await prisma.$queryRawUnsafe(
+        `SELECT "shortCode","fileName","sizeBytes","createdAt" FROM "FileShare"
+         ORDER BY "createdAt" ASC LIMIT 1000`).catch(() => null);
+      if (!srows) return historyIndexCache || { byAddress, byFile, doneCount: doneTasks.length, shareCount: 0, unavailable: true };
+      shares = srows.map(r => ({ shortCode: r.shortCode, fileName: r.fileName,
+        sizeBytes: r.sizeBytes != null ? Number(r.sizeBytes) : null, createdAt: r.createdAt }));
+    } else {
+      doneTasks = [...memTasks.values()].filter(t => t.status === 'done');
+      shares = deps.historicalShares ? await deps.historicalShares().catch(() => []) : [];
+    }
+    for (const t of doneTasks) {
+      const hit = { source: 'done-task', name: t.name, shareCode: t.shareCode || '', taskId: t.id };
+      const ak = taskKey(t); if (ak && !byAddress.has(ak)) byAddress.set(ak, hit);
+      const fk = historyFileKey(t.name, t.size); if (fk && !byFile.has(fk)) byFile.set(fk, hit);
+    }
+    for (const f of shares) {
+      const hit = { source: 'fileshare-movie', name: f.fileName, shareCode: f.shortCode || '' };
+      const fk = historyFileKey(f.fileName, f.sizeBytes);
+      if (fk && !byFile.has(fk)) byFile.set(fk, hit);
+    }
+    historyIndexCache = { byAddress, byFile, doneCount: doneTasks.length, shareCount: shares.length,
+      at: new Date().toISOString() };
+    historyIndexAt = Date.now();
+    return historyIndexCache;
+  }
+  async function findHistoricalDuplicate(task, opts = {}) {
+    if (!task) return null;
+    const idx = await historicalIndex(!!opts.force);
+    if (idx.unavailable) return null;
+    const ak = taskKey(task);
+    const byAddr = ak && idx.byAddress.get(ak);
+    if (byAddr && (!task.id || byAddr.taskId !== task.id) && !(opts.excludeShareCodes || []).includes(byAddr.shareCode))
+      return { ...byAddr, via: 'address' };
+    const fk = historyFileKey(task.name || task.fileName, task.size ?? task.sizeBytes);
+    const byFile = fk && idx.byFile.get(fk);
+    if (byFile && (!task.id || byFile.taskId !== task.id) && !(opts.excludeShareCodes || []).includes(byFile.shareCode))
+      return { ...byFile, via: 'name-size' };
+    return null;
+  }
+  let historyAuditing = false, lastHistoryAuditAt = 0;
+  async function auditHistoricalDuplicates(force = false) {
+    if (historyAuditing) return state.historyAudit || null;
+    if (!force && state.historyAudit && Date.now() - lastHistoryAuditAt < 5 * 60 * 1000) return state.historyAudit;
+    lastHistoryAuditAt = Date.now();
+    historyAuditing = true;
+    try {
+      const idx = await historicalIndex(force);
+      const prisma = getPrisma();
+      let candidates = [];
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks
+           WHERE status IN ('queued','downloading','uploading','paused')
+           ORDER BY created_at ASC LIMIT 500`).catch(() => null);
+        if (!rows) return state.historyAudit || null;
+        candidates = rows.map(mapTaskRow);
+      } else candidates = [...memTasks.values()].filter(t =>
+        ['queued','downloading','uploading','paused'].includes(t.status));
+      let removed = 0; const removedNames = [];
+      for (const t of candidates) {
+        const hit = await findHistoricalDuplicate(t);
+        if (!hit) continue;
+        if (mine(t) || activeTasks.has(t.id)) await stopTask(t).catch(() => {});
+        cooldownUntil.delete(t.id);
+        try { fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true }); } catch {}
+        await taskStore.remove(t.id);
+        releaseTask(t.id);
+        removed++; removedNames.push(t.name);
+        noteDedupe(t, { name: hit.name, status: 'done' }, 'history-' + hit.via);
+        console.log('历史库剔除：旧历史已入库，不再下载', t.name, '历史:', hit.name, hit.source, hit.via);
+      }
+      state.historyAudit = { at: new Date().toISOString(), queuedChecked: candidates.filter(t => t.status === 'queued').length,
+        activeChecked: candidates.length, doneCount: idx.doneCount, shareCount: idx.shareCount,
+        removed, removedNames: removedNames.slice(0, 20) };
+      if (removed) scheduleQueue().catch(() => {});
+      return state.historyAudit;
+    } finally { historyAuditing = false; }
   }
 
   // ---------- njMule（电驴引擎，headless 静态包） ----------
@@ -1117,6 +1228,15 @@ module.exports = function createOffline(deps) {
     return row;
   }
   async function finishTask(task, files, req) {
+    for (const f of files) {
+      let size = null; try { size = fs.statSync(f.path).size; } catch {}
+      const hist = await findHistoricalDuplicate({ ...task, name: f.name, size }, { force: true }).catch(() => null);
+      if (hist) {
+        await taskStore.remove(task.id); releaseTask(task.id);
+        await auditHistoricalDuplicates(true).catch(() => {});
+        return { fileName: hist.name, sizeBytes: size, shortCode: hist.shareCode, history: hist };
+      }
+    }
     await taskStore.update(task.id, { status: 'uploading', progress: 100 });
     let first = null;
     for (const f of files) {
@@ -1979,6 +2099,17 @@ module.exports = function createOffline(deps) {
     } finally { resendRunning = false; }
   }
   async function doneStreamTask(task, rows, req, chatId) {
+    const hist = await findHistoricalDuplicate(
+      { ...task, name: rows[0]?.fileName || task.name, size: rows[0]?.sizeBytes ?? task.size },
+      { force: true, excludeShareCodes: rows.map(r => r.shortCode) }).catch(() => null);
+    if (hist) {
+      await taskStore.remove(task.id); releaseTask(task.id);
+      await auditHistoricalDuplicates(true).catch(() => {});
+      if (chatId || persistedNotify(task) || notifyId(null))
+        await notifyDoneOnce(task, `✅ 历史库/影视站已经有了，不重复下载：${hist.name}\n▶️ 播放地址：${playUrl(hist.shareCode, req)}\n⬇️ 下载地址：${downloadUrl(hist.shareCode, req)}\n🔗 分享页：${shareUrl(hist.shareCode, req)}`, chatId).catch(() => {});
+      fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
+      return;
+    }
     await setAutoRetry(task, null).catch(() => {});
     await taskStore.update(task.id, { status: 'done', progress: 100,
       shareCode: rows[0].shortCode, error: '' });
@@ -3214,6 +3345,15 @@ module.exports = function createOffline(deps) {
         // 领取前跨线拦重复（重要指令）：同地址已有更早的排队/下载/上传/暂停，
         // 或已有完成版，这个后到排队行立马剔除、不启动引擎，同一轮紧接着领下一个。
         // 只看 downloading 会漏竞态：两线同时领两个重复 queued 行时都看不到对方在下。
+        const histKeeper = await findHistoricalDuplicate(next).catch(() => null);
+        if (histKeeper) {
+          cooldownUntil.delete(next.id);
+          try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
+          await taskStore.remove(next.id); dropFromSnapshot(next.id);
+          noteDedupe(next, { name: histKeeper.name, status: 'done' }, 'history-claim');
+          console.log('历史库领取剔除：已入库不再下载', next.name, '历史:', histKeeper.name, histKeeper.source);
+          continue;
+        }
         const dupKeeper = tasks.filter(t => t.id !== next.id && sameTaskKey(t, next)
           && ['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)
           && (t.status === 'done' || isEarlierTask(t, next)))
@@ -3456,6 +3596,10 @@ module.exports = function createOffline(deps) {
     // 同地址已有重复行时认最早那条（keeper），别把通知挂到稍后会被剔除的重复行上
     const byAgeThenId = (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
       || String(a.id).localeCompare(String(b.id));
+    const hist = await findHistoricalDuplicate(parsed).catch(() => null);
+    if (hist) { await auditHistoricalDuplicates().catch(() => {});
+      return { task: { id: hist.taskId || ('history:' + hist.shareCode), name: hist.name,
+        shareCode: hist.shareCode, status: 'done' }, duplicate: true, alreadyDone: true, history: hist }; }
     const doneDup = tasks.filter(t => t.status === 'done' && sameTaskKey(t, parsed)).sort(byAgeThenId)[0];
     if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
     const existing = tasks.filter(t =>
@@ -3963,7 +4107,12 @@ module.exports = function createOffline(deps) {
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
     // 下载完成监测：同一种子已下好/在下，不重复排队
-    const pseudo = { link: 'torrent-file:' + buffer.toString('base64') };
+    const pseudo = { link: 'torrent-file:' + buffer.toString('base64'),
+      name: cleanShareName(meta.name || fileName), size: meta.size };
+    const hist = await findHistoricalDuplicate(pseudo).catch(() => null);
+    if (hist) { await auditHistoricalDuplicates().catch(() => {});
+      return { task: { id: hist.taskId || ('history:' + hist.shareCode), name: hist.name,
+        shareCode: hist.shareCode, status: 'done' }, duplicate: true, alreadyDone: true, history: hist }; }
     const tasks = await taskStore.list(200);
     const doneDup = tasks.find(t => t.status === 'done' && sameTaskKey(t, pseudo));
     if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
@@ -3985,6 +4134,14 @@ module.exports = function createOffline(deps) {
     if (running.has(id) || ['downloading', 'uploading', 'queued'].includes(t.status))
       return { ok: false, error: '这个任务已经在下载了' };
     if (t.status === 'done') return { ok: false, error: '这个任务已经完成了' };
+    const hist = await findHistoricalDuplicate(t).catch(() => null);
+    if (hist) {
+      await stopTask(t).catch(() => {});
+      fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true });
+      await taskStore.remove(t.id); releaseTask(t.id);
+      return { ok: false, alreadyDone: true, history: hist,
+        error: '这个文件历史库/影视站已经有了，重复任务已自动剔除，不再下载' };
+    }
     // 下载完成监测：同地址已有完成任务，这个重复任务自动取消剔除，不再继续下
     const doneDup = tasks.find(x => x.id !== t.id && x.status === 'done' && sameTaskKey(x, t));
     if (doneDup) {
@@ -4127,7 +4284,7 @@ module.exports = function createOffline(deps) {
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
       streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, lastDedupe: state.lastDedupe || null, lastPausedAutoQueue: state.lastPausedAutoQueue || null, lastRestartRecovery: state.lastRestartRecovery || null,
-      notifyBacklog: state.notifyBacklog || { pending: 0, oldestMin: 0, lastSweepAt: null, lastSent: 0 },
+      notifyBacklog: state.notifyBacklog || { pending: 0, oldestMin: 0, lastSweepAt: null, lastSent: 0 }, historyAudit: state.historyAudit || null,
       // 本机实际在干的任务（不露文件名/地址）：kind/状态/进度/已转存/年龄，看得出谁在偷懒
       activeDetails: [...activeTasks].map(id => { const t = activeTaskInfo.get(id) || {};
         const h = running.get(id);
@@ -4143,7 +4300,7 @@ module.exports = function createOffline(deps) {
       shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
+      taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       failTask, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };
