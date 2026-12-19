@@ -177,7 +177,11 @@ console.log('TV_PAGE_TEST_PASS');
 assert.strictEqual(
   srv.relayRewriteM3u8('/tv/proxy?u=https%3A%2F%2Fx%2Fa.ts&t=tok&via=IDX', 'IDX线路'),
   '/api/tv/relay?name=IDX%E7%BA%BF%E8%B7%AF&u=https%3A%2F%2Fx%2Fa.ts&t=tok&via=IDX');
-for (const k of ['relaySrc', '/api/tv/relay', 'refreshProxyToken', '同线中继', '正在刷新代理令牌'])
+assert.ok(srv.relayRewriteDirectM3u8('#EXTM3U\nseg1.ts\nhttps://x/y.ts','https://cdn.example.com/live/index.m3u8','IDX线路')
+  .includes('/api/tv/relay?name=IDX%E7%BA%BF%E8%B7%AF&u=https%3A%2F%2Fcdn.example.com%2Flive%2Fseg1.ts'));
+assert.ok(srv.relayRewriteM3u8('https://line.example.com/tv/proxy?u=https%3A%2F%2Fx%2Fa.ts&t=tok','IDX线路')
+  .startsWith('/api/tv/relay?name='));
+for (const k of ['relaySrc', '/api/tv/relay', 'refreshProxyToken', 'modeExplicit', '手机直连：手机直接拉源', '服务器代理：经所选线路拉源'])
   assert(tvHtml.includes(k), 'tv relay missing: ' + k);
 for (const k of ['tvRelay', 'relayRewriteM3u8', 'tvTokenOk'])
   assert(src.includes(k), 'server relay missing: ' + k);

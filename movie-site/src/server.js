@@ -959,8 +959,24 @@ async function tvData(force) {
 // 中继由本站服务端经所选线路拉 /tv/proxy 再同源转发，线路仍走用户选的那条，
 // 手动锁定不变；只允许已配置线路 + http(s) 直播地址，登录后可用。
 function relayRewriteM3u8(text, lineName) {
-  return String(text).replace(/\/tv\/proxy\?u=/g,
-    '/api/tv/relay?name=' + encodeURIComponent(lineName) + '&u=');
+  return String(text)
+    .replace(/https?:\/\/[^"'\s]+?(\/tv\/proxy\?u=)/g, '$1')
+    .replace(/\/tv\/proxy\?u=/g,
+      '/api/tv/relay?name=' + encodeURIComponent(lineName) + '&u=');
+}
+// 中继兜底：线路/令牌出问题时本站服务端直接拉直播源再改写分片走中继
+// （仍是服务器代理，不是手机直连；照旧版华盛顿本机代理的角色保底）。
+function relayRewriteDirectM3u8(text, finalUrl, lineName) {
+  const wrap = uri => {
+    try { return '/api/tv/relay?name=' + encodeURIComponent(lineName)
+      + '&u=' + encodeURIComponent(new URL(uri, finalUrl).href); } catch { return uri; }
+  };
+  return String(text).split('\n').map(line => {
+    const t = line.trim();
+    if (!t) return line;
+    if (t.startsWith('#')) return line.replace(/URI="([^"]+)"/g, (m, uri) => 'URI="' + wrap(uri) + '"');
+    return wrap(t);
+  }).join('\n');
 }
 async function tvRelay(req, res, url) {
   const name = url.searchParams.get('name') || '';
@@ -983,6 +999,37 @@ async function tvRelay(req, res, url) {
       const d = await tvData(true).catch(() => null);
       const fresh = (d && d.proxyToken) || '';
       if (fresh && fresh !== t) { t = fresh; up = await fetchUp(t); }
+    }
+    if (!up.ok && up.status !== 206) {
+      // 线路代理拉不到（令牌/网关/地区）：本站服务端直拉源兜底，分片仍走中继改写
+      try { if (up.body) await up.body.cancel(); } catch {}
+      const direct = await fetch(u, {
+        headers: { 'User-Agent': 'Mozilla/5.0', ...(req.headers.range ? { Range: req.headers.range } : {}) },
+        signal: AbortSignal.timeout(30000), redirect: 'follow',
+      }).catch(() => null);
+      if (direct && (direct.ok || direct.status === 206)) {
+        const dct = String(direct.headers.get('content-type') || '');
+        if (/mpegurl/i.test(dct) || /\.m3u8?(\?|$)/i.test(u)) {
+          const text = await direct.text();
+          return send(req, res, 200, 'application/vnd.apple.mpegurl',
+            relayRewriteDirectM3u8(text, direct.url || u, name), { 'Cache-Control': 'no-cache' });
+        }
+        res.writeHead(direct.status, {
+          'Content-Type': dct || 'application/octet-stream',
+          'Cache-Control': 'public, max-age=120, immutable', 'X-Accel-Buffering': 'no',
+          ...(direct.headers.get('content-length') ? { 'Content-Length': direct.headers.get('content-length') } : {}),
+          ...(direct.headers.get('content-range') ? { 'Content-Range': direct.headers.get('content-range') } : {}),
+        });
+        if (!direct.body) return res.end();
+        const rdr = direct.body.getReader();
+        req.on('close', () => rdr.cancel().catch(() => {}));
+        for (;;) { const { done, value } = await rdr.read(); if (done) break;
+          if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r)); }
+        return res.end();
+      }
+      if (direct) { try { if (direct.body) await direct.body.cancel(); } catch {} }
+      // 兜底也失败：重新经线路取一次把真实状态透传给前端报错
+      up = await fetchUp(t);
     }
     const ct = String(up.headers.get('content-type') || '');
     if (/mpegurl/i.test(ct) || /\.m3u8?(\?|$)/i.test(u)) {
@@ -1327,4 +1374,4 @@ if (require.main === module) {
     }, SCAN_INTERVAL_MS).unref();
   });
 }
-module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, relayRewriteM3u8, getAutoState: () => autoState };
+module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, relayRewriteM3u8, relayRewriteDirectM3u8, getAutoState: () => autoState };

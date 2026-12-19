@@ -145,7 +145,7 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <div class="bar"><span class="lab">取流</span>
 <button type="button" class="chip on" id="modeProxy">服务器代理</button>
 <button type="button" class="chip" id="modeDirect">手机直连</button>
-<span class="lab">代理解决跨域/防盗链；直连省服务器流量，失败自动互切</span></div>
+<span class="lab" id="modeHint">服务器代理：经所选线路拉源，解决跨域/防盗链，费服务器流量 · 手机直连：手机直接拉源，省流量，选线路不影响直连 · 失败自动互切一次</span></div>
 ${fsBarHtml}
 ${fxBarHtml}
 </div></div>
@@ -581,14 +581,14 @@ function toggleFav(c){
     });
 }
 // ---- 取流方式（同旧版：preferDirect 默认直连，其余代理；失败自动互切一次）----
-var userMode='proxy';
-try{userMode=localStorage.getItem('tv-mode')||'proxy';}catch(e){}
+var userMode='proxy', modeExplicit=false;
+try{var _m=localStorage.getItem('tv-mode'); if(_m){userMode=_m;modeExplicit=true;}}catch(e){}
 function setModeUi(){
   $('modeProxy').classList.toggle('on',userMode==='proxy');
   $('modeDirect').classList.toggle('on',userMode==='direct');
 }
-$('modeProxy').onclick=function(){userMode='proxy';try{localStorage.setItem('tv-mode',userMode);}catch(e){}setModeUi();if(current)play(current,'proxy');};
-$('modeDirect').onclick=function(){userMode='direct';try{localStorage.setItem('tv-mode',userMode);}catch(e){}setModeUi();if(current)play(current,'direct');};
+$('modeProxy').onclick=function(){userMode='proxy';modeExplicit=true;try{localStorage.setItem('tv-mode',userMode);}catch(e){}setModeUi();if(current)play(current,'proxy');};
+$('modeDirect').onclick=function(){userMode='direct';modeExplicit=true;try{localStorage.setItem('tv-mode',userMode);}catch(e){}setModeUi();if(current)play(current,'direct');};
 setModeUi();
 var preferDirect=function(c){return /myalicdn\\.com|myqcloud\\.com|hebtv\\.com/i.test(c.url);};
 function proxySrc(u){
@@ -608,7 +608,7 @@ function refreshProxyToken(){
 }
 function play(c,mode,tried,useRelay){
   current=c;var seq=++playSeq;playStartedAt=Date.now();
-  if(!mode)mode=preferDirect(c)?'direct':userMode;
+  if(!mode)mode=modeExplicit?userMode:(preferDirect(c)?'direct':userMode);
   curMode=mode;tried=tried||[];
   // 令牌没拿到时外部线路代理必 401：先刷新令牌再播，不白拉（2026-12-19 IDX 拉不到流）
   if(mode==='proxy'&&!PROXY_TOK&&tried.indexOf('tok')<0){
@@ -622,7 +622,7 @@ function play(c,mode,tried,useRelay){
   $('nowplaytxt').textContent='正在播放 · '+c.name;
   if(openGroups.indexOf(catOf(c))<0){openGroups.push(catOf(c));saveOpen();}
   renderChannels();
-  var src=mode==='proxy'?(useRelay?relaySrc(c.url):proxySrc(c.url)):c.url;
+  var src=mode==='proxy'?(useRelay===false?proxySrc(c.url):relaySrc(c.url)):c.url;
   var v=tech();
   if(hls){try{hls.destroy();}catch(e){}hls=null;}
   v.muted=true; // 先静音起播绕自动播放限制，出画面恢复声音（同旧版）
@@ -635,27 +635,16 @@ function play(c,mode,tried,useRelay){
   v.addEventListener('playing',onPlaying,{once:true});
   var fallback=function(why){
     if(seq!==playSeq||started)return;
-    // 代理拉不到先换一条外部线路（坏线标记跳过），都试过再直连
-    if(mode==='proxy'&&manualLine){ // 手动绝对锁定：永不自动换线/直连；先刷新令牌、再同线中继
-      if(tried.indexOf('tok2')<0){
-        refreshProxyToken().then(function(){if(seq===playSeq)play(c,'proxy',tried.concat(['tok2']),useRelay);});
-        return;
-      }
-      if(!useRelay&&tried.indexOf('relay')<0){
-        $('perr').textContent='⚠️ 直拉被拦，改走同线路中继…';
-        play(c,'proxy',tried.concat(['relay']),true);return;
-      }
-      lineErrorCount++;
-      if(lineErrorCount<=1){play(c,'proxy',tried,useRelay);return;}
-      $('perr').textContent='⚠️ 当前线路拉不到流（'+why+'），已按你的选择锁定不自动切换，可手动换线';
-      showLineToast('当前线路拉不到流，已锁定不自动切换');return;}
-    if(mode==='proxy'&&!useRelay&&tried.indexOf('relay')<0){
-      play(c,'proxy',tried.concat(['relay']),true);return;
+    // 照旧版逻辑：代理失败自动互切直连一次（手动锁的是线路，不锁取流方式）；
+    // 代理先走同源中继（服务端经所选线路拉，绕CORS），中继失败再试浏览器直拉线路代理，
+    // 令牌问题先刷新令牌同线重试。直连失败同样自动改代理。两种都保住。
+    if(mode==='proxy'&&useRelay!==false&&tried.indexOf('lineproxy')<0){
+      $('perr').textContent='⚠️ 中继拉不到，改浏览器直拉所选线路代理…';
+      play(c,'proxy',tried.concat(['lineproxy']),false);return;
     }
-    if(mode==='proxy'&&tried.indexOf('lines')<0){
-      var ni=bestUntriedLine();
-      if(ni>=0&&switchLine(ni,'线路拉不到流，自动切到',true))return;
-      tried=tried.concat(['lines']);
+    if(mode==='proxy'&&tried.indexOf('tok2')<0&&!PROXY_TOK){
+      refreshProxyToken().then(function(){if(seq===playSeq)play(c,'proxy',tried.concat(['tok2']),useRelay);});
+      return;
     }
     var other=mode==='proxy'?'direct':'proxy';
     if(tried.indexOf(other)<0){
