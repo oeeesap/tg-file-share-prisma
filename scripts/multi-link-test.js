@@ -62,7 +62,10 @@ assert.strictEqual(extractDownloadLinks(many).length, 200);
 
   // 已完成一条预置：批内含已完成 + 重复 + 坏地址 + 新地址，坏的不挡其他
   const { taskStore, activeTasks } = offline._test;
-  for (let i = 0; i < 5; i++) activeTasks.add('fake' + i); // 名额占满只排队，不真启动引擎
+  for (let i = 0; i < 5; i++) { // 名额占满只排队，不真启动引擎；假任务落账本防幽灵清理
+    await taskStore.create({ id: 'fake' + i, link: 'https://example.com/fake' + i + '.mp4', kind: 'http', name: 'fake' + i + '.mp4', size: 100, hash: '', status: 'downloading' });
+    activeTasks.add('fake' + i);
+  }
   await taskStore.create({ id: 'done1', link: mag(7), kind: 'magnet-bt', name: 'done.mp4', size: 100, hash: '7'.repeat(40), status: 'done' });
   await taskStore.update('done1', { shareCode: 'CODE7' });
   const badEd = 'ed2k://|file|bad.mp4|100|zzzz|/';
@@ -78,6 +81,21 @@ assert.strictEqual(extractDownloadLinks(many).length, 200);
   const names = (await taskStore.list(50)).map(t => t.name);
   for (const n of ['A.mp4', 'B.mp4', 'C.mp4']) assert.ok(names.includes(n), n + ' 没入队: ' + names.join(','));
   assert.strictEqual(names.filter(n => n === 'A.mp4').length, 1, '批内重复只建一条');
+
+  // 验收：一次性扔 10 个不同地址，10 个全建任务、面板列表全可见（排队+下载中=10）
+  const ten = Array.from({ length: 10 }, (_, i) =>
+    `ed2k://|file|TEN${i}.mp4|${5000 + i}|${String(i).padStart(2, '0').repeat(16)}|/`).join('\n');
+  const batch10 = await offline.createTasks(ten, null, null, {});
+  assert.strictEqual(batch10.total, 10);
+  assert.strictEqual(batch10.summary.started + batch10.summary.queued, 10, JSON.stringify(batch10.summary));
+  assert.strictEqual(batch10.summary.duplicate + batch10.summary.errors, 0, JSON.stringify(batch10.summary));
+  const listed = (await offline.listTasks()).filter(t => /^TEN\d\.mp4$/.test(t.name));
+  assert.strictEqual(listed.length, 10, '面板列表应显示10个: ' + listed.map(t => t.name + ':' + t.status).join(','));
+  assert.ok(listed.every(t => ['queued', 'downloading'].includes(t.status)), listed.map(t => t.status).join(','));
+  // 相同地址自动剔除：再扔同样 10 个，全部重复剔除、不新建
+  const again10 = await offline.createTasks(ten, null, null, {});
+  assert.strictEqual(again10.summary.duplicate, 10, JSON.stringify(again10.summary));
+  assert.strictEqual((await offline.listTasks()).filter(t => /^TEN\d\.mp4$/.test(t.name)).length, 10);
 
   // 接线断言：四入口都走批量
   const src = fs.readFileSync(require('path').join(__dirname, '../src/server.js'), 'utf8');

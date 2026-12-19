@@ -849,10 +849,10 @@ const submitBatch = (text, req, chatId) =>
   offline.createTasks(text, req, chatId, { ownHosts: ownHosts() });
 function batchResultLabel(r) {
   if (r.skippedOwn) return '⏭️ 自家地址跳过';
-  if (r.batchDuplicate) return '⏳ 批内重复';
+  if (r.batchDuplicate) return '⏭️ 批内重复剔除';
   if (r.error) return '❌ 错误';
   if (r.alreadyDone) return '✅ 已完成';
-  if (r.duplicate) return '⏳ 已在下载';
+  if (r.duplicate) return '⏭️ 重复剔除（已在下载）';
   if (r.retried) return '⚡ 失败重试';
   if (r.task && r.task.status === 'queued') return '⏳ 已排队';
   return '⚡ 开始下载';
@@ -862,7 +862,7 @@ function batchSummaryText(batch, footer = '') {
   const parts = [`共 ${s.total} 个地址`];
   if (s.started) parts.push(`开始 ${s.started}`);
   if (s.queued) parts.push(`排队 ${s.queued}`);
-  if (s.duplicate) parts.push(`重复 ${s.duplicate}`);
+  if (s.duplicate) parts.push(`重复剔除 ${s.duplicate}`);
   if (s.alreadyDone) parts.push(`已完成 ${s.alreadyDone}`);
   if (s.retried) parts.push(`失败重试 ${s.retried}`);
   if (s.skippedOwn) parts.push(`自家跳过 ${s.skippedOwn}`);
