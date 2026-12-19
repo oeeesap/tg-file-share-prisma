@@ -587,33 +587,43 @@ module.exports = function createOffline(deps) {
   const sameTaskKey = (a, b) => { const ka = taskKey(a); return !!ka && ka === taskKey(b); };
   let deduping = false; let lastDedupeAt = 0;
   async function dedupeDoneDuplicates(force = false) {
+    // 跨线强制去重（用户规则）：三条线相同下载地址一律剔除、不重样下载。
+    // 提交/领取/完成三处都拦；重复任务直接剔除不询问。
+    // 保留规则：有已完成保留已完成；否则保留最早的进行中任务，其余同地址
+    // 排队/下载/暂停任务全部删行+停引擎（另一条线靠 reconcile 停本机引擎）。
     if (deduping) return 0;
-    if (!force && Date.now() - lastDedupeAt < 60000) return 0; // 流量优化：去重扫描最多1分钟一次
+    if (!force && Date.now() - lastDedupeAt < 15000) return 0;
     lastDedupeAt = Date.now();
     deduping = true;
     let removed = 0;
     try {
-      const tasks = await taskStore.list(200).catch(() => []);
-      const doneByKey = new Map();
-      for (const t of tasks) if (t.status === 'done') {
-        const k = taskKey(t); if (k && !doneByKey.has(k)) doneByKey.set(k, t);
-      }
-      if (!doneByKey.size) return 0;
+      const tasks = await taskStore.list(500).catch(() => []);
+      const byKey = new Map();
       for (const t of tasks) {
-        if (!['queued', 'downloading', 'paused'].includes(t.status)) continue;
-        const done = doneByKey.get(taskKey(t));
-        if (!done || done.id === t.id) continue;
-        if (mine(t)) await stopTask(t).catch(() => {});
-        cooldownUntil.delete(t.id);
-        fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true });
-        await taskStore.remove(t.id);
-        releaseTask(t.id);
-        removed++;
-        console.log('下载完成监测去重：已自动取消剔除重复任务', t.name, '（已完成:', done.name, done.shareCode || '', '）');
+        if (!['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)) continue;
+        const k = taskKey(t); if (!k) continue;
+        if (!byKey.has(k)) byKey.set(k, []);
+        byKey.get(k).push(t);
+      }
+      for (const group of byKey.values()) {
+        if (group.length < 2) continue;
+        const done = group.filter(t => t.status === 'done')
+          .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))[0];
+        const keeper = done || group.slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))[0];
+        for (const t of group) {
+          if (t.id === keeper.id || t.status === 'done') continue;
+          if (mine(t) || activeTasks.has(t.id)) await stopTask(t).catch(() => {});
+          cooldownUntil.delete(t.id);
+          try { fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true }); } catch {}
+          await taskStore.remove(t.id);
+          releaseTask(t.id);
+          removed++;
+          console.log('跨线去重：已剔除重复任务', t.name, '保留:', keeper.name, keeper.shareCode || keeper.status);
+        }
       }
       if (removed) state.dedupedDone = (state.dedupedDone || 0) + removed;
       return removed;
-    } catch (e) { console.error('下载完成监测去重失败:', e.message); return removed; }
+    } catch (e) { console.error('跨线去重失败:', e.message); return removed; }
     finally { deduping = false; }
   }
 
@@ -2072,6 +2082,18 @@ module.exports = function createOffline(deps) {
         const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
           && !(isBigTask(t) && activeTasks.size > 0));
         if (!next) break;
+        // 领取前跨线拦重复：同地址已有任务在另一条线下载/上传/已完成，
+        // 这个排队重复直接剔除不领取（提交时漏网的在这里兜底）
+        const dupActive = tasks.find(t => t.id !== next.id && sameTaskKey(t, next)
+          && ['downloading', 'uploading', 'done'].includes(t.status)
+          && new Date(t.createdAt) <= new Date(next.createdAt));
+        if (dupActive) {
+          cooldownUntil.delete(next.id);
+          try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
+          await taskStore.remove(next.id);
+          console.log('领取去重：已剔除重复排队任务', next.name);
+          continue;
+        }
         // 原子领取：只有抢到租约的机器能下，另一台同时调度也抢不到
         const prisma = getPrisma();
         if (prisma) {
