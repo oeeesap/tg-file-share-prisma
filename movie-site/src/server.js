@@ -872,6 +872,23 @@ function pollVariant(){
   tick();
 }
 player.on('playing',function(){playErrCount=0;setPlayStatus('');});
+// 原画有画面没声音（AC3/DTS/EAC3 浏览器不支持，如 02 Episode 2）：播 4 秒后查音轨，
+// 没音轨/音频解码字节为 0 就自动切兼容档（AAC 双声道），不让用户干看默片
+var audioCheckDone=false;
+player.on('playing',function(){
+  if(audioCheckDone||quality!=='')return; audioCheckDone=true;
+  setTimeout(function(){
+    if(quality!==''||player.paused())return;
+    var v=player.el().querySelector('video'); if(!v)return;
+    var noTrack=v.audioTracks&&v.audioTracks.length===0;
+    var noBytes=('webkitAudioDecodedByteCount' in v)&&v.webkitAudioDecodedByteCount===0&&v.currentTime>3;
+    if(noTrack||noBytes){
+      quality='1080'; markQualityChips();
+      showLineToast('原画音频浏览器不支持，自动切兼容档（有声音）');
+      applySrc(true);
+    }
+  },4000);
+});
 player.on('error',function(){
   lineErrorCount++; playErrCount++;
   if(quality===''){ // 原画解不了：自动切兼容档，不切线乱闪

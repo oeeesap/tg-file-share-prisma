@@ -181,7 +181,7 @@ module.exports = function createTranscode(deps) {
 
   function probe(bin, inputUrl) {
     return new Promise(resolve => {
-      execFile(bin, ['-hide_banner', '-i', inputUrl], { timeout: 120000 },
+      execFile(bin, ['-hide_banner', '-rw_timeout', '30000000', '-i', inputUrl], { timeout: 45000 },
         (e, stdout, stderr) => resolve(parseProbe(String(stderr || '') + String(stdout || ''))));
     });
   }
@@ -207,6 +207,19 @@ module.exports = function createTranscode(deps) {
       }
       // 失败满 3 次不再无脑重排；但有人打开播放页等（priority）且距上次失败超 5 分钟，
       // 允许再试——旧版 attempts>=3 后永远不入队，页面却说已重新排队（2026-12-20 scz）
+      // 正在转/已排队：绝不覆盖状态（影视站 15 秒轮询曾把 running 覆盖成 queued 并重复入队）
+      if (exist && (exist.status === 'running' || exist.status === 'queued')) {
+        if (exist.status === 'queued' && !queuedKeys.has(keyOf(row.shortCode, q))
+          && !(running && running.code === row.shortCode && running.quality === q)) {
+          if (priority) queue.unshift({ code: row.shortCode, quality: q, row });
+          else queue.push({ code: row.shortCode, quality: q, row });
+          queuedKeys.add(keyOf(row.shortCode, q));
+        } else if (priority && exist.status === 'queued') {
+          const i = queue.findIndex(j => j.code === row.shortCode && j.quality === q);
+          if (i > 0) queue.unshift(queue.splice(i, 1)[0]);
+        }
+        out.push(exist); continue;
+      }
       if (exist && exist.status === 'failed' && (exist.attempts || 0) >= 3 && !force
         && !(priority && Date.now() - (exist.updatedAt || 0) > 5 * 60000)) { out.push(exist); continue; }
       const v = exist || { shareCode: row.shortCode, quality: q, attempts: 0 };
