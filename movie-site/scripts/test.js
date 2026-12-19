@@ -160,7 +160,7 @@ for (const k of ['华语频道','电影频道','音乐频道','catOf','hdScore',
   assert(tvHtml.includes(k), 'tv sort missing: ' + k);
 // 台标 + 折叠式列表（2026-12-19）：真实 logo 优先、首字徽章兜底、分组折叠记住状态
 for (const k of ['chlogo', 'badgeText', 'badgeHue', 'grpsec', 'grphead', 'grpbody',
-  'tv-open-groups', 'openGroups', '个频道', 'aria-expanded', '正在播放 ', 'width:76px;height:50px'])
+  'tv-open-groups', 'openGroups', '个频道', 'aria-expanded', '正在播放 ', 'width:56px;height:38px'])
   assert(tvHtml.includes(k), 'tv logo/fold missing: ' + k);
 // 实时同步（2026-12-19）：60 秒后台对列表、收藏写回、同步状态可见
 for (const k of ['syncNow', 'setInterval(syncNow,60000)', '/api/tv/channels', '/api/tv/favorite',

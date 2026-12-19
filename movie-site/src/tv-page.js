@@ -82,10 +82,10 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chcard{display:flex;flex-direction:column;gap:3px;text-align:left;padding:13px 14px;border-radius:14px;border:1px solid rgba(140,190,255,.28);background:rgba(2,20,45,.5);color:#eaf2ff;cursor:pointer;font-size:15px}
 .chcard small{color:#9db8d6;font-size:12px}
 .chcard{flex-direction:row;align-items:center;gap:11px}
-.chlogo{flex:0 0 auto;width:76px;height:50px;border-radius:13px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:linear-gradient(160deg,#ffffff,#e8eef7);border:1px solid rgba(160,205,255,.55);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.9),inset 0 0 0 1px rgba(10,40,90,.06)}
+.chlogo{flex:0 0 auto;width:56px;height:38px;border-radius:10px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:linear-gradient(160deg,#ffffff,#e8eef7);border:1px solid rgba(160,205,255,.55);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.9),inset 0 0 0 1px rgba(10,40,90,.06)}
 .chlogo img{width:100%;height:100%;object-fit:contain;padding:5px 7px;filter:drop-shadow(0 1px 2px rgba(10,30,70,.18))}
 .chlogo.dark{background:linear-gradient(160deg,#132c5e,#081a3d);border-color:rgba(125,211,252,.5)}
-.chlogo.badge{color:#fff;font-weight:800;font-size:19px;letter-spacing:.04em;text-shadow:0 1px 3px rgba(0,0,0,.45);border-color:rgba(186,230,253,.6);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.35)}
+.chlogo.badge{color:#fff;font-weight:800;font-size:15px;letter-spacing:.04em;text-shadow:0 1px 3px rgba(0,0,0,.45);border-color:rgba(186,230,253,.6);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.35)}
 .chtext{display:flex;flex-direction:column;gap:3px;min-width:0}
 .chtext span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .grpsec{margin:0 0 12px;border:1px solid rgba(140,190,255,.25);border-radius:16px;background:rgba(2,16,36,.45);overflow:hidden}
@@ -103,7 +103,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chcard::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#38bdf8,#a855f7)}
 .chcard.on{border-color:rgba(125,211,252,.9);background:linear-gradient(140deg,rgba(2,64,120,.85),rgba(8,74,140,.6));box-shadow:0 0 16px rgba(56,189,248,.5)}
 .empty{padding:28px;text-align:center;color:#9db8d6}
-.favbtn{flex:0 0 auto;margin-left:auto;font-size:19px;line-height:1;padding:6px 4px;color:#64748b;cursor:pointer}
+.favbtn{flex:0 0 auto;margin-left:auto;font-size:15px;line-height:1;padding:6px 4px;color:#64748b;cursor:pointer}
 .favbtn.on{color:#fbbf24;text-shadow:0 0 10px rgba(251,191,36,.7)}
 #syncState{color:#7dd3fc;font-size:12.5px;white-space:nowrap}
 @media(orientation:landscape) and (max-height:620px){
