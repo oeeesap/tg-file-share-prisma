@@ -15,7 +15,8 @@ const express = require('express');
 const multer = require('multer');
 const { MAX_RANGE_BYTES, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
 const { createTraffic, classifyRoute } = require('./traffic');
-const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel } = require('./dual');
+const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, mergeMirrorChunks, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel } = require('./dual');
+const { createShardLock, singleFlight } = require('./shard-lock');
 const { extractDownloadLinksDetailed } = require('./links');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
 const ledgerBackup = require('./backup');
@@ -111,6 +112,9 @@ const WORKER_MODE = process.env.WORKER_MODE === 'download-worker';
 const STANDBY = process.env.STANDBY === '1';
 const PASSIVE = WORKER_MODE || STANDBY;
 const WORKER_ID = String(process.env.WORKER_ID || (WORKER_MODE ? 'sin' : 'was'));
+// 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补/镜像/转码，
+// 另一线跳过或等失败后顺序接管，已补好的识别跳过不重复补。
+const shardLock = createShardLock({ getPrisma: () => prisma, ownerId: WORKER_ID });
 // 多区域播放线路：was 为源站，其余区域小实例只做反代（PROXY_TO 指回源站）。
 // 区域域名可由环境变量 LINE_SFO/LINE_SIN/LINE_DAL/LINE_FRA 或 cfg.lineHosts 填，
 // 没开通的区域域名为空，页面按钮显示待开通不可点，不留假线路。
@@ -737,11 +741,21 @@ async function copyChunkTo(fromChatId, messageId, toChatId) {
   return { fileId: f.fileId || null, fileUniqueId: f.fileUniqueId || null,
     chatId: String(m.chat?.id ?? toChatId), messageId: m.message_id };
 }
-/** 双频道镜像：主分片存好后镜像一份到第二频道；失败不拖垮下载，后台回填补齐 */
+/** 双频道镜像：主分片存好后镜像一份到第二频道；失败不拖垮下载，后台回填补齐。
+ *  单 owner：同一片另一线正在镜像时本线跳过不重复补（回填会识别已补并落库）。 */
 async function mirrorToBackup(rec) {
   if (!BACKUP_CHAT_ID || !needsMirror(rec, BACKUP_CHAT_ID)) return rec;
-  const ok = await mirrorRecord(rec, BACKUP_CHAT_ID, copyChunkTo);
-  if (!ok) console.error('分片镜像到备份频道失败（后台回填会补）:', rec.backupError);
+  const key = `mirror:${rec.chatId}:${rec.messageId}:${BACKUP_CHAT_ID}`;
+  let r;
+  try {
+    r = await shardLock.withLock(key, 3 * 60 * 1000,
+      () => mirrorRecord(rec, BACKUP_CHAT_ID, copyChunkTo));
+  } catch (e) {
+    console.error('分片镜像锁失败（后台回填会补）:', e.message);
+    return rec;
+  }
+  if (r.skipped) console.log('镜像跳过：另一条线正在补同一片，本线不重复补', rec.messageId);
+  else if (!r.result) console.error('分片镜像到备份频道失败（后台回填会补）:', rec.backupError);
   return rec;
 }
 
@@ -774,6 +788,36 @@ async function backfillMirror(reason = '') {
   mirrorState.running = true; mirrorState.total = 0; mirrorState.done = 0; mirrorState.failed = 0;
   mirrorState.startedAt = new Date().toISOString(); mirrorState.lastError = '';
   const pace = () => new Promise(r => setTimeout(r, 700));
+  // 单 owner 补一片：抢锁失败=另一线正在补同一片，跳过；补前重读最新记录，
+  // 已补好的识别跳过；落库合并最新记录，不冲掉别人补好的（重要指令）。
+  async function backfillChunks(chunks, readFresh, writeMerged) {
+    const missing = chunks.filter(c => needsMirror(c, BACKUP_CHAT_ID));
+    if (!missing.length) return;
+    mirrorState.total += missing.length;
+    for (const c of missing) {
+      if (!BACKUP_CHAT_ID) break;
+      const key = `mirror:${c.chatId}:${c.messageId}:${BACKUP_CHAT_ID}`;
+      let r;
+      try {
+        r = await shardLock.withLock(key, 3 * 60 * 1000, async () => {
+          const fresh = await readFresh().catch(() => null);
+          const freshChunk = Array.isArray(fresh) && fresh.find(x => x
+            && String(x.chatId) === String(c.chatId) && Number(x.messageId) === Number(c.messageId));
+          if (freshChunk?.backup?.messageId) { // 已补好：识别采用，不重复补
+            c.backup = freshChunk.backup; delete c.backupError;
+            return 'already';
+          }
+          return mirrorRecord(c, BACKUP_CHAT_ID, copyChunkTo);
+        });
+      } catch (e) { r = { skipped: false, result: false }; c.backupError = e.message; }
+      if (r.skipped) console.log('回填跳过：另一条线正在补同一片', c.messageId);
+      else if (r.result) mirrorState.done++;
+      else { mirrorState.failed++; mirrorState.lastError = c.backupError || ''; }
+      await pace();
+    }
+    const fresh = await readFresh().catch(() => null);
+    await writeMerged(mergeMirrorChunks(chunks, fresh));
+  }
   try {
     const rows = await prisma.$queryRawUnsafe(
       `SELECT "shortCode","telegramFileId","chatId","messageId","sizeBytes",chunks FROM "FileShare"
@@ -783,16 +827,15 @@ async function backfillMirror(reason = '') {
       const chunks = parseChunks(row) || (row.messageId && row.chatId
         ? [{ fileId: row.telegramFileId, chatId: row.chatId, messageId: row.messageId, size: Number(row.sizeBytes || 0) }] : null);
       if (!chunks) continue;
-      const missing = chunks.filter(c => needsMirror(c, BACKUP_CHAT_ID));
-      if (!missing.length) continue;
-      mirrorState.total += missing.length;
-      for (const c of missing) {
-        const ok = await mirrorRecord(c, BACKUP_CHAT_ID, copyChunkTo);
-        if (ok) mirrorState.done++; else { mirrorState.failed++; mirrorState.lastError = c.backupError || ''; }
-        await pace();
-      }
-      await prisma.fileShare.update({ where: { shortCode: row.shortCode },
-        data: { chunks: JSON.stringify(chunks) } }).catch(e => console.error('回填镜像落库失败', row.shortCode, e.message));
+      await backfillChunks(chunks,
+        async () => {
+          const fresh = await prisma.fileShare.findUnique({
+            where: { shortCode: row.shortCode }, select: { chunks: true } }).catch(() => null);
+          return fresh ? parseChunks(fresh) : null;
+        },
+        merged => prisma.fileShare.update({ where: { shortCode: row.shortCode },
+          data: { chunks: JSON.stringify(merged) } })
+          .catch(e => console.error('回填镜像落库失败', row.shortCode, e.message)));
     }
     const variants = await prisma.$queryRawUnsafe(
       "SELECT id, chunks_json FROM file_variants WHERE status='done' AND chunks_json <> '' AND chunks_json NOT LIKE '%\"backup\"%'").catch(() => []);
@@ -800,16 +843,14 @@ async function backfillMirror(reason = '') {
       if (!BACKUP_CHAT_ID) break;
       let chunks = null; try { chunks = JSON.parse(v.chunks_json || 'null'); } catch {}
       if (!Array.isArray(chunks)) continue;
-      const missing = chunks.filter(c => needsMirror(c, BACKUP_CHAT_ID));
-      if (!missing.length) continue;
-      mirrorState.total += missing.length;
-      for (const c of missing) {
-        const ok = await mirrorRecord(c, BACKUP_CHAT_ID, copyChunkTo);
-        if (ok) mirrorState.done++; else { mirrorState.failed++; mirrorState.lastError = c.backupError || ''; }
-        await pace();
-      }
-      await prisma.$executeRawUnsafe('UPDATE file_variants SET chunks_json=$1 WHERE id=$2',
-        JSON.stringify(chunks), v.id).catch(() => {});
+      await backfillChunks(chunks,
+        async () => {
+          const freshRows = await prisma.$queryRawUnsafe(
+            'SELECT chunks_json FROM file_variants WHERE id=$1', v.id).catch(() => []);
+          try { return JSON.parse(freshRows[0]?.chunks_json || 'null'); } catch { return null; }
+        },
+        merged => prisma.$executeRawUnsafe('UPDATE file_variants SET chunks_json=$1 WHERE id=$2',
+          JSON.stringify(merged), v.id).catch(() => {}));
     }
   } catch (e) {
     mirrorState.lastError = e.message;
@@ -886,6 +927,7 @@ const transcode = require('./transcode')({
   listShares: limit => store.list(limit),
   inputUrlFor: row => `http://127.0.0.1:${PORT}/p/${row.shortCode}`,
   isDownloadBusy: () => offline.health(),
+  shardLock, workerId: WORKER_ID,
 });
 onShareSaved = row => (PASSIVE ? null : transcode.enqueueShare(row)); // 转码只华盛顿
 
@@ -2541,6 +2583,7 @@ function movieKeyOk(req) {
   if (!want || got.length !== want.length) return false;
   try { return crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want)); } catch { return false; }
 }
+const posterStoreInFlight = new Map(); // 同一海报分片只补一次（单 owner）
 app.post('/api/poster-store', async (req, res) => {
   try {
     if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
@@ -2548,12 +2591,16 @@ app.post('/api/poster-store', async (req, res) => {
     const u = new URL(String(req.body?.url || ''));
     if (u.protocol !== 'https:' || u.hostname !== 'image.tmdb.org' || !/^\/t\/p\/(w342|w500|w780|w1280)\//.test(u.pathname))
       return res.status(400).json({ error: '只收 TMDB 海报/背景图地址' });
-    const r = await fetch(u, { signal: AbortSignal.timeout(30000) });
-    if (!r.ok) return res.status(502).json({ error: 'TMDB 图片下载失败 ' + r.status });
-    const buf = Buffer.from(await r.arrayBuffer());
-    if (!buf.length || buf.length > 4 * 1024 * 1024) return res.status(400).json({ error: '图片大小不对' });
-    const name = 'poster-' + crypto.createHash('sha256').update(u.pathname).digest('hex').slice(0, 16) + '.jpg';
-    const rec = await sendChunkToTelegram(buf, name, 'image/jpeg');
+    // 主/备影视站同时请求同一海报：只执行一次上传，后来者共享同一结果；
+    // 失败清掉，之后可顺序重试接管。已补好的影视站查账本识别跳过。
+    const rec = await singleFlight(posterStoreInFlight, u.pathname, async () => {
+      const r = await fetch(u, { signal: AbortSignal.timeout(30000) });
+      if (!r.ok) throw new Error('TMDB 图片下载失败 ' + r.status);
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (!buf.length || buf.length > 4 * 1024 * 1024) throw new Error('图片大小不对');
+      const name = 'poster-' + crypto.createHash('sha256').update(u.pathname).digest('hex').slice(0, 16) + '.jpg';
+      return sendChunkToTelegram(buf, name, 'image/jpeg');
+    });
     res.json({ ok: true, ...rec });
   } catch (e) { res.status(500).json({ error: String(e.message || e).slice(0, 200) }); }
 });

@@ -14,6 +14,7 @@ const path = require('path');
 const { execFile, spawn } = require('child_process');
 const videoSite = require('./video-site');
 const { extractDownloadLinks, extractDownloadLinksDetailed } = require('./links');
+const { createShardLock } = require('./shard-lock');
 
 const MIME_BY_EXT = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mov: 'video/quicktime',
@@ -201,6 +202,8 @@ module.exports = function createOffline(deps) {
   const WORKER_ID = String(deps.workerId || process.env.WORKER_ID || 'was');
   const WORKER_MODE = !!(deps.workerMode || process.env.WORKER_MODE === 'download-worker');
   const LEASE_MS = 3 * 60 * 1000;
+  // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
+  const shardLock = createShardLock({ getPrisma, ownerId: WORKER_ID });
   const routeOf = () => String((deps.getDownloadWorkerRoute && deps.getDownloadWorkerRoute()) || cfg.downloadWorkerRoute || 'auto');
   async function workerHeartbeat() {
     const prisma = getPrisma(); if (!prisma) return;
@@ -223,21 +226,99 @@ module.exports = function createOffline(deps) {
       `SELECT active FROM app_workers WHERE worker_id=$1 AND heartbeat_at > NOW() - INTERVAL '2 minutes'`, id).catch(()=>[]);
     return rows && rows.length ? { active: Number(rows[0].active||0) } : null;
   }
+  // 批量分配预留：assign 后任务落库前先占位，后续分配立刻看得到前一个，
+  // 一次扔 10 个不会全堆一条线（用户 2026-12-20 重要分配规则）。
+  // 落库后 DB 计数接管，预留 15 秒自动过期防调用方失败时永久占位。
+  const pendingAssign = new Map(); // workerId -> [{at}]
+  function reserveAssign(id) {
+    const arr = pendingAssign.get(id) || [];
+    arr.push(Date.now());
+    pendingAssign.set(id, arr);
+  }
+  function pendingAssignCount(id) {
+    const arr = (pendingAssign.get(id) || []).filter(at => Date.now() - at < 15000);
+    pendingAssign.set(id, arr);
+    return arr.length;
+  }
+  // 各线总负载 = 已分配 queued + downloading + uploading（不只看 active）。
+  // 批量创建时 active 不变、queued 逐个增长，必须把排队算进去才分得开。
+  async function workerLoads() {
+    const loads = { was: 0, sin: 0, 'vps-us': 0 };
+    const prisma = getPrisma();
+    if (prisma) {
+      const rows = await prisma.$queryRawUnsafe(
+        `SELECT COALESCE(NULLIF(assigned_worker,''),'was') AS w, COUNT(*)::int AS n
+         FROM offline_tasks WHERE status IN ('queued','downloading','uploading')
+         GROUP BY 1`).catch(() => null);
+      if (rows) for (const r of rows) if (r.w in loads) loads[r.w] = Number(r.n) || 0;
+    } else {
+      for (const t of memTasks.values())
+        if (['queued', 'downloading', 'uploading'].includes(t.status)) {
+          const w = t.assignedWorker || 'was';
+          if (w in loads) loads[w]++;
+        }
+    }
+    for (const id of Object.keys(loads)) loads[id] += pendingAssignCount(id);
+    return loads;
+  }
+  async function onlineWorkers() {
+    // 测试可注入 workerIds 模拟三线在线；生产按心跳判活，离线线不分配
+    if (Array.isArray(deps.workerIds)) return deps.workerIds;
+    const [sin, vps] = await Promise.all([workerFresh('sin'), workerFresh('vps-us')]);
+    return ['was', ...(sin ? ['sin'] : []), ...(vps ? ['vps-us'] : [])];
+  }
+  const assignBias = (id, kind) => kind === 'ed2k'
+    ? ({ sin: 0, 'vps-us': 0.1, was: 0.3 })[id] ?? 0.2
+    : ({ was: 0, 'vps-us': 0.1, sin: 0.2 })[id] ?? 0.2;
   async function assignWorker(kind) {
     const route = routeOf();
-    if (route === 'sin') return (await workerFresh('sin')) ? 'sin' : 'was';
-    if (route === 'vps-us') return (await workerFresh('vps-us')) ? 'vps-us' : 'was';
-    if (route === 'was') return 'was';
-    // 自动均衡（用户 2026-12-19 强调三线均衡、闲置立刻领活）：按各线当前 active
-    // 选最闲的，电驴同负载优先新加坡、其他协议同负载优先华盛顿；不再把任务
-    // 堆到满载的新加坡后面让华盛顿/VPS 空等。active 含找源（上限 5）。
-    const [sin, vps] = await Promise.all([workerFresh('sin'), workerFresh('vps-us')]);
-    const load = [
-      { id: 'was', active: WORKER_ID === 'was' ? activeTasks.size : 0, bias: kind === 'ed2k' ? 0.3 : 0 },
-      ...(sin ? [{ id: 'sin', active: sin.active, bias: kind === 'ed2k' ? 0 : 0.2 }] : []),
-      ...(vps ? [{ id: 'vps-us', active: vps.active, bias: 0.1 }] : []),
-    ].sort((a, b) => (a.active + a.bias) - (b.active + b.bias));
-    return load[0].id;
+    if (route === 'sin') return (await workerFresh('sin')) || (Array.isArray(deps.workerIds) && deps.workerIds.includes('sin')) ? 'sin' : 'was';
+    if (route === 'vps-us') return (await workerFresh('vps-us')) || (Array.isArray(deps.workerIds) && deps.workerIds.includes('vps-us')) ? 'vps-us' : 'was';
+    if (route === 'was') { reserveAssign('was'); return 'was'; }
+    // 自动均衡（用户重要分配规则）：按各线 queued+downloading+uploading
+    // 总负载选最闲的，一次扔 10 个大致 4/3/3 分到三线；电驴同负载优先
+    // 新加坡、其他协议优先华盛顿（bias<1 不破坏均衡）。离线线不参与。
+    const [online, loads] = await Promise.all([onlineWorkers(), workerLoads()]);
+    const pick = online
+      .map(id => ({ id, score: (loads[id] || 0) + assignBias(id, kind) }))
+      .sort((a, b) => a.score - b.score)[0]?.id || 'was';
+    reserveAssign(pick);
+    return pick;
+  }
+  // 已堆一条线的 queued 再平衡（华盛顿协调，自动模式）：把超额排队任务
+  // 改分配到闲线，不等偷活宽限。只动 queued，下载中的不搬；手动选线不干预。
+  let lastRebalanceAt = 0;
+  async function rebalanceQueuedAssignments(tasks, force = false) {
+    if (WORKER_ID !== 'was' || routeOf() !== 'auto') return 0;
+    if (!force && Date.now() - lastRebalanceAt < 30000) return 0;
+    lastRebalanceAt = Date.now();
+    const online = await onlineWorkers().catch(() => ['was']);
+    if (online.length < 2) return 0;
+    const loads = {};
+    for (const id of online) loads[id] = 0;
+    for (const t of tasks) {
+      if (!['queued', 'downloading', 'uploading'].includes(t.status)) continue;
+      const w = t.assignedWorker || 'was';
+      if (w in loads) loads[w]++;
+    }
+    const total = Object.values(loads).reduce((a, b) => a + b, 0);
+    const cap = Math.ceil(total / online.length);
+    let moved = 0;
+    // 超额线的新排队任务先搬（老任务留原线快轮到），搬到负载最低的线
+    const queuedDesc = tasks.filter(t => t.status === 'queued')
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    for (const t of queuedDesc) {
+      const from = t.assignedWorker || 'was';
+      if (!(from in loads) || loads[from] <= cap) continue;
+      const to = online.filter(id => id !== from && loads[id] < cap)
+        .sort((a, b) => loads[a] - loads[b])[0];
+      if (!to) break;
+      await taskStore.update(t.id, { assignedWorker: to }).catch(() => {});
+      t.assignedWorker = to;
+      loads[from]--; loads[to]++; moved++;
+      console.log('排队再平衡:', t.name, from, '->', to);
+    }
+    return moved;
   }
   const mine = t => {
     const a = String(t.assignedWorker || '');
@@ -702,9 +783,12 @@ module.exports = function createOffline(deps) {
       }
       for (const group of byKey.values()) {
         if (group.length < 2) continue;
-        const done = group.filter(t => t.status === 'done')
-          .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))[0];
-        const keeper = done || group.slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))[0];
+        // 同毫秒建的重复行必须 id 决胜，与 findDuplicateKeeper/原子领取守卫一致，
+        // 否则三线扫描各保留一条、互删对方保留的那条，最后一条不剩（压力测试实测）
+        const byAgeThenId = (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+          || String(a.id).localeCompare(String(b.id));
+        const done = group.filter(t => t.status === 'done').sort(byAgeThenId)[0];
+        const keeper = done || group.slice().sort(byAgeThenId)[0];
         for (const t of group) {
           if (t.id === keeper.id || t.status === 'done') continue;
           if (mine(t) || activeTasks.has(t.id)) await stopTask(t).catch(() => {});
@@ -974,9 +1058,16 @@ module.exports = function createOffline(deps) {
     }
     // 缺口补片：上传缺失段并插入正确位置（不是追加到末尾）
     async insertChunkAt(index, buf) {
+      const sha = crypto.createHash('sha256').update(buf).digest('hex');
+      // 已补好的分片识别并跳过（用户重要指令）：这一片已在记录里就不重复上传
+      if (this.chunks[index]?.sha256 === sha || this.chunks.some(c => c.sha256 === sha)) {
+        console.log('补片跳过：这一片已补好，不重复补', this.fileName, '第', index + 1, '片');
+        this.gapUnknown = false;
+        return false;
+      }
       const rec = await uploadChunkRetry(buf, this.fileName);
       rec.size = buf.length;
-      rec.sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      rec.sha256 = sha;
       this.chunks.splice(index, 0, rec);
       this.uploaded += buf.length;
       this.received = this.uploaded;
@@ -984,10 +1075,59 @@ module.exports = function createOffline(deps) {
       await this.persist(`已补上缺失的第 ${index + 1} 片（${fmtMB(buf.length)}），分片记录已对齐`, true);
     }
   }
+  // 补片前重读账本分片记录：另一线已补好的识别并采用，不重复补（重要指令）。
+  // 返回 true 表示记录已完整覆盖文件、无需再补。
+  async function reloadPersistedChunks(uploader) {
+    const cur = await taskStore.get(uploader.task.id).catch(() => null);
+    const persisted = parseJsonSafe(cur?.chunksJson, null);
+    if (Array.isArray(persisted) && persisted.length > uploader.chunks.length) {
+      uploader.chunks = persisted;
+      uploader.uploaded = persisted.reduce((a, c) => a + (Number(c.size) || 0), 0);
+      uploader.received = uploader.uploaded;
+      console.log('补片识别：账本分片记录已更新到', persisted.length, '片，采用最新记录');
+    }
+    if (uploader.fileSize && uploader.chunks.length
+      && uploader.chunks.reduce((a, c) => a + (Number(c.size) || 0), 0) >= uploader.fileSize) {
+      uploader.gapUnknown = false;
+      return true;
+    }
+    return false;
+  }
   // 定位丢失的整片：记录里每片有 sha256，二分比对文件段哈希，
   // 只下载约 log2(片数) 个 4MB 段找缺口，不重下整文件、不重传已转存分片。
   // readSegment(i) 返回文件第 i 段（4MB）内容。找到后只补那一片。
-  async function repairGap(uploader, readSegment) {
+  // 单 owner（用户重要指令）：同一任务缺口只能一条线补；另一线在补时本线
+  // 等待它补完/失败后顺序接管，绝不两条线同时补同一片。接管前重读记录，
+  // 已补好的跳过。等待超时才报错（重试续传会再识别）。
+  async function repairGap(uploader, readSegment, opts = {}) {
+    const lockKey = 'repair:' + uploader.task.id;
+    const ttlMs = opts.lockTtlMs || 10 * 60 * 1000;
+    const waitMs = opts.lockWaitMs ?? 5 * 60 * 1000;
+    const pollMs = opts.lockPollMs || 5000;
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      let claimed = false;
+      try { claimed = await shardLock.claim(lockKey, ttlMs); }
+      catch (e) { console.error('补片锁抢占失败:', e.message); }
+      if (claimed) break;
+      if (Date.now() >= deadline)
+        throw new Error('另一条线正在补这个分片，本线不重复补；等它补完点重试即可续传（已补分片不会重补）');
+      console.log('补片等待：另一条线正在补同一分片，本线不并行补，等顺序接管');
+      await sleepMs(pollMs);
+      if (await reloadPersistedChunks(uploader)) return { skipped: true, reason: 'already-repaired' };
+    }
+    const beat = setInterval(() => { shardLock.renew(lockKey, ttlMs).catch(() => {}); },
+      Math.max(5000, Math.floor(ttlMs / 3)));
+    beat.unref?.();
+    try {
+      if (await reloadPersistedChunks(uploader)) return { skipped: true, reason: 'already-repaired' };
+      return await repairGapLocked(uploader, readSegment);
+    } finally {
+      clearInterval(beat);
+      await shardLock.release(lockKey);
+    }
+  }
+  async function repairGapLocked(uploader, readSegment) {
     const chunks = uploader.chunks;
     const full = chunks.length - (chunks.length && chunks[chunks.length - 1].size < CHUNK_BYTES ? 1 : 0);
     if (!full || chunks.slice(0, full).some(c => !c.sha256))
@@ -2283,14 +2423,16 @@ module.exports = function createOffline(deps) {
           }
         }
       }
+      // 已堆一条线的排队任务尽快再平衡到闲线（华盛顿协调，30 秒节流）
+      await rebalanceQueuedAssignments(await taskStore.list(200).catch(() => [])).catch(() => {});
       const attemptedClaim = new Set(); // 本轮领不到的行不再重试，防租约/账本异常时死循环
       while (activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = await taskStore.list(200).catch(() => []);
         const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
         if (activeBig) break; // 超5GB大文件独占：其余排队
-        // 空闲线立刻捡活（用户强调）：本机完全闲置不等宽限直接领；负载低 30 秒后领；
-        // 负载高才等 90 秒，给初始分配机器先领的机会。三线不闲置、排队不干等。
-        const stealAfter = activeTasks.size === 0 ? 0 : activeTasks.size < MAX_CONCURRENT ? 30000 : 90000;
+        // 空闲线尽快捡活（用户强调）：给分配线 10 秒先领，闲线随后立刻领，
+        // 不等 90 秒；有空下载名额 20 秒、满载 45 秒。三线不闲置、排队不干等。
+        const stealAfter = activeTasks.size === 0 ? 10000 : activeTasks.size < MAX_CONCURRENT ? 20000 : 45000;
         const stealable = t => !mine(t) && Date.now() - new Date(t.createdAt).getTime() > stealAfter;
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t)))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
@@ -2308,7 +2450,8 @@ module.exports = function createOffline(deps) {
           && ['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)
           && (t.status === 'done' || isEarlierTask(t, next)))
           .sort((a, b) => (a.status === 'done' ? 0 : 1) - (b.status === 'done' ? 0 : 1)
-            || new Date(a.createdAt) - new Date(b.createdAt))[0];
+            || new Date(a.createdAt) - new Date(b.createdAt)
+            || String(a.id).localeCompare(String(b.id)))[0];
         if (dupKeeper) {
           cooldownUntil.delete(next.id);
           try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
@@ -2443,10 +2586,13 @@ module.exports = function createOffline(deps) {
     const tasks = await taskStore.list(200);
     // 下载完成监测：这个地址已经下好过，不再排队重复下，直接回已完成任务（含分享码）；
     // 顺带把队列里同地址的旧重复任务一并取消剔除
-    const doneDup = tasks.find(t => t.status === 'done' && sameTaskKey(t, parsed));
+    // 同地址已有重复行时认最早那条（keeper），别把通知挂到稍后会被剔除的重复行上
+    const byAgeThenId = (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+      || String(a.id).localeCompare(String(b.id));
+    const doneDup = tasks.filter(t => t.status === 'done' && sameTaskKey(t, parsed)).sort(byAgeThenId)[0];
     if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
-    const existing = tasks.find(t =>
-      sameTaskKey(t, parsed) && ['downloading', 'uploading', 'queued'].includes(t.status));
+    const existing = tasks.filter(t =>
+      sameTaskKey(t, parsed) && ['downloading', 'uploading', 'queued'].includes(t.status)).sort(byAgeThenId)[0];
     if (existing) { await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
     // 同一磁力之前失败/取消过：复活原任务续传（流式按已转存偏移，aria2 续传已下部分），不新建
     const failed = tasks.find(t => sameTaskKey(t, parsed) && ['failed', 'cancelled', 'paused'].includes(t.status));
@@ -3080,9 +3226,9 @@ module.exports = function createOffline(deps) {
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
-      shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
+      shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
-      cleanupStale, assignWorker, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil } };
+      cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil } };
 };

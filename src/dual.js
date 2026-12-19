@@ -133,4 +133,26 @@ function shouldAdoptAddressChannel({ primaryId, backupId, addressId }, chatId, t
   return isAddressTitle(title) || !!hasQueueLink;
 }
 
-module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel };
+/**
+ * 镜像回填落库前合并（补分片单 owner）：回填是长任务，期间另一线可能已补好
+ * 同一片并落库。写回时以库里最新记录为底，只补上本线新镜像的 backup，
+ * 已补好的识别并保留，绝不拿旧快照整段覆盖把别人补好的冲掉。
+ * 按 chatId+messageId 对齐同一片（位置变了才按下标兜底）。
+ */
+function mergeMirrorChunks(localChunks, freshChunks) {
+  if (!Array.isArray(freshChunks) || !freshChunks.length) return localChunks;
+  const local = Array.isArray(localChunks) ? localChunks : [];
+  return freshChunks.map((fresh, i) => {
+    if (fresh?.backup?.messageId) return fresh; // 已补好：识别保留，不重复补
+    const mine = local.find(c => c && String(c.chatId) === String(fresh?.chatId)
+      && Number(c.messageId) === Number(fresh?.messageId)) || local[i];
+    if (mine?.backup?.messageId) {
+      const merged = { ...fresh, backup: mine.backup };
+      delete merged.backupError;
+      return merged;
+    }
+    return fresh;
+  });
+}
+
+module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, mergeMirrorChunks, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel };

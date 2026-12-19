@@ -80,8 +80,11 @@ function ffmpegArgs(inputUrl, quality) {
     '-f', 'mp4', 'pipe:1'];
 }
 
+const { createShardLock } = require('./shard-lock');
 module.exports = function createTranscode(deps) {
   const { DATA_DIR, CHUNK_BYTES, sendChunkToTelegram, getPrisma, listShares, mediaKind } = deps;
+  // 转码分片单 owner：同一档位只能一条线转/补，另一线跳过等顺序接管
+  const shardLock = deps.shardLock || createShardLock({ getPrisma, ownerId: deps.workerId || 'was' });
   const inputUrlFor = deps.inputUrlFor; // row -> 本机播放直链
   const isDownloadBusy = deps.isDownloadBusy || (() => 0); // () -> 正在下载的任务数
   const BIN_DIR = path.join(DATA_DIR, 'ffmpeg');
@@ -235,8 +238,23 @@ module.exports = function createTranscode(deps) {
     const job = ci > 0 ? queue.splice(ci, 1)[0] : queue.shift();
     queuedKeys.delete(keyOf(job.code, job.quality));
     running = { code: job.code, quality: job.quality, progress: 0, startedAt: Date.now() };
-    try { await runJob(job); }
-    catch (e) { console.error('transcode job:', e.message); }
+    try {
+      // 已转好的识别跳过（另一线刚补完同一档位就不重复转）
+      const exist = await vstore.get(job.code, job.quality).catch(() => null);
+      if (!job.regenerate && exist?.status === 'done') {
+        console.log('转码跳过：这一档已补好，不重复转', job.code, job.quality);
+      } else {
+        const r = await shardLock.withLock(`transcode:${job.code}:${job.quality}`,
+          30 * 60 * 1000, () => runJob(job));
+        if (r.skipped) {
+          console.log('转码跳过：另一条线正在补同一档位，等顺序接管', job.code, job.quality);
+          if (!queuedKeys.has(keyOf(job.code, job.quality))) {
+            queue.push(job); queuedKeys.add(keyOf(job.code, job.quality));
+          }
+          schedulePump(60000);
+        }
+      }
+    } catch (e) { console.error('transcode job:', e.message); }
     finally { running = null; schedulePump(2000); }
   }
 

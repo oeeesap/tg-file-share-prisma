@@ -19,7 +19,7 @@ assert(serverSrc.includes('flagcdn.com/w40/sg.png') && serverSrc.includes('flagc
 
 assert(offlineSrc.includes('isHeavyStreamTask'), '电驴不占重流式名额可双任务');
 assert(offlineSrc.includes('const MAX_CONCURRENT = 2'), '总并发2');
-assert(offlineSrc.includes('自动均衡') && offlineSrc.includes('a.active + a.bias'), '三线按负载均衡分配不堆满一台');
+assert(offlineSrc.includes('自动均衡') && offlineSrc.includes('workerLoads') && offlineSrc.includes('pendingAssign'), '三线按queued+下载总负载均衡分配不堆满一台');
 assert(offlineSrc.includes('activeDetails') && offlineSrc.includes('调度清理幽灵占位'), 'health可见每线任务+幽灵占位清理');
 assert(offlineSrc.includes('activeTaskInfo') && offlineSrc.includes('reconcileActiveTasks'), '跨线剔除靠快照停本机引擎');
 assert(serverSrc.includes('Promise.resolve().then(() => onShareSaved(row))'), '入库钩子不返回Promise也不能拖失败（新加坡完成收尾）');

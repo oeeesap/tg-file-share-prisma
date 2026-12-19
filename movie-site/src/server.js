@@ -315,6 +315,28 @@ const posterShardQueue = []; const posterShardQueued = new Set();
 let posterShardRunning = false, posterShardTableReady = false, posterShardErr = '';
 const posterShardFailAt = new Map(); // 失败冷却 30 分钟，防每分钟扫描反复锤源站
 const posterShardKey = (size, tmdbPath) => size + tmdbPath;
+// 海报分片单 owner（用户重要指令）：主/备影视站同一海报只能一站补，
+// 另一站查账本已补好就识别跳过；锁在账本 shard_locks，失败过期顺序接管。
+const posterOwner = 'movie:' + process.pid + ':' + crypto.randomBytes(4).toString('hex');
+async function claimPosterLock(key) {
+  const pool = getPool(); if (!pool) return true;
+  await pool.query(`CREATE TABLE IF NOT EXISTS shard_locks (
+    lock_key TEXT PRIMARY KEY, owner TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`).catch(() => {});
+  const { rows } = await pool.query(
+    `INSERT INTO shard_locks (lock_key, owner, expires_at, updated_at)
+     VALUES ($1,$2, now() + INTERVAL '3 minutes', now())
+     ON CONFLICT (lock_key) DO UPDATE SET owner=EXCLUDED.owner,
+       expires_at=EXCLUDED.expires_at, updated_at=now()
+       WHERE shard_locks.expires_at < now()
+     RETURNING owner`, ['poster:' + key, posterOwner]).catch(() => ({ rows: [] }));
+  return rows.length && rows[0].owner === posterOwner;
+}
+async function releasePosterLock(key) {
+  const pool = getPool(); if (!pool) return;
+  await pool.query('DELETE FROM shard_locks WHERE lock_key=$1 AND owner=$2',
+    ['poster:' + key, posterOwner]).catch(() => {});
+}
 async function ensurePosterShardTable() {
   if (posterShardTableReady || !getPool()) return posterShardTableReady;
   try {
@@ -344,6 +366,21 @@ function queuePosterShard(size, tmdbPath) {
         const job = posterShardQueue.shift();
         posterShardQueued.delete(job.key);
         if (posterShards.has(job.key)) continue;
+        // 补前查账本：另一站已补好的识别采用并跳过，不重复补
+        const fresh = await getPool().query(
+          'SELECT "key","fileId","chatId","messageId","backup","sizeBytes" FROM "MoviePosterShard" WHERE "key"=$1',
+          [job.key]).catch(() => ({ rows: [] }));
+        if (fresh.rows.length) {
+          const r0 = fresh.rows[0];
+          posterShards.set(job.key, { fileId: r0.fileId, chatId: r0.chatId,
+            messageId: r0.messageId ? Number(r0.messageId) : null, backup: r0.backup || null,
+            size: Number(r0.sizeBytes || 0) });
+          continue;
+        }
+        if (!await claimPosterLock(job.key)) {
+          console.log('海报分片跳过：另一站正在补同一张，本站不重复补', job.key);
+          continue;
+        }
         try {
           const r = await fetch(SOURCE_BASE + '/api/poster-store', { method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-refresh-key': cfg('REFRESH_KEY') },
@@ -363,6 +400,7 @@ function queuePosterShard(size, tmdbPath) {
         } catch (e) { posterShardFailAt.set(job.key, Date.now());
           posterShardErr = String(e.message || e).slice(0, 160);
           console.log('poster shard failed', job.key, posterShardErr); }
+        await releasePosterLock(job.key); // 补完/失败都释放，另一站可顺序接管
         await new Promise(r2 => setTimeout(r2, 900)); // 间隔防电报限流
       }
     } finally { posterShardRunning = false; }
