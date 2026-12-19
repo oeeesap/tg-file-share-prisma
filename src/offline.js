@@ -729,12 +729,17 @@ module.exports = function createOffline(deps) {
     async listRecentDone(limit = 200) {
       const prisma = getPrisma();
       if (prisma) {
+        // 任务名常是中文标题、分享文件名才是英文原名：补发匹配必须带分享文件名
         const rows = await prisma.$queryRawUnsafe(
-          `SELECT ${TASK_LIST_COLS} FROM offline_tasks
-           WHERE status='done' AND COALESCE(share_code,'')<>''
-             AND updated_at > NOW() - INTERVAL '7 days'
-           ORDER BY updated_at ASC LIMIT $1`, limit).catch(() => []);
-        return rows.map(mapTaskRow);
+          `SELECT ${TASK_LIST_COLS.replaceAll('stream_state', 'o.stream_state')
+              .replace(/(id|kind|name|size|hash|status|progress|error|share_code|mode|uploaded_bytes|chunk_count|assigned_worker|worker_id|lease_until|created_at|updated_at|speed_kbs|link)/g, 'o.$1')},
+             f."fileName" AS share_name
+           FROM offline_tasks o
+           LEFT JOIN "FileShare" f ON f."shortCode"=o.share_code
+           WHERE o.status='done' AND COALESCE(o.share_code,'')<>''
+             AND o.updated_at > NOW() - INTERVAL '7 days'
+           ORDER BY o.updated_at ASC LIMIT $1`, limit).catch(() => []);
+        return rows.map(r => ({ ...mapTaskRow(r), shareName: r.share_name || '' }));
       }
       return [...memTasks.values()].filter(t => t.status === 'done' && t.shareCode)
         .sort((a, b) => new Date(a.updatedAt || a.createdAt) - new Date(b.updatedAt || b.createdAt)).slice(0, limit);
@@ -1823,10 +1828,11 @@ module.exports = function createOffline(deps) {
   // 按文件名片段精确匹配、每片段只取最新一条，notifyResend20261220At 防重复。
   const NOTIFY_RESEND_20261220 = [
     /The\.Institute\.S02E04/i, /16\.Episode\.16/i, /Lanterns\.1x02/i,
-    /Lanterns\.1x01/i, /^19[ ._-].*2160p/i,
+    /Lanterns\.1x01/i, /(^|[ ._-])19[ ._-].*2160p/i,
   ];
   const resend20261220Key = t => {
-    const i = NOTIFY_RESEND_20261220.findIndex(re => re.test(String(t.name || '')));
+    const hay = `${t.name || ''} ${t.shareName || ''}`;
+    const i = NOTIFY_RESEND_20261220.findIndex(re => re.test(hay));
     return i < 0 ? null : i;
   };
   let resendTimer = null;
@@ -1893,7 +1899,7 @@ module.exports = function createOffline(deps) {
           notifySentLocal.delete(t.id);
         }
         const ok = await notifyDoneOnce(t,
-          `✅ 离线下载完成：${t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`, persistedNotify(t));
+          `✅ 离线下载完成：${t.shareName || t.name}（${fmtSize(t.size)}）\n▶️ 播放地址：${playUrl(t.shareCode, null)}\n⬇️ 下载地址：${downloadUrl(t.shareCode, null)}\n🔗 分享页：${shareUrl(t.shareCode, null)}`, persistedNotify(t));
         console.log('补发完成通知', t.name, ok ? '双私聊成功' : '未全成功（下一轮只补失败私聊）');
         if (ok) {
           sentNow++;
