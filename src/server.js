@@ -2417,6 +2417,8 @@ app.get('/s/:code', async (req, res) => {
 app.get('/api/variants/:code', async (req, res) => {
   const row = await store.byCode(req.params.code).catch(() => null);
   if (!row) return res.status(404).json({ ok: false, error: 'not found' });
+  // 有人打开播放页查状态 = 正在等这部：优先排队转码（影视站轮询也走这里）
+  if (!PASSIVE) transcode.enqueueShare(row, { priority: true }).catch(() => {});
   const variants = await transcode.variantsFor(row).catch(() => []);
   res.json({ ok: true, variants: variants.map(v => ({ quality: v.quality, status: v.status,
     progress: v.progress || 0, size: v.size != null ? String(v.size) : null, error: v.error || '' })) });

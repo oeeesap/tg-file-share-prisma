@@ -525,7 +525,7 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <header class="topbar"><a class="brand" href="/"><img src="${LOGO}" alt=""><span>极速影音中心</span></a>
 <a href="/" style="margin-left:auto">🎬 影视站</a><a href="/logout">退出</a></header>
 <main class="wrap">
-<div class="vwrap fs-fill" id="vwrap"><video id="player" class="video-js vjs-default-skin vjs-big-play-centered" controls playsinline crossorigin="anonymous" preload="auto" poster="/backdrop/${esc(item.code)}?v=2"><source src="${esc(lines[0].base)}/p/${esc(item.code)}${item.autoQuality ? '?q=' + esc(item.autoQuality) : ''}" type="video/mp4"></video></div>
+<div class="vwrap fs-fill" id="vwrap"><video id="player" class="video-js vjs-default-skin vjs-big-play-centered" controls playsinline crossorigin="anonymous" preload="auto" poster="/backdrop/${esc(item.code)}?v=2"><source src="${esc(lines[0].base)}/p/${esc(item.code)}${item.autoQuality ? '?q=' + esc(item.autoQuality) : ''}" type="video/mp4"></video><div id="playStatus" role="status" style="display:none;position:absolute;inset:auto 12px 52px 12px;z-index:30;padding:12px 16px;border-radius:14px;background:rgba(8,26,56,.94);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:15px;font-weight:700;text-align:center;line-height:1.6"></div></div>
 <h1>${esc(item.displayTitle || item.title)}${item.episodeLabel ? ' · ' + esc(item.episodeLabel) : ''}</h1>
 <p class="meta">${[item.year, item.quality, item.sizeLabel, item.fileName].filter(Boolean).map(esc).join(' · ')}</p>
 <div class="func-head">
@@ -552,7 +552,10 @@ ${item.meta && item.meta.cast && item.meta.cast.length ? `<p class="meta">主演
 var CODE=${JSON.stringify(item.code)}, LINES=${linesJson}, AUTO_QUALITY=${JSON.stringify(item.autoQuality || '')};
 var MEDIA_INFO=${JSON.stringify({sizeBytes:item.sizeBytes||0,ext:item.ext||'',codec:item.codec||'',fileName:item.fileName||''}).replace(/</g,'\\u003c')};
 var lineIdx=0; try{var saved=localStorage.getItem('movie-line'); LINES.forEach(function(l,i){if(l.name===saved)lineIdx=i;});}catch(e){}
-var quality=AUTO_QUALITY; try{var mq=localStorage.getItem('movie-quality'); if(mq!==null)quality=mq;}catch(e){} // 自动选可播最高档，手动选过尊重手动
+var quality=AUTO_QUALITY; try{var mq=localStorage.getItem('movie-quality'); if(mq!==null)quality=mq;}catch(e){}
+// MKV/HEVC 等不兼容文件：别处手动选过的「原画」不能盖掉兼容档（2026-12-20 MKV 一直闪），
+// 否则手机浏览器解不了原画、错误重试连环闪。手动选 720/480 仍尊重。
+if(AUTO_QUALITY==='1080'&&quality==='')quality='1080';
 var player=videojs('player',{controls:true,poster:${JSON.stringify('/backdrop/'+item.code+'?v=2')},playbackRates:[0.5,0.75,1,1.25,1.5,2],fluid:false,inactivityTimeout:4000,html5:{nativeControlsForTouch:false}});
 try{player.el().querySelector('.vjs-tech').controls=false;}catch(e){} // Video.js 接管后关原生控件防重叠；初始化失败时原生兜底仍可见可播
 player.on('playing',function(){document.body.classList.add('is-playing');});
@@ -829,14 +832,86 @@ function pingAll(cb){
   }
   one();
 }
+// 兼容版状态：MKV/HEVC 原画手机浏览器解不了，兼容档没生成好时 /p/?q=1080 回 404，
+// 旧版把这种错误当线路掉线连环切线/重连，画面一直闪（2026-12-20）。
+// 现在：先查转码状态，没好就停下显示进度、15 秒轮询，好了自动播；错误重试有上限。
+var variantPollTimer=null, playErrCount=0;
+function setPlayStatus(msg){
+  var el=document.getElementById('playStatus'); if(!el)return;
+  el.textContent=msg||''; el.style.display=msg?'block':'none';
+}
+function markQualityChips(){
+  qBar.querySelectorAll('.chip').forEach(function(c){
+    c.classList.toggle('on',c.textContent===({'':'原画','1080':'兼容档','720':'720p','480':'480p'})[quality]);});
+}
+function variantStatusText(v){
+  if(!v)return '兼容版还没开始生成，正在排队…';
+  if(v.status==='running')return '兼容版生成中 '+Math.round(v.progress||0)+'%，好了自动播放，不用刷新';
+  if(v.status==='queued')return '兼容版排队生成中，好了自动播放，不用刷新';
+  if(v.status==='failed')return '兼容版生成失败，已重新排队，好了自动播放';
+  return '兼容版准备中（'+v.status+'），好了自动播放，不用刷新';
+}
+function pollVariant(){
+  if(variantPollTimer)return;
+  var tick=function(){
+    fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'})
+      .then(function(r){return r.json();})
+      .then(function(j){
+        var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
+        if(v&&v.status==='done'){variantPollTimer=null;setPlayStatus('');playErrCount=0;applySrc(true);return;}
+        if(v&&v.status==='skipped'){variantPollTimer=null;quality='';markQualityChips();setPlayStatus('');applySrc(true);return;}
+        setPlayStatus(variantStatusText(v));
+        variantPollTimer=setTimeout(tick,15000);
+      })
+      .catch(function(){variantPollTimer=setTimeout(tick,15000);});
+  };
+  tick();
+}
+player.on('playing',function(){playErrCount=0;setPlayStatus('');});
 player.on('error',function(){
-  lineErrorCount++;
-  if(manualLine){ // 手动绝对锁定：出错只原线重连+提示，永不自动切走
+  lineErrorCount++; playErrCount++;
+  if(quality===''){ // 原画解不了：自动切兼容档，不切线乱闪
+    quality='1080'; markQualityChips();
+    showLineToast('原画浏览器不支持，自动切兼容档');
+    applySrc(true); return;
+  }
+  if(quality==='1080'){
+    // 先分清是兼容版没生成好（404）还是线路问题：查状态，没好就停下等，不重试闪
+    fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'})
+      .then(function(r){return r.json();})
+      .then(function(j){
+        var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
+        if(v&&v.status==='skipped'){quality='';markQualityChips();applySrc(true);return;}
+        if(!v||v.status!=='done'){setPlayStatus(variantStatusText(v));pollVariant();return;}
+        handleLineError();
+      })
+      .catch(function(){handleLineError();});
+    return;
+  }
+  handleLineError();
+});
+function handleLineError(){
+  if(playErrCount>4){ // 有上限：不再无限闪烁重试
+    setPlayStatus('播放多次出错，已停止自动重试。可以换一条线路，或稍后再点播放。');
+    return;
+  }
+  if(manualLine){ // 手动绝对锁定：出错只原线重连+提示，永不自动切走；重连间隔拉开防闪
     setLatBadgeStatus('当前线路出错，自动重连（已锁定不切换）…');
     if(lineErrorCount===3)showLineToast('当前线路多次出错，已锁定不自动切换，可手动换线');
-    applySrc(true);return;}
-  switchLine(bestUntriedLine(),'线路掉线，自动切到',true);
-});
+    setTimeout(function(){applySrc(true);},3000);return;}
+  if(!switchLine(bestUntriedLine(),'线路掉线，自动切到',true))
+    setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');
+}
+// 兼容档开播前先查一次：没生成好直接显示状态等，不等浏览器报错闪一轮
+if(quality==='1080'){
+  fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'})
+    .then(function(r){return r.json();})
+    .then(function(j){
+      var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
+      if(v&&v.status==='skipped'){quality='';markQualityChips();applySrc(false);return;}
+      if(!v||v.status!=='done'){setPlayStatus(variantStatusText(v));pollVariant();}
+    }).catch(function(){});
+}
 // 先播不等测速；<source> 已指向当前线路+画质时不重设 src，避免首屏加载两次卡顿
 if(lineIdx!==0||quality!==AUTO_QUALITY)applySrc(false);
 else{var u0=srcUrl();
@@ -1281,6 +1356,22 @@ const server = http.createServer(async (req, res) => {
         return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, favorite: !!out.favorite }));
       } catch (e) {
         return send(req, res, 502, 'application/json', JSON.stringify({ ok: false, error: '收藏同步失败：' + String(e.message || e).slice(0, 100) }));
+      }
+    }
+    if (p.startsWith('/api/variants/')) {
+      // 兼容版转码状态（播放页轮询用）：服务端代查源站，避开跨域；源站收到查询会优先排队转码
+      const code = decodeURIComponent(p.slice('/api/variants/'.length));
+      if (!/^[A-Za-z0-9_-]+$/.test(code) || !SOURCE_BASE)
+        return send(req, res, 404, 'application/json', JSON.stringify({ ok: false, error: 'not found' }));
+      try {
+        const r = await fetch(SOURCE_BASE + '/api/variants/' + encodeURIComponent(code),
+          { signal: AbortSignal.timeout(8000) });
+        const j = await r.json().catch(() => null);
+        return send(req, res, r.ok && j ? 200 : 502, 'application/json',
+          JSON.stringify(j || { ok: false, error: '源站 HTTP ' + r.status }), { 'Cache-Control': 'private, no-store' });
+      } catch (e) {
+        return send(req, res, 502, 'application/json',
+          JSON.stringify({ ok: false, error: String(e.message || e).slice(0, 100) }), { 'Cache-Control': 'private, no-store' });
       }
     }
     if (p === '/api/line-geo') {

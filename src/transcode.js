@@ -93,6 +93,7 @@ module.exports = function createTranscode(deps) {
   const queue = []; // {code, quality}
   const queuedKeys = new Set();
   let running = null; // {code, quality, progress, startedAt}
+  let lastWaitReason = ''; // pump 等待原因（health 可见，防转码饿死没人知道）
   let installing = null;
   let pumpTimer = null;
 
@@ -233,10 +234,17 @@ module.exports = function createTranscode(deps) {
     const busy = isDownloadBusy();
     const streaming = typeof busy === 'object' ? (busy.streaming || 0) : 0;
     const active = typeof busy === 'object' ? (busy.active || 0) : busy;
-    if (streaming > 0 || active >= 2) { schedulePump(30000); return; }
-    if (process.memoryUsage().rss > 620 * 1048576) { schedulePump(30000); return; }
     // 兼容档优先于 720/480：播不了时先有能播的档，分辨率档慢慢来
     const ci = queue.findIndex(j => j.quality === 1080);
+    const nextQuality = ci >= 0 ? 1080 : queue[0].quality;
+    const rssMB = process.memoryUsage().rss / 1048576;
+    // 2026-12-20 MKV 播不了根因：华盛顿流式下载长期占 1 条（排队几十个），
+    // 旧规则 streaming>0 就无限等，兼容档永远转不出来。ffmpeg 已单线程+nice19+
+    // ultrafast，RSS 低时允许兼容档与 1 条流式共存；720/480 仍等下载空闲。
+    const compatWithStream = nextQuality === 1080 && streaming <= 1 && active <= 1 && rssMB < 450;
+    if ((streaming > 0 || active >= 2) && !compatWithStream) { lastWaitReason = 'download-busy'; schedulePump(30000); return; }
+    if (rssMB > 620) { lastWaitReason = 'rss-high'; schedulePump(30000); return; }
+    lastWaitReason = '';
     const job = ci > 0 ? queue.splice(ci, 1)[0] : queue.shift();
     queuedKeys.delete(keyOf(job.code, job.quality));
     running = { code: job.code, quality: job.quality, progress: 0, startedAt: Date.now() };
@@ -402,7 +410,8 @@ module.exports = function createTranscode(deps) {
   return {
     QUALITIES, enqueueShare, variantsFor, init,
     getVariant: (code, q) => vstore.get(code, q),
-    health: () => ({ ffmpeg: !!ffmpegBin(), queued: queue.length,
+    health: () => ({ ffmpeg: !!ffmpegBin(), queued: queue.length, waitReason: running ? '' : lastWaitReason,
+      nextQuality: queue.length ? (queue.some(j => j.quality === 1080) ? 1080 : queue[0].quality) : null,
       running: running ? { code: running.code, quality: running.quality, progress: running.progress,
         runningS: Math.round((Date.now() - running.startedAt) / 1000) } : null }),
     _test: { parseProbe, parseProgressTime, ffmpegArgs, vstore, queue },
