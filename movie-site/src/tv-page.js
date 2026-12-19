@@ -64,7 +64,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .flagimg{width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px}
 .latdot{width:12px;height:12px;border-radius:50%;background:#94a3b8;box-shadow:0 0 10px #94a3b8;display:inline-block;flex:0 0 auto;animation:latpulse 1.2s ease-in-out infinite}
 @keyframes latpulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.35);opacity:.65}}
-.latms{font-size:13px;font-weight:700}
+.latms{font-size:13px;font-weight:700;display:inline-block;min-width:52px;text-align:left}
 #linenow{padding:8px 13px;border-radius:999px;border:1px solid rgba(140,190,255,.35);background:rgba(255,255,255,.05);color:#dbeafe;font-size:13.5px}
 #latbadge{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;font-size:14px;font-weight:800;color:#fff;background:linear-gradient(92deg,#0a1f44,#123a7a);border:1px solid rgba(125,211,252,.55);box-shadow:0 6px 20px rgba(2,32,71,.55);flex:0 0 auto}
 #latbadge .latdot{width:15px;height:15px;background:#00e5ff;border:2px solid #fff;box-shadow:0 0 0 2px #0a1f44,0 0 16px #00e5ff}
@@ -275,10 +275,10 @@ function renderLineBar(){if(renderTimer)return;renderTimer=setTimeout(function()
 function renderLineBarNow(){
   var bar=$('lineScroll'); if(!bar)return;
   var keepScroll=bar.scrollLeft;
-  bar.querySelectorAll('.chip').forEach(function(c){c.remove();});
+  var _oldChips=bar.querySelectorAll('.chip');
   LINES.forEach(function(l,i){
     var ms=lineMs(l),col=latColor(ms);
-    var b=document.createElement('button');b.className='chip'+(i===lineIdx?' on':'')+(lineBad(l)?' bad':'')+(probingLine===l.name?' probing':'');
+    var b=_oldChips[i]||document.createElement('button');b.className='chip'+(i===lineIdx?' on':'')+(lineBad(l)?' bad':'')+(probingLine===l.name?' probing':'');
     b.setAttribute('aria-pressed',i===lineIdx?'true':'false');
     b.title=lineLabel(l)+(l.note?'（'+l.note+'）':'');
     b.innerHTML=(i===lineIdx?'✓ ':'')+flagHtml(l)+escH(l.name)
@@ -364,7 +364,7 @@ function prewarmLine(i){ // 切线预热：提前建连下一条候选线，切�
 }
 function switchLine(i,msg,force){
   if(i<0||i===lineIdx||i>=LINES.length)return false;
-  if(manualLine&&!force)return false; // 手动锁定期间自动逻辑不抢线
+  if(manualLine)return false; // 手动绝对锁定：自动逻辑永不覆盖，只有用户再点才换
   triedLines[lineIdx]=true;lineIdx=i;lastSwitchAt=Date.now();
   try{localStorage.setItem('movie-line',LINES[i].name);}catch(e){}
   renderLineBar();pingLine();
@@ -403,10 +403,7 @@ player.on('waiting',function(){
   if(stallCount===4&&now-lastSwitchAt>12000){
     if(switchLine(bestUntriedLine(),'缓冲慢，自动切到'))return;
   }
-  if(manualLine&&stallCount>=8&&now-lastSwitchAt>30000){
-    manualLine=false;
-    if(switchLine(bestUntriedLine(),'缓冲多次失败，自动切到',true)){stallCount=0;return;}
-  }
+  if(manualLine&&stallCount>=8){showLineToast('当前线路较慢，已按你的选择锁定不自动切换');stallCount=0;return;}
   if(stallCount>=6&&hls){
     try{hls.nextLevel=Math.max(0,(hls.currentLevel||1)-1);}catch(e){}
     setLatBadgeStatus('网络慢，自动降一档保流畅');stallCount=0;
@@ -624,10 +621,12 @@ function play(c,mode,tried){
   var fallback=function(why){
     if(seq!==playSeq||started)return;
     // 代理拉不到先换一条外部线路（坏线标记跳过），都试过再直连
-    if(mode==='proxy'&&manualLine&&lineErrorCount<2){
-      lineErrorCount++;play(c,'proxy',tried);return;}
+    if(mode==='proxy'&&manualLine){ // 手动绝对锁定：只原线重试+提示，永不自动换线/直连
+      lineErrorCount++;
+      if(lineErrorCount<=2){play(c,'proxy',tried);return;}
+      $('perr').textContent='⚠️ 当前线路拉不到流，已按你的选择锁定不自动切换，可手动换线';
+      showLineToast('当前线路拉不到流，已锁定不自动切换');return;}
     if(mode==='proxy'&&tried.indexOf('lines')<0){
-      manualLine=false;
       var ni=bestUntriedLine();
       if(ni>=0&&switchLine(ni,'线路拉不到流，自动切到',true))return;
       tried=tried.concat(['lines']);

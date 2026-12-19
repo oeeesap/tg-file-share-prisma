@@ -444,7 +444,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .flagimg{width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px}
 .latdot{width:12px;height:12px;border-radius:50%;background:#94a3b8;box-shadow:0 0 10px #94a3b8;display:inline-block;flex:0 0 auto;animation:latpulse 1.2s ease-in-out infinite}
 @keyframes latpulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.35);opacity:.65}}
-.latms{font-size:13px;font-weight:700;opacity:1}
+.latms{font-size:13px;font-weight:700;opacity:1;display:inline-block;min-width:52px;text-align:left}
 #linenow{padding:8px 13px;border-radius:999px;border:1px solid rgba(140,190,255,.35);background:rgba(255,255,255,.05);color:#dbeafe;font-size:13.5px}
 .btn{padding:9px 17px;border-radius:999px;border:1px solid rgba(140,190,255,.35);background:rgba(255,255,255,.06);color:#eaf2ff;font-size:14px;display:inline-flex}
 #latbadge{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;font-size:14px;font-weight:800;color:#fff;background:linear-gradient(92deg,#0a1f44,#123a7a);border:1px solid rgba(125,211,252,.55);box-shadow:0 6px 20px rgba(2,32,71,.55);flex:0 0 auto}
@@ -660,10 +660,10 @@ function renderLineBar(){
 }
 function renderLineBarNow(){
   var keepScroll=lineBar.scrollLeft;
-  lineBar.querySelectorAll('.chip').forEach(function(c){c.remove();});
+  var _oldChips=lineBar.querySelectorAll('.chip');
   LINES.forEach(function(l,i){
     var ms=lineMs(l), col=latColor(ms);
-    var b=document.createElement('button');b.className='chip'+(i===lineIdx?' on':'')+(lineBad(l)?' bad':'')+(probingLine===l.name?' probing':'');
+    var b=_oldChips[i]||document.createElement('button');b.className='chip'+(i===lineIdx?' on':'')+(lineBad(l)?' bad':'')+(probingLine===l.name?' probing':'');
     b.setAttribute('aria-pressed',i===lineIdx?'true':'false');
     b.title=lineLabel(l)+(l.note?'（'+l.note+'）':'');
     b.innerHTML=(i===lineIdx?'✓ ':'')+flagHtml(l)+escH(l.name)
@@ -700,7 +700,7 @@ function prewarmLine(i){ // 切线预热：提前建连下一条候选线
 }
 function switchLine(i,msg,force){
   if(i<0||i===lineIdx||i>=LINES.length)return false;
-  if(manualLine&&!force)return false; // 手动锁定期间自动逻辑不抢线
+  if(manualLine)return false; // 手动绝对锁定：自动逻辑永不覆盖，只有用户再点才换
   triedLines[lineIdx]=true; lineIdx=i; lastSwitchAt=Date.now();
   renderLineBar();
   setLatBadgeStatus(msg+' '+LINES[i].name+'（进度保留）');
@@ -729,10 +729,7 @@ player.on('waiting',function(){
     if(now-lastSwitchAt>12000&&switchLine(bestUntriedLine(),'缓冲慢，自动切到'))return;
     if(stallCount===2){setLatBadgeStatus('缓冲慢，自动重连线路…');applySrc(true);return;}
   }
-  if(manualLine&&stallCount>=8&&now-lastSwitchAt>30000){
-    manualLine=false;
-    if(switchLine(bestUntriedLine(),'缓冲多次失败，自动切到',true)){stallCount=0;return;}
-  }
+  if(manualLine&&stallCount>=8){showLineToast('当前线路较慢，已按你的选择锁定不自动切换');stallCount=0;return;}
   if(stallCount>=6){
     var order=['','1080','720'],idx=order.indexOf(quality);
     if(idx>=0&&idx<order.length-1){quality=order[idx+1];stallCount=0;
@@ -793,9 +790,10 @@ function pingAll(cb){
 }
 player.on('error',function(){
   lineErrorCount++;
-  if(manualLine&&lineErrorCount<3){ // 手动线真失败多次才自救，先原线重连
-    setLatBadgeStatus('当前线路出错，自动重连…');applySrc(true);return;}
-  manualLine=false;
+  if(manualLine){ // 手动绝对锁定：出错只原线重连+提示，永不自动切走
+    setLatBadgeStatus('当前线路出错，自动重连（已锁定不切换）…');
+    if(lineErrorCount===3)showLineToast('当前线路多次出错，已锁定不自动切换，可手动换线');
+    applySrc(true);return;}
   switchLine(bestUntriedLine(),'线路掉线，自动切到',true);
 });
 // 先播不等测速；<source> 已指向当前线路+画质时不重设 src，避免首屏加载两次卡顿

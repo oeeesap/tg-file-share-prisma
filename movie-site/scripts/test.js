@@ -71,7 +71,7 @@ for (const k of ['bestUntriedLine', 'switchLine', 'lineScores', '缓冲慢，自
   assert(src.includes(k), 'stall line-switch missing: ' + k);
 // 手动点失效线先探活（2026-12-19 IDX 掉线）：不切过去再跳回、不打断播放，置灰+提示+2分钟重测
 for (const k of ['manualSwitchLine', 'probeLineOnce', 'markLineBad', 'scheduleBadRetest',
-  '探活未通过，已按你的选择保留', '已恢复，可切换', 'manualLine=true', 'manualLockAt', 'keepScroll', '手动锁定期间自动逻辑不抢线', '.chip.bad', 'grayscale(1)', 'linetoast', '探活中…', '120000', 'lineProbeUrl', "'/p/'+CODE", 'bytes=0-1023', '/api/line-probe', 'serverProbe', 'phonePing', 'probeLineRetry', 'noteLineFail', 'lineFails', '连续3次才标失效'])
+  '探活未通过，已按你的选择保留', '已恢复，可切换', 'manualLine=true', 'manualLockAt', 'keepScroll', '手动绝对锁定', '.chip.bad', 'grayscale(1)', 'linetoast', '探活中…', '120000', 'lineProbeUrl', "'/p/'+CODE", 'bytes=0-1023', '/api/line-probe', 'serverProbe', 'phonePing', 'probeLineRetry', 'noteLineFail', 'lineFails', '连续3次才标失效'])
   assert(src.includes(k), 'manual bad-line probe missing: ' + k);
 assert(!src.includes('fscustombar') && !src.includes('fs-custom'), 'custom mode removed');
 assert(!src.includes("data-fsmode=\"custom\""), 'custom button removed');
@@ -173,3 +173,6 @@ for (const k of ['syncNow', 'setInterval(syncNow,60000)', '/api/tv/channels', '/
 for (const k of ['manualSwitchLine','probeLineOnce','markLineBad','scheduleBadRetest','探活未通过，已按你的选择保留','manualLine=true','keepScroll','.chip.bad','linetoast','lineProbeUrl','/tv/proxy?u=','/api/line-probe','probeLineRetry','noteLineFail'])
   assert(tvHtml.includes(k), 'tv manual bad-line probe missing: ' + k);
 console.log('TV_PAGE_TEST_PASS');
+
+assert((src.match(/manualLine=false/g)||[]).length===1&&(tvHtml.match(/manualLine=false/g)||[]).length===1,'manual lock must never auto-clear');
+assert(src.includes('_oldChips')&&tvHtml.includes('_oldChips'),'chips must be reused not recreated');
