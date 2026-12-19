@@ -658,13 +658,14 @@ module.exports = function createOffline(deps) {
   const TASK_STATE_KEYS = ['notifyChatId','notifyState','notifiedDone','notifyTargets',
     'notifyResend20261220StartedAt','notifyResend20261220At','autoRetry','queueDemotion',
     'sourceProbe','restartPriority','pausedAutoQueue'];
-  const TASK_LIST_COLS = `id,kind,name,size,hash,status,progress,error,share_code,mode,
-    uploaded_bytes,chunk_count,assigned_worker,worker_id,lease_until,created_at,updated_at,speed_kbs,
-    CASE WHEN COALESCE(hash,'')<>'' THEN ''
-         WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link) ELSE link END AS link,
-    CASE WHEN stream_state LIKE '{%' THEN jsonb_build_object(
-      ${TASK_STATE_KEYS.map(k => `'${k}', stream_state::jsonb->'${k}'`).join(',')})::text
+  const taskListCols = (p = '') => `${p}id,${p}kind,${p}name,${p}size,${p}hash,${p}status,${p}progress,${p}error,${p}share_code,${p}mode,
+    ${p}uploaded_bytes,${p}chunk_count,${p}assigned_worker,${p}worker_id,${p}lease_until,${p}created_at,${p}updated_at,${p}speed_kbs,
+    CASE WHEN COALESCE(${p}hash,'')<>'' THEN ''
+         WHEN ${p}link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(${p}link) ELSE ${p}link END AS link,
+    CASE WHEN ${p}stream_state LIKE '{%' THEN jsonb_build_object(
+      ${TASK_STATE_KEYS.map(k => `'${k}', ${p}stream_state::jsonb->'${k}'`).join(',')})::text
     ELSE '{}' END AS stream_state`;
+  const TASK_LIST_COLS = taskListCols();
   const mapTaskRow = r => ({ id: r.id, link: r.link || '', kind: r.kind, name: r.name,
     size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
     progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
