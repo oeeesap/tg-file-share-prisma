@@ -2790,13 +2790,14 @@ module.exports = function createOffline(deps) {
   const BIG_BYTES = 5 * 1024 * 1024 * 1024;
   const isBigTask = t => Number(t && t.size) > BIG_BYTES;
   let scheduling = false;
+  let scheduleAgain = false; // 调度中又有任务释放名额：本轮结束立刻再调度，不等45秒看门狗空名额
   let scheduleGen = 0;
   let bulkPausing = false; // 一键全部暂停期间禁止出队，免得停一个顶上一个
   async function scheduleQueue() {
     if (bulkPausing) return;
     // 调度防卡死：上一轮超 90 秒没结束（账本慢/网络挂）就强制接管，
     // 免得 scheduling 标志永远 true、整条线不再领活看着偷懒（2026-12-19 华盛顿实测）
-    if (scheduling && Date.now() - (state.lastScheduleAt || 0) < 90000) return;
+    if (scheduling && Date.now() - (state.lastScheduleAt || 0) < 90000) { scheduleAgain = true; return; }
     const gen = ++scheduleGen;
     scheduling = true;
     state.lastScheduleAt = Date.now();
@@ -2968,7 +2969,10 @@ module.exports = function createOffline(deps) {
         if (queued[i].error !== note) await taskStore.update(queued[i].id, { error: note }).catch(() => {});
       }
     } catch (e) { console.error('scheduleQueue:', e.message); }
-    finally { if (gen === scheduleGen) scheduling = false; }
+    finally {
+      if (gen === scheduleGen) scheduling = false;
+      if (scheduleAgain) { scheduleAgain = false; setTimeout(() => scheduleQueue().catch(() => {}), 300); }
+    }
   }
   // 入队：先标 queued 再调度，有空位立刻开始，没空位排队等
   async function enqueueTask(task, req, chatId) {
@@ -3500,6 +3504,7 @@ module.exports = function createOffline(deps) {
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 30000);
     setInterval(() => scheduleQueue().catch(() => {}), 45000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
+    setInterval(() => { if (activeTasks.size < MAX_CONCURRENT) scheduleQueue().catch(() => {}); }, 5000).unref?.(); // 有空名额5秒内补领，三线同时5条不空等
     setInterval(() => promoteDueAutoRetries().catch(() => {}), 10000).unref?.(); // 出错2分钟优先重试到点入队
     setInterval(async () => { // 新出现的暂停10秒内自动入队，不长期停 paused
       const n = await promotePausedTasks().catch(() => 0);

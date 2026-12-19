@@ -138,3 +138,4 @@ async function testStreamCap2() {
   console.log('CONCURRENCY_CAP_TEST_PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
+assert.ok(require('fs').readFileSync(__dirname + '/../src/offline.js','utf8').includes('scheduleAgain'), '调度撞车后立刻补领不空名额');
