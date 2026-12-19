@@ -537,6 +537,26 @@ module.exports = function createOffline(deps) {
       }
       return memTasks.get(id) || null;
     },
+    // 轻量单行查询（对账用）：不拉 chunks_json/link 大字段，防账本 egress 被高频对账烧掉
+    async getLight(id) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT id,kind,name,size,hash,status,progress,mode,uploaded_bytes,chunk_count,
+             assigned_worker,worker_id,created_at,
+             CASE WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link) ELSE link END AS link
+           FROM offline_tasks WHERE id=$1 LIMIT 1`, id);
+        if (!rows || !rows.length) return null;
+        const r = rows[0];
+        return { id: r.id, link: r.link, kind: r.kind, name: r.name,
+          size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
+          progress: Number(r.progress || 0), mode: r.mode || '',
+          uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
+          chunkCount: Number(r.chunk_count || 0), assignedWorker: r.assigned_worker || '',
+          workerId: r.worker_id || '', createdAt: r.created_at, _light: true };
+      }
+      return memTasks.get(id) || null;
+    },
     // stream_state 的 CAS 写：只有库里还是 oldState 时才写 newState。
     // 完成通知的“抢占/确认”靠它防并发与旧快照覆盖（旧版整段覆盖会把
     // notifiedDone 标记冲掉，重启补发就重复发，2026-12-16 实测多条）。
@@ -613,6 +633,53 @@ module.exports = function createOffline(deps) {
     } catch { return 'link:' + link.toLowerCase(); }
   }
   const sameTaskKey = (a, b) => { const ka = taskKey(a); return !!ka && ka === taskKey(b); };
+  // 重要指令（用户 2026-12-20 示例）：1线和2线同时拿到同地址，2线立马剔除、紧接着领下一个。
+  // keeper 判定：同地址已完成优先；否则最早的 queued/downloading/uploading/paused 优先。
+  // 只按 hash/无 hash 候选轻量查询（不拉 chunks），领取时和对账时用，防 Supabase egress。
+  const isEarlierTask = (a, b) => {
+    const ta = new Date(a.createdAt).getTime(), tb = new Date(b.createdAt).getTime();
+    return ta < tb || (ta === tb && String(a.id) < String(b.id));
+  };
+  async function findDuplicateKeeper(task) {
+    if (!task || !taskKey(task)) return null;
+    let candidates;
+    const prisma = getPrisma();
+    if (prisma) {
+      const cols = `id,kind,name,hash,status,created_at,worker_id,assigned_worker,
+        CASE WHEN COALESCE(hash,'')<>'' THEN ''
+             WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link)
+             ELSE link END AS link`;
+      const rows = task.hash
+        ? await prisma.$queryRawUnsafe(
+            `SELECT ${cols} FROM offline_tasks
+             WHERE id<>$1 AND status IN ('done','queued','downloading','uploading','paused')
+               AND lower(COALESCE(hash,''))=lower($2)
+             ORDER BY created_at ASC, id ASC LIMIT 20`, task.id, task.hash).catch(() => null)
+        : await prisma.$queryRawUnsafe(
+            `SELECT ${cols} FROM offline_tasks
+             WHERE id<>$1 AND status IN ('done','queued','downloading','uploading','paused')
+               AND COALESCE(hash,'')=''
+             ORDER BY created_at ASC, id ASC LIMIT 200`, task.id).catch(() => null);
+      if (!rows) return null; // 账本暂时连不上：不误杀，下一轮再查
+      candidates = rows.map(r => ({ id: r.id, link: r.link, kind: r.kind, name: r.name,
+        hash: r.hash, status: r.status, createdAt: r.created_at,
+        workerId: r.worker_id || '', assignedWorker: r.assigned_worker || '' }));
+    } else {
+      candidates = [...memTasks.values()].filter(t => t.id !== task.id);
+    }
+    const same = candidates.filter(t => t.id !== task.id && sameTaskKey(t, task)
+      && ['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status));
+    const done = same.filter(t => t.status === 'done')
+      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt) || String(a.id).localeCompare(String(b.id)))[0];
+    if (done) return done;
+    return same.filter(t => isEarlierTask(t, task))
+      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt) || String(a.id).localeCompare(String(b.id)))[0] || null;
+  }
+  const noteDedupe = (task, keeper, via) => {
+    state.dedupedDone = (state.dedupedDone || 0) + 1;
+    state.lastDedupe = { name: task.name || '', keeper: keeper ? (keeper.name || keeper.id) : '',
+      keeperStatus: keeper ? keeper.status : '', via, at: new Date().toISOString() };
+  };
   let deduping = false; let lastDedupeAt = 0;
   async function dedupeDoneDuplicates(force = false) {
     // 跨线强制去重（用户规则）：三条线相同下载地址一律剔除、不重样下载。
@@ -646,6 +713,8 @@ module.exports = function createOffline(deps) {
           await taskStore.remove(t.id);
           releaseTask(t.id);
           removed++;
+          state.lastDedupe = { name: t.name || '', keeper: keeper.name || keeper.id,
+            keeperStatus: keeper.status, via: 'scan', at: new Date().toISOString() };
           console.log('跨线去重：已剔除重复任务', t.name, '保留:', keeper.name, keeper.shareCode || keeper.status);
         }
       }
@@ -2214,6 +2283,7 @@ module.exports = function createOffline(deps) {
           }
         }
       }
+      const attemptedClaim = new Set(); // 本轮领不到的行不再重试，防租约/账本异常时死循环
       while (activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = await taskStore.list(200).catch(() => []);
         const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
@@ -2224,40 +2294,78 @@ module.exports = function createOffline(deps) {
         const stealable = t => !mine(t) && Date.now() - new Date(t.createdAt).getTime() > stealAfter;
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t)))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
-        const eligible = queued.filter(t => (cooldownUntil.get(t.id) || 0) <= Date.now());
+        const eligible = queued.filter(t => !attemptedClaim.has(t.id) && (cooldownUntil.get(t.id) || 0) <= Date.now());
         // 队首是超5GB大文件且还有任务在下：等它独占，不让后面插队挤它
         if (eligible.length && isBigTask(eligible[0]) && activeTasks.size > 0) break;
         // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列；大文件只能在没人下时开始
         const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
           && !(isBigTask(t) && activeTasks.size > 0));
         if (!next) break;
-        // 领取前跨线拦重复：同地址已有任务在另一条线下载/上传/已完成，
-        // 这个排队重复直接剔除不领取（提交时漏网的在这里兜底）
-        const dupActive = tasks.find(t => t.id !== next.id && sameTaskKey(t, next)
-          && ['downloading', 'uploading', 'done'].includes(t.status)
-          && new Date(t.createdAt) <= new Date(next.createdAt));
-        if (dupActive) {
+        // 领取前跨线拦重复（重要指令）：同地址已有更早的排队/下载/上传/暂停，
+        // 或已有完成版，这个后到排队行立马剔除、不启动引擎，同一轮紧接着领下一个。
+        // 只看 downloading 会漏竞态：两线同时领两个重复 queued 行时都看不到对方在下。
+        const dupKeeper = tasks.filter(t => t.id !== next.id && sameTaskKey(t, next)
+          && ['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)
+          && (t.status === 'done' || isEarlierTask(t, next)))
+          .sort((a, b) => (a.status === 'done' ? 0 : 1) - (b.status === 'done' ? 0 : 1)
+            || new Date(a.createdAt) - new Date(b.createdAt))[0];
+        if (dupKeeper) {
           cooldownUntil.delete(next.id);
           try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
           await taskStore.remove(next.id);
-          console.log('领取去重：已剔除重复排队任务', next.name);
-          continue;
+          noteDedupe(next, dupKeeper, 'claim');
+          console.log('领取去重：已剔除重复排队任务', next.name, '保留:', dupKeeper.name || dupKeeper.id, dupKeeper.status);
+          continue; // 同一轮调度立刻领下一个不同地址，不空闲
         }
-        // 原子领取：只有抢到租约的机器能下，另一台同时调度也抢不到
+        // 原子领取：只有抢到租约的机器能下；领取条件同时带防重复守卫——
+        // 库里已有同 hash/同 link 的更早任务或完成版时，这行领不到（防两线同时领重复行）。
         const prisma = getPrisma();
         if (prisma) {
           const claimed = await prisma.$executeRawUnsafe(
-            `UPDATE offline_tasks SET status='downloading', worker_id=$2, assigned_worker=$2,
+            `UPDATE offline_tasks AS o SET status='downloading', worker_id=$2, assigned_worker=$2,
                lease_until=NOW()+($3::int * INTERVAL '1 millisecond'), heartbeat_at=NOW(),
                error='排队结束，开始下载…', updated_at=NOW()
-             WHERE id=$1 AND status='queued'
-               AND (lease_until IS NULL OR lease_until < NOW() OR worker_id=$2)`,
+             WHERE o.id=$1 AND o.status='queued'
+               AND (o.lease_until IS NULL OR o.lease_until < NOW() OR o.worker_id=$2)
+               AND NOT EXISTS (
+                 SELECT 1 FROM offline_tasks d
+                 WHERE d.id<>o.id
+                   AND d.status IN ('done','queued','downloading','uploading','paused')
+                   AND ((COALESCE(o.hash,'')<>'' AND lower(COALESCE(d.hash,''))=lower(o.hash))
+                        OR d.link=o.link)
+                   AND (d.status='done' OR d.created_at<o.created_at
+                        OR (d.created_at=o.created_at AND d.id<o.id)))`,
             next.id, WORKER_ID, LEASE_MS).catch(() => 0);
-          if (!Number(claimed)) continue;
+          if (!Number(claimed)) {
+            attemptedClaim.add(next.id);
+            // 领不到可能是被防重复守卫拦下：确认有 keeper 就删掉这个重复行，
+            // 否则它还留在 queued，下一轮还会选它、死循环堵队列。
+            const keeper = await findDuplicateKeeper(next).catch(() => null);
+            if (keeper) {
+              cooldownUntil.delete(next.id);
+              try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
+              await taskStore.remove(next.id);
+              noteDedupe(next, keeper, 'claim-guard');
+              console.log('领取去重（原子守卫）：已剔除重复排队任务', next.name, '保留:', keeper.name || keeper.id, keeper.status);
+            }
+            continue;
+          }
         }
         activeTasks.add(next.id);
         activeTaskInfo.set(next.id, { ...next });
         if (isHeavyStreamTask(next)) activeStreamTasks.add(next.id);
+        // 领取后、启动引擎前复检：两线同瞬间领了两个重复行时，后到线在这里
+        // 看到更早的 keeper，立刻删行释放名额并领下一个，引擎根本不启动。
+        const postKeeper = await findDuplicateKeeper(next).catch(() => null);
+        if (postKeeper) {
+          activeStreamTasks.delete(next.id); activeTaskInfo.delete(next.id); activeTasks.delete(next.id);
+          cooldownUntil.delete(next.id);
+          try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
+          await taskStore.remove(next.id);
+          noteDedupe(next, postKeeper, 'post-claim');
+          console.log('领取后去重：后到线剔除重复任务', next.name, '保留:', postKeeper.name || postKeeper.id, postKeeper.status);
+          continue;
+        }
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading'; next.workerId = WORKER_ID;
@@ -2715,11 +2823,27 @@ module.exports = function createOffline(deps) {
   async function reconcileActiveTasks() {
     for (const id of [...activeTasks]) {
       let cur;
-      try { cur = await taskStore.get(id); } catch { continue; } // 账本暂时连不上：这轮不动，别误杀正在下的
+      try { cur = await taskStore.getLight(id); } catch { continue; } // 账本暂时连不上：这轮不动，别误杀正在下的
       if (!cur || ['paused', 'cancelled', 'done', 'failed'].includes(cur.status)) {
         await stopTask(cur || activeTaskInfo.get(id) || { id }).catch(() => {});
         if (!cur) fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true });
         releaseTask(id);
+        continue;
+      }
+      // 已同时下载同地址的竞态兜底（重要指令）：本机是后到重复行时，
+      // 立刻停引擎删行释放名额，releaseTask 紧接着调度下一个不同地址。
+      // 对账 10 秒一轮 + 轻量 hash 查询，最多约 10 秒发现，不烧账本流量。
+      if (['downloading', 'uploading', 'queued'].includes(cur.status)) {
+        const keeper = await findDuplicateKeeper(cur).catch(() => null);
+        if (keeper) {
+          await stopTask(cur).catch(() => {});
+          cooldownUntil.delete(id);
+          try { fs.rmSync(path.join(INCOMING, id), { recursive: true, force: true }); } catch {}
+          await taskStore.remove(id);
+          noteDedupe(cur, keeper, 'reconcile');
+          console.log('对账去重：后到线停引擎剔除重复任务', cur.name, '保留:', keeper.name || keeper.id, keeper.status);
+          releaseTask(id);
+        }
       }
     }
   }
@@ -2779,7 +2903,7 @@ module.exports = function createOffline(deps) {
                AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => {});
         }
       } catch {}
-    }, 30000).unref?.();
+    }, 10000).unref?.(); // 10秒对账：重复行被删/同地址后到线尽快停引擎领下一个（轻量查询）
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 30000);
@@ -2944,7 +3068,7 @@ module.exports = function createOffline(deps) {
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
-      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0,
+      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, lastDedupe: state.lastDedupe || null,
       notifyBacklog: state.notifyBacklog || { pending: 0, oldestMin: 0, lastSweepAt: null, lastSent: 0 },
       // 本机实际在干的任务（不露文件名/地址）：kind/状态/进度/已转存/年龄，看得出谁在偷懒
       activeDetails: [...activeTasks].map(id => { const t = activeTaskInfo.get(id) || {};
@@ -2959,6 +3083,6 @@ module.exports = function createOffline(deps) {
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
+      taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil } };
 };
