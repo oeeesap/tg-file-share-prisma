@@ -158,4 +158,8 @@ const tvEmpty = tvPage({ channels: [], proxyToken: '', lines: [], logo: 'data:,'
 assert(tvEmpty.includes('频道没取到') && tvEmpty.includes('电视直播'), 'tv empty state ok');
 for (const k of ['华语频道','电影频道','音乐频道','catOf','hdScore','tv-hero','华语优先'])
   assert(tvHtml.includes(k), 'tv sort missing: ' + k);
+// 台标 + 折叠式列表（2026-12-19）：真实 logo 优先、首字徽章兜底、分组折叠记住状态
+for (const k of ['chlogo', 'badgeText', 'badgeHue', 'grpsec', 'grphead', 'grpbody',
+  'tv-open-groups', 'openGroups', '个频道', 'aria-expanded', '正在播放 '])
+  assert(tvHtml.includes(k), 'tv logo/fold missing: ' + k);
 console.log('TV_PAGE_TEST_PASS');

@@ -81,7 +81,20 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 .chcard{display:flex;flex-direction:column;gap:3px;text-align:left;padding:13px 14px;border-radius:14px;border:1px solid rgba(140,190,255,.28);background:rgba(2,20,45,.5);color:#eaf2ff;cursor:pointer;font-size:15px}
 .chcard small{color:#9db8d6;font-size:12px}
-.chcard img{height:24px;object-fit:contain;align-self:flex-start}
+.chcard{flex-direction:row;align-items:center;gap:11px}
+.chlogo{flex:0 0 auto;width:46px;height:46px;border-radius:12px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:rgba(255,255,255,.92);border:1px solid rgba(140,190,255,.4)}
+.chlogo img{width:100%;height:100%;object-fit:contain;padding:4px}
+.chlogo.badge{color:#fff;font-weight:800;font-size:16px;letter-spacing:.02em;text-shadow:0 1px 3px rgba(0,0,0,.45);border-color:rgba(186,230,253,.5)}
+.chtext{display:flex;flex-direction:column;gap:3px;min-width:0}
+.chtext span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.grpsec{margin:0 0 12px;border:1px solid rgba(140,190,255,.25);border-radius:16px;background:rgba(2,16,36,.45);overflow:hidden}
+.grphead{width:100%;display:flex;align-items:center;gap:10px;padding:14px 16px;background:linear-gradient(92deg,rgba(10,31,68,.9),rgba(8,74,140,.55));border:0;color:#fff;font-size:16.5px;font-weight:800;cursor:pointer;text-align:left}
+.grphead .cnt{font-size:12.5px;font-weight:600;color:#bcd4ff;background:rgba(56,189,248,.18);border:1px solid rgba(125,211,252,.45);padding:2px 9px;border-radius:999px}
+.grphead .chev{margin-left:auto;transition:transform .25s ease;color:#7cc4ff}
+.grpsec.open .grphead .chev{transform:rotate(180deg)}
+.grphead .nowtag{font-size:12px;font-weight:700;color:#fde68a}
+.grpbody{display:none;padding:12px}
+.grpsec.open .grpbody{display:block}
 .tv-hero{display:flex;align-items:center;gap:14px;margin:18px 2px 4px;padding:16px 18px;border-radius:18px;border:1px solid rgba(125,211,252,.45);background:linear-gradient(115deg,rgba(10,31,68,.95),rgba(8,74,140,.75) 55%,rgba(30,27,120,.8));box-shadow:0 14px 36px rgba(2,32,71,.5)}
 .tv-hero .big{font-size:34px}.tv-hero h2{margin:0;font-size:22px;letter-spacing:.04em}
 .tv-hero p{margin:3px 0 0;color:#bcd4ff;font-size:13px}
@@ -94,11 +107,11 @@ body{overflow-x:hidden}.topbar{display:none}
 .wrap{max-width:none;padding:0 0 calc(36px + env(safe-area-inset-bottom))}
 .vwrap{border-radius:0;border-left:0;border-right:0;border-top:0;overflow:visible;position:relative;left:calc(-1*env(safe-area-inset-left,0px));width:calc(100dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));aspect-ratio:auto;height:100vh;height:100dvh}
 .vwrap .video-js{width:100%;height:100vh;height:100dvh}
-h1,.meta,#perr,.bar,.func-head,.func-panel,.tv-tools,#grpBar,.chgrid{margin-left:calc(14px + env(safe-area-inset-left));margin-right:calc(14px + env(safe-area-inset-right))}
+h1,.meta,#perr,.bar,.func-head,.func-panel,.tv-tools,#chSecs{margin-left:calc(14px + env(safe-area-inset-left));margin-right:calc(14px + env(safe-area-inset-right))}
 }
 ${fsCss}
 ${fxCss}
-@media(max-width:560px){.wrap{padding:8px 0 40px}.vwrap{border-radius:0;border-left:0;border-right:0}h1,.meta,#perr,.bar,.func-head,.func-panel,.tv-tools,#grpBar,.chgrid{margin-left:12px;margin-right:12px}.menu{display:none}.chgrid{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}}
+@media(max-width:560px){.wrap{padding:8px 0 40px}.vwrap{border-radius:0;border-left:0;border-right:0}h1,.meta,#perr,.bar,.func-head,.func-panel,.tv-tools,#chSecs{margin-left:12px;margin-right:12px}.menu{display:none}.chgrid{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}}
 h1,.meta,.func-head,.func-panel,.topbar{transition:opacity .45s ease}
 @media(orientation:portrait){
 body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show-ui) .meta,body.is-playing.allow-hide:not(.show-ui) .func-head,body.is-playing.allow-hide:not(.show-ui) .func-panel,body.is-playing.allow-hide:not(.show-ui) .topbar{opacity:0;visibility:hidden;pointer-events:none}
@@ -132,8 +145,7 @@ ${fxBarHtml}
 <label><input type="checkbox" id="favOnly"> 只看收藏</label>
 <span class="lab" id="chCount" style="color:#9db8d6;font-size:13px"></span>
 </div>
-<div id="grpBar"></div>
-<div class="chgrid" id="chGrid"></div>
+<div id="chSecs"></div>
 <p class="meta" style="margin-top:18px">频道与旧版电视台同一份列表（源站维护），这里是新版播放器；切台、切线路不刷新页面。</p>
 </main>
 <script src="/vendor/video.min.js"></script>
@@ -241,32 +253,74 @@ function hdScore(c){
   });
 })();
 var groups=[]; CHANNELS.forEach(function(c){var g=catOf(c);if(groups.indexOf(g)<0)groups.push(g);});
-function renderGroups(){
-  var bar=$('grpBar');bar.innerHTML='';
-  [''].concat(groups).forEach(function(g){
-    var b=document.createElement('button');b.className='chip'+(g===curGroup?' on':'');
-    b.textContent=g||'全部';
-    b.onclick=function(){curGroup=g;renderGroups();renderChannels();};
-    bar.appendChild(b);
-  });
+// 台标：频道自带 logo 优先（真实台标），加载失败/没有则首字徽章兜底，绝不破图。
+function badgeText(c){
+  var n=(c.name||'?').replace(/^(CGTN|BBC|DW|NHK|CNA|AMC|Sony|Vevo|Stingray|Trace|Qello|Qwest|Hallmark|Reuters|Bloomberg|France|Kartoon|Moonbug|MagellanTV|History|Tennis|FUEL|LiveNOW|NBC|GB|CBC|Scripps|beIN|Runtime|FilmRise|GREAT|Maverick|MyTime|Popcorn|Scares|ScreamIN|Cine|Now|China|Discovering|Close-Up|TV)\b.*/i,'$1');
+  var zh=n.match(/[\u4e00-\u9fff]{1,2}/);
+  if(zh&&!/^[A-Za-z]/.test(n))return zh[0];
+  var words=n.replace(/[^A-Za-z0-9 ]/g,' ').split(/\s+/).filter(Boolean);
+  if(words.length===1)return words[0].slice(0,3).toUpperCase();
+  return (words[0][0]+words[1][0]).toUpperCase();
 }
+function badgeHue(c){var h=0,t=c.name||'';for(var i=0;i<t.length;i++)h=(h*31+t.charCodeAt(i))%1000;return 195+(h%95);}
+function logoHtml(c){
+  var hue=badgeHue(c);
+  var badge='<span class="chlogo badge" style="background:linear-gradient(140deg,hsl('+hue+',72%,42%),hsl('+((hue+45)%360)+',78%,30%))">'+escH(badgeText(c))+'</span>';
+  if(!c.logo)return badge;
+  return '<span class="chlogo"><img src="'+escH(c.logo)+'" alt="" loading="lazy" '
+    +'onerror="this.parentNode.outerHTML=this.dataset.badge" data-badge="'+escH(badge)+'"></span>';
+}
+// 折叠式分组列表：点标题展开/收起，记住展开状态；默认展开华语组
+// （或上次播放频道所在组）。正在播放四圆点全页只在顶栏一处，这里只高亮卡片+标题标注。
+var openGroups=null;
+try{openGroups=JSON.parse(localStorage.getItem('tv-open-groups')||'null');}catch(e){}
+if(!Array.isArray(openGroups)){
+  openGroups=[groups.indexOf('华语频道')>=0?'华语频道':groups[0]].filter(Boolean);
+  try{var lastId=localStorage.getItem('tv-last-channel');
+    var lastCh=CHANNELS.find(function(c){return c.id===lastId;});
+    if(lastCh&&openGroups.indexOf(catOf(lastCh))<0)openGroups.push(catOf(lastCh));}catch(e){}
+}
+function saveOpen(){try{localStorage.setItem('tv-open-groups',JSON.stringify(openGroups));}catch(e){}}
 function renderChannels(){
   var q=$('q').value.trim().toLowerCase(),fav=$('favOnly').checked;
-  var rows=CHANNELS.filter(function(c){
-    return (!q||c.name.toLowerCase().indexOf(q)>=0)&&(!curGroup||catOf(c)===curGroup)&&(!fav||c.favorite);});
-  $('chCount').textContent=rows.length+' 个频道';
-  $('chGrid').innerHTML=rows.map(function(c){
-    return '<button type="button" class="chcard'+(current&&current.id===c.id?' on':'')+'" data-id="'+escH(c.id)+'">'
-      +(c.logo?'<img src="'+escH(c.logo)+'" alt="" loading="lazy" onerror="this.remove()">':'')
-      +'<span>'+(c.favorite?'⭐ ':'')+escH(c.name)+'</span><small>'+escH(catOf(c))+' · '+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></button>';
-  }).join('')||'<div class="empty">没有频道。频道在旧版电视台维护，维护完刷新这里就有。</div>';
-  $('chGrid').querySelectorAll('.chcard').forEach(function(el){
+  var searching=!!q||fav;
+  var total=0,html='';
+  groups.forEach(function(g){
+    var rows=CHANNELS.filter(function(c){
+      return catOf(c)===g&&(!q||c.name.toLowerCase().indexOf(q)>=0)&&(!fav||c.favorite);});
+    if(!rows.length)return;
+    total+=rows.length;
+    var open=searching||openGroups.indexOf(g)>=0;
+    var hasCurrent=current&&catOf(current)===g;
+    html+='<section class="grpsec'+(open?' open':'')+'" data-group="'+escH(g)+'">'
+      +'<button type="button" class="grphead" aria-expanded="'+(open?'true':'false')+'">'
+      +'<span>'+escH(g)+'</span><span class="cnt">'+rows.length+' 个频道</span>'
+      +(hasCurrent?'<span class="nowtag">▶ 正在播放 '+escH(current.name)+'</span>':'')
+      +'<span class="chev">▾</span></button>'
+      +'<div class="grpbody"><div class="chgrid">'
+      +rows.map(function(c){
+        return '<button type="button" class="chcard'+(current&&current.id===c.id?' on':'')+'" data-id="'+escH(c.id)+'">'
+          +logoHtml(c)
+          +'<span class="chtext"><span>'+(c.favorite?'⭐ ':'')+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span></button>';
+      }).join('')
+      +'</div></div></section>';
+  });
+  $('chCount').textContent=total+' 个频道';
+  $('chSecs').innerHTML=html||'<div class="empty">没有频道。频道在旧版电视台维护，维护完刷新这里就有。</div>';
+  $('chSecs').querySelectorAll('.grphead').forEach(function(el){
+    el.onclick=function(){
+      var g=el.parentNode.dataset.group,i=openGroups.indexOf(g);
+      if(i>=0)openGroups.splice(i,1);else openGroups.push(g);
+      saveOpen();renderChannels();
+    };
+  });
+  $('chSecs').querySelectorAll('.chcard').forEach(function(el){
     el.onclick=function(){var c=CHANNELS.find(function(x){return x.id===el.dataset.id;});if(c)play(c);};
   });
 }
 $('q').addEventListener('input',renderChannels);
 $('favOnly').addEventListener('change',renderChannels);
-renderGroups(); renderChannels();
+renderChannels();
 // ---- 取流方式（同旧版：preferDirect 默认直连，其余代理；失败自动互切一次）----
 var userMode='proxy';
 try{userMode=localStorage.getItem('tv-mode')||'proxy';}catch(e){}
@@ -292,6 +346,7 @@ function play(c,mode,tried){
   $('nowTitle').textContent='📡 '+c.name;
   $('nowMeta').textContent=c.group+' · 电视直播 · '+(mode==='direct'?'手机直连':((LINES[lineIdx]?LINES[lineIdx].name:'')+'线路代理'))+' · 加载中…';
   $('nowplaytxt').textContent='正在播放 · '+c.name;
+  if(openGroups.indexOf(catOf(c))<0){openGroups.push(catOf(c));saveOpen();}
   renderChannels();
   var src=mode==='proxy'?proxySrc(c.url):c.url;
   var v=tech();
