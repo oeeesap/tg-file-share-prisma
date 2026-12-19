@@ -822,21 +822,28 @@ const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const BACKUP_INTERVAL_MS = Math.max(1, Number(process.env.LEDGER_BACKUP_HOURS || 12)) * 3600000;
 const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null,
   lastFile: cfg.ledgerBackupLastFile || null, lastCounts: cfg.ledgerBackupCounts || null,
-  lastError: '', channelOk: null };
+  lastError: '', channelOk: null, channels: null };
 async function sendBackupToChannel(buf, name, caption) {
-  const targets = [BACKUP_CHAT_ID, STORAGE_CHAT_ID].filter((v, i, a) => v && a.indexOf(v) === i);
-  for (const chatId of targets) {
-    const fd = new FormData();
-    fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
-    fd.append('caption', caption);
-    fd.append('document', new Blob([buf], { type: 'application/octet-stream' }), name);
-    const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
-      { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) }).catch(() => null);
-    const j = r ? await r.json().catch(() => null) : null;
-    if (j?.ok) return String(chatId);
-    console.error('账本备份发频道失败', chatId, j?.description || r?.status || '无响应');
+  // 主频道+备份频道各发一份，防任一频道被冻结；一边失败不影响另一边
+  const targets = [
+    { key: 'primary', chatId: STORAGE_CHAT_ID },
+    { key: 'backup', chatId: BACKUP_CHAT_ID },
+  ].filter((t, i, a) => t.chatId && a.findIndex(x => String(x.chatId) === String(t.chatId)) === i);
+  const result = { primary: null, backup: null };
+  for (const { key, chatId } of targets) {
+    try {
+      const fd = new FormData();
+      fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
+      fd.append('caption', caption);
+      fd.append('document', new Blob([buf], { type: 'application/octet-stream' }), name);
+      const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
+        { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) }).catch(() => null);
+      const j = r ? await r.json().catch(() => null) : null;
+      result[key] = !!j?.ok;
+      if (!j?.ok) console.error('账本备份发频道失败', key, j?.description || r?.status || '无响应');
+    } catch (e) { result[key] = false; console.error('账本备份发频道失败', key, e.message); }
   }
-  return null;
+  return result;
 }
 async function runLedgerBackup(reason = 'manual') {
   if (backupState.running) return { ok: false, error: '账本备份正在跑，等它跑完' };
@@ -860,18 +867,20 @@ async function runLedgerBackup(reason = 'manual') {
     for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 14))
       fs.unlinkSync(path.join(BACKUP_DIR, old));
     const countsText = `文件记录 ${data.counts.FileShare} · 离线任务 ${data.counts.offline_tasks} · 转码档 ${data.counts.file_variants} · 电视台 ${data.counts.tv_channels}`;
-    let channelOk = null;
+    let channels = null;
     if (BOT_TOKEN && (BACKUP_CHAT_ID || STORAGE_CHAT_ID))
-      channelOk = await sendBackupToChannel(buf, name,
-        `🗄️ 账本备份 ${name}\n${countsText}\n这是 Prisma 账本的加密备份（管理密码加密）。Prisma 出事时在 /setup 上传这个文件恢复。别删、别开自动删除。管理密码忘了这份备份解不开。`);
+      channels = await sendBackupToChannel(buf, name,
+        `🗄️ 账本备份 ${name}\n${countsText}\n这是账本的加密备份（管理密码加密），主/备份频道各一份。账本出事时在 /setup 上传这个文件恢复。别删、别开自动删除。管理密码忘了这份备份解不开。`);
+    const channelOk = !!(channels && (channels.primary || channels.backup));
     backupState.lastOkAt = new Date().toISOString(); backupState.lastFile = name;
-    backupState.lastCounts = data.counts; backupState.lastError = ''; backupState.channelOk = !!channelOk;
+    backupState.lastCounts = data.counts; backupState.lastError = ''; backupState.channelOk = channelOk;
+    backupState.channels = channels;
     cfg.ledgerBackupLastOkAt = backupState.lastOkAt; cfg.ledgerBackupLastFile = name;
     cfg.ledgerBackupCounts = data.counts; try { saveCfg(); } catch {}
-    console.log(`账本备份(${reason}) ${name} ${countsText} channel=${channelOk || '未发'}`);
+    console.log(`账本备份(${reason}) ${name} ${countsText} primary=${channels?.primary} backup=${channels?.backup}`);
     if (reason !== 'manual' && notifyChatId())
-      tgSend(notifyChatId(), `🗄️ 账本备份完成：${name}\n${countsText}\n已存持久卷${channelOk ? '并发送到' + (String(channelOk) === String(BACKUP_CHAT_ID) ? '备份频道' : '主存档频道') : '（频道没发上，下次自动重试）'}。Prisma 出事时在 /setup 上传备份文件恢复。`).catch(() => {});
-    return { ok: true, file: name, counts: data.counts, size: buf.length, channelOk: !!channelOk };
+      tgSend(notifyChatId(), `🗄️ 账本备份完成：${name}\n${countsText}\n已存持久卷，主频道${channels?.primary ? '✅' : '❌'} 备份频道${channels?.backup ? '✅' : '❌'}。账本出事时在 /setup 上传备份文件恢复。`).catch(() => {});
+    return { ok: true, file: name, counts: data.counts, size: buf.length, channelOk, channels };
   } catch (e) {
     backupState.lastError = e.message;
     console.error('账本备份失败:', e.message);
@@ -2401,7 +2410,7 @@ app.get('/health', async (req, res) => {
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     traffic: traffic.sample(),
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
-      counts: backupState.lastCounts, channelOk: backupState.channelOk,
+      counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
       running: backupState.running, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
     transcode: transcode.health(),
     webhookHost: webhookBoundHost || cfg.publicHost || null,
