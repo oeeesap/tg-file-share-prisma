@@ -3,6 +3,7 @@
 * 纯逻辑（片名清洗/分类/渲染）独立成模块，方便 scripts/movie-site-test.js 测。
 * 封面由 server.js 用 ffmpeg 从源站 /p/ 抽帧缓存，失败时这里给渐变占位。 */
 
+const dwBadge = wkr => wkr==='sin'?'<span class="dwbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':wkr==='vps-us'?'<span class="dwbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':wkr==='was'?'<span class="dwbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
 const EPISODE_RE = /(?:\bS\d{1,2}E\d{1,3}\b|第\s*\d{1,4}\s*[集话回]|\bEP?\d{1,4}\b|Season\s*\d+|全\d+集)/i;
 
 function classify(fileName) {
@@ -199,7 +200,7 @@ ${w.quality? `<span class="qbadge">${esc(w.quality)}</span>`: ''}
 ${w.cat === 'series' && w.episodeCount? `<span class="epbadge">${w.episodeCount} 集</span>`: ''}
 <span class="pbar2" data-prog="${esc(i.code)}" hidden><i></i></span></span>
 <span class="ptitle">${esc(w.title)}</span>
-<span class="pmeta">${[w.year, rating, (meta && meta.genres || []).slice(0,2).join('/')].filter(Boolean).join(' · ') || '&nbsp;'}</span></a>`; };
+<span class="pmeta">${[w.year, rating, (meta && meta.genres || []).slice(0,2).join('/')].filter(Boolean).join(' · ') || '&nbsp;'}</span>${dwBadge(i.downloadWorker)}</a>`; };
 
 const row = (title, sub, list) => list.length? `<section class="rowsec">
 <div class="rowhead"><h2>${title}</h2><small>${sub}</small></div>
@@ -315,6 +316,11 @@ a{color:#7cc4ff;text-decoration:none}
 .ph-title.sm{font-size:11px;inset:auto 6px 6px}
 .qbadge,.epbadge{position:absolute;top:8px;font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(2,12,27,.72);color:#7dd3fc;border:1px solid rgba(125,211,252,.5);z-index:2}
 .qbadge{left:8px}.epbadge{right:8px;color:#fcd34d;border-color:rgba(252,211,77,.5)}
+.dwbadge{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;margin-top:4px;border-radius:999px;font-size:10.5px;font-weight:700;white-space:nowrap}
+.dwbadge img{width:15px;height:10px;object-fit:cover;border-radius:2px}
+.dwbadge.was{color:#dbeafe;background:rgba(37,99,235,.35);border:1px solid rgba(147,197,253,.55)}
+.dwbadge.sin{color:#dcfce7;background:rgba(22,163,74,.35);border:1px solid rgba(134,239,172,.55)}
+.dwbadge.vps{color:#f3e8ff;background:rgba(147,51,234,.35);border:1px solid rgba(216,180,254,.55)}
 .pbar2{position:absolute;left:0;right:0;bottom:0;height:5px;background:rgba(2,12,27,.65);z-index:2}
 .pbar2 i{display:block;height:100%;background:#38bdf8}
 .ptitle{display:block;margin-top:9px;font-size:14.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -471,6 +477,11 @@ h2{font-size:20px;margin:30px 0 14px}
 .ep small{color:#9db8d6;font-weight:400}
 .ver{display:flex;flex-direction:column;gap:2px;padding:11px 14px;border-radius:12px;border:1px solid rgba(140,190,255,.22);background:rgba(255,255,255,.04);color:#eaf2ff;margin-bottom:9px}
 .ver small{color:#9db8d6;word-break:break-all}
+.dwbadge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+.dwbadge img{width:15px;height:10px;object-fit:cover;border-radius:2px}
+.dwbadge.was{color:#dbeafe;background:rgba(37,99,235,.35);border:1px solid rgba(147,197,253,.55)}
+.dwbadge.sin{color:#dcfce7;background:rgba(22,163,74,.35);border:1px solid rgba(134,239,172,.55)}
+.dwbadge.vps{color:#f3e8ff;background:rgba(147,51,234,.35);border:1px solid rgba(216,180,254,.55)}
 .fix{margin-top:34px;padding:18px;border-radius:16px;border:1px dashed rgba(140,190,255,.35)}
 .fix input{padding:10px 13px;border-radius:10px;border:1px solid rgba(140,190,255,.35);background:rgba(2,12,27,.55);color:#fff;font-size:14px;margin-right:8px}
 .fix button{padding:10px 18px;border:0;border-radius:999px;background:rgba(56,189,248,.25);color:#eaf2ff;cursor:pointer;font-weight:700}
@@ -491,6 +502,7 @@ h2{font-size:20px;margin:30px 0 14px}
 <div class="hero-shade"></div><div class="hero-in">
 <h1>${esc(w.title)}</h1>
 <div class="meta">${[w.year, w.quality, meta && meta.rating ? '★ ' + meta.rating : '', (meta && meta.genres || []).join(' / '), w.cat === 'series' ? w.episodeCount + ' 集' : ''].filter(Boolean).map(esc).join(' · ')}</div>
+${p && p.downloadWorker ? `<div style="margin:6px 0">${dwBadge(p.downloadWorker)}</div>` : ''}
 ${meta && meta.overview ? `<p class="overview">${esc(meta.overview)}</p>` : ''}
 ${meta && meta.cast && meta.cast.length ? `<p class="cast">主演：${esc(meta.cast.join(' / '))}</p>` : ''}
 <a class="btn" href="/watch/${esc(p.code)}">▶ ${w.cat === 'series' ? '播放最新集' : '立即播放'}</a>

@@ -445,7 +445,7 @@ episode: parsed.episode, season: parsed.season, episodeLabel: parsed.episodeLabe
 cat: parsed.cat, ext: parsed.ext, codec: parsed.codec,
 kind: helpers.mediaKind(r.fileName, r.mimeType),
 sizeBytes: Number(r.sizeBytes || 0), sizeLabel: helpers.fmtSize(r.sizeBytes),
-uniqueId: r.telegramFileUniqueId || '', createdAt: r.createdAt,
+uniqueId: r.telegramFileUniqueId || '', createdAt: r.createdAt, downloadWorker: r.downloadWorker || null,
 meta, workKey: workKeyOf({...parsed, title}),
 autoQuality: pickQuality({...parsed, fileName: r.fileName}),
 };

@@ -24,6 +24,8 @@ model FileShare {
   caption              String?
   /// 分片记录 JSON：[{fileId,chatId,messageId,size}]，网页分片上传突破电报 20MB 下载限制
   chunks               String?
+  /// 下载线路标记：was 华盛顿 / sin 新加坡 / vps-us 美国VPS（账本持久化）
+  downloadWorker       String?
   downloads            Int       @default(0)
   isPublic             Boolean   @default(true)
   expiresAt            DateTime?

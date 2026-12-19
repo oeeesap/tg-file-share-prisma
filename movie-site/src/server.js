@@ -180,7 +180,7 @@ async function listRows() {
   if (cache.rows && Date.now() - cache.at < 60000) return cache;
   try {
     const { rows } = await getPool().query(
-      'SELECT "shortCode","fileName","mimeType","sizeBytes","createdAt","expiresAt","telegramFileUniqueId" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 500');
+      'SELECT "shortCode","fileName","mimeType","sizeBytes","createdAt","expiresAt","telegramFileUniqueId","downloadWorker" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 500');
     cache = { at: Date.now(), rows, err: '' };
     dbDiag = { rows: rows.length, errKind: '', at: Date.now() };
   } catch (e) {

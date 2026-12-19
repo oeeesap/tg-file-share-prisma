@@ -377,7 +377,7 @@ function triggerMovieRefresh() {
 }
 const SHARE_LIST_SELECT = { id: true, shortCode: true, fileName: true, mimeType: true, sizeBytes: true,
   telegramFileId: true, telegramFileUniqueId: true, chatId: true, messageId: true, uploaderId: true,
-  caption: true, downloads: true, isPublic: true, expiresAt: true, createdAt: true, updatedAt: true }; // 不含 chunks 分片JSON（流量大头）
+  caption: true, downloads: true, isPublic: true, expiresAt: true, createdAt: true, updatedAt: true, downloadWorker: true }; // 不含 chunks 分片JSON（流量大头）
 const mem = new Map();
 const store = {
   async create(data) {
@@ -617,7 +617,7 @@ function parseChunks(row) {
   catch { return null; }
 }
 let onShareSaved = null; // 转码模块挂钩：视频下好/上传后后台排队生成 720/480
-async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks }) {
+async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks, downloadWorker }) {
   if (!file?.fileId) throw new Error('没拿到电报文件 id，换个文件再试');
   const ext = EXT_BY_MIME[file.mimeType] || 'bin';
   // 入库幂等：同一电报文件重试入库直接返回已有行，不再建重复分享
@@ -637,6 +637,7 @@ async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks 
         messageId: messageId ?? null,
         uploaderId: uploaderId != null ? String(uploaderId) : null,
         caption: caption || null,
+        downloadWorker: downloadWorker || null, // 哪条线路下的：was/sin/vps-us
         chunks: chunks?.length ? JSON.stringify(chunks) : null,
       });
       // 钩子在 worker 模式下不转码、可能不返回 Promise：必须包一层，
@@ -1485,7 +1486,8 @@ app.get('/', requireAuthPage, async (req, res) => {
     async function loadRecent(){try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
       if(!Array.isArray(rows))return;
       $('recentCnt').textContent=rows.length;
-      $('recentList').innerHTML=rows.slice(0,30).map(x=>'<div class="row"><div><a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
+      const dwb=w=>w==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':w==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':w==='was'?'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
+      $('recentList').innerHTML=rows.slice(0,30).map(x=>'<div class="row"><div>'+dwb(x.downloadWorker)+'<a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
         +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads
         +(x.createdAt?' · '+new Date(x.createdAt).toLocaleString('zh-CN'):'')
         +'</small></div><a class="btn" href="/d/'+x.code+'">下载</a></div>').join('')
@@ -2359,7 +2361,7 @@ app.all('/p/:code', async (req, res) => {
 
 app.get('/api/files', requireAuthApi, async (req, res) => {
   const rows = await store.list(200).catch(() => []);
-  res.json(rows.map(r => ({ code: r.shortCode, name: r.fileName, size: r.sizeBytes?.toString() ?? null, downloads: r.downloads, url: shareUrl(r.shortCode, req), createdAt: r.createdAt })));
+  res.json(rows.map(r => ({ code: r.shortCode, name: r.fileName, size: r.sizeBytes?.toString() ?? null, downloads: r.downloads, url: shareUrl(r.shortCode, req), createdAt: r.createdAt, downloadWorker: r.downloadWorker || null })));
 });
 
 app.delete('/api/files/:code', async (req, res) => {
@@ -3196,6 +3198,7 @@ async function ensureTables() {
       "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       CONSTRAINT "FileShare_pkey" PRIMARY KEY ("id"))`);
     await prisma.$executeRawUnsafe('ALTER TABLE "FileShare" ADD COLUMN IF NOT EXISTS "chunks" TEXT');
+    await prisma.$executeRawUnsafe('ALTER TABLE "FileShare" ADD COLUMN IF NOT EXISTS "downloadWorker" TEXT');
     await prisma.$executeRawUnsafe('CREATE UNIQUE INDEX IF NOT EXISTS "FileShare_shortCode_key" ON "FileShare"("shortCode")');
     await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "FileShare_createdAt_idx" ON "FileShare"("createdAt")');
     await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "FileShare_uploaderId_idx" ON "FileShare"("uploaderId")');
@@ -3211,6 +3214,10 @@ async function ensureTables() {
       'assigned_worker TEXT DEFAULT \'\'', 'worker_id TEXT DEFAULT \'\'',
       'lease_until TIMESTAMP(3)', 'heartbeat_at TIMESTAMP(3)'])
       await prisma.$executeRawUnsafe(`ALTER TABLE offline_tasks ADD COLUMN IF NOT EXISTS ${col}`);
+    // 旧文件回填下载线路标记：按已完成任务的 share_code 对应 worker
+    await prisma.$executeRawUnsafe(`UPDATE "FileShare" f SET "downloadWorker" = COALESCE(NULLIF(t.worker_id,''), NULLIF(t.assigned_worker,''))
+      FROM offline_tasks t WHERE t.share_code = f."shortCode" AND f."downloadWorker" IS NULL
+      AND COALESCE(NULLIF(t.worker_id,''), NULLIF(t.assigned_worker,'')) IS NOT NULL`).catch(() => {});
     await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS app_workers (
       worker_id TEXT PRIMARY KEY, mode TEXT DEFAULT '', active INTEGER DEFAULT 0,
       heartbeat_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
