@@ -154,7 +154,7 @@ const card = w => { const i = w.primary || w; const meta = w.meta || i.meta || n
 const rating = meta && meta.rating ? '★ ' + meta.rating : '';
 return `<a class="poster" data-fcat="${esc(workCategory(w))}" data-fgenre="${esc(normGenres(meta).join(','))}" data-fregion="${esc(workRegions(w).join(','))}" data-fyear="${esc(workYearBucket(w))}" href="/detail/${esc(w.id)}" title="${esc(w.title)}">
 <span class="ph"><span class="ph-title">${esc(w.title)}</span>
-<img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=2" onerror="this.remove()">
+<img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=2&s=card" onerror="this.remove()">
 ${w.quality? `<span class="qbadge">${esc(w.quality)}</span>`: ''}
 ${w.cat === 'series' && w.episodeCount? `<span class="epbadge">${w.episodeCount} 集</span>`: ''}
 <span class="pbar2" data-prog="${esc(i.code)}" hidden><i></i></span></span>
@@ -190,7 +190,7 @@ const recent = items.slice(0, 6);
 const recentHtml =!searching && cat === 'home' && recent.length? `<section class="rowsec">
 <div class="rowhead"><h2>最近下载完成</h2><small>共 ${items.length} 个文件 · 下载完自动上架</small></div>
 <div class="recent">${recent.map(i => `<a class="ritem" href="/watch/${esc(i.code)}">
-<span class="rthumb"><span class="ph-title sm">${esc(i.title)}</span>${i.kind === 'video'? `<img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=2" onerror="this.remove()">`: ''}</span>
+<span class="rthumb"><span class="ph-title sm">${esc(i.title)}</span>${i.kind === 'video'? `<img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=2&s=card" onerror="this.remove()">`: ''}</span>
 <span class="rinfo"><b>${esc(i.title)}</b><small>${esc(i.sizeLabel)} · ${esc(fmtDate(i.createdAt))}</small></span>
 <span class="done">✓ 已完成</span></a>`).join('')}</div></section>`: '';
 
@@ -260,7 +260,7 @@ a{color:#7cc4ff;text-decoration:none}
 .continue small{color:#cfe6ff}
 .cbar{height:6px;border-radius:99px;background:rgba(140,190,255,.25);overflow:hidden;margin-top:6px}
 .cbar i{display:block;height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8);border-radius:99px}
-.rowsec{margin-top:30px;content-visibility:auto;contain-intrinsic-size:auto 340px}
+.rowsec{content-visibility:auto;contain-intrinsic-size:auto 420px;margin-top:30px;content-visibility:auto;contain-intrinsic-size:auto 340px}
 .rowhead{display:flex;align-items:baseline;gap:12px;margin-bottom:14px}
 .rowhead h2{font-size:21px;margin:0}
 .rowhead small{color:#9db8d6}
@@ -308,7 +308,7 @@ a{color:#7cc4ff;text-decoration:none}
 .wrap{max-width:none;padding-top:10px}.nowline{margin:2px 0 10px}.nowline h2{font-size:20px}.eq i{width:10px;height:10px}
 .hero{min-height:calc(100vh - 118px);min-height:calc(100dvh - 118px);border-radius:16px}
 .hero-in{padding:20px 28px;max-width:680px}.hero h1{font-size:34px}.hero-overview{-webkit-line-clamp:2;margin-bottom:12px}
-.rowsec{margin-top:20px}.poster{flex-basis:136px}.grid{grid-template-columns:repeat(auto-fill,minmax(128px,1fr))}
+.rowsec{content-visibility:auto;contain-intrinsic-size:auto 420px;margin-top:20px}.poster{flex-basis:136px}.grid{grid-template-columns:repeat(auto-fill,minmax(128px,1fr))}
 .recent{grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
 }
 @media(orientation:landscape) and (min-width:821px){.wrap{max-width:1440px}.poster{flex-basis:168px}}

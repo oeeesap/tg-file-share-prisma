@@ -16,7 +16,7 @@ function tvPage({ channels = [], proxyToken = '', lines = [], logo = '', error =
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/webp" href="${logo}"><title>电视直播 · 影视站</title>
-<link href="/vendor/video-js.min.css" rel="stylesheet">${lines.map(l => `<link rel="dns-prefetch" href="${esc(l.base)}">`).join('')}
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="preconnect" href="https://flagcdn.com" crossorigin><link href="/vendor/video-js.min.css" rel="stylesheet">${lines.map(l => `<link rel="dns-prefetch" href="${esc(l.base)}">`).join('')}
 <style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;min-height:100vh;background:radial-gradient(1000px 560px at 85% -10%,rgba(29,78,137,.9),transparent 60%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
 a{color:#7cc4ff;text-decoration:none}
 .topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:14px;padding:calc(10px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) 10px calc(20px + env(safe-area-inset-left));background:rgba(6,18,36,.78);border-bottom:1px solid rgba(140,190,255,.22);backdrop-filter:blur(14px)}
@@ -498,12 +498,12 @@ function renderChannels(){
       +(hasCurrent?'<span class="nowtag">▶ 正在播放 '+escH(current.name)+'</span>':'')
       +'<span class="chev">▾</span></button>'
       +'<div class="grpbody"><div class="chgrid">'
-      +rows.map(function(c){
+      +(open?rows.map(function(c){
         return '<button type="button" class="chcard'+(current&&current.id===c.id?' on':'')+'" data-id="'+escH(c.id)+'">'
           +logoHtml(c)
           +'<span class="chtext"><span>'+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span>'
           +'<span class="favbtn'+(c.favorite?' on':'')+'" data-fav="'+escH(c.id)+'" title="收藏（与旧版电视台同步）">'+(c.favorite?'★':'☆')+'</span></button>';
-      }).join('')
+      }).join(''):'')
       +'</div></div></section>';
   });
   $('chCount').textContent=total+' 个频道';

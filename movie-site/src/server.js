@@ -1081,17 +1081,26 @@ if(j.ok){document.getElementById('err').textContent='已保存，正在重启，
 else document.getElementById('err').textContent=j.error||'保存失败';}</script></body></html>`;
 }
 // ---------- HTTP ----------
+const gzCache = new Map(); // 压缩结果缓存：大 JS/页面不再每次请求同步 gzip 卡住单线程（2026-12-19 首屏优化）
 function send(req, res, status, type, body, extra) {
   const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
   const headers = Object.assign({ 'Content-Type': type }, extra || {});
+  if (status === 200 && buf.length > 1024 && /text|javascript|json/.test(type)) {
+    const etag = '"' + crypto.createHash('sha1').update(buf).digest('hex').slice(0, 20) + '"';
+    headers.ETag = etag; headers.Vary = 'Accept-Encoding';
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, headers); return res.end(); }
+  }
   if (buf.length > 1024 && /gzip/.test(req.headers['accept-encoding'] || '') && /text|javascript|json/.test(type)) {
-    const gz = zlib.gzipSync(buf);
+    const key = headers.ETag || String(buf.length);
+    let gz = gzCache.get(key);
+    if (!gz) { gz = zlib.gzipSync(buf, { level: 6 }); if (gzCache.size > 40) gzCache.clear(); gzCache.set(key, gz); }
     headers['Content-Encoding'] = 'gzip'; headers['Content-Length'] = gz.length;
     res.writeHead(status, headers); return res.end(gz);
   }
   headers['Content-Length'] = buf.length;
   res.writeHead(status, headers); res.end(buf);
 }
+const vendorCache = {}; // vendor 文件启动后常驻内存，不再每请求读盘
 function readBody(req) {
   return new Promise(resolve => {
     let s = ''; req.on('data', c => { s += c; if (s.length > 65536) req.destroy(); });
@@ -1152,8 +1161,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (VENDOR[p]) {
       const f = path.join(__dirname, '..', VENDOR[p][0]);
-      if (!fs.existsSync(f)) return send(req, res, 404, 'text/plain', 'vendor missing');
-      return send(req, res, 200, VENDOR[p][1], fs.readFileSync(f), { 'Cache-Control': 'public, max-age=604800, immutable' });
+      if (!vendorCache[p]) { if (!fs.existsSync(f)) return send(req, res, 404, 'text/plain', 'vendor missing'); vendorCache[p] = fs.readFileSync(f); }
+      return send(req, res, 200, VENDOR[p][1], vendorCache[p], { 'Cache-Control': 'public, max-age=604800, immutable' });
     }
     if (p === '/setup' && req.method === 'GET') {
       const configured = !!(SITE_PASSWORD && DATABASE_URL);
@@ -1293,7 +1302,7 @@ const server = http.createServer(async (req, res) => {
       const meta = entry && entry.meta;
       const tmdbPath = meta && (posterM[1] === 'backdrop' ? meta.backdropPath : meta.posterPath);
       if (tmdbPath) {
-        const size = posterM[1] === 'backdrop' ? 'w1280' : 'w780'; // 高清海报（用户 2026-12-19：清晰度不够，w342 在高分屏发糊）
+        const size = posterM[1] === 'backdrop' ? 'w1280' : (url.searchParams.get('s') === 'card' ? 'w500' : 'w780'); // 卡片 w500 够清晰又轻，详情/播放 w780 高清
         queuePosterShard(size, tmdbPath); // 异步转存分片，失败不影响显示
         const cached = automation.cachedImagePath(DATA_DIR, tmdbPath, size);
         if (fs.existsSync(cached)) {
