@@ -171,7 +171,8 @@ function $(id){return document.getElementById(id);}
 var pingCache={};
 function flagHtml(l){return l.cc?'<img class="flagimg" src="https://flagcdn.com/w40/'+l.cc+'.png" alt="">':'<span>🌐</span>';}
 function latColor(ms){return ms==null?'#94a3b8':ms<=400?'#22c55e':ms<=800?'#f97316':'#ef4444';}
-function lineMs(l){var h=pingCache[l.name];return h?h.ms:null;}
+function lineMs(l){var h=pingCache[l.name];if(!h||Date.now()-h.at>120000)return null;return h.ms;}
+function lineBad(l){var h=pingCache[l.name];return !!(h&&h.bad&&Date.now()-h.at<120000);}
 function lineLabel(l){return [l.country,l.city].filter(Boolean).join(' · ')+(l.country||l.city?' · ':'')+l.name+(l.ip?' · '+l.ip:'');}
 function setLatBadgeStatus(msg){var t=$('latbadgeTxt');if(t)t.textContent=msg;}
 var renderTimer=null;
@@ -186,10 +187,10 @@ function renderLineBarNow(){
     b.title=lineLabel(l)+(l.note?'（'+l.note+'）':'');
     b.innerHTML=(i===lineIdx?'✓ ':'')+flagHtml(l)+escH(l.name)
       +'<span class="latdot" style="background:'+col+';box-shadow:0 0 8px '+col+'"></span>'
-      +'<span class="latms">'+(ms==null?'-- ms':ms+' ms')+'</span>';
+      +'<span class="latms">'+(lineBad(l)?'失效':ms==null?'-- ms':ms+' ms')+'</span>';
     b.onclick=function(){if(i===lineIdx)return;lineIdx=i;
       try{localStorage.setItem('movie-line',l.name);localStorage.setItem('movie-line-manual','1');}catch(e){}
-      renderLineBar(); if(current&&curMode==='proxy')play(current,'proxy');};
+      renderLineBar(); pingLine(); prewarmLine(bestUntriedLine()); if(current&&curMode==='proxy')play(current,'proxy');};
     bar.appendChild(b);
   });
   var cur=LINES[lineIdx]; if(!cur)return;
@@ -206,10 +207,12 @@ function pingLine(){
   var name=LINES[lineIdx].name,seq=++pingLine.seq,hit=pingCache[name];
   if(hit&&Date.now()-hit.at<15000){renderLineBar();return;}
   var t0=performance.now();
+  setLatBadgeStatus(name+' 测速中…'); // 切线立即显示测速中，不留旧线延迟（徽章竞态修复）
   fetch(LINES[lineIdx].base+'/ping',{cache:'no-store',mode:'no-cors'}).then(function(){
     if(seq!==pingLine.seq)return;
     pingCache[name]={ms:Math.round(performance.now()-t0),at:Date.now()};renderLineBar();
-  }).catch(function(){if(seq===pingLine.seq)renderLineBar();});
+  }).catch(function(){if(seq!==pingLine.seq)return;
+    pingCache[name]={ms:null,bad:true,at:Date.now()};renderLineBar();});
 }
 pingLine.seq=0;
 renderLineBar(); pingLine();
@@ -222,6 +225,95 @@ fetch('/api/line-geo',{cache:'no-store'}).then(function(r){return r.json();}).th
   renderLineBar();
 }).catch(function(){});
 setInterval(function(){if(!document.hidden)pingLine();},30000);
+// ---- 外部线路整体优化（与影视播放页同一套，2026-12-19）----
+// 全线路限并发2测速不抢播放带宽；坏线标记失效并自动跳过；没手动选过自动选最快；
+// 卡顿自救：重连→切最快未试线→降档（hls 自动码率下限），HD优先不擅自降720除非自救。
+var lineScores={},triedLines={},lastSwitchAt=0,manualLine=false;
+try{manualLine=localStorage.getItem('movie-line-manual')==='1';}catch(e){}
+function pingAll(cb){
+  var results=LINES.map(function(l){return {name:l.name,ms:null};}),done=0,next=0;
+  if(!LINES.length)return cb&&cb(results);
+  function one(){
+    if(next>=LINES.length)return;
+    var i=next++,l=LINES[i],t0=performance.now(),finished=false;
+    function fin(){if(finished)return;finished=true;clearTimeout(timer);
+      if(++done===LINES.length){if(cb)cb(results);}else setTimeout(one,120);}
+    var timer=setTimeout(function(){
+      pingCache[l.name]={ms:null,bad:true,at:Date.now()};renderLineBar();fin();},2500);
+    fetch(l.base+'/ping',{cache:'no-store',mode:'no-cors'}).then(function(){
+      results[i].ms=Math.round(performance.now()-t0);
+      lineScores[i]=results[i].ms;
+      pingCache[l.name]={ms:results[i].ms,at:Date.now()};
+      renderLineBar();fin();
+    }).catch(function(){
+      pingCache[l.name]={ms:null,bad:true,at:Date.now()};renderLineBar();fin();});
+  }
+  for(var k=0;k<Math.min(2,LINES.length);k++)one();
+}
+function bestUntriedLine(){
+  var cand=[];
+  for(var i=0;i<LINES.length;i++){
+    if(i===lineIdx||triedLines[i]||lineBad(LINES[i]))continue;
+    var ms=lineScores[i];
+    if(ms==null)ms=lineMs(LINES[i]);
+    cand.push({i:i,ms:(ms==null?9000+((i-lineIdx+LINES.length)%LINES.length):ms)});
+  }
+  cand.sort(function(a,b){return a.ms-b.ms;});
+  return cand.length?cand[0].i:-1;
+}
+function prewarmLine(i){ // 切线预热：提前建连下一条候选线，切过去少等握手
+  if(i<0||!LINES[i])return;
+  try{fetch(LINES[i].base+'/ping',{cache:'no-store',mode:'no-cors'}).catch(function(){});}catch(e){}
+}
+function switchLine(i,msg){
+  if(i<0||i===lineIdx||i>=LINES.length)return false;
+  triedLines[lineIdx]=true;lineIdx=i;lastSwitchAt=Date.now();
+  try{localStorage.setItem('movie-line',LINES[i].name);}catch(e){}
+  renderLineBar();pingLine();
+  setLatBadgeStatus(msg+' '+LINES[i].name);
+  prewarmLine(bestUntriedLine());
+  if(current&&curMode==='proxy')play(current,'proxy');
+  return true;
+}
+var autoPingStarted=false;
+function startAutoPing(){
+  if(autoPingStarted||LINES.length<2)return;
+  autoPingStarted=true;
+  pingAll(function(results){
+    var best=lineIdx,bestMs=Infinity;
+    results.forEach(function(r,i){if(r.ms!==null&&r.ms<bestMs){bestMs=r.ms;best=i;}});
+    var cur=results[lineIdx]&&results[lineIdx].ms;
+    // 当前线失效或明显更慢、且没手动选过、刚开播/未播才自动切，不中途打断
+    if(!manualLine&&best!==lineIdx&&(cur===null||bestMs<cur*0.7)&&(!current||Date.now()-playStartedAt<30000)){
+      switchLine(best,'自动选最快线路');
+    }else prewarmLine(bestUntriedLine());
+  });
+}
+setTimeout(startAutoPing,2500); // 先播不等测速
+setInterval(function(){if(document.hidden)return;pingLine();},30000);
+setInterval(function(){if(document.hidden||(current&&!player.paused()))return;pingAll();},120000);
+// 卡顿自救（同影视页）：waiting 累计，先重连，再切最快未试线，最后降档保流畅
+var stallCount=0,lastStallAt=0,playStartedAt=0;
+player.on('waiting',function(){
+  if(!current||curMode!=='proxy')return;
+  var now=Date.now();
+  if(now-playStartedAt<8000||now-lastStallAt<5000)return;
+  lastStallAt=now;stallCount++;
+  if(stallCount===2){
+    setLatBadgeStatus('缓冲慢，自动重连线路…');play(current,'proxy');return;
+  }
+  if(stallCount===4&&now-lastSwitchAt>12000){
+    if(switchLine(bestUntriedLine(),'缓冲慢，自动切到'))return;
+  }
+  if(stallCount>=6&&hls){
+    try{hls.nextLevel=Math.max(0,(hls.currentLevel||1)-1);}catch(e){}
+    setLatBadgeStatus('网络慢，自动降一档保流畅');stallCount=0;
+  }
+});
+var stallResetTimer=null;
+player.on('playing',function(){if(stallResetTimer)return;
+  stallResetTimer=setTimeout(function(){stallResetTimer=null;stallCount=0;},20000);});
+
 // ---- 频道列表：分组/搜索/收藏 ----
 var curGroup='',current=null,curMode='proxy',hls=null,playSeq=0;
 // 排序（用户 2026-12-19）：华语优先，其次电影频道、音乐频道，再全球其他；
@@ -407,7 +499,7 @@ function proxySrc(u){
     +'&via='+encodeURIComponent(LINES[lineIdx]?LINES[lineIdx].name:'tv');
 }
 function play(c,mode,tried){
-  current=c;var seq=++playSeq;
+  current=c;var seq=++playSeq;playStartedAt=Date.now();
   if(!mode)mode=preferDirect(c)?'direct':userMode;
   curMode=mode;tried=tried||[];
   $('perr').textContent='';
@@ -429,6 +521,12 @@ function play(c,mode,tried){
   v.addEventListener('playing',onPlaying,{once:true});
   var fallback=function(why){
     if(seq!==playSeq||started)return;
+    // 代理拉不到先换一条外部线路（坏线标记跳过），都试过再直连
+    if(mode==='proxy'&&tried.indexOf('lines')<0){
+      var ni=bestUntriedLine();
+      if(ni>=0&&switchLine(ni,'线路拉不到流，自动切到'))return;
+      tried=tried.concat(['lines']);
+    }
     var other=mode==='proxy'?'direct':'proxy';
     if(tried.indexOf(other)<0){
       $('perr').textContent='⚠️ '+(mode==='proxy'?'服务器代理拉不到这个源（可能地区限制），自动改直连…':'直连拉不到，自动改服务器代理…');

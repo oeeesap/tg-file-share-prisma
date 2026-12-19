@@ -545,11 +545,13 @@ function pingLine(){
   var hit=pingCache[name];
   if(hit&&Date.now()-hit.at<15000){renderLineBar();return;}
   var t0=performance.now();
+  setLatBadgeStatus(name+' 测速中…'); // 切线立即显示测速中，不留旧线延迟（徽章竞态修复）
   fetch(LINES[lineIdx].base+'/ping',{cache:'no-store',mode:'no-cors'}).then(function(){
     if(seq!==pingLine.seq)return;
     var ms=Math.round(performance.now()-t0); pingCache[name]={ms:ms,at:Date.now()};
     renderLineBar();
-  }).catch(function(){ if(seq===pingLine.seq)renderLineBar(); });
+  }).catch(function(){ if(seq!==pingLine.seq)return;
+    pingCache[name]={ms:null,bad:true,at:Date.now()}; renderLineBar(); });
 }
 pingLine.seq=0;
 var lineBar=document.getElementById('lineScroll');
@@ -558,7 +560,8 @@ var lineBar=document.getElementById('lineScroll');
 function escH(t){return String(t==null?'':t).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 function flagHtml(l){return l.cc?'<img class="flagimg" src="https://flagcdn.com/w40/'+l.cc+'.png" alt="">':'<span>🌐</span>';}
 function latColor(ms){return ms==null?'#94a3b8':ms<=400?'#22c55e':ms<=800?'#f97316':'#ef4444';}
-function lineMs(l){var h=pingCache[l.name];return h?h.ms:null;}
+function lineMs(l){var h=pingCache[l.name];if(!h||Date.now()-h.at>120000)return null;return h.ms;}
+function lineBad(l){var h=pingCache[l.name];return !!(h&&h.bad&&Date.now()-h.at<120000);}
 function lineLabel(l){return [l.country,l.city].filter(Boolean).join(' · ')+(l.country||l.city?' · ':'')+l.name+(l.ip?' · '+l.ip:'');}
 var renderLineBarTimer=null;
 function renderLineBar(){
@@ -574,7 +577,7 @@ function renderLineBarNow(){
     b.title=lineLabel(l)+(l.note?'（'+l.note+'）':'');
     b.innerHTML=(i===lineIdx?'✓ ':'')+flagHtml(l)+escH(l.name)
       +'<span class="latdot" style="background:'+col+';box-shadow:0 0 8px '+col+'"></span>'
-      +'<span class="latms">'+(ms==null?'-- ms':ms+' ms')+'</span>';
+      +'<span class="latms">'+(lineBad(l)?'失效':ms==null?'-- ms':ms+' ms')+'</span>';
     b.onclick=function(){ if(i===lineIdx)return; lineIdx=i;
       try{localStorage.setItem('movie-line',l.name);localStorage.setItem('movie-line-manual','1');}catch(e){}
       renderLineBar(); applySrc(true); };
@@ -599,17 +602,22 @@ fetch('/api/line-geo',{cache:'no-store'}).then(function(r){return r.json();}).th
   renderLineBar();
 }).catch(function(){});
 var lineScores={}, triedLines={}, lastSwitchAt=0;
+function prewarmLine(i){ // 切线预热：提前建连下一条候选线
+  if(i<0||!LINES[i])return;
+  try{fetch(LINES[i].base+'/ping',{cache:'no-store',mode:'no-cors'}).catch(function(){});}catch(e){}
+}
 function switchLine(i,msg){
   if(i<0||i===lineIdx||i>=LINES.length)return false;
   triedLines[lineIdx]=true; lineIdx=i; lastSwitchAt=Date.now();
   renderLineBar();
   setLatBadgeStatus(msg+' '+LINES[i].name+'（进度保留）');
+  prewarmLine(bestUntriedLine());
   applySrc(true); return true;
 }
 function bestUntriedLine(){
   var cand=[];
   for(var i=0;i<LINES.length;i++){
-    if(i===lineIdx||triedLines[i])continue;
+    if(i===lineIdx||triedLines[i]||lineBad(LINES[i]))continue;
     var ms=lineScores[i];
     if(ms==null&&pingCache[LINES[i].name])ms=pingCache[LINES[i].name].ms;
     cand.push({i:i,ms:(ms==null?9000+((i-lineIdx+LINES.length)%LINES.length):ms)});
@@ -674,14 +682,14 @@ function pingAll(cb){
     var t0=performance.now(), finished=false;
     function fin(){ if(finished)return; finished=true; clearTimeout(timer);
       if(++done===LINES.length)cb(results); else setTimeout(one,120); }
-    var timer=setTimeout(fin,1800);
+    var timer=setTimeout(function(){pingCache[l.name]={ms:null,bad:true,at:Date.now()};renderLineBar();fin();},2500);
     fetch(l.base+'/ping',{cache:'no-store',mode:'no-cors'}).then(function(){
       results[i].ms=Math.round(performance.now()-t0);
       lineScores[i]=results[i].ms;
       pingCache[l.name]={ms:results[i].ms,at:Date.now()};
       renderLineBar();
       fin();
-    }).catch(fin);
+    }).catch(function(){pingCache[l.name]={ms:null,bad:true,at:Date.now()};renderLineBar();fin();});
   }
   for(var k=0;k<Math.min(2,LINES.length);k++)one();
 }
