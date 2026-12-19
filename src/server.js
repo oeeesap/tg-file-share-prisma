@@ -1550,8 +1550,8 @@ app.get('/', requireAuthPage, async (req, res) => {
     <p id="otaskerr" style="margin:4px 0 0"></p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
     <button id="resumeAllBtn" type="button">▶️ 一键全部下载</button>
-    <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停</button>
-    <small>全部下载 = 已暂停/已取消/失败的都重新排队（最多2个同时下，其余排队）；全部暂停 = 排队和下载中的全停，地址保留。</small></div>
+    <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停后自动入队</button>
+    <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。三线同时下5个（华盛顿1/新加坡2/美国VPS2），其余紫色排队。</small></div>
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
@@ -1630,8 +1630,8 @@ app.get('/', requireAuthPage, async (req, res) => {
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
       const taskLineRank={was:0,sin:1,'vps-us':2};
-      const qRank=t=>t.retryPhase==='priority-queued'?0:1;
-      const qTime=t=>Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
+      const qRank=t=>t.restartPhase==='restart-queued'?0:t.retryPhase==='priority-queued'?1:2;
+      const qTime=t=>Number(t.restartQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
       const sortedTasks=[...j.tasks].sort((a,b)=>
         ((taskStatusRank[a.status]??6)-(taskStatusRank[b.status]??6))
         ||(a.status==='queued'&&b.status==='queued'?qRank(a)-qRank(b):0)
@@ -1653,11 +1653,17 @@ app.get('/', requireAuthPage, async (req, res) => {
       const retryCountdown=retrySecs>0?'约'+Math.floor(retrySecs/60)+'分'+(retrySecs%60)+'秒后优先自动重试':'即将优先自动重试';
       const prioQ=queued&&t.retryPhase==='priority-queued';
       const normalQ=queued&&t.retryPhase==='normal-queued';
+      const pausedQ=queued&&!!t.pausedAutoQueue;
+      const restartQ=queued&&t.restartPhase==='restart-queued';
+      const restartActive=['downloading','uploading'].includes(t.status)&&t.restartPhase==='restart-active';
       const bar='<div class="pbar '+stCls+'"><div class="pfill '+(searching?'searching':stCls)+'" style="width:'+pct+'%"></div></div>'
         +'<div class="plabel '+stCls+'"><span>'
-        +(prioQ?'⏳ 出错优先重试排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+        +(restartQ?'⏳ 重启优先恢复 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+          :prioQ?'⏳ 出错优先重试排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :normalQ?'⏳ 排队待下载第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+          :pausedQ?'⏳ 暂停自动入队 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :queued?'⏳ 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+          :restartActive?'⬇️ 重启优先恢复 · 断点续传 · '+lineName(t.worker)
           :searching?'🔎 找源中 · '+lineName(t.worker)
           :t.status==='downloading'?'⬇️ 正在下载 · '+lineName(t.worker)
           :t.status==='uploading'?'📤 转存中 · '+lineName(t.worker)
@@ -1672,12 +1678,16 @@ app.get('/', requireAuthPage, async (req, res) => {
         +'</span></div>';
       const stBadge='<span class="stbadge '+stCls+'">'
         +(['downloading','uploading'].includes(t.status)?'<i></i>':'')
-        +(prioQ?'⏳ 优先重试排队第'+pos+'位':normalQ?'⏳ 排队待下载第'+pos+'位'
-          :queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
-      const wb=t.worker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':t.worker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
+        +(restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':prioQ?'⏳ 优先重试排队第'+pos+'位':normalQ?'⏳ 排队待下载第'+pos+'位'
+          :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
+      const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
+      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
       return '<div class="row task-'+stCls+'"><div style="flex:1;min-width:0">'+stBadge+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
-      +(prioQ?'⏳ 出错优先重试排队中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位'
+      +(restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
+        :restartActive?'⬇️ 重启优先恢复 · 断点续传中'
+        :prioQ?'⏳ 出错优先重试排队中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位'
         :normalQ?'⏳ 优先重试仍出错，已排队待下载 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位'
+        :pausedQ?'⏳ 暂停自动入队 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点保留）'
         :queued?'⏳ 排队中（前面完成自动开始）· '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位':searching?'🔎 找源/获取文件信息中（还没开始下文件）'
         :(stTxt[t.status]||t.status)+' · 已下 '+Math.round(pct)+'%')
       +(t.mode==='stream'&&t.status!=='done'?' · 边下边转存':'')
@@ -1688,17 +1698,17 @@ app.get('/', requireAuthPage, async (req, res) => {
       +(t.shareCode?'<a class="btn" href="/s/'+t.shareCode+'">▶️ 播放</a><a class="btn" href="/d/'+t.shareCode+'">下载</a>':'')
       +'<select class="ops" data-ops="'+escH(t.id)+'" data-name="'+escH(t.name)+'" data-link="'+escH(t.link||'')+'" aria-label="任务操作">'
       +'<option value="">操作…</option>'
-      +(['downloading','queued','uploading'].includes(t.status)?'<option value="pause">⏸️ 暂停</option>':'')
+      +(['downloading','queued','uploading'].includes(t.status)?'<option value="pause">⏸️ 暂停后自动入队</option>':'')
       +(['paused','cancelled','failed'].includes(t.status)?'<option value="resume">▶️ 继续</option>':'')
       +(['downloading','queued','uploading','paused'].includes(t.status)?'<option value="cancel">🚫 取消</option>':'')
       +(t.link?'<option value="copy">📋 复制原始地址</option>':'')
       +'<option value="delete">🗑️ 删除任务</option></select></span></div>'};
       const active=sortedTasks.filter(t=>t.status!=='done'),done=sortedTasks.filter(t=>t.status==='done');
-      if(!window.__bulkBusy){const rn=sortedTasks.filter(t=>['paused','cancelled','failed'].includes(t.status)).length;
+      if(!window.__bulkBusy){const rn=sortedTasks.filter(t=>['cancelled','failed'].includes(t.status)).length;
       const pn=sortedTasks.filter(t=>['downloading','queued','uploading'].includes(t.status)).length;
       const rb=$('resumeAllBtn'),pb=$('pauseAllBtn');
       if(rb){rb.textContent='▶️ 一键全部下载（'+rn+'）';rb.disabled=!rn;}
-      if(pb){pb.textContent='⏸️ 一键全部暂停（'+pn+'）';pb.disabled=!pn;}}
+      if(pb){pb.textContent='⏸️ 一键全部暂停后自动入队（'+pn+'）';pb.disabled=!pn;}}
       otasks.innerHTML=active.map(taskRow).join('')
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
       $('odoneWrap').style.display=done.length?'':'none';
@@ -1712,7 +1722,7 @@ app.get('/', requireAuthPage, async (req, res) => {
         catch{prompt('复制原始地址：',link);}return;}
       if(act==='cancel'&&!confirm('确定取消任务「'+name+'」吗？原始地址会保留，之后可继续。'))return;
       if(act==='delete'&&!confirm('确定删除任务「'+name+'」吗？删了任务和原始地址就没了（已下好的文件不受影响）。'))return;
-      const label={pause:'暂停',resume:'继续',cancel:'取消',delete:'删除'}[act];
+      const label={pause:'暂停后自动入队',resume:'继续',cancel:'取消',delete:'删除'}[act];
       oout.textContent='⏳ '+label+'中…';
       try{const r=await fetch('/api/offline/'+encodeURIComponent(id)+'/'+act,{method:'POST'});
         const j=await r.json().catch(()=>({}));
@@ -1721,11 +1731,11 @@ app.get('/', requireAuthPage, async (req, res) => {
       loadTasks();};
     const bulkOps=async act=>{if(window.__bulkBusy)return;window.__bulkBusy=true;
       const rb=$('resumeAllBtn'),pb=$('pauseAllBtn');if(rb)rb.disabled=true;if(pb)pb.disabled=true;
-      oout.textContent=act==='resume-all'?'⏳ 一键全部下载：重新排队中…':'⏳ 一键全部暂停中…';
+      oout.textContent=act==='resume-all'?'⏳ 一键全部下载：重新排队中…':'⏳ 一键全部暂停后自动入队中…';
       try{const r=await fetch('/api/offline/'+act,{method:'POST'});const j=await r.json().catch(()=>({}));
         oout.textContent=j.ok?(act==='resume-all'
-          ?('✅ 已一键全部下载：'+j.resumed+' 个重新排队'+(j.skipped?'，'+j.skipped+' 个跳过（已完成同地址/空间不足等）':'')+'，最多2个同时下、其余排队')
-          :('✅ 已一键全部暂停：'+j.paused+' 个任务停下，地址都保留，点「一键全部下载」接着下'))
+          ?('✅ 已一键全部下载：'+j.resumed+' 个重新排队'+(j.skipped?'，'+j.skipped+' 个跳过（已完成同地址/空间不足等）':'')+'，三线同时下5个、其余紫色排队')
+          :('✅ 已一键全部暂停并自动入队：暂停 '+j.paused+' 个，已入队 '+(j.queued||0)+' 个，跨线未停完的停后自动入队，断点都保留'))
           :('❌ '+(j.error||'操作失败，服务器返回 '+r.status));
       }catch(err){oout.textContent='❌ 操作失败：'+err.message}
       window.__bulkBusy=false;loadTasks();};
@@ -1868,12 +1878,16 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
   const KIND_SOURCE = { 'magnet-bt': '🧲 磁力', torrent: '🧲 种子', ed2k: '🐴 电驴', http: '🔗 直链' };
   const autoRetryOf = t => { try { return JSON.parse(t.streamState || '{}').autoRetry || null; } catch { return null; } };
+  const pausedAutoQueueOf = t => { try { return JSON.parse(t.streamState || '{}').pausedAutoQueue || null; } catch { return null; } };
+  const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   res.json({ ok: true, engine: offline.health(), traffic: traffic.sample(), tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
     error: t.error, shareCode: t.shareCode, mode: t.mode,
-    worker: ['sin', 'vps-us'].includes(t.workerId || t.assignedWorker) ? (t.workerId || t.assignedWorker) : 'was',
+    worker: (() => { const w = ['downloading','uploading'].includes(t.status)
+        ? (t.workerId || t.assignedWorker) : (t.assignedWorker || t.workerId);
+      return ['sin','vps-us'].includes(w) ? w : 'was'; })(),
     assignedWorker: ['sin', 'vps-us'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
     createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
@@ -1889,6 +1903,8 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
       return Math.round(Number(m[1]) * (mul[m[2].toUpperCase()] || 0)); })(),
     retryPhase: ar?.phase || '', retryAt: ar?.retryAt || null,
     retryFailures: ar?.failures || 0, retryQueuedAt: ar?.queuedAt || null,
+    pausedAutoQueue: !!pausedAutoQueueOf(t), pausedAutoQueuedAt: pausedAutoQueueOf(t)?.queuedAt || null,
+    restartPhase: restartPriorityOf(t)?.phase || '', restartQueuedAt: restartPriorityOf(t)?.queuedAt || null,
   }); }) });
 });
 app.post('/api/offline/pause-all', requireAuthApi, async (req, res) => {

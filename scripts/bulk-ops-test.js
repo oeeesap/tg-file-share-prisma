@@ -1,4 +1,4 @@
-// 一键全部下载/暂停测试：暂停全停且不顶上、继续全排队且最多2个同时、已完成不动
+// 一键全部下载/暂停测试：全部暂停自动入队、继续取消/失败、已完成不动
 const fs = require('fs'); fs.rmSync('/tmp/tgfs-bulk-test', { recursive: true, force: true });
 const assert = require('assert');
 const createOffline = require('../src/offline');
@@ -24,25 +24,26 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   const r1 = await offline.pauseAll();
   assert.strictEqual(r1.paused, 5, '应暂停5个: ' + JSON.stringify(r1));
-  await sleep(900); // 等 release 的调度定时器，确认没有排队任务被顶上开始
+  assert.ok(r1.queued >= 6, '暂停5+原暂停1自动入队: ' + JSON.stringify(r1));
+  await sleep(300);
   let tasks = await taskStore.list(50);
-  assert.ok(tasks.filter(t => ['downloading', 'queued', 'uploading'].includes(t.status)).length === 0,
-    '全部暂停后不应有在下/排队: ' + tasks.map(t => t.id + ':' + t.status).join(','));
+  assert.strictEqual(tasks.filter(t => t.status === 'paused').length, 0,
+    '全部暂停自动入队，不长期停paused: ' + tasks.map(t => t.id + ':' + t.status).join(','));
   assert.strictEqual(tasks.find(t => t.id === 'done1').status, 'done', '已完成不动');
-  assert.strictEqual(activeTasks.size, 0, '名额全释放');
+  assert.ok(activeTasks.size <= 1, '华盛顿cap=1');
 
   const r2 = await offline.resumeAll(null, null);
-  assert.strictEqual(r2.total, 7, '暂停6+失败1共7个待继续: ' + JSON.stringify(r2));
-  assert.strictEqual(r2.resumed, 7, '应全部重新排队: ' + JSON.stringify(r2));
+  assert.strictEqual(r2.total, 1, '暂停已自动入队，只剩失败1个待继续: ' + JSON.stringify(r2));
+  assert.strictEqual(r2.resumed, 1, '失败应重新排队: ' + JSON.stringify(r2));
   tasks = await taskStore.list(50);
   const running = tasks.filter(t => ['downloading', 'uploading'].includes(t.status)).length;
   const queued = tasks.filter(t => t.status === 'queued').length;
   assert.ok(running <= 5, '找源不占名额最多5个同时找源/下载, got ' + running);
-  assert.ok(running + queued === 7, '7个都在下载/排队: ' + running + '+' + queued);
+  assert.ok(running + queued >= 6, '暂停自动入队任务在下载/排队: ' + running + '+' + queued);
   assert.strictEqual(tasks.find(t => t.id === 'done1').status, 'done', '已完成仍不动');
 
   const r3 = await offline.pauseAll();
-  assert.strictEqual(r3.paused, 7, '再全部暂停应停7个: ' + JSON.stringify(r3));
+  assert.ok(r3.paused >= 6 && r3.queued >= 6, '再全部暂停后自动入队: ' + JSON.stringify(r3));
   console.log('BULK_OPS_TEST_PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });

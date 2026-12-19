@@ -141,12 +141,15 @@ function parseTorrent(buf) {
  *  磁盘/内存占用有上限，1.58GB 这类大于卷的文件也能下。本地实测（64MB 合成种子、
  *  慢速消费模拟电报转存）：存储峰值压在限速阈值附近，哈希校验通过。 */
 class EvictStore {
-  constructor(pieceLength) {
+  static byTask = new Map(); // 双流式各自的分片存储，禁止共用 last 串任务淘汰
+  constructor(pieceLength, opts = {}) {
     this.pieceLength = pieceLength;
+    this.taskId = opts.taskId || null;
     this.map = new Map();
     this.bytes = 0;
     this.maxBytes = 0;
     this.onBytes = null; // (bytes) => {} 上层据此限速/放开
+    if (this.taskId) EvictStore.byTask.set(this.taskId, this);
     EvictStore.last = this;
   }
   put(index, buf, cb) {
@@ -179,7 +182,11 @@ class EvictStore {
     return evicted;
   }
   close(cb) { if (cb) cb(null); }
-  destroy(cb) { this.map.clear(); this.bytes = 0; if (cb) cb(null); }
+  destroy(cb) {
+    this.map.clear(); this.bytes = 0;
+    if (this.taskId && EvictStore.byTask.get(this.taskId) === this) EvictStore.byTask.delete(this.taskId);
+    if (cb) cb(null);
+  }
 }
 
 module.exports = function createOffline(deps) {
@@ -305,7 +312,7 @@ module.exports = function createOffline(deps) {
     const cap = Math.ceil(total / online.length);
     let moved = 0;
     // 超额线的新排队任务先搬（老任务留原线快轮到），搬到负载最低的线
-    const queuedDesc = tasks.filter(t => t.status === 'queued')
+    const queuedDesc = tasks.filter(t => t.status === 'queued' && restartPriorityOf(t)?.phase !== 'restart-queued') // 重启优先尽量原线路，不再平衡搬走
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     for (const t of queuedDesc) {
       const from = t.assignedWorker || 'was';
@@ -313,7 +320,8 @@ module.exports = function createOffline(deps) {
       const to = online.filter(id => id !== from && loads[id] < cap)
         .sort((a, b) => loads[a] - loads[b])[0];
       if (!to) break;
-      await taskStore.update(t.id, { assignedWorker: to }).catch(() => {});
+      await taskStore.update(t.id, { assignedWorker: to,
+        error: (pausedAutoQueueOf(t) ? '暂停自动入队：' : '') + '排队中：已分配到' + ({ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线' }[to] || to) + '，前面完成自动开始' }).catch(() => {});
       t.assignedWorker = to;
       loads[from]--; loads[to]++; moved++;
       console.log('排队再平衡:', t.name, from, '->', to);
@@ -338,11 +346,12 @@ module.exports = function createOffline(deps) {
   // 三线同时共5个任务下载，其余排队分三线。华盛顿还要跑面板/转码/通知，
   // 只下1个保内存；新加坡/VPS专职下载各2个。找源任务也算在 cap 内
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
-  // 重流式每线仍只1个（WebTorrent最吃内存），超5GB仍本线独占。
+  // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
+  // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
   const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2 };
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] || 1;
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
-  const MAX_STREAM_CONCURRENT = 1; // 流式(WebTorrent)最吃内存，每线同时只跑 1 个
+  const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;
   const activeTasks = new Set(); // 占着下载名额的任务 id（含电驴，电驴不在 running 里）
   const activeTaskInfo = new Map(); // 本机正在下任务的快照：另一条线把重复任务剔除删行后，靠快照停本机引擎
   const activeStreamTasks = new Set(); // 其中走边下边转存的任务 id
@@ -1039,6 +1048,7 @@ module.exports = function createOffline(deps) {
     }
     if (progress != null) patch.progress = progress;
     await setAutoRetry(base, ar);
+    await setRestartPriority(base, null).catch(() => {});
     Object.assign(task, patch);
     await taskStore.update(task.id, patch);
     await clearLease(task.id);
@@ -1090,6 +1100,164 @@ module.exports = function createOffline(deps) {
     }
     if (promoted) setTimeout(() => scheduleQueue().catch(() => {}), 300);
     return promoted;
+  }
+
+  // ---------- 全部暂停自动入队（用户 2026-12-20 明确，含手动一键暂停） ----------
+  // 所有 paused 都转 queued，不长期停暂停；断点/已转存分片保留，按三线总负载
+  // 分配，cap 华盛顿1/新加坡2/美国VPS2、同地址只留1、补分片单 owner 规则不变。
+  // 安全边界：跨线刚暂停、原线引擎还没停且租约未过期时先等原线对账停引擎，
+  // 避免原引擎还在下、另一线又领同一任务双下；原线停后由它调度入队，
+  // 原线掉线则租约过期后任一线接管入队。done/cancelled/failed 不动，
+  // 硬错误失败仍停红色 XXX，不误入队。
+  const pausedAutoQueueOf = task => {
+    const v = parseStateSafe(task && task.streamState).pausedAutoQueue;
+    return v && typeof v === 'object' ? v : null;
+  };
+  let promotingPaused = false;
+  let lastPausedScanAt = 0;
+  async function hasPausedTasks() {
+    const prisma = getPrisma();
+    if (prisma) {
+      const rows = await prisma.$queryRawUnsafe(
+        `SELECT 1 AS x FROM offline_tasks WHERE status='paused' LIMIT 1`).catch(() => null);
+      return !!(rows && rows.length);
+    }
+    return [...memTasks.values()].some(t => t.status === 'paused');
+  }
+  async function promotePausedTasks(force = false) {
+    if (bulkPausing || promotingPaused) return 0;
+    if (!force && Date.now() - lastPausedScanAt < 4000) return 0;
+    lastPausedScanAt = Date.now();
+    if (!await hasPausedTasks().catch(() => false)) return 0;
+    promotingPaused = true;
+    try {
+      // 全局单 owner 串行分配：三线同时扫暂停时只有一条线逐个分配，
+      // 每入队一个后续负载立刻看得到，批量暂停不堆一条线。
+      const locked = await shardLock.withLock('paused-auto-queue', 120000, async () => {
+        await dedupeDoneDuplicates(true).catch(() => {}); // 同地址只留1，重复暂停行先剔除
+        const paused = (await taskStore.list(500).catch(() => []))
+          .filter(t => t.status === 'paused')
+          .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+            || String(a.id).localeCompare(String(b.id)));
+        let promoted = 0, waiting = 0;
+        for (const t of paused) {
+          if (activeTasks.has(t.id)) { waiting++; continue; } // 本机引擎还没停完
+          const leaseFresh = t.workerId && t.workerId !== WORKER_ID
+            && t.leaseUntil && new Date(t.leaseUntil).getTime() > Date.now();
+          if (leaseFresh) { waiting++; continue; } // 等原线停引擎/租约过期，防双下
+          const assignedWorker = await assignWorker(t.kind).catch(() => WORKER_ID);
+          const now = Date.now();
+          const note = '暂停自动入队：排队中，前面任务完成自动开始（断点/已转存分片保留）';
+          const prisma = getPrisma();
+          let ok = false;
+          if (prisma) {
+            const n = await prisma.$executeRawUnsafe(
+              `UPDATE offline_tasks AS o SET status='queued', assigned_worker=$2,
+                 worker_id=NULL, lease_until=NULL, heartbeat_at=NULL, speed_kbs=0,
+                 error=$3,
+                 stream_state=(CASE WHEN COALESCE(stream_state,'') LIKE '{%'
+                   THEN stream_state::jsonb ELSE '{}'::jsonb END
+                   || jsonb_build_object('pausedAutoQueue',
+                        jsonb_build_object('at',$5::bigint,'queuedAt',$5::bigint)))::text,
+                 updated_at=NOW()
+               WHERE o.id=$1 AND o.status='paused'
+                 AND (o.worker_id IS NULL OR o.worker_id='' OR o.worker_id=$4
+                      OR o.lease_until IS NULL OR o.lease_until < NOW())
+                 AND NOT EXISTS (
+                   SELECT 1 FROM offline_tasks d
+                   WHERE d.id<>o.id
+                     AND d.status IN ('done','queued','downloading','uploading','paused')
+                     AND ((COALESCE(o.hash,'')<>'' AND lower(COALESCE(d.hash,''))=lower(o.hash))
+                          OR d.link=o.link)
+                     AND (d.status='done' OR d.created_at<o.created_at
+                          OR (d.created_at=o.created_at AND d.id<o.id)))`,
+              t.id, assignedWorker, note, WORKER_ID, now).catch(e => {
+                console.error('暂停自动入队失败:', t.name, e.message); return 0;
+              });
+            ok = Number(n) > 0;
+          } else {
+            const cur = memTasks.get(t.id);
+            const keeper = cur && [...memTasks.values()].find(d => d.id !== cur.id
+              && ['done', 'queued', 'downloading', 'uploading', 'paused'].includes(d.status)
+              && sameTaskKey(d, cur) && (d.status === 'done' || isEarlierTask(d, cur)));
+            if (cur && cur.status === 'paused' && !keeper) {
+              const st = parseStateSafe(cur.streamState);
+              st.pausedAutoQueue = { at: now, queuedAt: now };
+              Object.assign(cur, { status: 'queued', assignedWorker, workerId: null,
+                leaseUntil: null, speedKbs: 0, error: note, streamState: JSON.stringify(st) });
+              ok = true;
+            }
+          }
+          if (ok) {
+            promoted++;
+            cooldownUntil.delete(t.id);
+            console.log('暂停自动入队:', t.name, '->', assignedWorker);
+          } else waiting++;
+        }
+        state.lastPausedAutoQueue = { at: new Date().toISOString(), promoted, waiting };
+        return promoted;
+      }).catch(e => { console.error('暂停自动入队扫描失败:', e.message); return { skipped: true }; });
+      return locked.skipped ? 0 : (locked.result || 0);
+    } finally { promotingPaused = false; }
+  }
+
+  // ---------- 服务器重启优先恢复（用户 2026-12-20 补充） ----------
+  // 重启前 downloading/uploading 标记优先恢复，重启后优先于普通排队和
+  // 暂停自动入队继续断点下载，尽量原线路，cap 华盛顿1/新加坡2/VPS2共5。
+  const restartPriorityOf = task => {
+    const v = parseStateSafe(task && task.streamState).restartPriority;
+    return v && typeof v === 'object' ? v : null;
+  };
+  const queueRankOf = t => restartPriorityOf(t)?.phase === 'restart-queued' ? 0
+    : autoRetryOf(t)?.phase === 'priority-queued' ? 1 : 2;
+  const queueTimeOf = t => Number(restartPriorityOf(t)?.queuedAt)
+    || Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
+  async function setRestartPriority(task, value) {
+    return transitionNotifyState(task, st => {
+      if (value) st.restartPriority = value; else delete st.restartPriority;
+    }).catch(() => ({ ok: false }));
+  }
+  async function recoverRestartTasks() {
+    const tasks = await taskStore.list(500).catch(() => []);
+    let recovered = 0;
+    for (const t of tasks.filter(x => mine(x) && ['downloading', 'uploading'].includes(x.status))
+      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+        || String(a.id).localeCompare(String(b.id)))) {
+      const originalWorker = ['was', 'sin', 'vps-us'].includes(t.workerId || t.assignedWorker)
+        ? (t.workerId || t.assignedWorker) : WORKER_ID;
+      const now = Date.now();
+      const note = '重启优先恢复：排队最前，马上断点续传（已转存分片不重下）';
+      const prisma = getPrisma();
+      let ok = false;
+      if (prisma) {
+        const n = await prisma.$executeRawUnsafe(
+          `UPDATE offline_tasks SET status='queued', assigned_worker=$2, worker_id=NULL,
+             lease_until=NULL, heartbeat_at=NULL, speed_kbs=0, error=$3,
+             stream_state=(CASE WHEN COALESCE(stream_state,'') LIKE '{%'
+               THEN stream_state::jsonb ELSE '{}'::jsonb END
+               || jsonb_build_object('restartPriority',
+                    jsonb_build_object('phase','restart-queued','at',$4::bigint,
+                      'queuedAt',$4::bigint,'worker',$2)))::text,
+             updated_at=NOW()
+           WHERE id=$1 AND status IN ('downloading','uploading')`,
+          t.id, originalWorker, note, now).catch(e => {
+            console.error('重启优先恢复标记失败:', t.name, e.message); return 0;
+          });
+        ok = Number(n) > 0;
+      } else {
+        const cur = memTasks.get(t.id);
+        if (cur && ['downloading', 'uploading'].includes(cur.status)) {
+          const st = parseStateSafe(cur.streamState);
+          st.restartPriority = { phase: 'restart-queued', at: now, queuedAt: now, worker: originalWorker };
+          Object.assign(cur, { status: 'queued', assignedWorker: originalWorker, workerId: null,
+            leaseUntil: null, speedKbs: 0, error: note, streamState: JSON.stringify(st) });
+          ok = true;
+        }
+      }
+      if (ok) { recovered++; console.log('重启优先恢复入队:', t.name, '原线路', originalWorker); }
+    }
+    if (recovered) state.lastRestartRecovery = { at: new Date().toISOString(), recovered };
+    return recovered;
   }
 
   // ---------- 边下边转存：顺序下载 + 4MB 分片转存电报 + 删已转存部分 ----------
@@ -1689,7 +1857,7 @@ module.exports = function createOffline(deps) {
         'udp://tracker.openbittorrent.com:6969/announce', 'https://tracker.tamersunion.org:443/announce',
         'http://tracker.dler.org:6969/announce',
       ];
-      client = new WebTorrent({ maxConns: 8, uploadLimit: 64 * 1024 }); // 连接越多 peer 缓冲越吃内存，1GB 实例收着点
+      client = new WebTorrent({ maxConns: MAX_STREAM_CONCURRENT > 1 ? 6 : 8, uploadLimit: 64 * 1024 }); // 双流式时每任务少开连接，内存靠分片淘汰+RSS刹车
       handle.client = client;
       client.on('error', e => console.error('webtorrent client error:', e.message));
       let input = task.link;
@@ -1697,7 +1865,8 @@ module.exports = function createOffline(deps) {
         input = Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64');
       else if (st.torrentB64)
         input = Buffer.from(st.torrentB64, 'base64'); // aria2 已拿到的元数据，不用再找源拿
-      const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore, storeCacheSlots: 0 });
+      const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore, storeOpts: { taskId: task.id }, storeCacheSlots: 0 });
+      const getStore = () => EvictStore.byTask.get(task.id) || null;
       await taskStore.update(task.id, { mode: 'stream',
         error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
       // 找源/下载状态常显：源数、已下、已转存每 15 秒写备注，别让用户只看到“链接中”。
@@ -1717,7 +1886,10 @@ module.exports = function createOffline(deps) {
         { const btTick = btTracker.tick(dl, dl > 0); if (btTick === 'requeue' || btTick === 'rotate') handle.btRequeue = btTick; }
         // 独立内存刹车（每 5 秒）：读片可能堵在分片转存电报上，刹车不能只靠读片循环。
         // store 超上限就淘汰读指针窗口外的片并清 bitfield（以后重下），撤选+限速停新请求。
-        const st = EvictStore.last;
+        const st = getStore();
+        const rssMB = Math.round(process.memoryUsage().rss / 1048576);
+        state.rssMB = rssMB;
+        if (rssMB > 800) { try { client.throttleDownload(1024); } catch {} } // 真实RSS刹车，不空名额
         if (st && st.bytes > STREAM_STORE_CAP && torrent.metadata) {
           const rp = handle.readPiece ?? 0;
           const evicted = st.evictOutside(rp,
@@ -1736,7 +1908,7 @@ module.exports = function createOffline(deps) {
           if (Array.isArray(torrent._selections)) torrent._selections = [];
           handle.selReset = true;
           try { client.throttleDownload(1024); } catch {}
-        } else if (st && st.bytes < STREAM_STORE_LOW) {
+        } else if (st && st.bytes < STREAM_STORE_LOW && rssMB < 650) {
           try { client.throttleDownload(-1); } catch {}
         }
         if (++noteTick % 3) return; // 备注 15 秒写一次，刹车 5 秒一次
@@ -1776,7 +1948,7 @@ module.exports = function createOffline(deps) {
         });
       } catch (e) { clearInterval(noteTimer); throw e; }
       if (handle.cancelled) { clearInterval(noteTimer); return; }
-      const store = EvictStore.last;
+      const store = getStore();
       // 内存分片硬上限：超了直接暂停种子等转存排空（只限速 128K 仍会慢慢囤满，约 30 分钟 OOM 重启，2026-12-16 实测 RSS 每分钟涨约 30MB）
       let pausedForStore = false;
       if (store) store.onBytes = bytes => {
@@ -1976,8 +2148,8 @@ module.exports = function createOffline(deps) {
     }
   }
   function startStream(task, req, chatId) {
-    if ([...activeStreamTasks].some(id => id !== task.id)) {
-      // 流式名额被占：回队列等，不两个 WebTorrent 一起挤内存；任务不删
+    if ([...activeStreamTasks].filter(id => id !== task.id).length >= MAX_STREAM_CONCURRENT) {
+      // 流式名额满（与每线cap一致：华盛顿1/新加坡2/VPS2）：回队列等，任务不删
       task.mode = 'stream';
       pendingCtx.set(task.id, { req, chatId });
       activeTasks.delete(task.id);
@@ -2613,8 +2785,8 @@ module.exports = function createOffline(deps) {
   // 重流式名额只卡 WebTorrent/视频解析（吃内存）；电驴是 njMule 单进程+前缀转存，程序不大，
   // 新加坡第二线可两个电驴任务同时进行（总并发仍 2、超5GB仍独占，1GB 内存防 OOM）。
   const isHeavyStreamTask = t => t.kind !== 'ed2k' && isStreamTask(t);
-  // 超 5GB 大文件独占下载（用户定）：它下载时其余一律排队；它排到队首时等正在下的下完再开始，
-  // 不让后面的小文件插队把它一直往后挤。大小未知时先按普通任务，探明超 5GB 后下一次调度起生效。
+  // 超5GB不再独占空名额（2026-12-20截图纠正三线必须同时5条）：边下边转存+
+  // 分片淘汰+RSS刹车保护内存，大文件也按每线cap排队领取。
   const BIG_BYTES = 5 * 1024 * 1024 * 1024;
   const isBigTask = t => Number(t && t.size) > BIG_BYTES;
   let scheduling = false;
@@ -2630,6 +2802,7 @@ module.exports = function createOffline(deps) {
     state.lastScheduleAt = Date.now();
     try {
       await promoteDueAutoRetries().catch(() => {}); // 出错满2分钟的优先重试先入队
+      await promotePausedTasks().catch(() => {}); // 全部暂停自动入队（含手动暂停）
       await dedupeDoneDuplicates(); // 出队前先剔除与已完成同地址的排队任务，别让它开始下
       // 清幽灵占位：本机 active 里账本已终态/已回队列的任务释放名额，
       // 免得 active 虚高看着在干活、实际引擎早停了还堵着排队任务（2026-12-19 实测）
@@ -2652,26 +2825,22 @@ module.exports = function createOffline(deps) {
       const attemptedClaim = new Set(); // 本轮领不到的行不再重试，防租约/账本异常时死循环
       while (activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = await taskStore.list(200).catch(() => []);
-        const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
-        if (activeBig) break; // 超5GB大文件独占：其余排队
         // 空闲线尽快捡活（用户强调）：给分配线 10 秒先领，闲线随后立刻领，
         // 不等 90 秒；有空下载名额 20 秒、满载 45 秒。三线不闲置、排队不干等。
         const stealAfter = activeTasks.size === 0 ? 10000 : activeTasks.size < MAX_CONCURRENT ? 20000 : 45000;
         // 出错优先重试：分配线忙而本线闲时立刻可领，不等偷活宽限
-        const stealable = t => !mine(t) && (autoRetryOf(t)?.phase === 'priority-queued'
+        const stealable = t => !mine(t) && (restartPriorityOf(t)?.phase === 'restart-queued'
+          || autoRetryOf(t)?.phase === 'priority-queued'
           || Date.now() - new Date(t.createdAt).getTime() > stealAfter);
         // 排序：出错优先重试最前；普通排队重试按入队时间跟普通队列走（队尾），其余先来先下
-        const qRank = t => autoRetryOf(t)?.phase === 'priority-queued' ? 0 : 1;
-        const qTime = t => Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
+        const qRank = queueRankOf;
+        const qTime = queueTimeOf;
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t)))
           .sort((a, b) => qRank(a) - qRank(b) || qTime(a) - qTime(b)
             || String(a.id).localeCompare(String(b.id)));
         const eligible = queued.filter(t => !attemptedClaim.has(t.id) && (cooldownUntil.get(t.id) || 0) <= Date.now());
-        // 队首是超5GB大文件且还有任务在下：等它独占，不让后面插队挤它
-        if (eligible.length && isBigTask(eligible[0]) && activeTasks.size > 0) break;
-        // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列；大文件只能在没人下时开始
-        const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
-          && !(isBigTask(t) && activeTasks.size > 0));
+        // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
+        const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT));
         if (!next) break;
         // 领取前跨线拦重复（重要指令）：同地址已有更早的排队/下载/上传/暂停，
         // 或已有完成版，这个后到排队行立马剔除、不启动引擎，同一轮紧接着领下一个。
@@ -2697,7 +2866,21 @@ module.exports = function createOffline(deps) {
           const claimed = await prisma.$executeRawUnsafe(
             `UPDATE offline_tasks AS o SET status='downloading', worker_id=$2, assigned_worker=$2,
                lease_until=NOW()+($3::int * INTERVAL '1 millisecond'), heartbeat_at=NOW(),
-               error='排队结束，开始下载…', updated_at=NOW()
+               error='排队结束，开始下载…',
+               stream_state=(CASE WHEN COALESCE(o.stream_state,'') LIKE '{%'
+                 THEN o.stream_state::jsonb ELSE '{}'::jsonb END
+                 || jsonb_build_object('restartPriority',
+                      jsonb_build_object(
+                        'phase', CASE WHEN COALESCE(o.stream_state,'') LIKE '{%'
+                          AND (o.stream_state::jsonb->'restartPriority'->>'phase')='restart-queued'
+                          THEN 'restart-active' ELSE 'active' END,
+                        'at',(EXTRACT(EPOCH FROM NOW())*1000)::bigint,
+                        'queuedAt', CASE WHEN COALESCE(o.stream_state,'') LIKE '{%'
+                          THEN COALESCE((o.stream_state::jsonb->'restartPriority'->>'queuedAt')::bigint,
+                            (EXTRACT(EPOCH FROM NOW())*1000)::bigint)
+                          ELSE (EXTRACT(EPOCH FROM NOW())*1000)::bigint END,
+                        'worker',$2)))::text,
+               updated_at=NOW()
              WHERE o.id=$1 AND o.status='queued'
                AND (o.lease_until IS NULL OR o.lease_until < NOW() OR o.worker_id=$2)
                AND NOT EXISTS (
@@ -2745,7 +2928,15 @@ module.exports = function createOffline(deps) {
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading'; next.workerId = WORKER_ID;
-        if (!prisma) await taskStore.update(next.id, { status: 'downloading', error: '排队结束，开始下载…' }).catch(() => {});
+        if (!prisma) {
+          const st = parseStateSafe(next.streamState);
+          const wasRestartQueued = st.restartPriority?.phase === 'restart-queued';
+          st.restartPriority = { phase: wasRestartQueued ? 'restart-active' : 'active',
+            at: Date.now(), queuedAt: st.restartPriority?.queuedAt || null, worker: WORKER_ID };
+          next.streamState = JSON.stringify(st);
+          await taskStore.update(next.id, { status: 'downloading', streamState: next.streamState,
+            error: wasRestartQueued ? '重启优先恢复：断点续传中…' : '排队结束，开始下载…' }).catch(() => {});
+        }
         console.log('离线任务出队开始', next.kind, next.name, 'active=' + activeTasks.size);
         // 电驴 startTask 只是把任务加进 njMule 就返回，名额要等 poll 完成/失败才释放；
         // 其他引擎的完成/失败走 finishTask/failTask/doneStreamTask 释放。
@@ -2755,16 +2946,17 @@ module.exports = function createOffline(deps) {
       }
       // 刷新排队备注，让面板/机器人看得出在等
       const tasks = await taskStore.list(200).catch(() => []);
-      const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
-      const qRank2 = t => autoRetryOf(t)?.phase === 'priority-queued' ? 0 : 1;
-      const qTime2 = t => Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
+      const qRank2 = queueRankOf;
+      const qTime2 = queueTimeOf;
       const queued = tasks.filter(t => t.status === 'queued' && mine(t))
         .sort((a, b) => qRank2(a) - qRank2(b) || qTime2(a) - qTime2(b)
           || String(a.id).localeCompare(String(b.id)));
       for (let i = 0; i < queued.length; i++) {
         const cool = (cooldownUntil.get(queued[i].id) || 0) - Date.now();
         const arNote = autoRetryOf(queued[i]);
-        const note = /找源1分钟/.test(requeueReason.get(queued[i].id) || '') && cool > 0
+        const pausedPrefix = restartPriorityOf(queued[i])?.phase === 'restart-queued'
+          ? '重启优先恢复：' : pausedAutoQueueOf(queued[i]) ? '暂停自动入队：' : '';
+        const note = pausedPrefix + ( /找源1分钟/.test(requeueReason.get(queued[i].id) || '') && cool > 0
             ? `找源1分钟没找到源，已换下一个排队任务；这个排队第 ${i + 1} 位等待再找（已转存/断点保留）`
             : arNote?.phase === 'priority-queued'
             ? `出错优先重试排队中：第 ${i + 1} 位，前面正在下载的下完就优先续传（已转存分片不重下）`
@@ -2772,11 +2964,7 @@ module.exports = function createOffline(deps) {
               ? `优先重试仍出错，已排队待下载：第 ${i + 1} 位，轮到自动续传（${String(arNote.lastError || '').slice(0, 80)}）`
               : cool > 0
             ? `强行重试 2 分钟仍无进度，已换下一个先下，这个约 ${Math.ceil(cool / 60000)} 分钟后自动重试（其他线路也可领）`
-            : activeBig
-              ? `排队中：第 ${i + 1} 位，超5GB大文件独占下载中，下完自动开始`
-              : isBigTask(queued[i]) && activeTasks.size > 0
-                ? `排队中：第 ${i + 1} 位，超5GB大文件等正在下的下完后独占下载`
-                : `排队中：第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（最多 ${MAX_CONCURRENT} 个同时下载）`;
+            : `排队中：${{ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线' }[WORKER_ID] || WORKER_ID}第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（本线最多 ${MAX_CONCURRENT} 个同时下载）`);
         if (queued[i].error !== note) await taskStore.update(queued[i].id, { error: note }).catch(() => {});
       }
     } catch (e) { console.error('scheduleQueue:', e.message); }
@@ -2801,6 +2989,7 @@ module.exports = function createOffline(deps) {
   async function requeueStalled(task, req, chatId, reason) {
     cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
     requeueReason.set(task.id, reason || '找源慢');
+    await setRestartPriority(task, null).catch(() => {});
     await taskStore.update(task.id, { status: 'queued', assignedWorker: '', workerId: null, speedKbs: 0,
       error: /找源1分钟/.test(reason || '')
         ? `找源1分钟没找到源，已换下一个排队任务继续；这个排队等待，本线冷却后或其他线路再找（已转存/断点保留）`
@@ -3251,6 +3440,8 @@ module.exports = function createOffline(deps) {
     state.amule = !!njBin();
     state.aria2 = hasBin('aria2c');
     fs.mkdirSync(INCOMING, { recursive: true });
+    await recoverRestartTasks().catch(() => {}); // 重启前下载中优先恢复，原线路排队最前
+    await promotePausedTasks(true).catch(() => {}); // 再把全部暂停入队，保住断点残留不被清理
     await cleanupStale();
     // 修正旧版误报的空间失败：进度停在元数据阶段 99%、错误是“未知错误（退出码1）”的，
     // 改成明确提示并清掉残留；磁力/直链大文件现在能边下边转存，提示点重试即可
@@ -3271,7 +3462,7 @@ module.exports = function createOffline(deps) {
     // 恢复未完成任务：全部先入队，最多 2 个同时下（重启不能一股脑全拉起来把内存撑爆）。
     // 只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
     const tasks = await taskStore.list(200).catch(() => []);
-    for (const t of tasks.filter(t => mine(t) && (['downloading', 'queued', 'uploading'].includes(t.status)
+    for (const t of tasks.filter(t => mine(t) && restartPriorityOf(t)?.phase !== 'restart-queued' && (['downloading', 'queued', 'uploading'].includes(t.status)
       || (t.status === 'failed' && /引擎安装|引擎启动|安装超时/.test(t.error || ''))
       // 退出码13残留文件白失败（VPS S01E07/08/09 实测）：重启自动重新排队，
       // 新版 allow-overwrite+自动改名重试处理，不用用户逐个点重试
@@ -3310,6 +3501,10 @@ module.exports = function createOffline(deps) {
     setInterval(poll, 30000);
     setInterval(() => scheduleQueue().catch(() => {}), 45000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
     setInterval(() => promoteDueAutoRetries().catch(() => {}), 10000).unref?.(); // 出错2分钟优先重试到点入队
+    setInterval(async () => { // 新出现的暂停10秒内自动入队，不长期停 paused
+      const n = await promotePausedTasks().catch(() => 0);
+      if (n) scheduleQueue().catch(() => {});
+    }, 10000).unref?.();
     poll().catch(() => {});
   }
 
@@ -3391,35 +3586,47 @@ module.exports = function createOffline(deps) {
   async function pauseTask(id) {
     const t = (await taskStore.list(50)).find(x => x.id === id);
     if (!t || !['downloading', 'queued', 'uploading'].includes(t.status)) return { ok: false, error: '只有排队/下载中的任务能暂停' };
-    if (mine(t)) await stopTask(t);
-    await taskStore.update(id, { status: 'paused',
-      error: '已暂停。原始地址和已下/已转存部分都保留，点「继续」接着下' });
-    releaseTask(id); // 让排队任务顶上
-    return { ok: true };
+    const wasMine = mine(t) || t.workerId === WORKER_ID;
+    if (wasMine) await stopTask(t);
+    await setRestartPriority(t, null).catch(() => {});
+    await taskStore.update(id, { status: 'paused', speedKbs: 0,
+      ...(wasMine ? { workerId: null } : {}),
+      error: '已暂停，马上自动加入排队（断点/已转存部分保留）' });
+    if (wasMine) await clearLease(id);
+    releaseTask(id); // 本机名额释放；跨线任务等原线对账停引擎后自动入队，防双下
+    const queued = await promotePausedTasks(true).catch(() => 0);
+    await scheduleQueue().catch(() => {});
+    return { ok: true, queued, autoQueued: queued > 0 };
   }
-  // 一键全部暂停：排队/下载/转存中的全停，地址和已下部分保留，之后一键继续
+  // 一键全部暂停后自动入队（用户明确全部暂停都入队）：先停引擎，再把所有
+  // paused 按三线负载转 queued；跨线引擎未停的等原线对账停后自动入队。
   async function pauseAll() {
     bulkPausing = true;
     let paused = 0;
     try {
-      const tasks = await taskStore.list(200).catch(() => []);
+      const tasks = await taskStore.list(500).catch(() => []);
       for (const t of tasks) {
         if (!['downloading', 'queued', 'uploading'].includes(t.status)) continue;
-        if (mine(t)) await stopTask(t).catch(() => {});
+        const wasMine = mine(t) || t.workerId === WORKER_ID;
+        if (wasMine) await stopTask(t).catch(() => {});
         cooldownUntil.delete(t.id);
-        await taskStore.update(t.id, { status: 'paused',
-          error: '已一键全部暂停。原始地址和已下/已转存部分都保留，点「一键全部下载」接着下' }).catch(() => {});
-        activeStreamTasks.delete(t.id); activeTasks.delete(t.id); pendingCtx.delete(t.id);
+        await taskStore.update(t.id, { status: 'paused', speedKbs: 0,
+          ...(wasMine ? { workerId: null } : {}),
+          error: '已一键全部暂停，马上自动加入排队（断点/已转存部分保留）' }).catch(() => {});
+        if (wasMine) await clearLease(t.id);
+        activeStreamTasks.delete(t.id); activeTaskInfo.delete(t.id); activeTasks.delete(t.id); pendingCtx.delete(t.id);
         paused++;
       }
     } finally { bulkPausing = false; }
-    return { ok: true, paused };
+    const queued = await promotePausedTasks(true).catch(() => 0);
+    await scheduleQueue().catch(() => {});
+    return { ok: true, paused, queued };
   }
-  // 一键全部下载/继续：已暂停/已取消/失败的全重新排队（先来先下、最多2个同时、
+  // 一键全部下载/继续：已取消/失败的全重新排队（暂停已自动入队，不在这里重复领；
   // 流式1个、超5GB独占等规矩照旧由 scheduleQueue 把关），已完成/在下的不动
   async function resumeAll(req, chatId) {
     const tasks = (await taskStore.list(200).catch(() => []))
-      .filter(t => ['paused', 'cancelled', 'failed'].includes(t.status))
+      .filter(t => ['cancelled', 'failed'].includes(t.status))
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     let resumed = 0, skipped = 0;
     for (const t of tasks) {
@@ -3469,10 +3676,11 @@ module.exports = function createOffline(deps) {
       active: activeTasks.size, cap: MAX_CONCURRENT, maxConcurrent: MAX_CONCURRENT,
       workerCaps: WORKER_CAPS, totalCap: 5,
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
-      streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
+      streamStoreMB: Math.round([...EvictStore.byTask.values()].reduce((a, x) => a + (x.bytes || 0), 0) / 1048576),
+      streamStores: EvictStore.byTask.size, rssMB: Math.round(process.memoryUsage().rss / 1048576),
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
-      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, lastDedupe: state.lastDedupe || null,
+      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, lastDedupe: state.lastDedupe || null, lastPausedAutoQueue: state.lastPausedAutoQueue || null, lastRestartRecovery: state.lastRestartRecovery || null,
       notifyBacklog: state.notifyBacklog || { pending: 0, oldestMin: 0, lastSweepAt: null, lastSent: 0 },
       // 本机实际在干的任务（不露文件名/地址）：kind/状态/进度/已转存/年龄，看得出谁在偷懒
       activeDetails: [...activeTasks].map(id => { const t = activeTaskInfo.get(id) || {};
@@ -3485,9 +3693,9 @@ module.exports = function createOffline(deps) {
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
-      enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT,
+      enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, promoteDueAutoRetries, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
+      failTask, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };

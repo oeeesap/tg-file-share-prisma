@@ -74,3 +74,8 @@ assert.deepStrictEqual(sortTasks(mixed).map(t => t.id),
   '下载/转存5条置顶，其后排队/暂停/失败/取消/完成，同状态线路+创建时间稳定');
 assert.deepStrictEqual(sortTasks([...mixed].reverse()).map(t => t.id), sortTasks(mixed).map(t => t.id), '输入顺序变化不跳动');
 console.log('TASK_UI_TEST_PASS');
+
+assert.ok(src.includes('pausedAutoQueue') && src.includes('暂停自动入队'), '紫色排队显示暂停自动入队');
+assert.ok(src.includes("const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker)"),
+  '排队徽章用分配线路，与文案一致');
+assert.ok(src.includes('重启优先恢复') && src.includes('restartPhase'), 'UI重启优先恢复');

@@ -58,6 +58,8 @@ async function testCaps() {
     assert.strictEqual(off._test.activeTasks.size, cap,
       `${worker} 同时下载应=${cap}，实际${off._test.activeTasks.size}`);
     assert.strictEqual(off.health().active, cap, 'health active ' + worker);
+    assert.strictEqual(off._test.MAX_STREAM_CONCURRENT, cap, worker + '流式上限=cap');
+    assert.strictEqual(off.health().maxStreamConcurrent, cap, 'health流式上限 ' + worker);
     totalActive += off._test.activeTasks.size;
     cleanup(off);
   }
@@ -110,12 +112,29 @@ async function testBatch10Simultaneous5() {
   console.log('3 批量10三线同时5下载5排队通过');
 }
 
+async function testStreamCap2() {
+  for (const worker of ['sin', 'vps-us']) {
+    const off = makeOffline(worker);
+    for (let i = 0; i < 4; i++) {
+      await mkQueued(off, worker + 'stream' + i, worker, (4 - i) * 60000);
+      const t = (await off._test.taskStore.list(100)).find(x => x.id === worker + 'stream' + i);
+      t.mode = 'stream'; t.size = 2 * 1024 * 1024 * 1024; t.assignedWorker = worker;
+    }
+    await off._test.scheduleQueue();
+    assert.strictEqual(off._test.activeTasks.size, 2, worker + '两个流式同时下载');
+    assert.strictEqual(off.health().activeStream, 2, worker + 'activeStream=2');
+    cleanup(off);
+  }
+  console.log('4 新加坡/VPS双流式不空第二名额通过');
+}
+
 (async () => {
   await new Promise(r => hangServer.listen(0, '127.0.0.1', r));
   hangPort = hangServer.address().port;
   await testCaps();
   await testRefillAfterDone();
   await testBatch10Simultaneous5();
+  await testStreamCap2();
   console.log('CONCURRENCY_CAP_TEST_PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });

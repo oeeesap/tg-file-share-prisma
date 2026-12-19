@@ -33,5 +33,5 @@ console.log('THIRD_LINE_TEST_PASS');
 assert(offlineSrc.includes('stealable'), '空闲线立刻捡活不闲置');
 assert(offlineSrc.includes('assigned_worker=$2'), '捡活领取时改归属徽章跟随');
 assert(offlineSrc.includes('!WORKER_MODE && deps.downloadFetchUrl'), 'worker线直链直连源站不绕华盛顿签名代理');
-assert(serverSrc.includes("['sin', 'vps-us'].includes(t.workerId"), '任务接口徽章含第三线不误报华盛顿');
+assert(serverSrc.includes('badgeWorker') && serverSrc.includes('t.assignedWorker||t.worker'), '排队徽章用分配线路含第三线不误报');
 console.log('WORK_STEALING_TEST_PASS');
