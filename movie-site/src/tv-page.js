@@ -84,6 +84,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chcard{flex-direction:row;align-items:center;gap:11px}
 .chlogo{flex:0 0 auto;width:76px;height:50px;border-radius:13px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:linear-gradient(160deg,#ffffff,#e8eef7);border:1px solid rgba(160,205,255,.55);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.9),inset 0 0 0 1px rgba(10,40,90,.06)}
 .chlogo img{width:100%;height:100%;object-fit:contain;padding:5px 7px;filter:drop-shadow(0 1px 2px rgba(10,30,70,.18))}
+.chlogo.dark{background:linear-gradient(160deg,#132c5e,#081a3d);border-color:rgba(125,211,252,.5)}
 .chlogo.badge{color:#fff;font-weight:800;font-size:19px;letter-spacing:.04em;text-shadow:0 1px 3px rgba(0,0,0,.45);border-color:rgba(186,230,253,.6);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.35)}
 .chtext{display:flex;flex-direction:column;gap:3px;min-width:0}
 .chtext span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -274,7 +275,8 @@ function logoHtml(c){
   var hue=badgeHue(c);
   var badge='<span class="chlogo badge" style="background:linear-gradient(140deg,hsl('+hue+',72%,42%),hsl('+((hue+45)%360)+',78%,30%))">'+escH(badgeText(c))+'</span>';
   if(!c.logo)return badge;
-  return '<span class="chlogo"><img src="'+escH(c.logo)+'" alt="" loading="lazy" '
+  var dark=/stingray|qello|screamin|6ba705_7aaaf|moviesphere-large|LogoGo/i.test(c.logo);
+  return '<span class="chlogo'+(dark?' dark':'')+'"><img src="'+escH(c.logo)+'" alt="" loading="lazy" '
     +'onerror="this.parentNode.outerHTML=this.dataset.badge" data-badge="'+escH(badge)+'"></span>';
 }
 // 折叠式分组列表：点标题展开/收起，记住展开状态；默认展开华语组
