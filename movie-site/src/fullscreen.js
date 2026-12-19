@@ -70,13 +70,6 @@ body.native-overlay .topbar{backdrop-filter:none!important;-webkit-backdrop-filt
 .vwrap{position:relative}
 #fsstats.show{display:block}
 .vwrap.fs-locked #fsstats.show{display:block!important}
-/* 长按 3 秒上详情进度提示（用户 2026-12-18 22:00：进入原生宽屏按住 3 秒上详情） */
-#fslongpress{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);z-index:9;display:none;width:min(62vw,300px);background:rgba(4,18,38,.9);border:1px solid rgba(125,211,252,.55);border-radius:999px;padding:6px 12px 9px;color:#dbeafe;font-size:11px;line-height:1.4;text-align:center;pointer-events:none;contain:layout paint}
-#fslongpress.show{display:block}
-#fslongpress .lpbar{height:4px;margin-top:5px;border-radius:999px;background:rgba(125,211,252,.25);overflow:hidden}
-#fslongpress .lpbar i{display:block;height:100%;width:0;background:#38bdf8;border-radius:999px}
-#fslongpress.run .lpbar i{width:100%;transition:width 3s linear}
-#fslongpress.done .lpbar i{width:100%;background:#4ade80;transition:none}
 `;
 
 const fsBarHtml = `<div class="bar" id="fitBar"><span class="lab">画面</span>
@@ -385,20 +378,11 @@ if(statsBarBtn)statsBarBtn.addEventListener('click',function(){setStats(!statsOn
 // 松手自动退原生、切🔒📊满屏+小锁详情档上详情；②长按📺原生全屏/右下角
 // 全屏钮 3 秒只上详情不进全屏，短按照常进原生宽屏。页面/容器全屏不加长按，
 // 原有📊详细入口照旧。带进度条+震动，移动超过 12px 取消，不误触暂停/拖动。
-var lpEl=document.createElement('div');lpEl.id='fslongpress';
-lpEl.innerHTML='<span id="fslongpressText">按住 3 秒上详情…</span><div class="lpbar"><i></i></div>';
-wrap.appendChild(lpEl);
-var lpText=lpEl.querySelector('#fslongpressText');
+// 全屏底部提示字已剔除（用户 2026-12-19：不需要提示）：长按上详情功能保留，只震动不显字。
 var LP_MS=3000,lpTimer=null,lpId=null,lpX=0,lpY=0,lpTriggered=false,
 lpSuppressClickUntil=0,lpPendingNativeExit=false,statsAfterNativeExit=false;
-function lpShow(text,done){
-lpText.textContent=text;
-lpEl.classList.add('show');
-lpEl.classList.toggle('done',!!done);
-lpEl.classList.remove('run');
-if(!done){void lpEl.offsetWidth;lpEl.classList.add('run');}
-}
-function lpHide(){lpEl.classList.remove('show','run','done');}
+function lpShow(text,done){}
+function lpHide(){}
 function lpCancel(){
 if(lpTimer){clearTimeout(lpTimer);lpTimer=null;}
 lpId=null;lpTriggered=false;lpPendingNativeExit=false;lpHide();

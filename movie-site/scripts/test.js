@@ -60,8 +60,9 @@ for (const k of ['/vendor/video.min.js', '/vendor/video-js.min.css', 'videojs(',
   'pureNativeBtn', 'nativeFsBtn', 'el.requestFullscreen', 'webkitEnterFullscreen', 'webkitendfullscreen',
   '.vjs-tech:fullscreen', 'vjs-fullscreen-control', '原生宽屏满屏无黑边；长按3秒上详情', "setMode('wide')",
   'el.controls=true', 'restoreNative', 'statsBarBtn',
-  // 长按 3 秒上详情：画面/原生按钮长按、进度条、松手切满屏+小锁详情、抑制误触 click
-  'fslongpress', 'LP_MS=3000', '按住 3 秒上详情', '长按3秒上详情', 'lpBindButton',
+  // 长按 3 秒上详情：画面/原生按钮长按、松手切满屏+小锁详情、抑制误触 click
+  // 全屏底部提示字已剔除（用户 2026-12-19 不需要提示），长按只震动不显字
+  'LP_MS=3000', '长按3秒上详情', 'lpBindButton', '全屏底部提示字已剔除',
   'lpSuppressClickUntil', 'statsAfterNativeExit', '松手上详情',
   // 原生宽屏小锁：🔒入口直达满屏上锁、长按切档详情+小锁一起上
   'nativeLockBtn', '🔒 小锁', 'lockAfterFs', 'lockAfterNativeExit'])
@@ -73,6 +74,7 @@ for (const k of ['bestUntriedLine', 'switchLine', 'lineScores', '缓冲慢，自
 for (const k of ['manualSwitchLine', 'probeLineOnce', 'markLineBad', 'scheduleBadRetest',
   '探活未通过，已按你的选择保留', '已恢复，可切换', 'manualLine=true', 'manualLockAt', 'keepScroll', '手动绝对锁定', '.chip.bad', 'grayscale(1)', 'linetoast', '探活中…', '120000', 'lineProbeUrl', "'/p/'+CODE", 'bytes=0-1023', '/api/line-probe', 'serverProbe', 'phonePing', 'probeLineRetry', 'noteLineFail', 'lineFails', '连续3次才标失效'])
   assert(src.includes(k), 'manual bad-line probe missing: ' + k);
+assert(!src.includes('fslongpress'), 'fullscreen bottom hint removed');
 assert(!src.includes('fscustombar') && !src.includes('fs-custom'), 'custom mode removed');
 assert(!src.includes("data-fsmode=\"custom\""), 'custom button removed');
 // 播放器重叠修复 + 消失事故防复发（2026-12-18 22:22）：
