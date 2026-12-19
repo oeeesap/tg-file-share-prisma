@@ -33,7 +33,7 @@ const SOURCE_BASE = (cfg('SOURCE_BASE')).replace(/\/+$/, '');
 const DATA_DIR = DATA_DIR0;
 const DEMO_DATA = process.env.DEMO_DATA === '1'; // 仅本地验证用假数据，线上绝不开
 const TMDB_API_KEY = cfg('TMDB_API_KEY'); // 用户提供，走 env，绝不写进代码
-const SCAN_INTERVAL_MS = Math.max(60, Number(process.env.SCAN_INTERVAL_MIN || 1) * 60) * 1000;
+const SCAN_INTERVAL_MS = Math.max(60, Number(process.env.SCAN_INTERVAL_MIN || 5) * 60) * 1000; // 即时触发为主，5分钟兜底扫描（流量优化）
 const tmdb = automation.createTmdbClient({ apiKey: TMDB_API_KEY });
 let autoState = automation.loadState(DATA_DIR);
 let scanning = null;
@@ -177,7 +177,7 @@ function dbErrKind(e) {
 async function listRows() {
   if (DEMO_DATA) return { rows: DEMO_ITEMS, err: '演示数据（DEMO_DATA=1，仅本地验证）' };
   if (!DATABASE_URL) return { rows: [], err: '还没配置 DATABASE_URL，片库读不到账本。部署时在环境变量里填 Prisma 直连串。' };
-  if (cache.rows && Date.now() - cache.at < 30000) return cache;
+  if (cache.rows && Date.now() - cache.at < 60000) return cache;
   try {
     const { rows } = await getPool().query(
       'SELECT "shortCode","fileName","mimeType","sizeBytes","createdAt","expiresAt","telegramFileUniqueId" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 500');
@@ -894,7 +894,7 @@ if(startAt>1)player.one('loadedmetadata',function(){player.currentTime(startAt);
 // 实时同步（2026-12-19：缓存只防抖 10 秒，打开/刷新立刻拉最新）；接口没通时账本 tv_channels 兜底出列表（无令牌则只能直连）。
 let tvCache = { at: 0, data: null };
 async function tvData(force) {
-  if (!force && tvCache.data && Date.now() - tvCache.at < 10000) return tvCache.data;
+  if (!force && tvCache.data && Date.now() - tvCache.at < 30000) return tvCache.data;
   let data = null;
   if (SOURCE_BASE && cfg('REFRESH_KEY')) {
     try {
@@ -1216,7 +1216,18 @@ if (require.main === module) {
     ensurePosterShardTable().catch(() => {});
     const { rows } = await listRows();
     runScan(rows); // 启动先采集一轮（海报分片队列随扫描后异步转存）
-    setInterval(async () => { cache.at = 0; const r = await listRows(); runScan(r.rows); }, SCAN_INTERVAL_MS).unref();
+    setInterval(async () => {
+      // 增量检查：先查 count+max(createdAt) 指纹，没变不拉全表（流量优化）
+      try {
+        if (DATABASE_URL && cache.rows) {
+          const { rows: fp } = await getPool().query('SELECT COUNT(*)::int AS n, MAX("createdAt") AS mx FROM "FileShare"');
+          const cur = cache.rows.length + ':' + (cache.rows[0] ? new Date(cache.rows[0].createdAt).getTime() : 0);
+          const next = fp[0].n + ':' + (fp[0].mx ? new Date(fp[0].mx).getTime() : 0);
+          if (cur === next) { runScan(cache.rows); return; }
+        }
+      } catch {}
+      cache.at = 0; const r = await listRows(); runScan(r.rows);
+    }, SCAN_INTERVAL_MS).unref();
   });
 }
 module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, getAutoState: () => autoState };

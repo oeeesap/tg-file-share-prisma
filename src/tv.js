@@ -418,13 +418,21 @@ module.exports = function createTv(deps) {
     id: r.id, name: r.name, url: r.url, logo: r.logo || '',
     group: r.group_name || r.group || '未分组', favorite: !!r.favorite,
   });
+  let channelsCache = { at: 0, data: null };
+  const bustChannelsCache = () => { channelsCache.at = 0; };
   async function listChannels() {
+    if (channelsCache.data && Date.now() - channelsCache.at < 30000) return channelsCache.data;
     const prisma = getPrisma();
-    if (!prisma) return mem.map(rowOut);
-    await ensureTable();
-    const rows = await prisma.$queryRawUnsafe(
-      'SELECT * FROM tv_channels ORDER BY favorite DESC, group_name, sort, created_at');
-    return rows.map(rowOut);
+    let data;
+    if (!prisma) data = mem.map(rowOut);
+    else {
+      await ensureTable();
+      const rows = await prisma.$queryRawUnsafe(
+        'SELECT id,name,url,logo,group_name,favorite FROM tv_channels ORDER BY favorite DESC, group_name, sort, created_at');
+      data = rows.map(rowOut);
+    }
+    channelsCache = { at: Date.now(), data };
+    return data;
   }
   async function addChannels(list) {
     const prisma = getPrisma();
@@ -454,6 +462,7 @@ module.exports = function createTv(deps) {
         String(c.logo || '').slice(0, 500), String(c.group || '未分组').slice(0, 100));
       n++;
     }
+    if (n) bustChannelsCache();
     return n;
   }
   let seeding = null;
@@ -884,7 +893,7 @@ module.exports = function createTv(deps) {
         const prisma = getPrisma();
         if (!prisma) { const c = mem.find(c => c.id === req.params.id); if (!c) return res.status(404).json({ error: '频道不存在' }); c.favorite = fav; return res.json({ ok: true, favorite: fav }); }
         await ensureTable();
-        const n = await prisma.$executeRawUnsafe('UPDATE tv_channels SET favorite=$2 WHERE id=$1', req.params.id, fav);
+        const n = await prisma.$executeRawUnsafe('UPDATE tv_channels SET favorite=$2 WHERE id=$1', req.params.id, fav); bustChannelsCache();
         if (!Number(n)) return res.status(404).json({ error: '频道不存在' });
         res.json({ ok: true, favorite: fav });
       } catch (e) { res.status(500).json({ error: '收藏保存失败：' + e.message }); }
@@ -906,14 +915,14 @@ module.exports = function createTv(deps) {
       const prisma = getPrisma();
       if (!prisma) { const i = mem.findIndex(c => c.id === req.params.id); if (i >= 0) mem.splice(i, 1); return res.json({ ok: true }); }
       await ensureTable();
-      await prisma.$executeRawUnsafe('DELETE FROM tv_channels WHERE id=$1', req.params.id);
+      await prisma.$executeRawUnsafe('DELETE FROM tv_channels WHERE id=$1', req.params.id); bustChannelsCache();
       res.json({ ok: true });
     });
     app.post('/api/tv/channels/:id/favorite', requireAuthApi, async (req, res) => {
       const prisma = getPrisma();
       if (!prisma) { const c = mem.find(c => c.id === req.params.id); if (c) c.favorite = !c.favorite; return res.json({ ok: true }); }
       await ensureTable();
-      await prisma.$executeRawUnsafe('UPDATE tv_channels SET favorite=NOT favorite WHERE id=$1', req.params.id);
+      await prisma.$executeRawUnsafe('UPDATE tv_channels SET favorite=NOT favorite WHERE id=$1', req.params.id); bustChannelsCache();
       res.json({ ok: true });
     });
     app.post('/api/tv/import', requireAuthApi, async (req, res) => {

@@ -475,13 +475,19 @@ module.exports = function createOffline(deps) {
     async list(limit = 30) {
       const prisma = getPrisma();
       if (prisma) {
+        // 轻量列表（2026-12-19 流量优化）：不拉 chunks_json（分片JSON每任务几十KB）、
+        // stream_state 去掉 torrentB64、种子 link 只回哈希标记。需要完整字段时用 get(id)。
         const rows = await prisma.$queryRawUnsafe(
-          'SELECT * FROM offline_tasks ORDER BY created_at DESC LIMIT $1', limit).catch(() => []);
+          `SELECT id,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,
+             assigned_worker,worker_id,lease_until,created_at,updated_at,
+             CASE WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link) ELSE link END AS link,
+             CASE WHEN stream_state LIKE '{%' THEN (stream_state::jsonb - 'torrentB64')::text ELSE stream_state END AS stream_state
+           FROM offline_tasks ORDER BY created_at DESC LIMIT $1`, limit).catch(() => []);
         return rows.map(r => ({ id: r.id, link: r.link, kind: r.kind, name: r.name,
           size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
           progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
           mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
-          chunkCount: Number(r.chunk_count || 0), chunksJson: r.chunks_json || '',
+          chunkCount: Number(r.chunk_count || 0), chunksJson: '', _light: true,
           streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at }));
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
@@ -537,14 +543,14 @@ module.exports = function createOffline(deps) {
             ...vals, id).catch(e => { console.error('taskStore.update 失败:', e.message); return 0; });
           // 下载完成监测：任一任务刚完成，立刻扫一遍排队/下载中同地址重复任务并剔除
           if (patch.status === 'done' && Number(n) > 0)
-            setTimeout(() => dedupeDoneDuplicates().catch(() => {}), 300);
+            setTimeout(() => dedupeDoneDuplicates(true).catch(() => {}), 300);
           return Number(n) > 0;
         }
         return false;
       }
       const t = memTasks.get(id);
       if (t) { Object.assign(t, patch);
-        if (patch.status === 'done') setTimeout(() => dedupeDoneDuplicates().catch(() => {}), 300);
+        if (patch.status === 'done') setTimeout(() => dedupeDoneDuplicates(true).catch(() => {}), 300);
         return true; }
       return false;
     },
@@ -564,8 +570,9 @@ module.exports = function createOffline(deps) {
     if (t.hash) return 'hash:' + String(t.hash).toLowerCase();
     const link = String(t.link || t.url || '').trim();
     if (!link) return null;
+    if (link.startsWith('torrent-file:md5:')) return 'torrent-md5:' + link.slice(17);
     if (link.startsWith('torrent-file:'))
-      return 'torrent:' + crypto.createHash('sha256').update(link.slice(13)).digest('hex');
+      return 'torrent-md5:' + crypto.createHash('md5').update(link).digest('hex');
     try {
       const p = parseLink(link);
       if (p.hash) return 'hash:' + String(p.hash).toLowerCase();
@@ -578,9 +585,11 @@ module.exports = function createOffline(deps) {
     } catch { return 'link:' + link.toLowerCase(); }
   }
   const sameTaskKey = (a, b) => { const ka = taskKey(a); return !!ka && ka === taskKey(b); };
-  let deduping = false;
-  async function dedupeDoneDuplicates() {
+  let deduping = false; let lastDedupeAt = 0;
+  async function dedupeDoneDuplicates(force = false) {
     if (deduping) return 0;
+    if (!force && Date.now() - lastDedupeAt < 60000) return 0; // 流量优化：去重扫描最多1分钟一次
+    lastDedupeAt = Date.now();
     deduping = true;
     let removed = 0;
     try {
@@ -2195,6 +2204,7 @@ module.exports = function createOffline(deps) {
     return { task };
   }
   async function startTask(task, req, chatId) {
+    if (task._light) { const full = await taskStore.get(task.id).catch(() => null); if (full) Object.assign(task, full); }
     if (task.kind === 'video') {
       runVideo(task, req, chatId).catch(e => failTask(task, e.message, chatId));
     } else if (task.kind === 'ed2k') {
@@ -2310,6 +2320,7 @@ module.exports = function createOffline(deps) {
   }
   // 把连续前缀里还没转存的整 4MB 片转存电报；complete=true 时连尾巴一起转完
   async function ed2kTransferPrefix(task, partPath, prefix, complete) {
+    if (task._light && Number(task.uploadedBytes || 0) > 0) { const full = await taskStore.get(task.id).catch(() => null); if (full) Object.assign(task, full); }
     let up = ed2kUploaders.get(task.id);
     if (!up) {
       const resume = streamResume(task);
@@ -2505,10 +2516,10 @@ module.exports = function createOffline(deps) {
     // 补发真丢失的完成通知：只华盛顿发（第二线完成也由它统一发，CAS 防双发）
     if (!WORKER_MODE) {
       await resendLostDoneNotifications().catch(e => console.error('补发完成通知出错:', e.message));
-      setInterval(() => resendLostDoneNotifications().catch(() => {}), 60000).unref?.();
+      setInterval(() => resendLostDoneNotifications().catch(() => {}), 300000).unref?.();
     }
     await workerHeartbeat().catch(() => {});
-    setInterval(() => workerHeartbeat().catch(() => {}), 30000).unref?.();
+    setInterval(() => workerHeartbeat().catch(() => {}), 60000).unref?.();
     // 指令轮询：面板在华盛顿暂停/取消/删除新加坡任务时，本机看到状态变化停引擎；
     // 华盛顿看门狗：新加坡租约过期（掉线）的下载中任务收回华盛顿续传
     setInterval(async () => {
@@ -2523,11 +2534,11 @@ module.exports = function createOffline(deps) {
                AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => {});
         }
       } catch {}
-    }, 15000).unref?.();
+    }, 30000).unref?.();
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
-    setInterval(poll, 20000);
-    setInterval(() => scheduleQueue().catch(() => {}), 60000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
+    setInterval(poll, 30000);
+    setInterval(() => scheduleQueue().catch(() => {}), 120000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
     poll().catch(() => {});
   }
 

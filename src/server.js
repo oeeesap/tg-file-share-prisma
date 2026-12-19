@@ -375,6 +375,9 @@ function triggerMovieRefresh() {
   }, 1500);
   if (movieRefreshTimer.unref) movieRefreshTimer.unref();
 }
+const SHARE_LIST_SELECT = { id: true, shortCode: true, fileName: true, mimeType: true, sizeBytes: true,
+  telegramFileId: true, telegramFileUniqueId: true, chatId: true, messageId: true, uploaderId: true,
+  caption: true, downloads: true, isPublic: true, expiresAt: true, createdAt: true, updatedAt: true }; // 不含 chunks 分片JSON（流量大头）
 const mem = new Map();
 const store = {
   async create(data) {
@@ -389,11 +392,11 @@ const store = {
     return mem.get(code) || null;
   },
   async list(limit = 50) {
-    if (prisma) return prisma.fileShare.findMany({ orderBy: { createdAt: 'desc' }, take: limit });
+    if (prisma) return prisma.fileShare.findMany({ orderBy: { createdAt: 'desc' }, take: limit, select: SHARE_LIST_SELECT });
     return [...mem.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
   },
   async listByUploader(uid, limit = 20) {
-    if (prisma) return prisma.fileShare.findMany({ where: { uploaderId: String(uid) }, orderBy: { createdAt: 'desc' }, take: limit });
+    if (prisma) return prisma.fileShare.findMany({ where: { uploaderId: String(uid) }, orderBy: { createdAt: 'desc' }, take: limit, select: SHARE_LIST_SELECT });
     return [...mem.values()].filter(r => r.uploaderId === String(uid)).slice(0, limit);
   },
   async incDownloads(code) {
@@ -734,8 +737,9 @@ async function backfillMirror(reason = '') {
   mirrorState.startedAt = new Date().toISOString(); mirrorState.lastError = '';
   const pace = () => new Promise(r => setTimeout(r, 700));
   try {
-    const rows = await prisma.fileShare.findMany({
-      select: { shortCode: true, telegramFileId: true, chatId: true, messageId: true, sizeBytes: true, chunks: true } });
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT "shortCode","telegramFileId","chatId","messageId","sizeBytes",chunks FROM "FileShare"
+       WHERE chunks IS NULL OR chunks='' OR chunks NOT LIKE '%"backup"%'`).catch(() => []);
     for (const row of rows) {
       if (!BACKUP_CHAT_ID) break; // 中途备份频道被移出就停
       const chunks = parseChunks(row) || (row.messageId && row.chatId
@@ -753,7 +757,7 @@ async function backfillMirror(reason = '') {
         data: { chunks: JSON.stringify(chunks) } }).catch(e => console.error('回填镜像落库失败', row.shortCode, e.message));
     }
     const variants = await prisma.$queryRawUnsafe(
-      "SELECT id, chunks_json FROM file_variants WHERE status='done' AND chunks_json <> ''").catch(() => []);
+      "SELECT id, chunks_json FROM file_variants WHERE status='done' AND chunks_json <> '' AND chunks_json NOT LIKE '%\"backup\"%'").catch(() => []);
     for (const v of variants) {
       if (!BACKUP_CHAT_ID) break;
       let chunks = null; try { chunks = JSON.parse(v.chunks_json || 'null'); } catch {}
@@ -1532,8 +1536,8 @@ app.get('/', requireAuthPage, async (req, res) => {
       oout.textContent=j.ok?(j.alreadyDone?('✅ 这个种子已经下载完成了，不重复下载：'+j.task.name):j.duplicate?('ℹ️ 这个种子已经在下载了：'+j.task.name):('✅ 已开始离线下载种子：'+j.task.name+'，看下面任务列表进度')):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));}
       catch(err){oout.textContent='❌ 提交失败：'+err.message}
       loadTasks();};
-    loadTasks();setInterval(loadTasks,5000);
-    loadRecent();setInterval(loadRecent,10000); // 离线完成的文件不用刷新页面就出现在最近分享
+    loadTasks();setInterval(loadTasks,15000);
+    loadRecent();setInterval(loadRecent,30000); // 离线完成的文件不用刷新页面就出现在最近分享
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
     const qLink=new URLSearchParams(location.search).get('link');
     if(qLink){history.replaceState(null,'',location.pathname);
