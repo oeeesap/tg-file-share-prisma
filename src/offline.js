@@ -353,13 +353,26 @@ module.exports = function createOffline(deps) {
   // 放回队列换下一个待下载任务，本线不空闲，原任务冷却后其他线可领。
   const STALL_DETECT_MS = 45 * 1000;
   const FORCE_RETRY_MS = 2 * 60 * 1000;
+  // 找源上限（用户 2026-12-20 定）：找源/拿元数据/无 peer 无字节满 60 秒
+  // 还没找到源，立即换另一个排队任务找，不一直找浪费时间。已找到源开始
+  // 有字节进展后不误杀，转回普通无进度强重试规则。
+  const SOURCE_PROBE_MS = Number(deps.sourceProbeMs || 60 * 1000);
   function makeStallTracker(task, onForce, opts = {}) {
     let lastBytes = -1, lastAt = Date.now();
     let forcedAt = opts.forceStartedAt || 0;
+    const probeStartedAt = opts.probeStartedAt || Date.now();
+    let initialBytes = null, sourceFound = false;
     return {
-      tick(bytes) {
+      tick(bytes, found = false) {
         bytes = Number(bytes) || 0;
         const now = Date.now();
+        if (initialBytes == null) initialBytes = bytes;
+        if (found || bytes > initialBytes) sourceFound = true;
+        if (opts.probe && !sourceFound) {
+          if (now - probeStartedAt >= SOURCE_PROBE_MS) return 'rotate';
+          if (lastBytes < 0) { lastBytes = bytes; lastAt = now; }
+          return null; // 找源阶段不做45秒强重启，满60秒直接换任务
+        }
         if (lastBytes < 0) { lastBytes = bytes; lastAt = now; return null; }
         if (bytes > lastBytes) { lastBytes = bytes; lastAt = now; forcedAt = 0; return null; }
         if (!forcedAt && now - lastAt >= STALL_DETECT_MS) {
@@ -373,6 +386,8 @@ module.exports = function createOffline(deps) {
         return null;
       },
       get forced() { return !!forcedAt; },
+      get probing() { return !!opts.probe && !sourceFound; },
+      probeElapsedS() { return Math.max(0, Math.round((Date.now() - probeStartedAt) / 1000)); },
     };
   }
   const requeueErr = () => { const e = new Error('__REQUEUE_STALLED__'); e.requeue = true; return e; };
@@ -1675,18 +1690,18 @@ module.exports = function createOffline(deps) {
       // 找源/下载状态常显：源数、已下、已转存每 15 秒写备注，别让用户只看到“链接中”。
       // 之前只在没拿到元数据时写备注，带 .torrent 元数据重启的任务永远不更新源数（2026-12-16 实测）。
       let lastProgressAt = Date.now(); let lastDownloaded = 0; let noteTick = 0;
-      let btRequeue = false;
+      handle.btRequeue = false;
       const btTracker = makeStallTracker(task, () => {
         // 强行重试：暂停/恢复重连 peer、重置选择与限速，换一批源
         try { torrent.pause(); } catch {}
         setTimeout(() => { try { torrent.resume(); } catch {} handle.selReset = true;
           try { client.throttleDownload(-1); } catch {} }, 1000);
-      });
+      }, { probe: true });
       const noteTimer = setInterval(() => {
         if (handle.cancelled) return;
         const dl = torrent.downloaded || 0;
         if (dl > lastDownloaded) { lastDownloaded = dl; lastProgressAt = Date.now(); }
-        if (btTracker.tick(dl) === 'requeue') btRequeue = true;
+        { const btTick = btTracker.tick(dl, dl > 0); if (btTick === 'requeue' || btTick === 'rotate') handle.btRequeue = btTick; }
         // 独立内存刹车（每 5 秒）：读片可能堵在分片转存电报上，刹车不能只靠读片循环。
         // store 超上限就淘汰读指针窗口外的片并清 bitfield（以后重下），撤选+限速停新请求。
         const st = EvictStore.last;
@@ -1716,8 +1731,8 @@ module.exports = function createOffline(deps) {
         state.streamPeers = peers; state.streamDownloadedMB = Math.round(dl / 1048576);
         state.streamSpeedKBs = Math.round((torrent.downloadSpeed || 0) / 1024);
         const speed = fmtMB(torrent.downloadSpeed || 0) + '/s';
-        const note = !torrent.metadata
-          ? `找源/获取文件信息中：已连接 ${peers} 个源，还没拿到文件信息（无入站端口，冷门文件可能很久）`
+        const note = btTracker.probing
+          ? `找源中 ${btTracker.probeElapsedS()}/60秒：已连接 ${peers} 个源，还没开始下文件；满1分钟没找到就换下一个排队任务`
           : `边下边转存中：已连接 ${peers} 个源，速度 ${speed}，已下 ${fmtMB(dl)}${task.size ? ' / 共 ' + fmtMB(task.size) : ''}，已转存 ${fmtMB(task.uploadedBytes || 0)}（${task.chunkCount || 0} 片）`;
         taskStore.update(task.id, { error: note }).catch(() => {});
       }, 5000);
@@ -1726,6 +1741,10 @@ module.exports = function createOffline(deps) {
         await new Promise((resolve, reject) => {
           const stall = setInterval(() => {
             if (handle.cancelled) { clearInterval(stall); reject(new Error('已取消')); }
+            else if (handle.btRequeue) {
+              clearInterval(stall);
+              reject(requeueErr());
+            }
             else if (!st.torrentB64 && task.kind === 'magnet-bt' && hasBin('aria2c')
               && Date.now() - lastProgressAt > 180 * 1000) {
               // WebTorrent 3 分钟拿不到元数据：切 aria2 拿元数据（它有持久化 DHT 路由表），
@@ -1735,11 +1754,7 @@ module.exports = function createOffline(deps) {
               err.fallbackAria2 = true;
               reject(err);
             }
-            else if (btRequeue) {
-              clearInterval(stall);
-              reject(requeueErr());
-            }
-          }, 30000);
+          }, 5000);
           // 带 .torrent 元数据启动时 metadata 可能在注册监听前就已发出，漏听会永远等下去：
           // 下载在后台囤片、读片/转存永不开始、约 30 分钟 OOM 重启循环（2026-12-16 根因）
           if (torrent.metadata) { clearInterval(stall); resolve(); }
@@ -1889,7 +1904,7 @@ module.exports = function createOffline(deps) {
           if (store && store.bytes < STREAM_STORE_LOW) { try { client.throttleDownload(-1); } catch {} }
           selectWindow(piece);
           if (!torrent.bitfield || !torrent.bitfield.get(piece)) {
-            if (btRequeue) throw requeueErr();
+            if (handle.btRequeue) throw requeueErr();
             await new Promise(r => setTimeout(r, 1000));
             continue;
           }
@@ -1929,7 +1944,7 @@ module.exports = function createOffline(deps) {
         if (client) client.destroy(() => {});
         client = null;
         if (running.get(task.id) === handle) running.delete(task.id);
-        return requeueStalled(task, req, chatId, '强行重试 2 分钟仍无进度，已转存分片保留续传');
+        return requeueStalled(task, req, chatId, handle.btRequeue === 'rotate' ? '找源1分钟没找到源，已换下一个排队任务（已转存分片保留）' : '强行重试 2 分钟仍无进度，已转存分片保留续传');
       }
       if (e.fallbackAria2 && !handle.cancelled) {
         if (client) client.destroy(() => {});
@@ -2061,13 +2076,18 @@ module.exports = function createOffline(deps) {
       forceRestarting = true;
       clearInterval(metaTimer);
       try { child.kill('SIGTERM'); } catch {}
-    }, { forceStartedAt: opts.forceStartedAt || 0 });
+    }, { forceStartedAt: opts.forceStartedAt || 0,
+      probe: ['magnet-bt', 'torrent'].includes(task.kind) && !opts.forceStartedAt });
     let switchingToStream = false;
     let tail = '';
     const checkSpace = () => {
       if (spaceFailMsg || stallFailMsg || switchingToStream) return true;
-      // 无进度 45 秒强行重试（重启引擎），强重试满 2 分钟仍无进度：放回队列换下一个
-      if (ariaTracker.tick(lastDlBytes) === 'requeue') {
+      // 找源满60秒没字节立即换任务；已下文件后无进度45秒强重试、满2分钟换任务
+      { const ariaTick = ariaTracker.tick(lastDlBytes, false); // 续传已有字节不算找到源,要有新字节
+        if (ariaTick === 'rotate') stallFailMsg = '__ROTATE_PROBE__';
+        else if (ariaTick === 'requeue') stallFailMsg = '__REQUEUE_STALLED__';
+        if (stallFailMsg) { clearInterval(metaTimer); try { child.kill('SIGTERM'); } catch {} return true; } }
+      if (false) {
         stallFailMsg = '__REQUEUE_STALLED__';
         clearInterval(metaTimer);
         try { child.kill('SIGTERM'); } catch {}
@@ -2111,10 +2131,10 @@ module.exports = function createOffline(deps) {
       tail = (tail + d).slice(-4000);
       if (Date.now() - lastCheck > 1000) { lastCheck = Date.now(); if (checkSpace()) return; }
       const sum = parseAria2Summary(tail);
-      if (sum.downloadedBytes != null && sum.downloadedBytes > lastDlBytes) {
+      const filePhase = isFilePhase(task, sum);
+      if (filePhase && sum.downloadedBytes != null && sum.downloadedBytes > lastDlBytes) {
         lastDlBytes = sum.downloadedBytes; lastAdvanceAt = Date.now();
       }
-      const filePhase = isFilePhase(task, sum);
       // 只有文件阶段的百分比才是文件进度；元数据阶段进度保持 0 并标注阶段
       if (filePhase && sum.pct != null)
         taskStore.update(task.id, { progress: Math.min(99, sum.pct) }).catch(() => {});
@@ -2146,7 +2166,9 @@ module.exports = function createOffline(deps) {
         const speed = sum.speed || '0B';
         const note = filePhase && sum.pct > 0
           ? `文件下载中：已下 ${Math.round(sum.pct)}%，连接 ${peers} 个源，速度 ${speed}/s`
-          : `找源/获取文件信息中：已连接 ${peers} 个源，还没开始下文件（无入站端口，冷门文件可能很久）`;
+          : ariaTracker.probing
+            ? `找源中 ${ariaTracker.probeElapsedS()}/60秒：已连接 ${peers} 个源，还没开始下文件；满1分钟没找到就换下一个排队任务`
+            : `找源/获取文件信息中：已连接 ${peers} 个源，还没开始下文件`;
         taskStore.update(task.id, { error: note }).catch(() => {});
       }
     });
@@ -2177,6 +2199,7 @@ module.exports = function createOffline(deps) {
         return startStream(task, req, chatId);
       }
       try {
+        if (stallFailMsg === '__ROTATE_PROBE__') return requeueStalled(task, req, chatId, '找源1分钟没找到源，已换下一个排队任务');
         if (stallFailMsg === '__REQUEUE_STALLED__') return requeueStalled(task, req, chatId, 'aria2 强行重试 2 分钟仍无进度');
         if (stallFailMsg) throw new Error(stallFailMsg);
         if (spaceFailMsg) throw new Error(spaceFailMsg);
@@ -2728,7 +2751,9 @@ module.exports = function createOffline(deps) {
       for (let i = 0; i < queued.length; i++) {
         const cool = (cooldownUntil.get(queued[i].id) || 0) - Date.now();
         const arNote = autoRetryOf(queued[i]);
-        const note = arNote?.phase === 'priority-queued'
+        const note = /找源1分钟/.test(requeueReason.get(queued[i].id) || '') && cool > 0
+            ? `找源1分钟没找到源，已换下一个排队任务；这个排队第 ${i + 1} 位等待再找（已转存/断点保留）`
+            : arNote?.phase === 'priority-queued'
             ? `出错优先重试排队中：第 ${i + 1} 位，前面正在下载的下完就优先续传（已转存分片不重下）`
             : arNote?.phase === 'normal-queued'
               ? `优先重试仍出错，已排队待下载：第 ${i + 1} 位，轮到自动续传（${String(arNote.lastError || '').slice(0, 80)}）`
@@ -2759,10 +2784,14 @@ module.exports = function createOffline(deps) {
   // 卡住轮换（用户定）：无进度强行重试 2 分钟仍不行，放回排队换下一个任务，
   // 本线冷却 3 分钟不重领同一任务（先下别的），清租约/分配让其他线可领；
   // 不删任务、不判失败、不阻塞队列，同地址去重规则不变
+  const requeueReason = new Map();
   async function requeueStalled(task, req, chatId, reason) {
     cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
+    requeueReason.set(task.id, reason || '找源慢');
     await taskStore.update(task.id, { status: 'queued', assignedWorker: '', workerId: null,
-      error: `强行重试 2 分钟仍无正常下载，已换下一个任务继续；这个冷却后自动重试，其他线路也可领（${reason || '找源慢'}）` }).catch(() => {});
+      error: /找源1分钟/.test(reason || '')
+        ? `找源1分钟没找到源，已换下一个排队任务继续；这个排队等待，本线冷却后或其他线路再找（已转存/断点保留）`
+        : `强行重试 2 分钟仍无正常下载，已换下一个任务继续；这个冷却后自动重试，其他线路也可领（${reason || '找源慢'}）` }).catch(() => {});
     const prisma = getPrisma();
     if (prisma) await prisma.$executeRawUnsafe(
       'UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1', task.id).catch(() => {});
@@ -3107,28 +3136,32 @@ module.exports = function createOffline(deps) {
             if (!ed2kTrackers.has(task.id)) ed2kTrackers.set(task.id, makeStallTracker(task, async () => {
               await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
               await njCmd(['--remote', 'add', task.link]).catch(() => {});
-            }));
-            if (ed2kTrackers.get(task.id).tick(sig) === 'requeue') {
-              ed2kTrackers.delete(task.id);
-              await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
-              ed2kUploaders.delete(task.id);
-              await requeueStalled(task, null, persistedNotify(task), '电驴强行重试 2 分钟仍无进度');
-              continue;
-            }
+            }, { probe: true }));
+            { const edTick = ed2kTrackers.get(task.id).tick(sig, sig > (task.uploadedBytes || 0));
+              if (edTick === 'requeue' || edTick === 'rotate') {
+                ed2kTrackers.delete(task.id);
+                await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
+                ed2kUploaders.delete(task.id);
+                await requeueStalled(task, null, persistedNotify(task),
+                  edTick === 'rotate' ? '电驴找源1分钟没找到源，已换下一个排队任务' : '电驴强行重试 2 分钟仍无进度');
+                continue;
+              } }
           }
         } else {
           await taskStore.update(task.id, { error: '电驴找源中：任务已交给电驴引擎，正在连接服务器/Kad 找源（无入站端口是 LowID，冷门文件可能很久）' }).catch(() => {});
           if (!ed2kTrackers.has(task.id)) ed2kTrackers.set(task.id, makeStallTracker(task, async () => {
             await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
             await njCmd(['--remote', 'add', task.link]).catch(() => {});
-          }));
-          if (ed2kTrackers.get(task.id).tick(task.uploadedBytes || 0) === 'requeue') {
-            ed2kTrackers.delete(task.id);
-            await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
-            ed2kUploaders.delete(task.id);
-            await requeueStalled(task, null, persistedNotify(task), '电驴强行重试 2 分钟仍无进度');
-            continue;
-          }
+          }, { probe: true }));
+          { const edTick = ed2kTrackers.get(task.id).tick(task.uploadedBytes || 0, false);
+            if (edTick === 'requeue' || edTick === 'rotate') {
+              ed2kTrackers.delete(task.id);
+              await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
+              ed2kUploaders.delete(task.id);
+              await requeueStalled(task, null, persistedNotify(task),
+                edTick === 'rotate' ? '电驴找源1分钟没找到源，已换下一个排队任务' : '电驴强行重试 2 分钟仍无进度');
+              continue;
+            } }
         }
       }
     } catch (e) { console.error('offline poll:', e.message); }
@@ -3443,5 +3476,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, promoteDueAutoRetries, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS } };
+      failTask, promoteDueAutoRetries, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS } };
 };
