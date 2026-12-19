@@ -105,6 +105,10 @@ const REDIRECT_ONLY = process.env.REDIRECT_ONLY === '1' || cfg.publicHost === OL
 // 第二下载线（新加坡）：WORKER_MODE=download-worker 时只下载转存写账本，
 // 不绑 webhook、不转码、不备份、不镜像、不开公开面板（华盛顿总控统一做）
 const WORKER_MODE = process.env.WORKER_MODE === 'download-worker';
+// 第二区域待命（STANDBY=1，用户 2026-12-19 区域切换防灾）：面板/播放/电视台照常，
+// 但不绑 webhook、不领下载、不转码、不镜像、不备份、不发通知，切主时去掉 STANDBY 重启激活。
+const STANDBY = process.env.STANDBY === '1';
+const PASSIVE = WORKER_MODE || STANDBY;
 const WORKER_ID = String(process.env.WORKER_ID || (WORKER_MODE ? 'sin' : 'was'));
 // 多区域播放线路：was 为源站，其余区域小实例只做反代（PROXY_TO 指回源站）。
 // 区域域名可由环境变量 LINE_SFO/LINE_SIN/LINE_DAL/LINE_FRA 或 cfg.lineHosts 填，
@@ -480,7 +484,7 @@ function recordUpdate(body, unauthorized = false, bot = 'main') {
   try { saveCfg(); } catch {}
 }
 async function bindWebhook(host) {
-  if (WORKER_MODE || !BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // 第二线绝不绑 webhook；webhook 只绑 unikraft 原域名
+  if (PASSIVE || !BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // 第二线绝不绑 webhook；webhook 只绑 unikraft 原域名
   const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined, allowed_updates: ['message', 'channel_post', 'edited_channel_post', 'my_chat_member'] }).catch(() => null);
   if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); refreshWebhookInfo().catch(() => {}); }
   else console.error('webhook 绑定失败:', j?.description || '无响应');
@@ -503,14 +507,14 @@ async function refreshWebhook2Info() {
   }
 }
 async function bindWebhook2(host) {
-  if (WORKER_MODE || !BOT_TOKEN_2 || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null;
+  if (PASSIVE || !BOT_TOKEN_2 || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null;
   const j = await tg2('setWebhook', { url: `https://${host}/webhook2`, secret_token: WEBHOOK_SECRET_2 || undefined, allowed_updates: ['message'] }).catch(() => null);
   if (j?.ok) { webhook2BoundHost = host; console.log('第二机器人 webhook 已绑到', host); refreshWebhook2Info().catch(() => {}); }
   else console.error('第二机器人 webhook 绑定失败:', j?.description || '无响应');
   return j;
 }
 function noteHost(req) {
-  if (WORKER_MODE) return; // 第二线不记域名、不绑 webhook
+  if (PASSIVE) return; // 第二线/待命不记域名、不绑 webhook
   const host = req?.headers?.host;
   if (!host || host.includes('localhost') || hostOf(req) === OLD_HOST || REDIRECT_ONLY || !hostOf(req).endsWith('.unikraft.app')) return; // 只记 unikraft 原域名，yss 访问不改 publicHost/webhook
   if (cfg.publicHost !== host) { cfg.publicHost = host; try { saveCfg(); } catch {} }
@@ -787,7 +791,7 @@ const offline = require('./offline')({
   notifyAddressChannel, getAddressChatId: () => (addressChannel() ? ADDRESS_CHAT_ID : null),
   getBot2NotifyChatId: () => (BOT_TOKEN_2 && BOT2_OWNER_CHAT_ID ? bot2ChatId(BOT2_OWNER_CHAT_ID) : null),
   downloadFetchUrl, getDownloadLineName: () => (downloadLine() ? downloadLine().name : '本机'),
-  getLineProxy, workerId: WORKER_ID, workerMode: WORKER_MODE,
+  getLineProxy, workerId: WORKER_ID, workerMode: WORKER_MODE, standby: STANDBY,
   getDownloadWorkerRoute: () => cfg.downloadWorkerRoute || 'auto',
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
@@ -804,7 +808,7 @@ const transcode = require('./transcode')({
   inputUrlFor: row => `http://127.0.0.1:${PORT}/p/${row.shortCode}`,
   isDownloadBusy: () => offline.health(),
 });
-onShareSaved = row => (WORKER_MODE ? null : transcode.enqueueShare(row)); // 转码只华盛顿
+onShareSaved = row => (PASSIVE ? null : transcode.enqueueShare(row)); // 转码只华盛顿
 
 // ---------- Prisma 账本预防备份：防 Prisma 被删账本没了、分片对不上号 ----------
 // 每天自动导出全部账本表+机器人配置，管理密码加密后存持久卷并发送到备份频道
@@ -2399,7 +2403,7 @@ app.get('/health', async (req, res) => {
     webhookHost: webhookBoundHost || cfg.publicHost || null,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
-    downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(), workerId: WORKER_ID, workerMode: WORKER_MODE, downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
+    downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(), workerId: WORKER_ID, workerMode: WORKER_MODE, standby: STANDBY, downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
     uptimeS: Math.round(process.uptime()),
@@ -3158,7 +3162,7 @@ async function ensureTables() {
 
 // 配置备份进 Prisma：实例没挂卷、config.json 丢了时，重填 DATABASE_URL 即可恢复机器人配置
 async function backupConfigToDb() {
-  if (WORKER_MODE || !prisma || !BOT_TOKEN) return; // 第二线不写配置备份，防覆盖华盛顿
+  if (PASSIVE || !prisma || !BOT_TOKEN) return; // 第二线/待命不写配置备份，防覆盖华盛顿
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
   const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
     backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
@@ -3250,7 +3254,7 @@ async function syncConfigWithDb() {
         Object.assign(cfg, saved);
         PANEL_PASSWORD_HASH = panelLock.isPanelHash(cfg.panelPasswordHash) ? cfg.panelPasswordHash : '';
         ensureSeedCustomLine(); try { saveCfg(); } catch {}
-        if (!WORKER_MODE) backupConfigToDb().catch(() => {}); // 清理后的配置写回 Prisma（第二线不写）
+        if (!PASSIVE) backupConfigToDb().catch(() => {}); // 清理后的配置写回 Prisma（第二线不写）
         console.log('已从 Prisma 恢复机器人配置');
       }
     }
@@ -3263,20 +3267,20 @@ if (require.main === module) {
   const hasConfig = !!(cfg.databaseUrl || process.env.DATABASE_URL || BOT_TOKEN);
   const boot = REDIRECT_ONLY ? Promise.resolve()
     : ensureTables().then(syncConfigWithDb)
-      .then(() => WORKER_MODE ? null : bindWebhook(cfg.publicHost)) // 第二线绝不绑 webhook 抢机器人
-      .then(() => WORKER_MODE ? null : bindWebhook2(cfg.publicHost))
+      .then(() => PASSIVE ? null : bindWebhook(cfg.publicHost)) // 第二线绝不绑 webhook 抢机器人
+      .then(() => PASSIVE ? null : bindWebhook2(cfg.publicHost))
       .then(() => { refreshWebhookInfo().catch(() => {});
         // 看门狗：webhook 被别的实例抢走时华盛顿自动绑回（第二线不参与）
         setInterval(async () => { await refreshWebhookInfo().catch(() => {});
-          if (!WORKER_MODE && cfg.publicHost && webhookDiag.info?.host && webhookDiag.info.host !== cfg.publicHost) bindWebhook(cfg.publicHost).catch(() => {});
+          if (!PASSIVE && cfg.publicHost && webhookDiag.info?.host && webhookDiag.info.host !== cfg.publicHost) bindWebhook(cfg.publicHost).catch(() => {});
         }, 60 * 1000).unref?.(); });
   boot.then(() => (REDIRECT_ONLY || !hasConfig)
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
       : Promise.all([
-          offline.init().catch(e => console.error('offline init:', e.message)),
-          WORKER_MODE ? Promise.resolve() : transcode.init().catch(e => console.error('transcode init:', e.message)),
+          STANDBY ? Promise.resolve() : offline.init().catch(e => console.error('offline init:', e.message)),
+          PASSIVE ? Promise.resolve() : transcode.init().catch(e => console.error('transcode init:', e.message)),
           // 双频道回填：开机 90 秒后扫一轮，之后每 30 分钟补一轮缺的镜像
-          WORKER_MODE ? Promise.resolve() : Promise.resolve().then(() => {
+          PASSIVE ? Promise.resolve() : Promise.resolve().then(() => {
             setTimeout(() => backfillMirror('boot').catch(() => {}), 90000).unref?.();
             setInterval(() => backfillMirror('periodic').catch(() => {}), 30 * 60 * 1000).unref?.();
             scheduleLedgerBackup();

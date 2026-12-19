@@ -8,7 +8,7 @@ assert(offlineSrc.includes('lease_until'), '租约');
 assert(offlineSrc.includes("status='queued'"), '原子领取条件');
 assert(offlineSrc.includes('WORKER_MODE) return false'), '第二线不发完成通知');
 assert(offlineSrc.includes('app_workers'), '心跳表');
-assert(serverSrc.includes('WORKER_MODE ? null : bindWebhook'), '第二线不绑 webhook');
+assert(serverSrc.includes('PASSIVE ? null : bindWebhook'), '第二线不绑 webhook');
 assert(serverSrc.includes('山茶手记'), '第二线根路径伪装个人小站');
 assert(serverSrc.includes('新加坡（第二线）'), '首页下载机器选择');
 assert(serverSrc.includes('/api/download-worker'), '下载机器保存接口');
