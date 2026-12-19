@@ -51,9 +51,11 @@ const dbProviderOf = raw => {
   } catch { return 'none'; }
 };
 const aivenProductionAllowed = () => process.env.ALLOW_AIVEN_PRODUCTION === '1';
-if (cfg.databaseUrl && dbProviderOf(cfg.databaseUrl) === 'aiven' && !aivenProductionAllowed()) {
-  console.error('检测到生产格误填 Aiven 影子连接串，已忽略并清除该配置，生产账本不变');
-  delete cfg.databaseUrl; try { saveCfg(); } catch {}
+if (!aivenProductionAllowed() && (dbProviderOf(cfg.databaseUrl) === 'aiven' || dbProviderOf(process.env.DATABASE_URL) === 'aiven')) {
+  // 启动脚本会先把 cfg.databaseUrl 导出成环境变量，只清 cfg 不够，必须连环境变量一起清，
+  // 否则进程仍连 Aiven、与新加坡/VPS 的 Supabase 分叉（2026-12-20 实测）。
+  console.error('检测到生产误切 Aiven 影子库，已清除生产配置；请在 /setup 重填 Supabase 生产连接串');
+  delete cfg.databaseUrl; delete process.env.DATABASE_URL; try { saveCfg(); } catch {}
 }
 if (!process.env.DATABASE_URL && cfg.databaseUrl) process.env.DATABASE_URL = cfg.databaseUrl;
 let BOT_TOKEN = process.env.BOT_TOKEN || cfg.botToken || '';

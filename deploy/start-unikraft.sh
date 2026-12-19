@@ -48,6 +48,9 @@ while true; do
   if [ -z "$DATABASE_URL" ] && [ -f "$DATA_DIR/tg-file-share-config.json" ]; then
     DATABASE_URL=$(node -e "try{console.log(require('$DATA_DIR/tg-file-share-config.json').databaseUrl||'')}catch{console.log('')}")
     export DATABASE_URL
+    case "$DATABASE_URL" in *aivencloud.com*)
+      if [ "$ALLOW_AIVEN_PRODUCTION" != "1" ]; then echo "生产误填 Aiven 影子串，已忽略，等待 /setup 重填 Supabase"; unset DATABASE_URL; fi ;;
+    esac
   fi
   if [ -n "$DATABASE_URL" ]; then
     npx prisma db push --skip-generate || echo "警告: prisma db push 失败，检查 DATABASE_URL"
