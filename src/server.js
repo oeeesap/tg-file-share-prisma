@@ -385,19 +385,34 @@ const SHARE_LIST_SELECT = { id: true, shortCode: true, fileName: true, mimeType:
   telegramFileId: true, telegramFileUniqueId: true, chatId: true, messageId: true, uploaderId: true,
   caption: true, downloads: true, isPublic: true, expiresAt: true, createdAt: true, updatedAt: true, downloadWorker: true }; // 不含 chunks 分片JSON（流量大头）
 const mem = new Map();
+// 账本流量优化（2026-12-20 egress 超额）：播放 Range 请求每次 byCode 都拉
+// chunks JSON（几十KB），面板/首页 list 反复拉 200-2000 行。内存缓存 2 分钟/
+// 15 秒，写操作失效；chunks 只在真正播放时拉一次。
+const byCodeCache = new Map(); // code -> {at,row}
+const listCache = new Map(); // key -> {at,rows}
+const bustStoreCaches = code => { if (code) byCodeCache.delete(code); else byCodeCache.clear(); listCache.clear(); };
 const store = {
   async create(data) {
     const row = prisma ? await prisma.fileShare.create({ data })
       : { id: crypto.randomUUID(), downloads: 0, isPublic: true, createdAt: new Date(), ...data };
     if (!prisma) mem.set(row.shortCode, row);
+    bustStoreCaches(row.shortCode);
     triggerMovieRefresh(); // 入库即触发影视站自动匹配
     return row;
   },
   async byCode(code) {
-    if (prisma) return prisma.fileShare.findUnique({ where: { shortCode: code } });
-    return mem.get(code) || null;
+    const hit = byCodeCache.get(code);
+    if (hit && Date.now() - hit.at < 120000) return hit.row;
+    const row = prisma ? await prisma.fileShare.findUnique({ where: { shortCode: code } })
+      : mem.get(code) || null;
+    if (row) byCodeCache.set(code, { at: Date.now(), row });
+    if (byCodeCache.size > 200) byCodeCache.delete(byCodeCache.keys().next().value);
+    return row;
   },
   async list(limit = 50) {
+    const cacheKey = 'list:' + limit;
+    const hit = listCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < 15000) return hit.rows;
     // 列表去重（2026-12-19）：旧版完成钩子报错重试建了重复分享行，
     // 同名同大小只显示最早一条；账本行/分享地址不删，byCode 直达不受影响
     const rows = prisma
@@ -409,7 +424,9 @@ const store = {
       if (seen.has(k)) continue;
       seen.add(k); out.push(r);
     }
-    return out.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, limit);
+    const result = out.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, limit);
+    listCache.set(cacheKey, { at: Date.now(), rows: result });
+    return result;
   },
   async listByUploader(uid, limit = 20) {
     const rows = prisma
@@ -425,7 +442,7 @@ const store = {
   },
   async dupStats() {
     if (!prisma) return null;
-    if (store._dupCache && Date.now() - store._dupCache.at < 60000) return store._dupCache.v;
+    if (store._dupCache && Date.now() - store._dupCache.at < 300000) return store._dupCache.v;
     const rows = await prisma.$queryRawUnsafe(
       'SELECT COUNT(*)::int AS groups, COALESCE(SUM(c-1),0)::int AS extra FROM (SELECT COUNT(*) c FROM "FileShare" GROUP BY "fileName","sizeBytes" HAVING COUNT(*)>1) t')
       .catch(() => null);
@@ -438,10 +455,12 @@ const store = {
     const r = mem.get(code); if (r) r.downloads++; return r;
   },
   async updateFileId(code, fileId) {
+    bustStoreCaches(code);
     if (prisma) return prisma.fileShare.update({ where: { shortCode: code }, data: { telegramFileId: fileId } }).catch(() => null);
     const r = mem.get(code); if (r) r.telegramFileId = fileId; return r;
   },
   async remove(code) {
+    bustStoreCaches(code);
     if (prisma) return prisma.fileShare.delete({ where: { shortCode: code } }).catch(() => null);
     const r = mem.get(code); mem.delete(code); return r;
   },
@@ -824,7 +843,7 @@ async function backfillMirror(reason = '') {
   try {
     const rows = await prisma.$queryRawUnsafe(
       `SELECT "shortCode","telegramFileId","chatId","messageId","sizeBytes",chunks FROM "FileShare"
-       WHERE chunks IS NULL OR chunks='' OR chunks NOT LIKE '%"backup"%'`).catch(() => []);
+       WHERE chunks IS NULL OR chunks='' OR chunks NOT LIKE '%"backup"%' LIMIT 30`).catch(() => []);
     for (const row of rows) {
       if (!BACKUP_CHAT_ID) break; // 中途备份频道被移出就停
       const chunks = parseChunks(row) || (row.messageId && row.chatId
@@ -841,7 +860,7 @@ async function backfillMirror(reason = '') {
           .catch(e => console.error('回填镜像落库失败', row.shortCode, e.message)));
     }
     const variants = await prisma.$queryRawUnsafe(
-      "SELECT id, chunks_json FROM file_variants WHERE status='done' AND chunks_json <> '' AND chunks_json NOT LIKE '%\"backup\"%'").catch(() => []);
+      "SELECT id, chunks_json FROM file_variants WHERE status='done' AND chunks_json <> '' AND chunks_json NOT LIKE '%\"backup\"%' LIMIT 20").catch(() => []);
     for (const v of variants) {
       if (!BACKUP_CHAT_ID) break;
       let chunks = null; try { chunks = JSON.parse(v.chunks_json || 'null'); } catch {}
@@ -2660,14 +2679,10 @@ app.get('/health', async (req, res) => {
   if (BOT_TOKEN_2 && (!webhook2Diag.infoAt || Date.now() - Date.parse(webhook2Diag.infoAt) > 60000))
     refreshWebhook2Info().catch(() => {});
   // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
-  const tasks = await offline.listTasks().catch(() => []);
-  const byStatus = {};
-  for (const t of tasks) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
-  const last = tasks[0] ? { kind: tasks[0].kind, status: tasks[0].status,
-    progress: Math.round(tasks[0].progress || 0), size: tasks[0].size || null,
-    mode: tasks[0].mode || null, uploadedBytes: tasks[0].uploadedBytes || 0,
-    chunkCount: tasks[0].chunkCount || 0,
-    createdAt: tasks[0].createdAt } : null;
+  // health 被监控每分钟打：只查聚合计数+最新一条，不拉 list(200)（账本流量）
+  const counts = await offline.taskCounts().catch(() => ({ byStatus: {}, last: null }));
+  const byStatus = counts.byStatus || {};
+  const last = counts.last || null;
   res.json({
     ok: true, prisma: !!prisma, bot: !!BOT_TOKEN, botUsername: BOT_USERNAME || null,
     bot2: !!BOT_TOKEN_2, bot2Username: BOT2_USERNAME || null, bot2Owner: !!BOT2_OWNER_CHAT_ID, webhook2Info: webhook2Diag.info,
@@ -3607,7 +3622,7 @@ if (require.main === module) {
           // 双频道回填：开机 90 秒后扫一轮，之后每 30 分钟补一轮缺的镜像
           PASSIVE ? Promise.resolve() : Promise.resolve().then(() => {
             setTimeout(() => backfillMirror('boot').catch(() => {}), 90000).unref?.();
-            setInterval(() => backfillMirror('periodic').catch(() => {}), 30 * 60 * 1000).unref?.();
+            setInterval(() => backfillMirror('periodic').catch(() => {}), 6 * 3600 * 1000).unref?.(); // 镜像回填降频：每轮拉 chunks，30分钟一轮太烧账本流量
             scheduleLedgerBackup();
           }),
         ]))

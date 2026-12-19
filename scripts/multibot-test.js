@@ -48,7 +48,8 @@ assert.ok(!/STORAGE_CHAT_ID\s*=|BACKUP_CHAT_ID\s*=|ADDRESS_CHAT_ID\s*=/.test(seg
 // 通知目标落库断言：排队重启不丢 bot2 来源（2026-12-18 xlooop 后面没收到地址）
 const off = fs.readFileSync(path.join(__dirname, '..', 'src', 'offline.js'), 'utf8');
 for (const needle of ['persistedNotify', 'rememberNotify', 'notifyChatId',
-  'const target = chatId || persistedNotify(task)',
+  'const source = chatId || persistedNotify(task)',
+  'requiredNotifyTargets(source)',
   'const nChat = ctx.chatId || persistedNotify(next)',
   'await rememberNotify(task, chatId)',
   'await rememberNotify(existing, chatId)'])

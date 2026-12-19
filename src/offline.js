@@ -424,7 +424,7 @@ module.exports = function createOffline(deps) {
       for (const [id, w] of [...probeWatch]) {
         if (!activeTasks.has(id)) { probeWatch.delete(id); continue; }
         if (w.rotating) continue;
-        const cur = await taskStore.getLight(id).catch(() => null);
+        const cur = await taskStore.getProbe(id).catch(() => null);
         if (!cur) continue; // 账本暂时连不上不误杀
         if (!['downloading'].includes(cur.status)) {
           if (cur.status === 'uploading') { w.lastAdvanceAt = now; continue; }
@@ -655,6 +655,24 @@ module.exports = function createOffline(deps) {
   }
 
   // ---------- 任务存储：Prisma offline_tasks 表，没有库时内存 ----------
+  const TASK_STATE_KEYS = ['notifyChatId','notifyState','notifiedDone','notifyTargets',
+    'notifyResend20261220StartedAt','notifyResend20261220At','autoRetry','queueDemotion',
+    'sourceProbe','restartPriority','pausedAutoQueue'];
+  const TASK_LIST_COLS = `id,kind,name,size,hash,status,progress,error,share_code,mode,
+    uploaded_bytes,chunk_count,assigned_worker,worker_id,lease_until,created_at,updated_at,speed_kbs,
+    CASE WHEN COALESCE(hash,'')<>'' THEN ''
+         WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link) ELSE link END AS link,
+    CASE WHEN stream_state LIKE '{%' THEN jsonb_build_object(
+      ${TASK_STATE_KEYS.map(k => `'${k}', stream_state::jsonb->'${k}'`).join(',')})::text
+    ELSE '{}' END AS stream_state`;
+  const mapTaskRow = r => ({ id: r.id, link: r.link || '', kind: r.kind, name: r.name,
+    size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
+    progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
+    mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
+    chunkCount: Number(r.chunk_count || 0), chunksJson: '', _light: true,
+    streamState: r.stream_state || '{}', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '',
+    leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at,
+    speedKbs: Number(r.speed_kbs || 0) });
   const taskStore = {
     async create(t) {
       const prisma = getPrisma();
@@ -670,22 +688,41 @@ module.exports = function createOffline(deps) {
     async list(limit = 30) {
       const prisma = getPrisma();
       if (prisma) {
-        // 轻量列表（2026-12-19 流量优化）：不拉 chunks_json（分片JSON每任务几十KB）、
-        // stream_state 去掉 torrentB64、种子 link 只回哈希标记。需要完整字段时用 get(id)。
+        // 账本流量优化（2026-12-20 Supabase egress 已超额）：列表只投影面板/
+        // 调度需要的字段，stream_state 只取状态小键（绝不拉 torrentB64/整段），
+        // 有 hash 时不回长 link，chunks_json 永不进列表。完整行用 get(id)。
         const rows = await prisma.$queryRawUnsafe(
-          `SELECT id,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,
-             assigned_worker,worker_id,lease_until,created_at,updated_at,speed_kbs,
-             CASE WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link) ELSE link END AS link,
-             CASE WHEN stream_state LIKE '{%' THEN (stream_state::jsonb - 'torrentB64')::text ELSE stream_state END AS stream_state
-           FROM offline_tasks ORDER BY created_at DESC LIMIT $1`, limit).catch(() => []);
-        return rows.map(r => ({ id: r.id, link: r.link, kind: r.kind, name: r.name,
-          size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
-          progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
-          mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
-          chunkCount: Number(r.chunk_count || 0), chunksJson: '', _light: true,
-          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at, speedKbs: Number(r.speed_kbs || 0) }));
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks ORDER BY created_at DESC LIMIT $1`, limit).catch(() => []);
+        return rows.map(mapTaskRow);
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+    },
+    async listByStatuses(statuses, limit = 200) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks WHERE status = ANY($1::text[])
+           ORDER BY created_at ASC LIMIT $2`, statuses, limit).catch(() => []);
+        return rows.map(mapTaskRow);
+      }
+      return [...memTasks.values()].filter(t => statuses.includes(t.status))
+        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)).slice(0, limit);
+    },
+    // 去重扫描只拉真有同 hash/同 link 伙伴的行（通常 0 行），不全表 list(500)。
+    async listDuplicateCandidates(limit = 200) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks o
+           WHERE o.status IN ('done','queued','downloading','uploading','paused')
+             AND EXISTS (SELECT 1 FROM offline_tasks d WHERE d.id<>o.id
+               AND d.status IN ('done','queued','downloading','uploading','paused')
+               AND ((COALESCE(o.hash,'')<>'' AND lower(COALESCE(d.hash,''))=lower(o.hash))
+                    OR (COALESCE(o.link,'')<>'' AND d.link=o.link)))
+           ORDER BY o.created_at ASC LIMIT $1`, limit).catch(() => []);
+        return rows.map(mapTaskRow);
+      }
+      return [...memTasks.values()];
     },
     // 完成通知巡检专用：直接按 done+最近更新查，不走 list(200) 创建时间窗口，
     // 否则排队任务一多，老完成任务会被挤出前 200，通知永远补不到。
@@ -693,22 +730,35 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         const rows = await prisma.$queryRawUnsafe(
-          `SELECT id,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,
-             assigned_worker,worker_id,lease_until,created_at,updated_at,speed_kbs,'' AS link,
-             CASE WHEN stream_state LIKE '{%' THEN (stream_state::jsonb - 'torrentB64')::text ELSE stream_state END AS stream_state
-           FROM offline_tasks
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks
            WHERE status='done' AND COALESCE(share_code,'')<>''
              AND updated_at > NOW() - INTERVAL '7 days'
            ORDER BY updated_at ASC LIMIT $1`, limit).catch(() => []);
-        return rows.map(r => ({ id: r.id, link: '', kind: r.kind, name: r.name,
-          size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
-          progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
-          mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
-          chunkCount: Number(r.chunk_count || 0), chunksJson: '', _light: true,
-          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at, speedKbs: Number(r.speed_kbs || 0) }));
+        return rows.map(mapTaskRow);
       }
       return [...memTasks.values()].filter(t => t.status === 'done' && t.shareCode)
         .sort((a, b) => new Date(a.updatedAt || a.createdAt) - new Date(b.updatedAt || b.createdAt)).slice(0, limit);
+    },
+    // health 计数：聚合一行，不拉 list(200)。
+    async counts() {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT status, COUNT(*)::int AS n FROM offline_tasks GROUP BY status`).catch(() => []);
+        const lastRows = await prisma.$queryRawUnsafe(
+          `SELECT kind,status,progress,size,mode,uploaded_bytes,chunk_count,created_at
+           FROM offline_tasks ORDER BY created_at DESC LIMIT 1`).catch(() => []);
+        const byStatus = {};
+        for (const r of rows) byStatus[r.status] = Number(r.n) || 0;
+        const l = lastRows[0];
+        return { byStatus, last: l ? { kind: l.kind, status: l.status,
+          progress: Math.round(Number(l.progress) || 0), size: l.size != null ? Number(l.size) : null,
+          mode: l.mode || null, uploadedBytes: Number(l.uploaded_bytes || 0),
+          chunkCount: Number(l.chunk_count || 0), createdAt: l.created_at } : null };
+      }
+      const byStatus = {};
+      for (const t of memTasks.values()) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
+      return { byStatus, last: null };
     },
     async get(id) {
       const prisma = getPrisma();
@@ -727,25 +777,34 @@ module.exports = function createOffline(deps) {
       }
       return memTasks.get(id) || null;
     },
-    // 轻量单行查询（对账用）：不拉 chunks_json/link 大字段，防账本 egress 被高频对账烧掉
+    // 轻量单行查询（对账用）：同列表投影，不拉 chunks_json/整段 stream_state。
     async getLight(id) {
       const prisma = getPrisma();
       if (prisma) {
         const rows = await prisma.$queryRawUnsafe(
-          `SELECT id,kind,name,size,hash,status,progress,error,mode,uploaded_bytes,chunk_count,speed_kbs,
-             assigned_worker,worker_id,created_at,updated_at,
-             CASE WHEN stream_state LIKE '{%' THEN (stream_state::jsonb - 'torrentB64')::text ELSE stream_state END AS stream_state,
-             CASE WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link) ELSE link END AS link
-           FROM offline_tasks WHERE id=$1 LIMIT 1`, id);
-        if (!rows || !rows.length) return null;
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks WHERE id=$1 LIMIT 1`, id);
+        return rows && rows.length ? mapTaskRow(rows[0]) : null;
+      }
+      return memTasks.get(id) || null;
+    },
+    // 找源看门狗 5 秒一查：只回判定需要的几个标量，一行几十字节。
+    async getProbe(id) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT id,kind,name,status,progress,size,uploaded_bytes,speed_kbs,error,
+             assigned_worker,worker_id,created_at,
+             CASE WHEN stream_state LIKE '{%' THEN stream_state::jsonb->>'notifyChatId' END AS notify_chat_id
+           FROM offline_tasks WHERE id=$1 LIMIT 1`, id).catch(() => null);
+        if (!rows) return null;
+        if (!rows.length) return null;
         const r = rows[0];
-        return { id: r.id, link: r.link, kind: r.kind, name: r.name,
-          size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
-          progress: Number(r.progress || 0), error: r.error || '', mode: r.mode || '',
-          uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
-          chunkCount: Number(r.chunk_count || 0), streamState: r.stream_state || '',
-          assignedWorker: r.assigned_worker || '', speedKbs: Number(r.speed_kbs || 0),
-          workerId: r.worker_id || '', createdAt: r.created_at, updatedAt: r.updated_at, _light: true };
+        return { id: r.id, kind: r.kind, name: r.name, status: r.status,
+          progress: Number(r.progress || 0), size: r.size != null ? Number(r.size) : null,
+          uploadedBytes: Number(r.uploaded_bytes || 0), speedKbs: Number(r.speed_kbs || 0),
+          error: r.error || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '',
+          createdAt: r.created_at,
+          streamState: JSON.stringify(r.notify_chat_id ? { notifyChatId: r.notify_chat_id } : {}) };
       }
       return memTasks.get(id) || null;
     },
@@ -884,7 +943,7 @@ module.exports = function createOffline(deps) {
     deduping = true;
     let removed = 0;
     try {
-      const tasks = await taskStore.list(500).catch(() => []);
+      const tasks = await taskStore.listDuplicateCandidates(200).catch(() => []);
       const byKey = new Map();
       for (const t of tasks) {
         if (!['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)) continue;
@@ -1178,7 +1237,7 @@ module.exports = function createOffline(deps) {
   async function promoteDueAutoRetries(force = false) {
     if (!force && Date.now() - lastAutoRetryScanAt < 4000) return 0;
     lastAutoRetryScanAt = Date.now();
-    const tasks = await taskStore.list(200).catch(() => []);
+    const tasks = await taskStore.listByStatuses(['failed'], 200).catch(() => []);
     let promoted = 0;
     for (const t of tasks.filter(x => x.status === 'failed')) {
       const ar = autoRetryOf(t);
@@ -1251,8 +1310,7 @@ module.exports = function createOffline(deps) {
       // 每入队一个后续负载立刻看得到，批量暂停不堆一条线。
       const locked = await shardLock.withLock('paused-auto-queue', 120000, async () => {
         await dedupeDoneDuplicates(true).catch(() => {}); // 同地址只留1，重复暂停行先剔除
-        const paused = (await taskStore.list(500).catch(() => []))
-          .filter(t => t.status === 'paused')
+        const paused = (await taskStore.listByStatuses(['paused'], 500).catch(() => []))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)
             || String(a.id).localeCompare(String(b.id)));
         let promoted = 0, waiting = 0;
@@ -2997,7 +3055,27 @@ module.exports = function createOffline(deps) {
   let scheduleAgain = false; // 调度中又有任务释放名额：本轮结束立刻再调度，不等45秒看门狗空名额
   let scheduleGen = 0;
   let bulkPausing = false; // 一键全部暂停期间禁止出队，免得停一个顶上一个
-  async function scheduleQueue() {
+  let lastScheduleFingerprint = '';
+  let lastFullScheduleAt = 0;
+  async function scheduleFingerprint() {
+    const prisma = getPrisma();
+    if (!prisma) return null;
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT COUNT(*) FILTER (WHERE status='queued')::int AS q,
+              COUNT(*) FILTER (WHERE status='paused')::int AS p,
+              COALESCE(MAX(updated_at) FILTER (WHERE status IN ('queued','paused','failed')), 'epoch'::timestamptz) AS mx
+       FROM offline_tasks`).catch(() => null);
+    return rows && rows[0] ? `${rows[0].q}:${rows[0].p}:${new Date(rows[0].mx).getTime()}` : null;
+  }
+  async function scheduleQueue(opts = {}) {
+    // 账本流量优化：定时调度先查一行指纹，队列没变且刚全量调度过就跳过，
+    // 不再三线每 45 秒/空名额每 5 秒反复拉任务列表。事件触发（入队/释放）强制。
+    if (!opts.force) {
+      const fp = await scheduleFingerprint().catch(() => null);
+      const maxSkipMs = activeTasks.size < MAX_CONCURRENT ? 15000 : 120000;
+      if (fp && fp === lastScheduleFingerprint && Date.now() - lastFullScheduleAt < maxSkipMs) return;
+      if (fp) lastScheduleFingerprint = fp;
+    }
     if (bulkPausing) return;
     // 调度防卡死：上一轮超 90 秒没结束（账本慢/网络挂）就强制接管，
     // 免得 scheduling 标志永远 true、整条线不再领活看着偷懒（2026-12-19 华盛顿实测）
@@ -3005,17 +3083,28 @@ module.exports = function createOffline(deps) {
     const gen = ++scheduleGen;
     scheduling = true;
     state.lastScheduleAt = Date.now();
+    lastFullScheduleAt = Date.now();
     try {
       await promoteDueAutoRetries().catch(() => {}); // 出错满2分钟的优先重试先入队
       await promotePausedTasks().catch(() => {}); // 全部暂停自动入队（含手动暂停）
       await dedupeDoneDuplicates(); // 出队前先剔除与已完成同地址的排队任务，别让它开始下
       // 清幽灵占位：本机 active 里账本已终态/已回队列的任务释放名额，
       // 免得 active 虚高看着在干活、实际引擎早停了还堵着排队任务（2026-12-19 实测）
+      // 本轮只拉一份轻量快照（queued/downloading/uploading/paused + 重复候选），
+      // 幽灵清理/再平衡/领取/排队备注全复用，不再一轮调度拉 4-6 次 list(200)。
+      const snapshot = await taskStore.listByStatuses(
+        ['queued', 'downloading', 'uploading', 'paused'], 200).catch(() => []);
+      for (const t of await taskStore.listDuplicateCandidates(200).catch(() => []))
+        if (!snapshot.some(x => x.id === t.id)) snapshot.push(t);
+      const dropFromSnapshot = id => {
+        const i = snapshot.findIndex(x => x.id === id);
+        if (i >= 0) snapshot.splice(i, 1);
+      };
       {
-        const all = await taskStore.list(200).catch(() => null);
+        const all = snapshot;
         // 排队重复立马剔除（cap 满也剔，不等名额轮到它）
-        if (all) await dedupeQueuedDuplicates(all).catch(() => {});
-        if (all) for (const id of [...activeTasks]) {
+        await dedupeQueuedDuplicates(all).catch(() => {});
+        for (const id of [...activeTasks]) {
           const cur = all.find(t => t.id === id);
           if (!cur || ['done', 'failed', 'paused', 'cancelled'].includes(cur.status)
             || (cur.status === 'queued' && cur.workerId !== WORKER_ID)) {
@@ -3026,10 +3115,10 @@ module.exports = function createOffline(deps) {
         }
       }
       // 已堆一条线的排队任务尽快再平衡到闲线（华盛顿协调，30 秒节流）
-      await rebalanceQueuedAssignments(await taskStore.list(200).catch(() => [])).catch(() => {});
+      await rebalanceQueuedAssignments(snapshot).catch(() => {});
       const attemptedClaim = new Set(); // 本轮领不到的行不再重试，防租约/账本异常时死循环
       while (activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
-        const tasks = await taskStore.list(200).catch(() => []);
+        const tasks = snapshot;
         // 空闲线尽快捡活（用户强调）：给分配线 10 秒先领，闲线随后立刻领，
         // 不等 90 秒；有空下载名额 20 秒、满载 45 秒。三线不闲置、排队不干等。
         const stealAfter = activeTasks.size === 0 ? 10000 : activeTasks.size < MAX_CONCURRENT ? 20000 : 45000;
@@ -3071,7 +3160,7 @@ module.exports = function createOffline(deps) {
         if (dupKeeper) {
           cooldownUntil.delete(next.id);
           try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
-          await taskStore.remove(next.id);
+          await taskStore.remove(next.id); dropFromSnapshot(next.id);
           noteDedupe(next, dupKeeper, 'claim');
           console.log('领取去重：已剔除重复排队任务', next.name, '保留:', dupKeeper.name || dupKeeper.id, dupKeeper.status);
           continue; // 同一轮调度立刻领下一个不同地址，不空闲
@@ -3117,7 +3206,7 @@ module.exports = function createOffline(deps) {
             if (keeper) {
               cooldownUntil.delete(next.id);
               try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
-              await taskStore.remove(next.id);
+              await taskStore.remove(next.id); dropFromSnapshot(next.id);
               noteDedupe(next, keeper, 'claim-guard');
               console.log('领取去重（原子守卫）：已剔除重复排队任务', next.name, '保留:', keeper.name || keeper.id, keeper.status);
             }
@@ -3135,7 +3224,7 @@ module.exports = function createOffline(deps) {
           activeStreamTasks.delete(next.id); activeTaskInfo.delete(next.id); activeTasks.delete(next.id);
           cooldownUntil.delete(next.id);
           try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
-          await taskStore.remove(next.id);
+          await taskStore.remove(next.id); dropFromSnapshot(next.id);
           noteDedupe(next, postKeeper, 'post-claim');
           console.log('领取后去重：后到线剔除重复任务', next.name, '保留:', postKeeper.name || postKeeper.id, postKeeper.status);
           continue;
@@ -3148,6 +3237,10 @@ module.exports = function createOffline(deps) {
           if (sp?.phase === 'rotate-queued')
             await setSourceProbe(next, { ...sp, phase: 'rotate-active',
               tried: [...new Set([...(sp.tried || []), WORKER_ID])], at: Date.now() }).catch(() => {}); }
+        // 列表是轻量投影（有 hash 时 link 为空、stream_state 只有小键）：
+        // 启动引擎前按 id 拉完整一行（link/chunks/stream_state），只拉这一行。
+        const fullNext = await taskStore.get(next.id).catch(() => null);
+        if (fullNext) Object.assign(next, fullNext);
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading'; next.workerId = WORKER_ID;
@@ -3167,8 +3260,8 @@ module.exports = function createOffline(deps) {
         startTask(next, ctx.req || null, nChat)
           .catch(e => failTask(next, e.message, nChat));
       }
-      // 刷新排队备注，让面板/机器人看得出在等
-      const tasks = await taskStore.list(200).catch(() => []);
+      // 刷新排队备注，让面板/机器人看得出在等（复用本轮快照）
+      const tasks = snapshot;
       const qRank2 = queueRankOf;
       const qTime2 = queueTimeOf;
       const queued = tasks.filter(t => t.status === 'queued' && mine(t))
@@ -3787,8 +3880,8 @@ module.exports = function createOffline(deps) {
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 10000); // 电驴找源计时10秒一查，满60秒及时换线
     setInterval(() => probeWatchdogTick().catch(() => {}), 5000).unref?.();
-    setInterval(() => scheduleQueue().catch(() => {}), 45000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
-    setInterval(() => { if (activeTasks.size < MAX_CONCURRENT) scheduleQueue().catch(() => {}); }, 5000).unref?.(); // 有空名额5秒内补领，三线同时5条不空等
+    setInterval(() => scheduleQueue({ force: false }).catch(() => {}), 45000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
+    setInterval(() => { if (activeTasks.size < MAX_CONCURRENT) scheduleQueue({ force: false }).catch(() => {}); }, 5000).unref?.(); // 有空名额5秒内补领，三线同时5条不空等
     setInterval(() => promoteDueAutoRetries().catch(() => {}), 10000).unref?.(); // 出错2分钟优先重试到点入队
     setInterval(async () => { // 新出现的暂停10秒内自动入队，不长期停 paused
       const n = await promotePausedTasks().catch(() => 0);
@@ -3959,6 +4052,7 @@ module.exports = function createOffline(deps) {
       });
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
+    taskCounts: () => taskStore.counts(),
     health: () => ({ workerId: WORKER_ID, workerMode: WORKER_MODE, downloadWorkerRoute: routeOf(), ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate),
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
@@ -3985,7 +4079,7 @@ module.exports = function createOffline(deps) {
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
-      notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
+      notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       failTask, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };

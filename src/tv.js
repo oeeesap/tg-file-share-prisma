@@ -447,7 +447,7 @@ module.exports = function createTv(deps) {
   let channelsCache = { at: 0, data: null };
   const bustChannelsCache = () => { channelsCache.at = 0; };
   async function listChannels() {
-    if (channelsCache.data && Date.now() - channelsCache.at < 30000) return channelsCache.data;
+    if (channelsCache.data && Date.now() - channelsCache.at < 60000) return channelsCache.data;
     const prisma = getPrisma();
     let data;
     if (!prisma) data = mem.map(rowOut);

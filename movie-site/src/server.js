@@ -180,7 +180,7 @@ function dbErrKind(e) {
 async function listRows() {
   if (DEMO_DATA) return { rows: DEMO_ITEMS, err: '演示数据（DEMO_DATA=1，仅本地验证）' };
   if (!DATABASE_URL) return { rows: [], err: '还没配置 DATABASE_URL，片库读不到账本。部署时在环境变量里填 Prisma 直连串。' };
-  if (cache.rows && Date.now() - cache.at < 60000) return cache;
+  if (cache.rows && Date.now() - cache.at < 300000) return cache; // 5分钟缓存，即时触发会失效；防页面刷新反复拉500行
   try {
     const { rows } = await getPool().query(
       'SELECT "shortCode","fileName","mimeType","sizeBytes","createdAt","expiresAt","telegramFileUniqueId","downloadWorker" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 500');

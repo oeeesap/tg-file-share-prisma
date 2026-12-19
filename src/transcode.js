@@ -101,26 +101,28 @@ module.exports = function createTranscode(deps) {
   const keyOf = (code, q) => code + ':' + q;
 
   // ---------- 存储：Prisma file_variants 表，重启不丢 ----------
+  const variantCache = new Map(); // code -> {at,rows} 只缓存已完成版本（chunks 大）
   const vstore = {
     async get(code, quality) {
-      const prisma = getPrisma();
-      if (prisma) {
-        const rows = await prisma.$queryRawUnsafe(
-          'SELECT * FROM file_variants WHERE share_code=$1 AND quality=$2', code, quality).catch(() => []);
-        return rows[0] ? mapRow(rows[0]) : null;
-      }
-      return memVariants.get(keyOf(code, quality)) || null;
+      const rows = await this.list(code);
+      return rows.find(v => v.quality === Number(quality)) || null;
     },
     async list(code) {
+      const hit = variantCache.get(code);
+      if (hit && Date.now() - hit.at < 300000) return hit.rows;
       const prisma = getPrisma();
+      let rows;
       if (prisma) {
-        const rows = await prisma.$queryRawUnsafe(
-          'SELECT * FROM file_variants WHERE share_code=$1 ORDER BY quality DESC', code).catch(() => []);
-        return rows.map(mapRow);
-      }
-      return [...memVariants.values()].filter(v => v.shareCode === code);
+        const raw = await prisma.$queryRawUnsafe(
+          'SELECT id,share_code,quality,status,progress,size,chunks_json,error,attempts FROM file_variants WHERE share_code=$1 ORDER BY quality DESC', code).catch(() => []);
+        rows = raw.map(mapRow);
+      } else rows = [...memVariants.values()].filter(v => v.shareCode === code);
+      if (rows.length && rows.every(v => v.status === 'done'))
+        variantCache.set(code, { at: Date.now(), rows });
+      return rows;
     },
     async upsert(v) {
+      variantCache.delete(v.shareCode);
       const prisma = getPrisma();
       if (prisma) {
         await prisma.$executeRawUnsafe(
