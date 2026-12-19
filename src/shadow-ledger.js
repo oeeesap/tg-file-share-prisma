@@ -88,24 +88,61 @@ async function ensureShadowTables(db) {
   ];
   for (const sql of ddl) await db.$executeRawUnsafe(sql);
 }
-// 影子同步：upsert + 删除影子多余行（只动影子库；调用前已校验 != 生产）
-async function syncSnapshot(db, data) {
+// 影子同步：批量 upsert + 删除影子多余行（只动影子库；调用前已校验 != 生产）
+// 逐行 upsert 跨区每行一个往返，575 行实测约 3 分钟，超过代理超时后页面只显示
+// 「失败」而后台其实还在跑（2026-12-20 实测最终校验通过）。改多行批量，
+// 按列组合分组，限制批行数/参数量/体积；批失败退回逐行定位坏行。
+async function syncSnapshot(db, data, onProgress) {
   await ensureShadowTables(db);
   const result = {};
+  const totalRows = TABLES.reduce((n, t) => n + (Array.isArray(data.tables?.[t]) ? data.tables[t].length : 0), 0);
+  let doneRows = 0;
+  const progress = (table) => { if (onProgress) onProgress({ table, doneRows, totalRows }); };
   for (const t of TABLES) {
     const rows = Array.isArray(data.tables?.[t]) ? data.tables[t] : [];
     const cols = await db.$queryRawUnsafe(
       'SELECT column_name,data_type FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2', 'public', t);
     const typeOf = Object.fromEntries(cols.map(c => [c.column_name, c.data_type]));
     let upserted = 0, failed = 0; const errors = [];
+    const noteFail = (row, e) => { failed++; if (errors.length < 3) errors.push(String(e.message || e).slice(0, 160)); };
+    const groups = new Map();
     for (const row of rows) {
       const keys = Object.keys(row).filter(k => k in typeOf);
-      if (!keys.length || !keys.includes(PK[t])) { failed++; continue; }
+      if (!keys.length || !keys.includes(PK[t])) { noteFail(row, new Error('缺少主键列')); doneRows++; continue; }
+      const gk = keys.join('\x00');
+      if (!groups.has(gk)) groups.set(gk, { keys, rows: [] });
+      groups.get(gk).rows.push(row);
+    }
+    for (const { keys, rows: grows } of groups.values()) {
       const updates = keys.filter(k => k !== PK[t]);
-      const sql = `INSERT INTO ${q(t)} (${keys.map(q).join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')})`
-        + ` ON CONFLICT (${q(PK[t])}) DO ${updates.length ? 'UPDATE SET ' + updates.map(k => `${q(k)}=EXCLUDED.${q(k)}`).join(',') : 'NOTHING'}`;
-      try { await db.$executeRawUnsafe(sql, ...keys.map(k => ledgerBackup.coerceValue(row[k], typeOf[k]))); upserted++; }
-      catch (e) { failed++; if (errors.length < 3) errors.push(String(e.message || e).slice(0, 160)); }
+      const conflict = ` ON CONFLICT (${q(PK[t])}) DO ${updates.length ? 'UPDATE SET ' + updates.map(k => `${q(k)}=EXCLUDED.${q(k)}`).join(',') : 'NOTHING'}`;
+      let batch = [], batchBytes = 0;
+      const flush = async () => {
+        if (!batch.length) return;
+        const cur = batch; batch = []; batchBytes = 0;
+        const params = [];
+        const tuples = cur.map(row => '(' + keys.map(k => { params.push(ledgerBackup.coerceValue(row[k], typeOf[k])); return '$' + params.length; }).join(',') + ')');
+        try {
+          await db.$executeRawUnsafe(`INSERT INTO ${q(t)} (${keys.map(q).join(',')}) VALUES ${tuples.join(',')}${conflict}`, ...params);
+          upserted += cur.length;
+        } catch (batchErr) {
+          if (cur.length === 1) noteFail(cur[0], batchErr);
+          else for (const row of cur) {
+            try {
+              await db.$executeRawUnsafe(`INSERT INTO ${q(t)} (${keys.map(q).join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')})${conflict}`,
+                ...keys.map(k => ledgerBackup.coerceValue(row[k], typeOf[k])));
+              upserted++;
+            } catch (e) { noteFail(row, e); }
+          }
+        }
+        doneRows += cur.length; progress(t);
+      };
+      for (const row of grows) {
+        const approx = JSON.stringify(row).length;
+        if (batch.length && (batch.length >= 25 || (batch.length + 1) * keys.length > 4000 || batchBytes + approx > 512 * 1024)) await flush();
+        batch.push(row); batchBytes += approx;
+      }
+      await flush();
     }
     const ids = rows.map(r => r[PK[t]]).filter(v => v != null).map(String);
     let pruned = 0;
@@ -113,6 +150,7 @@ async function syncSnapshot(db, data) {
       `DELETE FROM ${q(t)} WHERE ${q(PK[t])}::text <> ALL($1::text[])`, ids)) || 0;
     else pruned = Number(await db.$executeRawUnsafe(`DELETE FROM ${q(t)}`)) || 0;
     result[t] = { total: rows.length, upserted, pruned, failed, ...(errors.length ? { errors } : {}) };
+    progress(t);
   }
   return result;
 }
@@ -130,12 +168,12 @@ function createShadowLedger(deps) {
   const state = { configured: false, state: 'unconfigured', poolLimit: POOL_LIMIT, startedAt: null,
     lastSyncAt: cfg.shadowLastSyncAt || null, lastCheckAt: null, lastOkAt: null, checks: 0, failures: 0,
     lastLatencyMs: null, p95LatencyMs: null, counts: cfg.shadowCounts || null, verify: cfg.shadowVerify || null,
-    source: cfg.shadowSource || null, lastError: '' };
+    source: cfg.shadowSource || null, lastError: cfg.shadowLastError || '', progress: null, importStartedAt: null, importElapsedS: null };
   let db = null, url = '', timer = null, syncTimer = null, busy = false;
   const latencies = [];
   function persist() {
     cfg.shadowLastSyncAt = state.lastSyncAt; cfg.shadowCounts = state.counts;
-    cfg.shadowVerify = state.verify; cfg.shadowSource = state.source;
+    cfg.shadowVerify = state.verify; cfg.shadowSource = state.source; cfg.shadowLastError = state.lastError;
     try { saveCfg(); } catch {}
   }
   async function connect(raw) {
@@ -174,14 +212,16 @@ function createShadowLedger(deps) {
       const plain = ledgerBackup.decryptBackup(fs.readFileSync(path.join(backupDir, files[0])), getAdminPassword());
       const data = JSON.parse(plain.toString());
       return { data, source: 'local-backup:' + files[0] };
-    } catch { return null; }
+    } catch (e) { return { error: '本地账本备份解不开：' + sanitize(e.message, '') }; }
   }
   async function importSnapshot() {
     if (!db) throw new Error('先在 /setup 保存影子连接串');
     if (busy) throw new Error('影子同步正在跑');
-    busy = true; state.state = 'syncing';
+    busy = true; state.state = 'syncing'; state.lastError = ''; state.progress = { stage: 'snapshot', doneRows: 0, totalRows: null };
+    state.importStartedAt = new Date().toISOString(); const importT0 = Date.now();
     try {
       let snap = await snapshotFromLocalBackup();
+      if (snap?.error) throw new Error(snap.error + '（不自动改拉生产，防烧流量）');
       if (!snap) {
         const prod = getProductionPrisma();
         if (!prod) throw new Error('生产账本未连接且没有本地备份');
@@ -189,7 +229,9 @@ function createShadowLedger(deps) {
       }
       delete snap.data.config; // 影子库不存机器人 token/配置
       const expected = summarizeTables(snap.data.tables);
-      const result = await syncSnapshot(db, snap.data);
+      state.progress = { stage: 'sync', table: null, doneRows: 0, totalRows: null };
+      const result = await syncSnapshot(db, snap.data, pr => { state.progress = { stage: 'sync', ...pr }; });
+      state.progress = { stage: 'verify', doneRows: state.progress?.doneRows || null, totalRows: state.progress?.totalRows || null };
       const actual = summarizeTables(await readTables(db));
       const ok = JSON.stringify(expected.counts) === JSON.stringify(actual.counts)
         && expected.shareCodeHash === actual.shareCodeHash
@@ -198,11 +240,13 @@ function createShadowLedger(deps) {
       state.lastSyncAt = new Date().toISOString(); state.counts = actual.counts;
       state.verify = { ok, at: state.lastSyncAt, expected, actual, result };
       state.source = snap.source; state.state = ok ? 'verified' : 'verify-failed';
+      state.importElapsedS = Math.round((Date.now() - importT0) / 1000); state.progress = { stage: 'done', doneRows: state.progress?.totalRows || null, totalRows: state.progress?.totalRows || null };
       state.lastError = ok ? '' : '影子校验不一致，看 health.shadowLedger.verify';
       persist();
       return health();
     } catch (e) {
-      state.state = 'error'; state.lastError = sanitize(e.message, url); throw new Error(state.lastError);
+      state.state = 'error'; state.failures++; state.importElapsedS = Math.round((Date.now() - importT0) / 1000);
+      state.lastError = sanitize(e.message, url); persist(); console.error('影子账本导入失败:', state.lastError); throw new Error(state.lastError);
     } finally { busy = false; }
   }
   async function replayCheck() {
@@ -251,10 +295,18 @@ function createShadowLedger(deps) {
       lastSyncAt: state.lastSyncAt, lastCheckAt: state.lastCheckAt, lastOkAt: state.lastOkAt,
       checks: state.checks, failures: state.failures, lastLatencyMs: state.lastLatencyMs,
       p95LatencyMs: state.p95LatencyMs, counts: state.counts,
-      verifyOk: state.verify ? !!state.verify.ok : null, source: state.source,
-      ...(state.lastError ? { lastError: state.lastError } : {}) };
+      verifyOk: state.verify ? !!state.verify.ok : null, source: state.source, progress: state.progress,
+      importStartedAt: state.importStartedAt, importElapsedS: state.importElapsedS, lastError: state.lastError || null };
   }
-  return { init, save, clear, importSnapshot, replayCheck, health };
+  function startImport() {
+    if (!db) throw new Error('先在 /setup 保存影子连接串');
+    if (busy) return health();
+    // 后台跑：导入可能几十秒到几分钟，HTTP 请求等到底会被代理超时打断，
+    // 页面只看到「失败」而后台其实成功。立即返回，页面轮询 status 看进度/结果。
+    importSnapshot().catch(() => {});
+    return health();
+  }
+  return { init, save, clear, importSnapshot, startImport, replayCheck, health };
 }
 
 module.exports = { POOL_LIMIT, normalizeUrl, assertShadowUrl, withPoolLimit, encryptUrl, decryptUrl,

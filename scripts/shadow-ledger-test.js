@@ -24,13 +24,14 @@ const sh = require('../src/shadow-ledger');
     $executeRawUnsafe: async sql => { sqls.push(sql); return sql.startsWith('DELETE') ? 1 : 1; },
     $queryRawUnsafe: async (sql, schema, table) => (cols[table] || []).map(c => ({ column_name: c, data_type: 'text' })),
   };
-  const r = await sh.syncSnapshot(db, { tables });
+  let prog=null; const r = await sh.syncSnapshot(db, { tables }, pr=>{prog=pr;});
+  assert(prog && prog.totalRows===4 && prog.doneRows===4, '批量同步进度');
   assert.strictEqual(r.FileShare.upserted, 1); assert.strictEqual(r.tv_meta.upserted, 1);
   assert(sqls.some(s => s.includes('ON CONFLICT') && s.includes('DO UPDATE')));
   assert(sqls.some(s => s.startsWith('DELETE FROM')));
   const server = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
   for (const n of ['createShadowLedger', 'shadowLedger: shadowLedger.health()', '/api/shadow-ledger',
-    'Aiven 影子账本（不切生产）', 'shadowLedger.init()'])
+    'Aiven 影子账本（不切生产）', 'shadowLedger.init()', 'startImport', "action === 'status'", 'dbProvider', '不能填生产格', 'ALLOW_AIVEN_PRODUCTION'])
     assert(server.includes(n), 'server 缺接线 ' + n);
   const vps = fs.readFileSync(path.join(__dirname, '..', 'deploy', 'vps-postgres-hot-standby.sh'), 'utf8');
   assert(vps.includes("listen_addresses = 'localhost'") && vps.includes('read -r -s'));
