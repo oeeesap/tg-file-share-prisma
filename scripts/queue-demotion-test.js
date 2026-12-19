@@ -39,13 +39,14 @@ async function mk(off, id, worker, ageMs, extra = {}) {
   await new Promise(r => hang.listen(0, '127.0.0.1', r)); port = hang.address().port;
   for (let round = 0; round < 10; round++) {
     const off = makeOffline('sin'); // cap2
-    const { taskStore, scheduleQueue, requeueStalled, failTask, setAutoRetry,
+    const { taskStore, scheduleQueue, requeueStalled, failTask, setAutoRetry, setSourceProbe,
       queueRankOf, queueDemotionOf, activeTasks } = off._test;
     await mk(off, 'bad-source-old', 'sin', 900000);
     await mk(off, 'normal-1', 'sin', 800000);
     await mk(off, 'normal-2', 'sin', 700000);
     await mk(off, 'bad-error-old', 'sin', 950000);
     const badSource = (await taskStore.list(100)).find(t => t.id === 'bad-source-old');
+    await setSourceProbe(badSource, { phase: 'rotate-active', tried: ['was', 'vps-us'], queuedAt: Date.now() });
     await requeueStalled(badSource, null, null, '找源1分钟没找到源，已换下一个排队任务');
     badSource.assignedWorker = 'sin'; // 固定同线验顺序
     const badError = (await taskStore.list(100)).find(t => t.id === 'bad-error-old');
@@ -53,9 +54,9 @@ async function mk(off, id, worker, ageMs, extra = {}) {
     await failTask(badError, '连接反复中断', null);
     badError.assignedWorker = 'sin';
     const rows = await taskStore.list(100);
-    assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-source-old')), 3);
-    assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-error-old')), 3);
-    assert.ok(queueDemotionOf(rows.find(t => t.id === 'bad-source-old')).reason.includes('找源1分钟'));
+    assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-source-old')), 4);
+    assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-error-old')), 4);
+    assert.ok(queueDemotionOf(rows.find(t => t.id === 'bad-source-old')).reason.includes('三条线都找过'));
     assert.ok(/排队最后面/.test(rows.find(t => t.id === 'bad-error-old').error));
     await scheduleQueue();
     assert.deepStrictEqual([...activeTasks].sort(), ['normal-1', 'normal-2'],

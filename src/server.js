@@ -1630,8 +1630,8 @@ app.get('/', requireAuthPage, async (req, res) => {
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
       const taskLineRank={was:0,sin:1,'vps-us':2};
-      const qRank=t=>t.restartPhase==='restart-queued'?0:t.retryPhase==='priority-queued'?1:(t.queueDemoted||t.retryPhase==='normal-queued')?3:2;
-      const qTime=t=>qRank(t)===3?(Number(t.demotedQueuedAt)||Number(t.retryQueuedAt)||Date.now()):Number(t.restartQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
+      const qRank=t=>t.restartPhase==='restart-queued'?0:t.sourceProbePhase==='rotate-queued'?1:t.retryPhase==='priority-queued'?2:(t.queueDemoted||t.retryPhase==='normal-queued')?4:3;
+      const qTime=t=>qRank(t)===4?(Number(t.demotedQueuedAt)||Number(t.retryQueuedAt)||Date.now()):Number(t.restartQueuedAt)||Number(t.sourceProbeQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
       const sortedTasks=[...j.tasks].sort((a,b)=>
         ((taskStatusRank[a.status]??6)-(taskStatusRank[b.status]??6))
         ||(a.status==='queued'&&b.status==='queued'?qRank(a)-qRank(b):0)
@@ -1654,16 +1654,20 @@ app.get('/', requireAuthPage, async (req, res) => {
       const prioQ=queued&&t.retryPhase==='priority-queued';
       const normalQ=queued&&t.retryPhase==='normal-queued';
       const demotedQ=queued&&(t.queueDemoted||normalQ);
+      const probeQ=queued&&t.sourceProbePhase==='rotate-queued';
+      const probeActive=['downloading','uploading'].includes(t.status)&&t.sourceProbePhase==='rotate-active';
       const pausedQ=queued&&!!t.pausedAutoQueue;
       const restartQ=queued&&t.restartPhase==='restart-queued';
       const restartActive=['downloading','uploading'].includes(t.status)&&t.restartPhase==='restart-active';
       const bar='<div class="pbar '+stCls+'"><div class="pfill '+(searching?'searching':stCls)+'" style="width:'+pct+'%"></div></div>'
         +'<div class="plabel '+stCls+'"><span>'
         +(restartQ?'⏳ 重启优先恢复 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+          :probeQ?'🔎 换线找源 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :prioQ?'⏳ 出错优先重试排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :demotedQ?'⏳ 排队最后面第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :pausedQ?'⏳ 暂停自动入队 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :queued?'⏳ 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+          :probeActive?'🔎 换线找源中 · '+lineName(t.worker)
           :restartActive?'⬇️ 重启优先恢复 · 断点续传 · '+lineName(t.worker)
           :searching?'🔎 找源中 · '+lineName(t.worker)
           :t.status==='downloading'?'⬇️ 正在下载 · '+lineName(t.worker)
@@ -1679,13 +1683,15 @@ app.get('/', requireAuthPage, async (req, res) => {
         +'</span></div>';
       const stBadge='<span class="stbadge '+stCls+'">'
         +(['downloading','uploading'].includes(t.status)?'<i></i>':'')
-        +(restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
+        +(restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
           :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
       const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
       const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
       return '<div class="row task-'+stCls+'"><div style="flex:1;min-width:0">'+stBadge+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
       +(restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
         :restartActive?'⬇️ 重启优先恢复 · 断点续传中'
+        :probeQ?'🔎 换线找源 · 已找过'+(t.sourceProbeTried||[]).length+'条线，换'+lineName(t.assignedWorker||t.worker)+'继续找 · 第 '+pos+' 位'
+        :probeActive?'🔎 换线找源中 · 已找过'+(t.sourceProbeTried||[]).length+'条线'
         :prioQ?'⏳ 出错优先重试排队中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位'
         :demotedQ?'⏳ 已分配到排队最后面 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（'+escH(t.demotionReason||'反复出错/找不到源')+'）'
         :pausedQ?'⏳ 暂停自动入队 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点保留）'
@@ -1882,6 +1888,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   const pausedAutoQueueOf = t => { try { return JSON.parse(t.streamState || '{}').pausedAutoQueue || null; } catch { return null; } };
   const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   const queueDemotionOf = t => { try { return JSON.parse(t.streamState || '{}').queueDemotion || null; } catch { return null; } };
+  const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
   res.json({ ok: true, engine: offline.health(), traffic: traffic.sample(), tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
@@ -1909,6 +1916,8 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     restartPhase: restartPriorityOf(t)?.phase || '', restartQueuedAt: restartPriorityOf(t)?.queuedAt || null,
     queueDemoted: !!queueDemotionOf(t), demotedQueuedAt: queueDemotionOf(t)?.queuedAt || null,
     demotionReason: queueDemotionOf(t)?.reason || '', demotionCount: queueDemotionOf(t)?.count || 0,
+    sourceProbePhase: sourceProbeOf(t)?.phase || '', sourceProbeTried: sourceProbeOf(t)?.tried || [],
+    sourceProbeQueuedAt: sourceProbeOf(t)?.queuedAt || null,
   }); }) });
 });
 app.post('/api/offline/pause-all', requireAuthApi, async (req, res) => {

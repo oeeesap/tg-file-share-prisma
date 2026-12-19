@@ -88,7 +88,7 @@ function cleanup(off) {
     const rows = await T.taskStore.list(100);
     const prow = rows.find(t => t.id === probe.id);
     assert.strictEqual(prow.status, 'queued', '找源任务回排队');
-    assert.ok(/找源1分钟没找到源，已分配到排队最后面/.test(prow.error), 'UI换任务原因: ' + prow.error);
+    assert.ok(/换线找源/.test(prow.error), 'UI换线找源原因: ' + prow.error);
     assert.strictEqual(prow.uploadedBytes, 4194304, '已转存保留');
     assert.ok(T.activeTasks.has('next' + r), '本线紧接着领下一个');
     assert.ok(!T.activeTasks.has(probe.id), '冷却不马上重领同一条');

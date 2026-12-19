@@ -1016,6 +1016,18 @@ module.exports = function createOffline(deps) {
   async function clearQueueDemotion(task) {
     return transitionNotifyState(task, st => { delete st.queueDemotion; }).catch(() => ({ ok: false }));
   }
+  // 找源换线轮换（用户 2026-12-20）：某线找源1分钟没找到，立刻换没找过的
+  // 线继续找，原线领下一个排队；三条线都找过仍没源才降队尾。tried 记录
+  // 已找过的线，防同一线马上重领、防无限换线。
+  const sourceProbeOf = task => {
+    const v = parseStateSafe(task && task.streamState).sourceProbe;
+    return v && typeof v === 'object' ? v : null;
+  };
+  async function setSourceProbe(task, value) {
+    return transitionNotifyState(task, st => {
+      if (value) st.sourceProbe = value; else delete st.sourceProbe;
+    }).catch(() => ({ ok: false }));
+  }
   function isHardFailure(msg) {
     return /DRM|付费|会员|premium|私密|需登录|需要登录|登录后|年龄限制|地区限制|直播|不认识这个地址|地址无效|无效地址|文件不存在|资源不存在|页面不存在|HTTP\s*(404|410)|404\s*Not Found|410\s*Gone|种子文件是空|种子文件太大了|超过上限|磁盘空间不足|服务器空间不足|分片记录缺 sha256|位置不明|另一条线正在补这个分片/i
       .test(String(msg || ''));
@@ -1228,11 +1240,12 @@ module.exports = function createOffline(deps) {
     return v && typeof v === 'object' ? v : null;
   };
   const queueRankOf = t => restartPriorityOf(t)?.phase === 'restart-queued' ? 0
-    : autoRetryOf(t)?.phase === 'priority-queued' ? 1
-    : (queueDemotionOf(t) || autoRetryOf(t)?.phase === 'normal-queued') ? 3 : 2;
-  const queueTimeOf = t => queueRankOf(t) === 3
+    : sourceProbeOf(t)?.phase === 'rotate-queued' ? 1
+    : autoRetryOf(t)?.phase === 'priority-queued' ? 2
+    : (queueDemotionOf(t) || autoRetryOf(t)?.phase === 'normal-queued') ? 4 : 3;
+  const queueTimeOf = t => queueRankOf(t) === 4
     ? (Number(queueDemotionOf(t)?.queuedAt) || Number(autoRetryOf(t)?.queuedAt) || Date.now())
-    : Number(restartPriorityOf(t)?.queuedAt)
+    : Number(restartPriorityOf(t)?.queuedAt) || Number(sourceProbeOf(t)?.queuedAt)
       || Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
   async function setRestartPriority(task, value) {
     return transitionNotifyState(task, st => {
@@ -2852,9 +2865,16 @@ module.exports = function createOffline(deps) {
         // 不等 90 秒；有空下载名额 20 秒、满载 45 秒。三线不闲置、排队不干等。
         const stealAfter = activeTasks.size === 0 ? 10000 : activeTasks.size < MAX_CONCURRENT ? 20000 : 45000;
         // 出错优先重试：分配线忙而本线闲时立刻可领，不等偷活宽限
-        const stealable = t => !mine(t) && (restartPriorityOf(t)?.phase === 'restart-queued'
-          || autoRetryOf(t)?.phase === 'priority-queued'
-          || Date.now() - new Date(t.createdAt).getTime() > stealAfter);
+        const stealable = t => {
+          if (mine(t)) return false;
+          const sp = sourceProbeOf(t);
+          if (sp?.phase === 'rotate-queued')
+            return !(sp.tried || []).includes(WORKER_ID)
+              && Date.now() - (Number(sp.queuedAt) || 0) > stealAfter; // 分配线先领，闲的没找过线才捡
+          return restartPriorityOf(t)?.phase === 'restart-queued'
+            || autoRetryOf(t)?.phase === 'priority-queued'
+            || Date.now() - new Date(t.createdAt).getTime() > stealAfter;
+        };
         // 排序：出错优先重试最前；普通排队重试按入队时间跟普通队列走（队尾），其余先来先下
         const qRank = queueRankOf;
         const qTime = queueTimeOf;
@@ -2954,6 +2974,10 @@ module.exports = function createOffline(deps) {
           if (ar && (ar.phase === 'priority-queued' || ar.phase === 'normal-queued'))
             await setAutoRetry(next, { ...ar, phase: ar.phase === 'priority-queued' ? 'priority-active' : 'normal-active' }).catch(() => {}); }
         if (queueDemotionOf(next)) await clearQueueDemotion(next).catch(() => {});
+        { const sp = sourceProbeOf(next);
+          if (sp?.phase === 'rotate-queued')
+            await setSourceProbe(next, { ...sp, phase: 'rotate-active',
+              tried: [...new Set([...(sp.tried || []), WORKER_ID])], at: Date.now() }).catch(() => {}); }
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading'; next.workerId = WORKER_ID;
@@ -2984,9 +3008,12 @@ module.exports = function createOffline(deps) {
         const cool = (cooldownUntil.get(queued[i].id) || 0) - Date.now();
         const arNote = autoRetryOf(queued[i]);
         const demoteNote = queueDemotionOf(queued[i]);
+        const probeNote = sourceProbeOf(queued[i]);
         const pausedPrefix = restartPriorityOf(queued[i])?.phase === 'restart-queued'
           ? '重启优先恢复：' : pausedAutoQueueOf(queued[i]) ? '暂停自动入队：' : '';
-        const note = pausedPrefix + ( /找源1分钟/.test(requeueReason.get(queued[i].id) || '') && cool > 0
+        const note = pausedPrefix + (probeNote?.phase === 'rotate-queued'
+            ? `换线找源：已找过 ${(probeNote.tried || []).length} 条线没找到，换到本线继续找（第 ${i + 1} 位）`
+            : /找源1分钟/.test(requeueReason.get(queued[i].id) || '') && cool > 0
             ? `找源1分钟没找到源，已换下一个排队任务；这个排队第 ${i + 1} 位等待再找（已转存/断点保留）`
             : arNote?.phase === 'priority-queued'
             ? `出错优先重试排队中：第 ${i + 1} 位，前面正在下载的下完就优先续传（已转存分片不重下）`
@@ -3020,15 +3047,50 @@ module.exports = function createOffline(deps) {
   // 不删任务、不判失败、不阻塞队列，同地址去重规则不变
   const requeueReason = new Map();
   async function requeueStalled(task, req, chatId, reason) {
-    cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
     requeueReason.set(task.id, reason || '找源慢');
-    await setQueueDemotion(task, reason || '找不到源/反复无进度', 3 * 60 * 1000).catch(() => {});
     await setRestartPriority(task, null).catch(() => {});
+    const lineName = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线' };
+    if (/找源1分钟/.test(reason || '')) {
+      const cur = await taskStore.get(task.id).catch(() => null) || task;
+      const prev = sourceProbeOf(cur) || {};
+      const tried = [...new Set([...(prev.tried || []), WORKER_ID])];
+      const online = await onlineWorkers().catch(() => ['was', 'sin', 'vps-us']);
+      const loads = await workerLoads().catch(() => ({}));
+      const nextLine = online.filter(id => !tried.includes(id))
+        .sort((a, b) => (loads[a] || 0) - (loads[b] || 0))[0];
+      if (nextLine) {
+        cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000); // 原线不马上重领
+        await setSourceProbe(cur, { phase: 'rotate-queued', tried, at: Date.now(), queuedAt: Date.now() });
+        await taskStore.update(task.id, { status: 'queued', assignedWorker: nextLine, workerId: null, speedKbs: 0,
+          error: `换线找源：${lineName[WORKER_ID] || WORKER_ID}找源1分钟没找到，换${lineName[nextLine] || nextLine}继续找（已找过${tried.length}条线）` }).catch(() => {});
+        const prisma = getPrisma();
+        if (prisma) await prisma.$executeRawUnsafe(
+          'UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1', task.id).catch(() => {});
+        releaseTask(task.id);
+        pendingCtx.set(task.id, { req, chatId });
+        console.log('找源换线', task.name, WORKER_ID, '->', nextLine, 'tried=' + tried.join(','));
+        return;
+      }
+      // 三条线都找过仍没源：降队尾，冷却后轮到再找，不无限换线
+      await setSourceProbe(cur, { phase: 'exhausted', tried, at: Date.now(), queuedAt: Date.now() }).catch(() => {});
+      cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
+      await setQueueDemotion(cur, '三条线都找过仍没找到源', 3 * 60 * 1000).catch(() => {});
+      const assignedWorker = await assignWorker(task.kind).catch(() => WORKER_ID);
+      await taskStore.update(task.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
+        error: '三条线都找过仍没找到源，已分配到排队最后面；前面正常任务先下（已转存/断点保留）' }).catch(() => {});
+      const prisma = getPrisma();
+      if (prisma) await prisma.$executeRawUnsafe(
+        'UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1', task.id).catch(() => {});
+      releaseTask(task.id);
+      pendingCtx.set(task.id, { req, chatId });
+      console.log('找源三线都试过降队尾', task.name);
+      return;
+    }
+    cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
+    await setQueueDemotion(task, reason || '找不到源/反复无进度', 3 * 60 * 1000).catch(() => {});
     const assignedWorker = await assignWorker(task.kind).catch(() => WORKER_ID);
     await taskStore.update(task.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
-      error: /找源1分钟/.test(reason || '')
-        ? `找源1分钟没找到源，已分配到排队最后面；前面正常任务先下，这个轮到再找（已转存/断点保留）`
-        : `强行重试仍无正常下载，已分配到排队最后面；前面正常任务先下（${reason || '找源慢'}）` }).catch(() => {});
+      error: `强行重试仍无正常下载，已分配到排队最后面；前面正常任务先下（${reason || '找源慢'}）` }).catch(() => {});
     const prisma = getPrisma();
     if (prisma) await prisma.$executeRawUnsafe(
       'UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1', task.id).catch(() => {});
@@ -3733,5 +3795,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
+      failTask, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };
