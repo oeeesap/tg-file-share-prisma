@@ -950,17 +950,123 @@ module.exports = function createOffline(deps) {
       if (!first) first = row;
       try { fs.unlinkSync(f.path); } catch {}
     }
+    await setAutoRetry(task, null).catch(() => {});
     await taskStore.update(task.id, { status: 'done', progress: 100, shareCode: first.shortCode, error: '' });
     releaseTask(task.id);
     return first;
   }
+  // ---------- 出错自动重试（用户 2026-12-20 定） ----------
+  // 突然出错：红色 XXX 显示，2 分钟后优先于普通排队自动重试一次（断点续传，
+  // 已转存分片不重下）；优先重试仍出错：直接进普通排队待下载，不再加长冷却、
+  // 不多轮优先重试反复折腾。普通排队那次仍出错就停在红色 XXX 等手动继续，
+  // 不无限循环。硬错误（DRM/付费/私密/地址无效/文件不存在等）不自动重试。
+  const AUTO_RETRY_DELAY_MS = Number(deps.autoRetryDelayMs || 2 * 60 * 1000);
+  const parseStateSafe = v => { try { return JSON.parse(v || '') || {}; } catch { return {}; } };
+  const autoRetryOf = task => {
+    const ar = parseStateSafe(task && task.streamState).autoRetry;
+    return ar && typeof ar === 'object' ? ar : null;
+  };
+  function isHardFailure(msg) {
+    return /DRM|付费|会员|premium|私密|需登录|需要登录|登录后|年龄限制|地区限制|直播|不认识这个地址|地址无效|无效地址|文件不存在|资源不存在|页面不存在|HTTP\s*(404|410)|404\s*Not Found|410\s*Gone|种子文件是空|种子文件太大了|超过上限|磁盘空间不足|服务器空间不足|分片记录缺 sha256|位置不明|另一条线正在补这个分片/i
+      .test(String(msg || ''));
+  }
+  async function setAutoRetry(task, ar) {
+    // transitionNotifyState 是通用 CAS 合并写（定义在完成通知处，函数声明提升）
+    return transitionNotifyState(task, st => {
+      if (ar) st.autoRetry = ar; else delete st.autoRetry;
+    }).catch(() => ({ ok: false }));
+  }
+  async function clearLease(id) {
+    const prisma = getPrisma();
+    if (prisma) await prisma.$executeRawUnsafe(
+      'UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1', id).catch(() => {});
+  }
   async function failTask(task, msg, chatId, progress) {
-    const patch = { status: 'failed', error: String(msg).slice(0, 300) };
+    const cur = await taskStore.get(task.id).catch(() => null);
+    if (cur && ['paused', 'cancelled', 'done'].includes(cur.status)) { releaseTask(task.id); return; }
+    const base = cur || task;
+    const prev = autoRetryOf(base) || {};
+    const failures = (Number(prev.failures) || 0) + 1;
+    const now = Date.now();
+    const raw = String(msg || '下载出错');
+    let patch, ar, notifyText = null;
+    if (isHardFailure(raw)) {
+      ar = { failures, phase: 'hard', failedAt: now, retryAt: null, lastError: raw.slice(0, 200) };
+      patch = { status: 'failed', workerId: null,
+        error: (raw.slice(0, 220) + ' XXX 出错：这类错误自动重试也没用，已停下等手动处理').slice(0, 300) };
+      notifyText = `❌ 离线下载失败：${task.name}\n${raw.slice(0, 200)}`;
+    } else if (prev.phase === 'priority-active') {
+      // 优先重试仍出错：直接普通排队待下载（队尾顺序靠 queuedAt 排），不加冷却
+      const assignedWorker = await assignWorker(base.kind).catch(() => WORKER_ID);
+      ar = { failures, phase: 'normal-queued', failedAt: now, retryAt: null,
+        queuedAt: now, lastError: raw.slice(0, 200) };
+      patch = { status: 'queued', assignedWorker, workerId: null,
+        error: ('优先重试仍出错，已排队待下载：' + raw).slice(0, 300) };
+    } else if (prev.phase === 'normal-active' || failures >= 3) {
+      ar = { failures, phase: 'stopped', failedAt: now, retryAt: null, lastError: raw.slice(0, 200) };
+      patch = { status: 'failed', workerId: null,
+        error: (raw.slice(0, 220) + ' XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试').slice(0, 300) };
+      notifyText = `❌ 离线下载失败：${task.name}\n${raw.slice(0, 200)}\n优先重试和排队重试都试过了，已停下。`;
+    } else {
+      ar = { failures, phase: 'priority-wait', failedAt: now,
+        retryAt: now + AUTO_RETRY_DELAY_MS, lastError: raw.slice(0, 200) };
+      patch = { status: 'failed', workerId: null,
+        error: (raw.slice(0, 220) + ' XXX 出错：2分钟后优先自动重试（断点续传，已转存分片不重下）').slice(0, 300) };
+      notifyText = `❌ 离线下载出错：${task.name}\n${raw.slice(0, 200)}\n2分钟后优先自动重试，断点续传。`;
+    }
     if (progress != null) patch.progress = progress;
+    await setAutoRetry(base, ar);
+    Object.assign(task, patch);
     await taskStore.update(task.id, patch);
+    await clearLease(task.id);
     releaseTask(task.id);
-    const ft = WORKER_MODE ? null : (chatId || persistedNotify(task) || notifyId(null)); // 失败通知也由华盛顿统一（面板可见状态）
-    if (ft) tgSend(ft, `❌ 离线下载失败：${task.name}\n${String(msg).slice(0, 200)}`).catch(() => {});
+    const ft = WORKER_MODE ? null : (chatId || persistedNotify(base) || notifyId(null));
+    if (ft && notifyText) tgSend(ft, notifyText).catch(() => {});
+  }
+  // 到点把 priority-wait 的失败任务提为优先排队：单 owner 锁防三线同时提，
+  // 分配到当前最闲可用线；调度排序里 priority-queued 排在普通排队前面。
+  let lastAutoRetryScanAt = 0;
+  async function promoteDueAutoRetries(force = false) {
+    if (!force && Date.now() - lastAutoRetryScanAt < 4000) return 0;
+    lastAutoRetryScanAt = Date.now();
+    const tasks = await taskStore.list(200).catch(() => []);
+    let promoted = 0;
+    for (const t of tasks.filter(x => x.status === 'failed')) {
+      const ar = autoRetryOf(t);
+      if (!ar) {
+        // 部署前已失败的旧任务：硬错误标 hard；其余从现在起 2 分钟后优先重试一次，
+        // 不一部署就立刻全冲上去。单 owner 锁防三线重复初始化。
+        const hard = isHardFailure(t.error);
+        const r = await shardLock.withLock('auto-retry:' + t.id, 30000, async () => {
+          const cur = await taskStore.get(t.id).catch(() => null);
+          if (!cur || cur.status !== 'failed' || autoRetryOf(cur)) return false;
+          const now = Date.now();
+          await setAutoRetry(cur, hard
+            ? { failures: 1, phase: 'hard', failedAt: now, retryAt: null, lastError: String(t.error || '').slice(0, 200) }
+            : { failures: 1, phase: 'priority-wait', failedAt: now, retryAt: now + AUTO_RETRY_DELAY_MS, lastError: String(t.error || '').slice(0, 200) });
+          if (!hard) await taskStore.update(t.id, {
+            error: (String(t.error || '下载出错').slice(0, 220) + ' XXX 出错：2分钟后优先自动重试（断点续传）').slice(0, 300) }).catch(() => {});
+          return true;
+        }).catch(() => ({ skipped: true }));
+        continue;
+      }
+      if (ar.phase !== 'priority-wait' || !ar.retryAt || ar.retryAt > Date.now()) continue;
+      const r = await shardLock.withLock('auto-retry:' + t.id, 30000, async () => {
+        const cur = await taskStore.get(t.id).catch(() => null);
+        const curAr = cur && autoRetryOf(cur);
+        if (!cur || cur.status !== 'failed' || !curAr || curAr.phase !== 'priority-wait'
+          || curAr.retryAt > Date.now()) return false;
+        const assignedWorker = await assignWorker(cur.kind).catch(() => WORKER_ID);
+        await setAutoRetry(cur, { ...curAr, phase: 'priority-queued', queuedAt: Date.now() });
+        await taskStore.update(t.id, { status: 'queued', assignedWorker, workerId: null,
+          error: '出错优先重试排队中：前面正在下载的下完就优先续传（已转存分片不重下）' });
+        await clearLease(t.id);
+        return true;
+      }).catch(() => ({ skipped: true }));
+      if (!r.skipped && r.result) { promoted++; console.log('出错优先重试入队', t.name); }
+    }
+    if (promoted) setTimeout(() => scheduleQueue().catch(() => {}), 300);
+    return promoted;
   }
 
   // ---------- 边下边转存：顺序下载 + 4MB 分片转存电报 + 删已转存部分 ----------
@@ -1360,6 +1466,7 @@ module.exports = function createOffline(deps) {
     } finally { resendRunning = false; }
   }
   async function doneStreamTask(task, rows, req, chatId) {
+    await setAutoRetry(task, null).catch(() => {});
     await taskStore.update(task.id, { status: 'done', progress: 100,
       shareCode: rows[0].shortCode, error: '' });
     releaseTask(task.id);
@@ -2486,6 +2593,7 @@ module.exports = function createOffline(deps) {
     scheduling = true;
     state.lastScheduleAt = Date.now();
     try {
+      await promoteDueAutoRetries().catch(() => {}); // 出错满2分钟的优先重试先入队
       await dedupeDoneDuplicates(); // 出队前先剔除与已完成同地址的排队任务，别让它开始下
       // 清幽灵占位：本机 active 里账本已终态/已回队列的任务释放名额，
       // 免得 active 虚高看着在干活、实际引擎早停了还堵着排队任务（2026-12-19 实测）
@@ -2513,9 +2621,15 @@ module.exports = function createOffline(deps) {
         // 空闲线尽快捡活（用户强调）：给分配线 10 秒先领，闲线随后立刻领，
         // 不等 90 秒；有空下载名额 20 秒、满载 45 秒。三线不闲置、排队不干等。
         const stealAfter = activeTasks.size === 0 ? 10000 : activeTasks.size < MAX_CONCURRENT ? 20000 : 45000;
-        const stealable = t => !mine(t) && Date.now() - new Date(t.createdAt).getTime() > stealAfter;
+        // 出错优先重试：分配线忙而本线闲时立刻可领，不等偷活宽限
+        const stealable = t => !mine(t) && (autoRetryOf(t)?.phase === 'priority-queued'
+          || Date.now() - new Date(t.createdAt).getTime() > stealAfter);
+        // 排序：出错优先重试最前；普通排队重试按入队时间跟普通队列走（队尾），其余先来先下
+        const qRank = t => autoRetryOf(t)?.phase === 'priority-queued' ? 0 : 1;
+        const qTime = t => Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t)))
-          .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
+          .sort((a, b) => qRank(a) - qRank(b) || qTime(a) - qTime(b)
+            || String(a.id).localeCompare(String(b.id)));
         const eligible = queued.filter(t => !attemptedClaim.has(t.id) && (cooldownUntil.get(t.id) || 0) <= Date.now());
         // 队首是超5GB大文件且还有任务在下：等它独占，不让后面插队挤它
         if (eligible.length && isBigTask(eligible[0]) && activeTasks.size > 0) break;
@@ -2589,6 +2703,9 @@ module.exports = function createOffline(deps) {
           console.log('领取后去重：后到线剔除重复任务', next.name, '保留:', postKeeper.name || postKeeper.id, postKeeper.status);
           continue;
         }
+        { const ar = autoRetryOf(next);
+          if (ar && (ar.phase === 'priority-queued' || ar.phase === 'normal-queued'))
+            await setAutoRetry(next, { ...ar, phase: ar.phase === 'priority-queued' ? 'priority-active' : 'normal-active' }).catch(() => {}); }
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading'; next.workerId = WORKER_ID;
@@ -2603,11 +2720,19 @@ module.exports = function createOffline(deps) {
       // 刷新排队备注，让面板/机器人看得出在等
       const tasks = await taskStore.list(200).catch(() => []);
       const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
+      const qRank2 = t => autoRetryOf(t)?.phase === 'priority-queued' ? 0 : 1;
+      const qTime2 = t => Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
       const queued = tasks.filter(t => t.status === 'queued' && mine(t))
-        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+        .sort((a, b) => qRank2(a) - qRank2(b) || qTime2(a) - qTime2(b)
+          || String(a.id).localeCompare(String(b.id)));
       for (let i = 0; i < queued.length; i++) {
         const cool = (cooldownUntil.get(queued[i].id) || 0) - Date.now();
-        const note = cool > 0
+        const arNote = autoRetryOf(queued[i]);
+        const note = arNote?.phase === 'priority-queued'
+            ? `出错优先重试排队中：第 ${i + 1} 位，前面正在下载的下完就优先续传（已转存分片不重下）`
+            : arNote?.phase === 'normal-queued'
+              ? `优先重试仍出错，已排队待下载：第 ${i + 1} 位，轮到自动续传（${String(arNote.lastError || '').slice(0, 80)}）`
+              : cool > 0
             ? `强行重试 2 分钟仍无进度，已换下一个先下，这个约 ${Math.ceil(cool / 60000)} 分钟后自动重试（其他线路也可领）`
             : activeBig
               ? `排队中：第 ${i + 1} 位，超5GB大文件独占下载中，下完自动开始`
@@ -2689,6 +2814,7 @@ module.exports = function createOffline(deps) {
         }
       }
       failed.status = 'downloading';
+      await setAutoRetry(failed, { failures: 0, phase: 'manual-active' }).catch(() => {});
       if (size) failed.size = size;
       const pct = failed.mode === 'stream' && size
         ? Math.min(99, Math.round((failed.uploadedBytes || 0) / size * 100))
@@ -3137,6 +3263,7 @@ module.exports = function createOffline(deps) {
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 30000);
     setInterval(() => scheduleQueue().catch(() => {}), 45000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
+    setInterval(() => promoteDueAutoRetries().catch(() => {}), 10000).unref?.(); // 出错2分钟优先重试到点入队
     poll().catch(() => {});
   }
 
@@ -3193,6 +3320,7 @@ module.exports = function createOffline(deps) {
       }
     }
     t.status = 'downloading';
+    await setAutoRetry(t, { failures: 0, phase: 'manual-active' }).catch(() => {});
     t.assignedWorker = await assignWorker(t.kind);
     const pct = t.mode === 'stream' && t.size
       ? Math.min(99, Math.round((t.uploadedBytes || 0) / t.size * 100))
@@ -3314,5 +3442,6 @@ module.exports = function createOffline(deps) {
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
-      cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil } };
+      cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
+      failTask, promoteDueAutoRetries, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS } };
 };

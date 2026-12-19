@@ -1630,36 +1630,50 @@ app.get('/', requireAuthPage, async (req, res) => {
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
       const taskLineRank={was:0,sin:1,'vps-us':2};
+      const qRank=t=>t.retryPhase==='priority-queued'?0:1;
+      const qTime=t=>Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
       const sortedTasks=[...j.tasks].sort((a,b)=>
         ((taskStatusRank[a.status]??6)-(taskStatusRank[b.status]??6))
+        ||(a.status==='queued'&&b.status==='queued'?qRank(a)-qRank(b):0)
         ||((taskLineRank[a.worker||a.assignedWorker]??0)-(taskLineRank[b.worker||b.assignedWorker]??0))
-        ||(new Date(a.createdAt||0)-new Date(b.createdAt||0))
+        ||(a.status==='queued'&&b.status==='queued'?qTime(a)-qTime(b):new Date(a.createdAt||0)-new Date(b.createdAt||0))
         ||String(a.id).localeCompare(String(b.id)));
-      // 排队序号：按分配线路内创建时间排，前面还有几个一目了然
+      // 排队序号：按分配线路内排（出错优先重试最前，普通重试按入队时间），前面还有几个一目了然
       const queuePos={};{const byLine={};
         sortedTasks.filter(t=>t.status==='queued')
-          .sort((a,b)=>new Date(a.createdAt||0)-new Date(b.createdAt||0))
+          .sort((a,b)=>qRank(a)-qRank(b)||qTime(a)-qTime(b)||String(a.id).localeCompare(String(b.id)))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
       const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
       const stCls=['downloading','uploading','queued','paused','failed','cancelled','done'].includes(t.status)?t.status:'queued';
       const pos=queuePos[t.id]||1;
+      const retryWait=t.status==='failed'&&t.retryPhase==='priority-wait';
+      const retrySecs=retryWait&&t.retryAt?Math.max(0,Math.ceil((Number(t.retryAt)-Date.now())/1000)):0;
+      const retryCountdown=retrySecs>0?'约'+Math.floor(retrySecs/60)+'分'+(retrySecs%60)+'秒后优先自动重试':'即将优先自动重试';
+      const prioQ=queued&&t.retryPhase==='priority-queued';
+      const normalQ=queued&&t.retryPhase==='normal-queued';
       const bar='<div class="pbar '+stCls+'"><div class="pfill '+(searching?'searching':stCls)+'" style="width:'+pct+'%"></div></div>'
         +'<div class="plabel '+stCls+'"><span>'
-        +(queued?'⏳ 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+        +(prioQ?'⏳ 出错优先重试排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+          :normalQ?'⏳ 排队待下载第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+          :queued?'⏳ 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :searching?'🔎 找源中 · '+lineName(t.worker)
           :t.status==='downloading'?'⬇️ 正在下载 · '+lineName(t.worker)
           :t.status==='uploading'?'📤 转存中 · '+lineName(t.worker)
           :t.status==='paused'?'⏸️ 已暂停':t.status==='done'?'✅ 已完成'
+          :retryWait?'XXX 出错 · '+retryCountdown
           :t.status==='failed'?'XXX 出错':'🚫 已取消')
         +'</span><span>'+Math.round(pct)+'%</span></div>';
       const stBadge='<span class="stbadge '+stCls+'">'
         +(['downloading','uploading'].includes(t.status)?'<i></i>':'')
-        +(queued?'⏳ 排队第'+pos+'位':stTxt[t.status]||t.status)+'</span>';
+        +(prioQ?'⏳ 优先重试排队第'+pos+'位':normalQ?'⏳ 排队待下载第'+pos+'位'
+          :queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
       const wb=t.worker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':t.worker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
       return '<div class="row task-'+stCls+'"><div style="flex:1;min-width:0">'+stBadge+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
-      +(queued?'⏳ 排队中（前面完成自动开始）· '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位':searching?'🔎 找源/获取文件信息中（还没开始下文件）'
+      +(prioQ?'⏳ 出错优先重试排队中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位'
+        :normalQ?'⏳ 优先重试仍出错，已排队待下载 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位'
+        :queued?'⏳ 排队中（前面完成自动开始）· '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位':searching?'🔎 找源/获取文件信息中（还没开始下文件）'
         :(stTxt[t.status]||t.status)+' · 已下 '+Math.round(pct)+'%')
       +(t.mode==='stream'&&t.status!=='done'?' · 边下边转存':'')
       +(t.uploadedBytes>0&&t.status!=='done'?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
@@ -1848,7 +1862,8 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   const tasks = await offline.listTasks().catch(() => []);
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
   const KIND_SOURCE = { 'magnet-bt': '🧲 磁力', torrent: '🧲 种子', ed2k: '🐴 电驴', http: '🔗 直链' };
-  res.json({ ok: true, engine: offline.health(), traffic: traffic.sample(), tasks: tasks.map(t => ({
+  const autoRetryOf = t => { try { return JSON.parse(t.streamState || '{}').autoRetry || null; } catch { return null; } };
+  res.json({ ok: true, engine: offline.health(), traffic: traffic.sample(), tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
@@ -1859,7 +1874,9 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
     link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',
-  })) });
+    retryPhase: ar?.phase || '', retryAt: ar?.retryAt || null,
+    retryFailures: ar?.failures || 0, retryQueuedAt: ar?.queuedAt || null,
+  }); }) });
 });
 app.post('/api/offline/pause-all', requireAuthApi, async (req, res) => {
   res.json(await offline.pauseAll());
