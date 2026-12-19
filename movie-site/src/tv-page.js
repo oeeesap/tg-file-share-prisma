@@ -597,17 +597,32 @@ function proxySrc(u){
     +(PROXY_TOK?'&t='+encodeURIComponent(PROXY_TOK):'')
     +'&via='+encodeURIComponent(LINES[lineIdx]?LINES[lineIdx].name:'tv');
 }
-function play(c,mode,tried){
+function relaySrc(u){ // 同线中继：本站服务端经所选线路拉流同源转发，绕跨域/网关拦截，锁定不变
+  return '/api/tv/relay?name='+encodeURIComponent(LINES[lineIdx]?LINES[lineIdx].name:'')
+    +'&u='+encodeURIComponent(u)+(PROXY_TOK?'&t='+encodeURIComponent(PROXY_TOK):'');
+}
+function refreshProxyToken(){
+  return fetch('/api/tv/channels',{cache:'no-store'}).then(function(r){return r.json();})
+    .then(function(j){if(j&&j.proxyToken)PROXY_TOK=j.proxyToken;return !!PROXY_TOK;})
+    .catch(function(){return false;});
+}
+function play(c,mode,tried,useRelay){
   current=c;var seq=++playSeq;playStartedAt=Date.now();
   if(!mode)mode=preferDirect(c)?'direct':userMode;
   curMode=mode;tried=tried||[];
+  // 令牌没拿到时外部线路代理必 401：先刷新令牌再播，不白拉（2026-12-19 IDX 拉不到流）
+  if(mode==='proxy'&&!PROXY_TOK&&tried.indexOf('tok')<0){
+    $('perr').textContent='正在刷新代理令牌…';
+    refreshProxyToken().then(function(){if(seq===playSeq)play(c,'proxy',tried.concat(['tok']),useRelay);});
+    return;
+  }
   $('perr').textContent='';
   $('nowTitle').textContent='📡 '+c.name;
   $('nowMeta').textContent=c.group+' · 电视直播 · '+(mode==='direct'?'手机直连':((LINES[lineIdx]?LINES[lineIdx].name:'')+'线路代理'))+' · 加载中…';
   $('nowplaytxt').textContent='正在播放 · '+c.name;
   if(openGroups.indexOf(catOf(c))<0){openGroups.push(catOf(c));saveOpen();}
   renderChannels();
-  var src=mode==='proxy'?proxySrc(c.url):c.url;
+  var src=mode==='proxy'?(useRelay?relaySrc(c.url):proxySrc(c.url)):c.url;
   var v=tech();
   if(hls){try{hls.destroy();}catch(e){}hls=null;}
   v.muted=true; // 先静音起播绕自动播放限制，出画面恢复声音（同旧版）
@@ -621,11 +636,22 @@ function play(c,mode,tried){
   var fallback=function(why){
     if(seq!==playSeq||started)return;
     // 代理拉不到先换一条外部线路（坏线标记跳过），都试过再直连
-    if(mode==='proxy'&&manualLine){ // 手动绝对锁定：只原线重试+提示，永不自动换线/直连
+    if(mode==='proxy'&&manualLine){ // 手动绝对锁定：永不自动换线/直连；先刷新令牌、再同线中继
+      if(tried.indexOf('tok2')<0){
+        refreshProxyToken().then(function(){if(seq===playSeq)play(c,'proxy',tried.concat(['tok2']),useRelay);});
+        return;
+      }
+      if(!useRelay&&tried.indexOf('relay')<0){
+        $('perr').textContent='⚠️ 直拉被拦，改走同线路中继…';
+        play(c,'proxy',tried.concat(['relay']),true);return;
+      }
       lineErrorCount++;
-      if(lineErrorCount<=2){play(c,'proxy',tried);return;}
-      $('perr').textContent='⚠️ 当前线路拉不到流，已按你的选择锁定不自动切换，可手动换线';
+      if(lineErrorCount<=1){play(c,'proxy',tried,useRelay);return;}
+      $('perr').textContent='⚠️ 当前线路拉不到流（'+why+'），已按你的选择锁定不自动切换，可手动换线';
       showLineToast('当前线路拉不到流，已锁定不自动切换');return;}
+    if(mode==='proxy'&&!useRelay&&tried.indexOf('relay')<0){
+      play(c,'proxy',tried.concat(['relay']),true);return;
+    }
     if(mode==='proxy'&&tried.indexOf('lines')<0){
       var ni=bestUntriedLine();
       if(ni>=0&&switchLine(ni,'线路拉不到流，自动切到',true))return;

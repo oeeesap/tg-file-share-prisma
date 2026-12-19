@@ -891,17 +891,25 @@ if(startAt>1)player.one('loadedmetadata',function(){player.currentTime(startAt);
 // 新版电视台频道：经源站共享密钥只读接口取频道+代理令牌（令牌 12 小时，
 // 实时同步（2026-12-19：缓存只防抖 10 秒，打开/刷新立刻拉最新）；接口没通时账本 tv_channels 兜底出列表（无令牌则只能直连）。
 let tvCache = { at: 0, data: null };
+let tvDiag = { tokenOk: null, err: '', at: 0 };
 async function tvData(force) {
-  if (!force && tvCache.data && Date.now() - tvCache.at < 30000) return tvCache.data;
+  // 有令牌缓存 30 秒防抖；没令牌的兜底只缓存 5 秒，避免令牌空窗被放大
+  // （令牌为空时外部线路 /tv/proxy 必 401，电视台拉不到流，2026-12-19 IDX 实测）。
+  const ttl = tvCache.data && tvCache.data.proxyToken ? 30000 : 5000;
+  if (!force && tvCache.data && Date.now() - tvCache.at < ttl) return tvCache.data;
   let data = null;
   if (SOURCE_BASE && cfg('REFRESH_KEY')) {
-    try {
-      const r = await fetch(SOURCE_BASE + '/api/tv/channels-shared',
-        { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(8000) });
-      const j = r.ok ? await r.json().catch(() => null) : null;
-      if (j && j.ok && Array.isArray(j.channels))
-        data = { channels: j.channels, proxyToken: j.proxyToken || '', error: '', syncedAt: Date.now() };
-    } catch {}
+    for (let attempt = 0; attempt < 2 && !data; attempt++) {
+      try {
+        const r = await fetch(SOURCE_BASE + '/api/tv/channels-shared',
+          { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(8000) });
+        const j = r.ok ? await r.json().catch(() => null) : null;
+        if (j && j.ok && Array.isArray(j.channels))
+          data = { channels: j.channels, proxyToken: j.proxyToken || '', error: '', syncedAt: Date.now() };
+        else tvDiag = { tokenOk: false, err: 'channels-shared HTTP ' + r.status, at: Date.now() };
+      } catch (e) { tvDiag = { tokenOk: false, err: String(e.message || e).slice(0, 80), at: Date.now() }; }
+      if (!data && attempt === 0) await new Promise(r => setTimeout(r, 600));
+    }
   }
   if (!data && DATABASE_URL) {
     try {
@@ -914,8 +922,67 @@ async function tvData(force) {
   }
   if (!data) data = { channels: [], proxyToken: '',
     error: '频道没取到：确认源站地址和即时触发密钥已填（/setup），或稍后刷新。', syncedAt: 0 };
+  if (data && data.proxyToken) tvDiag = { tokenOk: true, err: '', at: Date.now() };
   tvCache = { at: Date.now(), data };
   return data;
+}
+// 电视台同线中继（2026-12-19 IDX 拉不到流）：浏览器跨域直拉外部线路清单可能被
+// CORS/网关拦（hls.js XHR 必须读响应），旧版靠失败自动改直连掩盖了问题。
+// 中继由本站服务端经所选线路拉 /tv/proxy 再同源转发，线路仍走用户选的那条，
+// 手动锁定不变；只允许已配置线路 + http(s) 直播地址，登录后可用。
+function relayRewriteM3u8(text, lineName) {
+  return String(text).replace(/\/tv\/proxy\?u=/g,
+    '/api/tv/relay?name=' + encodeURIComponent(lineName) + '&u=');
+}
+async function tvRelay(req, res, url) {
+  const name = url.searchParams.get('name') || '';
+  const line = playLines().find(l => l.name === name);
+  const u = url.searchParams.get('u') || '';
+  let t = url.searchParams.get('t') || '';
+  if (!line || !/^https?:\/\//.test(u))
+    return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '中继参数不合法' }));
+  const fetchUp = tok => fetch(line.base + '/tv/proxy?u=' + encodeURIComponent(u)
+    + (tok ? '&t=' + encodeURIComponent(tok) : '')
+    + '&via=' + encodeURIComponent(name), {
+    headers: req.headers.range ? { Range: req.headers.range } : {},
+    signal: AbortSignal.timeout(30000), redirect: 'follow',
+  });
+  try {
+    if (!t) { const d = await tvData(true).catch(() => null); t = (d && d.proxyToken) || ''; }
+    let up = await fetchUp(t);
+    if (up.status === 401) { // 令牌过期/没拿到：服务端刷新令牌同线重试一次
+      try { if (up.body) await up.body.cancel(); } catch {}
+      const d = await tvData(true).catch(() => null);
+      const fresh = (d && d.proxyToken) || '';
+      if (fresh && fresh !== t) { t = fresh; up = await fetchUp(t); }
+    }
+    const ct = String(up.headers.get('content-type') || '');
+    if (/mpegurl/i.test(ct) || /\.m3u8?(\?|$)/i.test(u)) {
+      const text = await up.text();
+      return send(req, res, up.status, 'application/vnd.apple.mpegurl',
+        up.ok ? relayRewriteM3u8(text, name) : text, { 'Cache-Control': 'no-cache' });
+    }
+    res.writeHead(up.status, {
+      'Content-Type': ct || 'application/octet-stream',
+      'Cache-Control': 'public, max-age=120, immutable', 'X-Accel-Buffering': 'no',
+      ...(up.headers.get('content-length') ? { 'Content-Length': up.headers.get('content-length') } : {}),
+      ...(up.headers.get('content-range') ? { 'Content-Range': up.headers.get('content-range') } : {}),
+    });
+    if (!up.body) return res.end();
+    const reader = up.body.getReader();
+    req.on('close', () => reader.cancel().catch(() => {}));
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r));
+    }
+    res.end();
+  } catch (e) {
+    if (!res.headersSent)
+      return send(req, res, 502, 'application/json',
+        JSON.stringify({ ok: false, error: '中继拉流失败：' + String(e.message || e).slice(0, 100) }));
+    res.end();
+  }
 }
 
 function setupPage() {
@@ -972,7 +1039,7 @@ const server = http.createServer(async (req, res) => {
         source: !!SOURCE_BASE, lines: playLines().length, demo: DEMO_DATA, refreshConfigured: !!cfg('REFRESH_KEY'),
         tmdb: tmdb.enabled, tmdbErr: tmdb.lastError || autoState.tmdbErr || null, scanned: Object.keys(autoState.entries).length,
         matched: Object.values(autoState.entries).filter(e => e && e.matched).length, lastScanAt: autoState.lastScanAt || 0,
-        posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
+        tvTokenOk: tvDiag.tokenOk, tvErr: tvDiag.err || null, posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
       }), { 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
     }
     if (p === '/api/refresh' && req.method === 'POST') {
@@ -1092,6 +1159,7 @@ const server = http.createServer(async (req, res) => {
       const lines = await lineGeoInfo().catch(() => []);
       return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, lines }), { 'Cache-Control': 'private, no-store' });
     }
+    if (p === '/api/tv/relay') return tvRelay(req, res, url);
     if (p === '/api/line-probe') {
       // 线路真实路径探活（2026-12-19 IDX误判）：外部线/ping不带CORS头，浏览器cors测速会被拦下
       // 误判失效（旧版no-cors才稳）；改服务端探活看状态码，503网关页与真通能分辨。只探已配置线路+白名单路径。
@@ -1228,4 +1296,4 @@ if (require.main === module) {
     }, SCAN_INTERVAL_MS).unref();
   });
 }
-module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, getAutoState: () => autoState };
+module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, relayRewriteM3u8, getAutoState: () => autoState };

@@ -173,6 +173,16 @@ for (const k of ['syncNow', 'setInterval(syncNow,60000)', '/api/tv/channels', '/
 for (const k of ['manualSwitchLine','probeLineOnce','markLineBad','scheduleBadRetest','探活未通过，已按你的选择保留','manualLine=true','keepScroll','.chip.bad','linetoast','lineProbeUrl','/tv/proxy?u=','/api/line-probe','probeLineRetry','noteLineFail'])
   assert(tvHtml.includes(k), 'tv manual bad-line probe missing: ' + k);
 console.log('TV_PAGE_TEST_PASS');
+// 电视台同线中继+令牌刷新（2026-12-19 IDX 锁定拉不到流）
+assert.strictEqual(
+  srv.relayRewriteM3u8('/tv/proxy?u=https%3A%2F%2Fx%2Fa.ts&t=tok&via=IDX', 'IDX线路'),
+  '/api/tv/relay?name=IDX%E7%BA%BF%E8%B7%AF&u=https%3A%2F%2Fx%2Fa.ts&t=tok&via=IDX');
+for (const k of ['relaySrc', '/api/tv/relay', 'refreshProxyToken', '同线中继', '正在刷新代理令牌'])
+  assert(tvHtml.includes(k), 'tv relay missing: ' + k);
+for (const k of ['tvRelay', 'relayRewriteM3u8', 'tvTokenOk'])
+  assert(src.includes(k), 'server relay missing: ' + k);
+console.log('TV_RELAY_TEST_PASS');
+
 
 assert((src.match(/manualLine=false/g)||[]).length===1&&(tvHtml.match(/manualLine=false/g)||[]).length===1,'manual lock must never auto-clear');
 assert(src.includes('_oldChips')&&tvHtml.includes('_oldChips'),'chips must be reused not recreated');
