@@ -225,19 +225,16 @@ module.exports = function createOffline(deps) {
     if (route === 'sin') return (await workerFresh('sin')) ? 'sin' : 'was';
     if (route === 'vps-us') return (await workerFresh('vps-us')) ? 'vps-us' : 'was';
     if (route === 'was') return 'was';
-    // 自动：电驴优先新加坡（第二线专长），新加坡满/不在线去美国VPS第三线，再不行回华盛顿；
-    // 其他协议华盛顿忙时依次分流新加坡、美国VPS，全套功能一致、通知华盛顿统一发。
+    // 自动均衡（用户 2026-12-19 强调三线均衡、闲置立刻领活）：按各线当前 active
+    // 选最闲的，电驴同负载优先新加坡、其他协议同负载优先华盛顿；不再把任务
+    // 堆到满载的新加坡后面让华盛顿/VPS 空等。active 含找源（上限 5）。
     const [sin, vps] = await Promise.all([workerFresh('sin'), workerFresh('vps-us')]);
-    if (kind === 'ed2k') {
-      if (sin && sin.active < MAX_CONCURRENT) return 'sin';
-      if (vps && vps.active < MAX_CONCURRENT) return 'vps-us';
-      return sin ? 'sin' : vps ? 'vps-us' : 'was';
-    }
-    if (activeTasks.size >= 1) {
-      if (sin && sin.active < MAX_CONCURRENT) return 'sin';
-      if (vps && vps.active < MAX_CONCURRENT) return 'vps-us';
-    }
-    return 'was';
+    const load = [
+      { id: 'was', active: WORKER_ID === 'was' ? activeTasks.size : 0, bias: kind === 'ed2k' ? 0.3 : 0 },
+      ...(sin ? [{ id: 'sin', active: sin.active, bias: kind === 'ed2k' ? 0 : 0.2 }] : []),
+      ...(vps ? [{ id: 'vps-us', active: vps.active, bias: 0.1 }] : []),
+    ].sort((a, b) => (a.active + a.bias) - (b.active + b.bias));
+    return load[0].id;
   }
   const mine = t => {
     const a = String(t.assignedWorker || '');
@@ -2063,16 +2060,31 @@ module.exports = function createOffline(deps) {
   async function scheduleQueue() {
     if (scheduling || bulkPausing) return;
     scheduling = true;
+    state.lastScheduleAt = Date.now();
     try {
       await dedupeDoneDuplicates(); // 出队前先剔除与已完成同地址的排队任务，别让它开始下
+      // 清幽灵占位：本机 active 里账本已终态/已回队列的任务释放名额，
+      // 免得 active 虚高看着在干活、实际引擎早停了还堵着排队任务（2026-12-19 实测）
+      {
+        const all = await taskStore.list(200).catch(() => null);
+        if (all) for (const id of [...activeTasks]) {
+          const cur = all.find(t => t.id === id);
+          if (!cur || ['done', 'failed', 'paused', 'cancelled'].includes(cur.status)
+            || (cur.status === 'queued' && cur.workerId !== WORKER_ID)) {
+            await stopTask(cur || activeTaskInfo.get(id) || { id }).catch(() => {});
+            activeStreamTasks.delete(id); activeTaskInfo.delete(id); activeTasks.delete(id);
+            console.log('调度清理幽灵占位', id, cur ? cur.status : 'gone', 'active=' + activeTasks.size);
+          }
+        }
+      }
       while (activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = await taskStore.list(200).catch(() => []);
         const activeBig = tasks.some(t => activeTasks.has(t.id) && isBigTask(t));
         if (activeBig) break; // 超5GB大文件独占：其余排队
-        // 空闲线捡活：任务排队超 90 秒还没被分配的机器领走（那台忙/流式名额满），
-        // 本机有空位就领取，别让新加坡/VPS 空着、任务在一台机器后面干等（用户实测反馈）。
-        // 90 秒宽限保证电驴优先新加坡等初始分配先有机会被目标机器领取。
-        const stealable = t => !mine(t) && Date.now() - new Date(t.createdAt).getTime() > 90000;
+        // 空闲线立刻捡活（用户强调）：本机完全闲置不等宽限直接领；负载低 30 秒后领；
+        // 负载高才等 90 秒，给初始分配机器先领的机会。三线不闲置、排队不干等。
+        const stealAfter = activeTasks.size === 0 ? 0 : activeTasks.size < MAX_CONCURRENT ? 30000 : 90000;
+        const stealable = t => !mine(t) && Date.now() - new Date(t.createdAt).getTime() > stealAfter;
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t)))
           .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)); // 先来先下
         const eligible = queued.filter(t => (cooldownUntil.get(t.id) || 0) <= Date.now());
@@ -2560,7 +2572,7 @@ module.exports = function createOffline(deps) {
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
     setInterval(poll, 30000);
-    setInterval(() => scheduleQueue().catch(() => {}), 120000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
+    setInterval(() => scheduleQueue().catch(() => {}), 45000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
     poll().catch(() => {});
   }
 
@@ -2721,7 +2733,15 @@ module.exports = function createOffline(deps) {
       streamStoreMB: EvictStore.last ? Math.round(EvictStore.last.bytes / 1048576) : 0,
       streamPeers: state.streamPeers || 0, streamDownloadedMB: state.streamDownloadedMB || 0,
       streamSpeedKBs: state.streamSpeedKBs || 0, streamStage: state.streamStage || '', streamPieceLen: state.streamPieceLen || 0,
-      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
+      streamTasks: state.taskDiag || [], dedupedDone: state.dedupedDone || 0,
+      // 本机实际在干的任务（不露文件名/地址）：kind/状态/进度/已转存/年龄，看得出谁在偷懒
+      activeDetails: [...activeTasks].map(id => { const t = activeTaskInfo.get(id) || {};
+        const h = running.get(id);
+        return { kind: t.kind || '?', status: t.status || '?', size: t.size || null,
+          progress: Math.round(t.progress || 0), uploadedBytes: t.uploadedBytes || 0,
+          engine: h ? (h.stream ? 'stream' : 'aria2/fetch') : (t.kind === 'ed2k' ? 'ed2k' : 'probing'),
+          ageMin: t.createdAt ? Math.round((Date.now() - new Date(t.createdAt)) / 60000) : null }; }),
+      lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, EvictStore, taskStore, runHttpStream, runBtStream, startStream,

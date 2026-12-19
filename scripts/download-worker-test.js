@@ -19,7 +19,8 @@ assert(serverSrc.includes('flagcdn.com/w40/sg.png') && serverSrc.includes('flagc
 
 assert(offlineSrc.includes('isHeavyStreamTask'), '电驴不占重流式名额可双任务');
 assert(offlineSrc.includes('const MAX_CONCURRENT = 2'), '总并发2');
-assert(offlineSrc.includes('sin.active < MAX_CONCURRENT'), '自动分流填满新加坡第二名额');
+assert(offlineSrc.includes('自动均衡') && offlineSrc.includes('a.active + a.bias'), '三线按负载均衡分配不堆满一台');
+assert(offlineSrc.includes('activeDetails') && offlineSrc.includes('调度清理幽灵占位'), 'health可见每线任务+幽灵占位清理');
 assert(offlineSrc.includes('activeTaskInfo') && offlineSrc.includes('reconcileActiveTasks'), '跨线剔除靠快照停本机引擎');
 assert(serverSrc.includes('Promise.resolve().then(() => onShareSaved(row))'), '入库钩子不返回Promise也不能拖失败（新加坡完成收尾）');
 assert(!serverSrc.includes('onShareSaved(row).catch'), '禁止对可能undefined的钩子返回值直接.catch');
@@ -29,7 +30,7 @@ assert(offlineSrc.includes("IN ('sin','vps-us')"), '第三线掉线华盛顿接�
 assert(serverSrc.includes('workerbadge vps') && serverSrc.includes('美国VPS第三线'), '第三线徽章区分');
 assert(serverSrc.includes("'vps-us'"), '下载机器可选第三线');
 console.log('THIRD_LINE_TEST_PASS');
-assert(offlineSrc.includes('stealable'), '空闲线捡排队超90秒的活，不让机器空着干等');
+assert(offlineSrc.includes('stealable'), '空闲线立刻捡活不闲置');
 assert(offlineSrc.includes('assigned_worker=$2'), '捡活领取时改归属徽章跟随');
 assert(offlineSrc.includes('!WORKER_MODE && deps.downloadFetchUrl'), 'worker线直链直连源站不绕华盛顿签名代理');
 assert(serverSrc.includes("['sin', 'vps-us'].includes(t.workerId"), '任务接口徽章含第三线不误报华盛顿');
