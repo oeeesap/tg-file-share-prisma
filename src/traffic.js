@@ -67,7 +67,12 @@ function classifyRoute(input = {}, lines = {}) {
   return { kind: 'local', id: 'was', name: '当前服务器' };
 }
 
-function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
+function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
+  // 外部线路软上限（防大流量输出触发平台风控）：默认每线日 20GB / 月 300GB，可调
+  const CAPS = {
+    dailyBytes: Number(caps?.dailyBytes) > 0 ? Number(caps.dailyBytes) : 20e9,
+    monthlyBytes: Number(caps?.monthlyBytes) > 0 ? Number(caps.monthlyBytes) : 300e9,
+  };
   const file = path.join(dataDir || '/data', 'traffic.json');
   const read = readNetDev || (() => parseNetDev(fs.readFileSync('/proc/net/dev', 'utf8')));
   const now = nowFn || Date.now;
@@ -175,11 +180,28 @@ function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
   function summary() {
     const t = now();
     const today = dayKey(t);
+    const todaySum = sumRange(today, today);
+    const monthSum = sumRange(today.slice(0, 8) + '01', today);
+    // 每条外部线路今日/本月用量与上限占比：warn>=80% 告警，over>=100% 自动选线降优先级
+    const byId = new Map();
+    for (const l of todaySum.lines) byId.set(l.id, { id: l.id, name: l.name, kind: l.kind, todayRx: l.rx, todayTx: l.tx, todayTotal: l.total, monthRx: 0, monthTx: 0, monthTotal: 0 });
+    for (const l of monthSum.lines) {
+      const x = byId.get(l.id) || { id: l.id, name: l.name, kind: l.kind, todayRx: 0, todayTx: 0, todayTotal: 0 };
+      x.monthRx = l.rx; x.monthTx = l.tx; x.monthTotal = l.total; byId.set(l.id, x);
+    }
+    const lineStatus = [...byId.values()].map(x => {
+      const dailyPct = Math.round(x.todayTotal / CAPS.dailyBytes * 1000) / 10;
+      const monthlyPct = Math.round(x.monthTotal / CAPS.monthlyBytes * 1000) / 10;
+      const level = (dailyPct >= 100 || monthlyPct >= 100) ? 'over'
+        : (dailyPct >= 80 || monthlyPct >= 80) ? 'warn' : 'ok';
+      return { ...x, dailyPct, monthlyPct, level };
+    }).sort((a, b) => Math.max(b.dailyPct, b.monthlyPct) - Math.max(a.dailyPct, a.monthlyPct));
     return {
       since: state.since, persistedAt, persistError,
-      today: sumRange(today, today),
+      caps: CAPS, lineStatus,
+      today: todaySum,
       week: sumRange(weekStartKey(t), today),
-      month: sumRange(today.slice(0, 8) + '01', today),
+      month: monthSum,
       last7: sumRange(addDays(today, -6), today),
       last30: sumRange(addDays(today, -29), today),
     };

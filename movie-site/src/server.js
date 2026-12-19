@@ -751,10 +751,19 @@ function switchLine(i,msg,force){
   prewarmLine(bestUntriedLine());
   applySrc(true); return true;
 }
+var lineCapLevel={};
+fetch('/api/line-traffic',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+  (j&&j.lineStatus||[]).forEach(function(l){lineCapLevel[l.name]=l;});
+  var cur=lineCapLevel[LINES[lineIdx]&&LINES[lineIdx].name];
+  if(cur&&cur.level==='over')showLineToast(LINES[lineIdx].name+' 今日流量已达上限 '+cur.dailyPct+'%，自动选线将避开'+(manualLine?'（手动锁定，按你的选择继续）':''));
+  else if(cur&&cur.level==='warn')showLineToast(LINES[lineIdx].name+' 今日流量已用 '+cur.dailyPct+'%，接近上限');
+  if(!manualLine&&cur&&cur.level==='over'){var b=bestUntriedLine();if(b>=0)switchLine(b,'线路流量达上限，自动切到',true);}
+}).catch(function(){});
+function lineOverCap(i){var l=lineCapLevel[LINES[i]&&LINES[i].name];return !!(l&&l.level==='over');}
 function bestUntriedLine(){
   var cand=[];
   for(var i=0;i<LINES.length;i++){
-    if(i===lineIdx||triedLines[i]||lineBad(LINES[i]))continue;
+    if(i===lineIdx||triedLines[i]||lineBad(LINES[i])||lineOverCap(i))continue;
     var ms=lineScores[i];
     if(ms==null&&pingCache[LINES[i].name])ms=pingCache[LINES[i].name].ms;
     cand.push({i:i,ms:(ms==null?9000+((i-lineIdx+LINES.length)%LINES.length):ms)});
@@ -944,7 +953,7 @@ function startAutoPing(){
   autoPingStarted=true;
   pingAll(function(results){
   var best=lineIdx,bestMs=Infinity;
-  results.forEach(function(r,i){ if(r.ms!==null&&r.ms<bestMs){bestMs=r.ms;best=i;} });
+  results.forEach(function(r,i){ if(r.ms!==null&&r.ms<bestMs&&!lineOverCap(i)){bestMs=r.ms;best=i;} });
   // 明显更快且刚开播才切换，避免中途打断
   var cur=results[lineIdx]&&results[lineIdx].ms;
   if(!manualLine&&best!==lineIdx&&player.currentTime()<30&&(cur===null||bestMs<cur*0.7)){
@@ -1377,6 +1386,16 @@ const server = http.createServer(async (req, res) => {
         return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, favorite: !!out.favorite }));
       } catch (e) {
         return send(req, res, 502, 'application/json', JSON.stringify({ ok: false, error: '收藏同步失败：' + String(e.message || e).slice(0, 100) }));
+      }
+    }
+    if (p === '/api/line-traffic') {
+      try {
+        const r = await fetch(SOURCE_BASE + '/api/line-traffic', { signal: AbortSignal.timeout(8000) });
+        const j = await r.json().catch(() => null);
+        return send(req, res, r.ok && j ? 200 : 502, 'application/json',
+          JSON.stringify(j || { ok: false }), { 'Cache-Control': 'private, no-store' });
+      } catch (e) {
+        return send(req, res, 502, 'application/json', JSON.stringify({ ok: false }), { 'Cache-Control': 'private, no-store' });
       }
     }
     if (p.startsWith('/api/variants/')) {

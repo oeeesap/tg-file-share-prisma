@@ -38,7 +38,10 @@ function saveCfg() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
 }
-const traffic = createTraffic({ dataDir: DATA_DIR });
+const traffic = createTraffic({ dataDir: DATA_DIR, caps: {
+  dailyBytes: Number(process.env.TRAFFIC_LINE_DAILY_GB || 20) * 1e9,
+  monthlyBytes: Number(process.env.TRAFFIC_LINE_MONTHLY_GB || 300) * 1e9,
+} });
 traffic.sample();
 setInterval(() => traffic.sample(), 60000).unref?.();
 // 生产/影子防填错格：Aiven 当前只是影子账本。用户误把 Aiven URI 填进生产格时，
@@ -1657,8 +1660,8 @@ app.get('/', requireAuthPage, async (req, res) => {
         const card=(ico,label,x)=>'<div class="tcard"><span class="tico">'+ico+'</span><b>'+label+' '+fm(x.total)+'</b><small><span class="dn">⬇ 下载 '+fm(x.rx)+'</span><br><span class="up">⬆ 上传 '+fm(x.tx)+'</span></small></div>';
         const rt=j.traffic.today.routes||{},pct=n=>j.traffic.today.total?Math.round((Number(n)||0)/j.traffic.today.total*100)+'%':'—';
         const rrow=(cls,label,x)=>'<div class="rrow"><span class="'+cls+'">'+label+'</span><b>'+fm(x&&x.total)+' · '+pct(x&&x.total)+'</b></div>';
-        const vpsLines=(j.traffic.today.lines||[]).filter(l=>l.kind==='vps'&&l.total>0)
-          .map(l=>escH(l.name)+' '+fm(l.total)).join(' · ');
+        const vpsLines=(j.traffic.lineStatus||[]).filter(l=>l.todayTotal>0||l.monthTotal>0)
+          .map(l=>escH(l.name)+' 今日'+fm(l.todayTotal)+'('+l.dailyPct+'%上限) 本月'+fm(l.monthTotal)+'('+l.monthlyPct+'%)'+(l.level==='over'?' ⚠️已达上限自动避开':l.level==='warn'?' ⚠️接近上限':'')).join(' · ');
         const wm=(label,x)=>label+' 外部VPS '+fm(x.routes&&x.routes.vps&&x.routes.vps.total)+' · 直达 '+fm(x.routes&&x.routes.local&&x.routes.local.total);
         $('otraffic').innerHTML='<div class="traffic-head"><span class="ticon">📊</span>服务器流量<span class="eq"><i></i><i></i><i></i><i></i></span><small>华盛顿源站 · 网卡实测<br>从 '+(j.traffic.since?new Date(j.traffic.since).toLocaleDateString('zh-CN'):'今天')+' 开始统计</small></div><div class="traffic-grid">'
           +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>'
@@ -2414,6 +2417,10 @@ app.get('/s/:code', async (req, res) => {
     }</script>`));
 });
 
+app.get('/api/line-traffic', (req, res) => {
+  const t = traffic.sample();
+  res.json({ ok: true, caps: t.caps, lineStatus: t.lineStatus, since: t.since });
+});
 app.get('/api/variants/:code', async (req, res) => {
   const row = await store.byCode(req.params.code).catch(() => null);
   if (!row) return res.status(404).json({ ok: false, error: 'not found' });
