@@ -2584,11 +2584,14 @@ app.get('/setup', async (req, res) => {
     bkrestore.onclick=async()=>{const f=document.querySelector('[name=bkFile]').files[0];
       if(!f){bkout.textContent='❌ 先选择备份文件';return;}
       if(!confirm('确定恢复账本吗？只补缺失记录，不覆盖现有数据。'))return;
-      bkout.textContent='恢复中…';
+      bkout.textContent='恢复中…（批量补回，可能要等几十秒，别重复点）';
       const fd=new FormData();fd.append('file',f);fd.append('adminPassword',bkPw());
-      const r=await fetch('/api/backup-restore',{method:'POST',body:fd});
-      const j=await r.json().catch(()=>({}));
-      bkout.textContent=j.ok?('✅ '+j.msg):('❌ '+(j.error||'恢复失败'));};
+      try{
+        const r=await fetch('/api/backup-restore',{method:'POST',body:fd});
+        const txt=await r.text();
+        let j={};try{j=JSON.parse(txt);}catch{}
+        bkout.textContent=j.ok?('✅ '+j.msg):('❌ 恢复失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。恢复只补缺失、可重复上传，再点一次即可。');
+      }catch(e){bkout.textContent='❌ 恢复请求中断：'+e.message+'。可能已部分补回，恢复只补缺失、可重复上传，再点一次即可。';}};
     lf.onsubmit=async e=>{e.preventDefault();lout.textContent='添加并测试中…';
       const fd=new FormData(lf);
       const r=await fetch('/api/lines',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -2796,7 +2799,7 @@ app.post('/api/backup-restore', uploadBackup.single('file'), async (req, res) =>
     await ensureTables(); // 新库先建表再灌记录
     const result = await ledgerBackup.importLedger(prisma, data);
     const sum = Object.entries(result).map(([t, r]) =>
-      `${t} 补回 ${r.inserted}/${r.total}${r.missingTable ? '（表不存在已跳过）' : ''}`).join(' · ');
+      `${t} 补回 ${r.inserted}/${r.total}${r.missingTable ? '（表不存在已跳过）' : ''}${r.failed ? `（${r.failed} 行失败：${(r.errors || []).join('；')}）` : ''}`).join(' · ');
     // 配置只在当前没配置机器人时才恢复，避免覆盖正在用的配置
     let cfgMsg = '';
     if (data.config && !BOT_TOKEN) {
@@ -2813,7 +2816,7 @@ app.post('/api/backup-restore', uploadBackup.single('file'), async (req, res) =>
       cfgMsg = '机器人配置也已恢复，重启后生效。';
     }
     res.json({ ok: true, result, msg: `账本恢复完成（备份于 ${data.createdAt || '未知时间'}）：${sum}。${cfgMsg}刷新首页看记录回来没。` });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) { console.error('backup-restore error:', e); res.status(400).json({ error: String((e && e.message) || e || '恢复失败，未知错误') }); }
 });
 
 // ---------- 第二入口机器人 webhook（如 @xlooop_bot） ----------

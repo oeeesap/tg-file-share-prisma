@@ -75,8 +75,14 @@ function coerceValue(v, dataType) {
   return typeof v === 'object' ? JSON.stringify(v) : v;
 }
 
+const errText = e => String((e && e.message) || e || '未知错误').replace(/\s+/g, ' ').slice(0, 300);
+
 /** 恢复：只补缺失（ON CONFLICT DO NOTHING），不覆盖现有记录，可重复跑。
- *  返回每表 {total, inserted}。表不存在时跳过并报 missing（先在新库打开一次面板建表）。 */
+ *  返回每表 {total, inserted, failed, errors}。表不存在时跳过并报 missing。
+ *  批量多行 INSERT：逐行插入经跨区 pooler 每行一个往返，几百行会拖到
+ *  代理超时、响应丢失（前端只看到「恢复失败」）。按列组合分组、限制
+ *  每批行数/参数量/体积；批失败时退回逐行，坏行单独计数报原因，
+ *  不让一行拖垮整表/整份恢复。 */
 async function importLedger(prisma, data) {
   if (!data || data.kind !== 'ledger-backup' || !data.tables) throw new Error('备份内容不对');
   const result = {};
@@ -84,18 +90,53 @@ async function importLedger(prisma, data) {
     const rows = Array.isArray(data.tables[t]) ? data.tables[t] : [];
     const cols = await prisma.$queryRawUnsafe(
       'SELECT column_name, data_type FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2',
-      'public', t).catch(() => []);
-    if (!cols.length) { result[t] = { total: rows.length, inserted: 0, missingTable: true }; continue; }
+      'public', t).catch(e => { throw new Error(`查 ${t} 表结构失败：${errText(e)}`); });
+    if (!cols.length) { result[t] = { total: rows.length, inserted: 0, failed: 0, missingTable: true }; continue; }
     const typeOf = Object.fromEntries(cols.map(c => [c.column_name, c.data_type]));
-    let inserted = 0;
+    let inserted = 0, failed = 0;
+    const errors = [];
+    const noteFail = (row, e) => {
+      failed++;
+      if (errors.length < 3) errors.push(`${row.id || row.key || row.shortCode || '?'}: ${errText(e)}`);
+    };
+    // 同列组合分组后分批
+    const groups = new Map();
     for (const row of rows) {
       const keys = Object.keys(row).filter(k => k in typeOf);
-      if (!keys.length) continue;
-      const sql = `INSERT INTO ${q(t)} (${keys.map(q).join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')}) ON CONFLICT DO NOTHING`;
-      const n = await prisma.$executeRawUnsafe(sql, ...keys.map(k => coerceValue(row[k], typeOf[k])));
-      inserted += Number(n) || 0;
+      if (!keys.length) { noteFail(row, new Error('没有可写入的列')); continue; }
+      const gk = keys.join('\x00');
+      if (!groups.has(gk)) groups.set(gk, { keys, rows: [] });
+      groups.get(gk).rows.push(row);
     }
-    result[t] = { total: rows.length, inserted };
+    for (const { keys, rows: grows } of groups.values()) {
+      let batch = [], batchBytes = 0;
+      const flush = async () => {
+        if (!batch.length) return;
+        const cur = batch; batch = []; batchBytes = 0;
+        const params = [];
+        const tuples = cur.map(row => '(' + keys.map(k => { params.push(coerceValue(row[k], typeOf[k])); return '$' + params.length; }).join(',') + ')');
+        const sql = `INSERT INTO ${q(t)} (${keys.map(q).join(',')}) VALUES ${tuples.join(',')} ON CONFLICT DO NOTHING`;
+        try {
+          inserted += Number(await prisma.$executeRawUnsafe(sql, ...params)) || 0;
+        } catch (batchErr) {
+          if (cur.length === 1) { noteFail(cur[0], batchErr); return; }
+          // 整批失败退回逐行，定位坏行，其余照常补回
+          for (const row of cur) {
+            const one = `INSERT INTO ${q(t)} (${keys.map(q).join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')}) ON CONFLICT DO NOTHING`;
+            try { inserted += Number(await prisma.$executeRawUnsafe(one, ...keys.map(k => coerceValue(row[k], typeOf[k])))) || 0; }
+            catch (e) { noteFail(row, e); }
+          }
+        }
+      };
+      for (const row of grows) {
+        const approx = JSON.stringify(row).length;
+        if (batch.length && (batch.length >= 50 || (batch.length + 1) * keys.length > 4000 || batchBytes + approx > 512 * 1024))
+          await flush();
+        batch.push(row); batchBytes += approx;
+      }
+      await flush();
+    }
+    result[t] = { total: rows.length, inserted, failed, ...(errors.length ? { errors } : {}) };
   }
   return result;
 }

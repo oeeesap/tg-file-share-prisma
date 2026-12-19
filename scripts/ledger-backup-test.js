@@ -60,6 +60,38 @@ const bk = require('../src/backup');
   const r2 = await bk.importLedger(noTable, round);
   assert.strictEqual(r2.FileShare.missingTable, true);
 
+  // 批量插入：多行一条 SQL（跨区 pooler 逐行往返会超时丢响应）
+  const many = { kind: 'ledger-backup', tables: { FileShare: [], offline_tasks: [], file_variants: [],
+    tv_channels: Array.from({ length: 120 }, (_, i) => ({ id: 'c' + i, name: '台' + i, url: 'https://x/' + i, favorite: false, sort: i })),
+    tv_meta: [] } };
+  const batchCalls = [];
+  const batchPrisma = {
+    $queryRawUnsafe: async (sql, schema, table) =>
+      Object.entries(colTypes[table] || {}).map(([column_name, data_type]) => ({ column_name, data_type })),
+    $executeRawUnsafe: async (sql, ...params) => { batchCalls.push({ sql, n: params.length }); return params.length / 5; },
+  };
+  const r3 = await bk.importLedger(batchPrisma, many);
+  assert.strictEqual(r3.tv_channels.inserted, 120);
+  assert(batchCalls.length <= 3, '120 行应批量插入，实际调用 ' + batchCalls.length);
+  assert(batchCalls[0].sql.includes('),('), '应为多行 VALUES');
+
+  // 整批失败退回逐行：坏行单独计数报原因，其余照常补回
+  const flaky = {
+    $queryRawUnsafe: batchPrisma.$queryRawUnsafe,
+    $executeRawUnsafe: async (sql, ...params) => {
+      if (params.includes('bad')) throw new Error('invalid input syntax for test');
+      return 1;
+    },
+  };
+  const mixed = { kind: 'ledger-backup', tables: { FileShare: [], offline_tasks: [], file_variants: [],
+    tv_channels: [{ id: 'ok1', name: '好台', url: 'https://x/1', favorite: false, sort: 1 },
+      { id: 'bad', name: '坏台', url: 'https://x/2', favorite: false, sort: 2 },
+      { id: 'ok2', name: '好台2', url: 'https://x/3', favorite: false, sort: 3 }], tv_meta: [] } };
+  const r4 = await bk.importLedger(flaky, mixed);
+  assert.strictEqual(r4.tv_channels.inserted, 2);
+  assert.strictEqual(r4.tv_channels.failed, 1);
+  assert(r4.tv_channels.errors[0].includes('bad'), '失败原因应带行 id');
+
   // 调度/保留策略
   assert.strictEqual(bk.backupDue(null, Date.now(), 86400000), true);
   assert.strictEqual(bk.backupDue(new Date(Date.now() - 3600000).toISOString(), Date.now(), 86400000), false);
