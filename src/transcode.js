@@ -58,9 +58,14 @@ function parseProgressTime(text) {
 function ffmpegArgs(inputUrl, quality) {
   const p = PRESETS[quality];
   return ['-hide_banner', '-loglevel', 'info', '-nostdin',
+    // 2160p HEVC 解码默认多线程帧池吃几百 MB，1GB 实例+流式下载必 OOM（2026-12-20 scz 失败）：
+    // 输入解码也单线程；输入走本机 /p/ 分片拼装，断流自动重连、读卡 60 秒报错不无限挂
+    '-threads', '1', '-filter_threads', '1',
+    '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+    '-rw_timeout', '60000000',
     '-i', inputUrl,
     '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
-    '-vf', `scale=w=-2:h='min(${quality},ih)'`,
+    '-vf', `scale=w=-2:h='min(${quality},ih)':flags=bilinear`,
     '-c:v', 'libx264', '-preset', 'ultrafast', '-x264-params', 'threads=1:lookahead-threads=1:sliced-threads=0', '-profile:v', 'high', '-level', '4.1',
     '-pix_fmt', 'yuv420p', '-crf', String(p.crf),
     '-maxrate', p.maxrate, '-bufsize', p.bufsize,
@@ -74,7 +79,7 @@ function ffmpegArgs(inputUrl, quality) {
     '-af', 'aresample=async=1000:first_pts=0,acompressor=threshold=0.14:ratio=2:attack=25:release=400:makeup=1.35,alimiter=limit=0.92:attack=5:release=100,aresample=48000',
     '-c:a', 'aac', '-b:a', p.audio, '-ac', '2', '-ar', '48000',
     '-fps_mode', 'cfr', '-avoid_negative_ts', 'make_zero',
-    '-max_muxing_queue_size', '4096',
+    '-max_muxing_queue_size', '1024',
     '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
     '-frag_duration', '4000000', '-min_frag_duration', '2000000',
     '-f', 'mp4', 'pipe:1'];
@@ -94,6 +99,7 @@ module.exports = function createTranscode(deps) {
   const queuedKeys = new Set();
   let running = null; // {code, quality, progress, startedAt}
   let lastWaitReason = ''; // pump 等待原因（health 可见，防转码饿死没人知道）
+  let lastFailure = null; // 最近失败原因（health 可见，不用猜 ffmpeg 为什么死）
   let installing = null;
   let pumpTimer = null;
 
@@ -115,7 +121,7 @@ module.exports = function createTranscode(deps) {
       let rows;
       if (prisma) {
         const raw = await prisma.$queryRawUnsafe(
-          'SELECT id,share_code,quality,status,progress,size,chunks_json,error,attempts FROM file_variants WHERE share_code=$1 ORDER BY quality DESC', code).catch(() => []);
+          'SELECT id,share_code,quality,status,progress,size,chunks_json,error,attempts,updated_at FROM file_variants WHERE share_code=$1 ORDER BY quality DESC', code).catch(() => []);
         rows = raw.map(mapRow);
       } else rows = [...memVariants.values()].filter(v => v.shareCode === code);
       if (rows.length && rows.every(v => v.status === 'done'))
@@ -139,7 +145,8 @@ module.exports = function createTranscode(deps) {
   function mapRow(r) {
     return { id: r.id, shareCode: r.share_code, quality: Number(r.quality), status: r.status,
       progress: Number(r.progress || 0), size: r.size != null ? Number(r.size) : null,
-      chunksJson: r.chunks_json || '', error: r.error || '', attempts: Number(r.attempts || 0) };
+      chunksJson: r.chunks_json || '', error: r.error || '', attempts: Number(r.attempts || 0),
+      updatedAt: r.updated_at ? new Date(r.updated_at).getTime() : 0 };
   }
 
   // ---------- ffmpeg 静态包：存持久卷（约 80MB），不走 apt 一堆依赖挤内存 ----------
@@ -198,7 +205,10 @@ module.exports = function createTranscode(deps) {
         }
         out.push(exist); continue;
       }
-      if (exist && exist.status === 'failed' && (exist.attempts || 0) >= 3 && !force) { out.push(exist); continue; }
+      // 失败满 3 次不再无脑重排；但有人打开播放页等（priority）且距上次失败超 5 分钟，
+      // 允许再试——旧版 attempts>=3 后永远不入队，页面却说已重新排队（2026-12-20 scz）
+      if (exist && exist.status === 'failed' && (exist.attempts || 0) >= 3 && !force
+        && !(priority && Date.now() - (exist.updatedAt || 0) > 5 * 60000)) { out.push(exist); continue; }
       const v = exist || { shareCode: row.shortCode, quality: q, attempts: 0 };
       v.status = 'queued'; v.error = ''; v.progress = exist?.progress || 0;
       await vstore.upsert(v).catch(() => {});
@@ -234,15 +244,19 @@ module.exports = function createTranscode(deps) {
     const busy = isDownloadBusy();
     const streaming = typeof busy === 'object' ? (busy.streaming || 0) : 0;
     const active = typeof busy === 'object' ? (busy.active || 0) : busy;
-    // 兼容档优先于 720/480：播不了时先有能播的档，分辨率档慢慢来
-    const ci = queue.findIndex(j => j.quality === 1080);
-    const nextQuality = ci >= 0 ? 1080 : queue[0].quality;
+    // 1080 兼容档 > 720 > 480：播不了时先有能播的档。旧版只挑 1080，
+    // 1080 失败后队头 480 被 download-busy 挡死，720 兜底也转不出来（2026-12-20 scz）
+    let ci = queue.findIndex(j => j.quality === 1080);
+    if (ci < 0) ci = queue.findIndex(j => j.quality === 720);
+    const nextQuality = ci >= 0 ? queue[ci].quality : queue[0].quality;
     const rssMB = process.memoryUsage().rss / 1048576;
-    // 2026-12-20 MKV 播不了根因：华盛顿流式下载长期占 1 条（排队几十个），
-    // 旧规则 streaming>0 就无限等，兼容档永远转不出来。ffmpeg 已单线程+nice19+
-    // ultrafast，RSS 低时允许兼容档与 1 条流式共存；720/480 仍等下载空闲。
-    const compatWithStream = nextQuality === 1080 && streaming <= 1 && active <= 1 && rssMB < 450;
-    if ((streaming > 0 || active >= 2) && !compatWithStream) { lastWaitReason = 'download-busy'; schedulePump(30000); return; }
+    // 华盛顿流式下载长期占 1 条（排队几十个），streaming>0 就无限等则永远转不出来。
+    // ffmpeg 已全单线程+nice19+ultrafast，RSS 低时允许任一档与 1 条流式共存（一次只转一档）
+    const coexist = streaming <= 1 && active <= 1 && rssMB < 450;
+    if ((streaming > 0 || active >= 2) && !coexist) {
+      lastWaitReason = `download-busy streaming=${streaming} active=${active} rss=${Math.round(rssMB)}MB next=${nextQuality}`;
+      schedulePump(30000); return;
+    }
     if (rssMB > 620) { lastWaitReason = 'rss-high'; schedulePump(30000); return; }
     lastWaitReason = '';
     const job = ci > 0 ? queue.splice(ci, 1)[0] : queue.shift();
@@ -308,7 +322,9 @@ module.exports = function createTranscode(deps) {
       { stdio: ['ignore', 'pipe', 'pipe'] });
     let stderrTail = '';
     let lastProgressAt = 0;
+    let lastOutputAt = Date.now();
     child.stderr.on('data', d => {
+      lastOutputAt = Date.now();
       stderrTail = (stderrTail + d.toString()).slice(-4000);
       const t = parseProgressTime(stderrTail);
       if (info.durationS > 0 && t > 0) {
@@ -344,9 +360,19 @@ module.exports = function createTranscode(deps) {
         totalOut += take;
       }
     };
+    let exitSignal = null;
+    const stallTimer = setInterval(() => {
+      // 输入分片拼装卡死/ffmpeg 挂起：180 秒无输出无进度就杀掉报错，不占队列无限挂
+      if (Date.now() - lastOutputAt > 180000 && !uploadError) {
+        uploadError = new Error('转码卡住 180 秒无输出（输入分片拼装或解码挂起），已终止');
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    }, 15000);
+    if (stallTimer.unref) stallTimer.unref();
     const exitCode = await new Promise(resolve => {
       let flushing = Promise.resolve();
       child.stdout.on('data', d => {
+        lastOutputAt = Date.now();
         pending.push(Buffer.from(d)); pendingBytes += d.length;
         if (pendingBytes >= CHUNK_BYTES && !uploadError) {
           child.stdout.pause();
@@ -356,7 +382,9 @@ module.exports = function createTranscode(deps) {
         }
       });
       child.on('error', e => { uploadError = uploadError || e; resolve(-1); });
-      child.on('close', async code2 => {
+      child.on('close', async (code2, signal) => {
+        exitSignal = signal || null;
+        clearInterval(stallTimer);
         await flushing.catch(() => {});
         if (!uploadError && code2 === 0) {
           try { await flush(true); } catch (e) { uploadError = e; }
@@ -365,8 +393,11 @@ module.exports = function createTranscode(deps) {
       });
     });
     if (uploadError || exitCode !== 0 || !chunks.length || totalOut < 1024) {
-      const msg = uploadError ? '转存电报失败：' + uploadError.message
-        : `转码失败（ffmpeg 退出码 ${exitCode}）` + (stderrTail ? '：' + stderrTail.slice(-200).replace(/\s+/g, ' ') : '');
+      const msg = uploadError ? uploadError.message
+        : `转码失败（ffmpeg 退出码 ${exitCode}${exitSignal ? ' 信号 ' + exitSignal + (exitSignal === 'SIGKILL' ? ' 疑似内存不足被杀' : '') : ''}）`
+          + (stderrTail ? '：' + stderrTail.slice(-300).replace(/\s+/g, ' ') : '');
+      lastFailure = { code, quality, attempts, exitCode, signal: exitSignal,
+        progress: running?.progress || 0, error: msg.slice(0, 400), at: new Date().toISOString() };
       console.error(`转码失败 ${code} ${quality}p:`, msg);
       if (regenerate && exist && exist.status === 'done') {
         // 重转失败不丢旧档位：恢复旧记录，下次打开分享页再试
@@ -411,7 +442,9 @@ module.exports = function createTranscode(deps) {
     QUALITIES, enqueueShare, variantsFor, init,
     getVariant: (code, q) => vstore.get(code, q),
     health: () => ({ ffmpeg: !!ffmpegBin(), queued: queue.length, waitReason: running ? '' : lastWaitReason,
-      nextQuality: queue.length ? (queue.some(j => j.quality === 1080) ? 1080 : queue[0].quality) : null,
+      queueQualities: queue.map(j => j.quality), lastFailure,
+      nextQuality: queue.length ? (queue.some(j => j.quality === 1080) ? 1080
+        : queue.some(j => j.quality === 720) ? 720 : queue[0].quality) : null,
       running: running ? { code: running.code, quality: running.quality, progress: running.progress,
         runningS: Math.round((Date.now() - running.startedAt) / 1000) } : null }),
     _test: { parseProbe, parseProgressTime, ffmpegArgs, vstore, queue },

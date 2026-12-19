@@ -848,7 +848,7 @@ function variantStatusText(v){
   if(!v)return '兼容版还没开始生成，正在排队…';
   if(v.status==='running')return '兼容版生成中 '+Math.round(v.progress||0)+'%，好了自动播放，不用刷新';
   if(v.status==='queued')return '兼容版排队生成中，好了自动播放，不用刷新';
-  if(v.status==='failed')return '兼容版生成失败，已重新排队，好了自动播放';
+  if(v.status==='failed')return '兼容版生成失败，5 分钟后自动重试，好了自动播放';
   return '兼容版准备中（'+v.status+'），好了自动播放，不用刷新';
 }
 function pollVariant(){
@@ -859,6 +859,8 @@ function pollVariant(){
       .then(function(j){
         var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
         if(v&&v.status==='done'){variantPollTimer=null;setPlayStatus('');playErrCount=0;applySrc(true);return;}
+        var fb=j&&j.variants&&j.variants.filter(function(x){return (x.quality===720||x.quality===480)&&x.status==='done';})[0];
+        if(fb&&quality==='1080'){variantPollTimer=null;quality=String(fb.quality);markQualityChips();setPlayStatus('');playErrCount=0;showLineToast('兼容档生成中，先播 '+fb.quality+'p');applySrc(true);return;}
         if(v&&v.status==='skipped'){variantPollTimer=null;quality='';markQualityChips();setPlayStatus('');applySrc(true);return;}
         setPlayStatus(variantStatusText(v));
         variantPollTimer=setTimeout(tick,15000);
