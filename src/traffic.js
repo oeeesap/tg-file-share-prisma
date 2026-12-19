@@ -82,7 +82,7 @@ function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
       }
     } catch {}
   }
-  let lastSaveAt = 0, saveDirty = false, persistError = null, persistedAt = null;
+  let lastSaveAt = 0, saveDirty = false, persistError = null, persistedAt = null, saveTimer = null;
   function save() {
     lastSaveAt = now(); saveDirty = false;
     try {
@@ -138,7 +138,10 @@ function createTraffic({ dataDir, readNetDev, nowFn } = {}) {
       const l = d.lines[route.id] || (d.lines[route.id] = { name: route.name || route.id, kind, rx: 0, tx: 0 });
       l.name = route.name || l.name; l.kind = kind; l.rx += rx; l.tx += tx;
     }
-    if (now() - lastSaveAt >= 5000) save(); else saveDirty = true;
+    // 外部线路分线计数同样落盘：节流 1 秒 + 定时补刷，重启不回退不串线
+    if (now() - lastSaveAt >= 1000) save();
+    else if (!saveTimer) { saveTimer = setTimeout(() => { saveTimer = null; if (saveDirty) save(); }, 1100); saveTimer.unref?.(); }
+    saveDirty = true;
   }
   function sumRange(fromKey, toKey) {
     let rx = 0, tx = 0;
