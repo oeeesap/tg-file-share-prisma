@@ -200,6 +200,20 @@ const PRESET_CHANNELS_V7 = [
   },
 ];
 
+// 音乐频道预置（2026-12-19 实测清单 200+分片，HD 优先，用户要求音乐频道单独成组）：
+// Vevo/Trace/Stingray 官方授权 FAST 流，均 1080p。Clubbing TV France 504、
+// Vevo Country 超时，不放。
+const PRESET_CHANNELS_V8 = [
+  { name: 'Vevo 2K 音乐（1080p）', url: 'https://d3150hggbcolbo.cloudfront.net/Vevo_2K.m3u8', group: '音乐频道', logo: '' },
+  { name: "Vevo '90s 音乐（1080p）", url: 'https://d29u7uq3k6xqk0.cloudfront.net/Vevo_90s.m3u8', group: '音乐频道', logo: '' },
+  { name: 'Trace Urban 音乐（1080p）', url: 'https://lightning-traceurban-samsungau.amagi.tv/playlist.m3u8', group: '音乐频道', logo: '' },
+  { name: 'Qello 演唱会 Stingray（1080p）', url: 'https://lotus.stingray.com/manifest/qello-qello001-montreal/samsungtvplus/master.m3u8', group: '音乐频道', logo: '' },
+  { name: 'Stingray Hit List 流行（1080p）', url: 'https://lotus.stingray.com/manifest/ose-107ads-montreal/samsungtvplus/master.m3u8', group: '音乐频道', logo: '' },
+  { name: "Stingray Today's K-Pop（1080p）", url: 'https://lotus.stingray.com/manifest/ose-317ads-montreal/samsungtvplus/master.m3u8', group: '音乐频道', logo: '' },
+  { name: 'Stingray Classica 古典（1080p）', url: 'https://lotus.stingray.com/manifest/classica-cla008-montreal/samsungtvplus/master.m3u8', group: '音乐频道', logo: '' },
+  { name: 'Stingray DJAZZ 爵士（1080p）', url: 'https://lotus.stingray.com/manifest/djazz-djaads-montreal/samsungtvplus/master.m3u8', group: '音乐频道', logo: '' },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -292,7 +306,7 @@ function rewriteM3u8(text, baseUrl, proxyPrefix) {
 const LOGO = require('./logo');
 module.exports = function createTv(deps) {
   const { getPrisma, esc, page, requireAuthPage, requireAuthApi,
-    playLinesWithIp, flagImg, getProxySecret } = deps;
+    playLinesWithIp, flagImg, getProxySecret, sharedKeyOk } = deps;
   // 五区域线路：代理转发可走所选区域域名（手机→区域实例→源站→直播源）。
   // 跨域名时登录 cookie 带不过去，故页面发短期签名令牌（12 小时）给代理校验，
   // 令牌只认 /tv/proxy，过期刷新电视台页面即换新。
@@ -373,7 +387,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -509,6 +523,18 @@ module.exports = function createTv(deps) {
           }
         } else if (!mem.some(c => c.group === '全球电影')) {
           await addChannels(PRESET_CHANNELS_V7);
+        }
+        // 音乐频道预置只补一次，规则同上
+        if (prisma) {
+          const doneMusic = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v12_music'");
+          if (!doneMusic.length) {
+            await addChannels(PRESET_CHANNELS_V8);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v12_music','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '音乐频道')) {
+          await addChannels(PRESET_CHANNELS_V8);
         }
       } catch (e) { console.error('tv seed:', e.message); }
     })().finally(() => { seeding = null; });
@@ -735,6 +761,13 @@ module.exports = function createTv(deps) {
       </script>`));
     });
 
+    // 影视站新版电视台只读接口（2026-12-19）：共享密钥校验，返回频道+代理令牌；
+    // 只读、不改旧版页面行为。密钥与即时触发/poster-store 同一把。
+    app.get('/api/tv/channels-shared', async (req, res) => {
+      if (!sharedKeyOk || !sharedKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
+      try { await seedIfEmpty(); res.json({ ok: true, channels: await listChannels(), proxyToken: proxyToken() }); }
+      catch (e) { res.status(500).json({ error: '频道读取失败：' + e.message }); }
+    });
     app.get('/api/tv/channels', requireAuthApi, async (req, res) => {
       try { await seedIfEmpty(); res.json({ ok: true, channels: await listChannels() }); }
       catch (e) { res.status(500).json({ error: '频道读取失败：' + e.message }); }

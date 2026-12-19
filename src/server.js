@@ -1167,7 +1167,8 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 // ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
 const { cinemaBarHtml, cinemaScript } = require('./cinema');
 const tv = require('./tv')({ getPrisma: () => prisma, esc, page, requireAuthPage, requireAuthApi,
-  playLinesWithIp, flagImg, getProxySecret: () => ADMIN_PASSWORD + '|' + PANEL_PASSWORD_HASH });
+  playLinesWithIp, flagImg, getProxySecret: () => ADMIN_PASSWORD + '|' + PANEL_PASSWORD_HASH,
+  sharedKeyOk: req => movieKeyOk(req) });
 tv.mount(app);
 
 // ---------- 个人影视站 /cinema（需登录+第二层解锁，与首页同级） ----------
