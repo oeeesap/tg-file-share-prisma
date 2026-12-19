@@ -546,6 +546,14 @@ module.exports = function createOffline(deps) {
     const mul = unit.startsWith('G') ? 1073741824 : unit.startsWith('M') ? 1048576 : unit.startsWith('K') ? 1024 : 1;
     return Number(m[1]) * mul;
   };
+  // 速度统一换算 KB/s（用户定主显示 KB/s）：1.2MiB/s -> 1229 KB/s
+  function parseSpeedKBs(v) {
+    if (typeof v === 'number') return Math.max(0, v);
+    const m = String(v || '').match(/([\d.]+)\s*([KMG]i?B)(?:\/s)?/i);
+    if (!m) return 0;
+    const mul = { B: 1 / 1024, KB: 1, KIB: 1, MB: 1024, MIB: 1024, GB: 1048576, GIB: 1048576 };
+    return Math.max(0, Number(m[1]) * (mul[m[2].toUpperCase()] || 0));
+  }
   function parseAria2Summary(tail) {
     const all = [...String(tail || '').matchAll(/([\d.]+[KMG]?i?B)\/([\d.]+[KMG]?i?B)\((\d+(?:\.\d+)?)%\)/gi)];
     const last = all[all.length - 1];
@@ -604,7 +612,7 @@ module.exports = function createOffline(deps) {
         // stream_state 去掉 torrentB64、种子 link 只回哈希标记。需要完整字段时用 get(id)。
         const rows = await prisma.$queryRawUnsafe(
           `SELECT id,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,
-             assigned_worker,worker_id,lease_until,created_at,updated_at,
+             assigned_worker,worker_id,lease_until,created_at,updated_at,speed_kbs,
              CASE WHEN link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(link) ELSE link END AS link,
              CASE WHEN stream_state LIKE '{%' THEN (stream_state::jsonb - 'torrentB64')::text ELSE stream_state END AS stream_state
            FROM offline_tasks ORDER BY created_at DESC LIMIT $1`, limit).catch(() => []);
@@ -613,7 +621,7 @@ module.exports = function createOffline(deps) {
           progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
           mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
           chunkCount: Number(r.chunk_count || 0), chunksJson: '', _light: true,
-          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at }));
+          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at, speedKbs: Number(r.speed_kbs || 0) }));
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
     },
@@ -630,7 +638,7 @@ module.exports = function createOffline(deps) {
           progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
           mode: r.mode || '', uploadedBytes: r.uploaded_bytes != null ? Number(r.uploaded_bytes) : 0,
           chunkCount: Number(r.chunk_count || 0), chunksJson: r.chunks_json || '',
-          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at };
+          streamState: r.stream_state || '', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '', leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at, speedKbs: Number(r.speed_kbs || 0) };
       }
       return memTasks.get(id) || null;
     },
@@ -674,7 +682,7 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name', size: 'size',
-          mode: 'mode', uploadedBytes: 'uploaded_bytes', chunkCount: 'chunk_count', chunksJson: 'chunks_json', streamState: 'stream_state', assignedWorker: 'assigned_worker', workerId: 'worker_id' };
+          mode: 'mode', uploadedBytes: 'uploaded_bytes', chunkCount: 'chunk_count', chunksJson: 'chunks_json', streamState: 'stream_state', assignedWorker: 'assigned_worker', workerId: 'worker_id', speedKbs: 'speed_kbs' };
         // 单条 UPDATE 原子落库：逐列更新时进程重启/断连会撕裂，
         // uploaded_bytes 先落、chunks_json 没落，续传偏移比实际分片记录多一片，
         // 最后分片数对不上（2026-12-16 实测 332/333 片卡 99%）
@@ -1007,7 +1015,7 @@ module.exports = function createOffline(deps) {
     let patch, ar, notifyText = null;
     if (isHardFailure(raw)) {
       ar = { failures, phase: 'hard', failedAt: now, retryAt: null, lastError: raw.slice(0, 200) };
-      patch = { status: 'failed', workerId: null,
+      patch = { status: 'failed', workerId: null, speedKbs: 0,
         error: (raw.slice(0, 220) + ' XXX 出错：这类错误自动重试也没用，已停下等手动处理').slice(0, 300) };
       notifyText = `❌ 离线下载失败：${task.name}\n${raw.slice(0, 200)}`;
     } else if (prev.phase === 'priority-active') {
@@ -1015,17 +1023,17 @@ module.exports = function createOffline(deps) {
       const assignedWorker = await assignWorker(base.kind).catch(() => WORKER_ID);
       ar = { failures, phase: 'normal-queued', failedAt: now, retryAt: null,
         queuedAt: now, lastError: raw.slice(0, 200) };
-      patch = { status: 'queued', assignedWorker, workerId: null,
+      patch = { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
         error: ('优先重试仍出错，已排队待下载：' + raw).slice(0, 300) };
     } else if (prev.phase === 'normal-active' || failures >= 3) {
       ar = { failures, phase: 'stopped', failedAt: now, retryAt: null, lastError: raw.slice(0, 200) };
-      patch = { status: 'failed', workerId: null,
+      patch = { status: 'failed', workerId: null, speedKbs: 0,
         error: (raw.slice(0, 220) + ' XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试').slice(0, 300) };
       notifyText = `❌ 离线下载失败：${task.name}\n${raw.slice(0, 200)}\n优先重试和排队重试都试过了，已停下。`;
     } else {
       ar = { failures, phase: 'priority-wait', failedAt: now,
         retryAt: now + AUTO_RETRY_DELAY_MS, lastError: raw.slice(0, 200) };
-      patch = { status: 'failed', workerId: null,
+      patch = { status: 'failed', workerId: null, speedKbs: 0,
         error: (raw.slice(0, 220) + ' XXX 出错：2分钟后优先自动重试（断点续传，已转存分片不重下）').slice(0, 300) };
       notifyText = `❌ 离线下载出错：${task.name}\n${raw.slice(0, 200)}\n2分钟后优先自动重试，断点续传。`;
     }
@@ -1073,7 +1081,7 @@ module.exports = function createOffline(deps) {
           || curAr.retryAt > Date.now()) return false;
         const assignedWorker = await assignWorker(cur.kind).catch(() => WORKER_ID);
         await setAutoRetry(cur, { ...curAr, phase: 'priority-queued', queuedAt: Date.now() });
-        await taskStore.update(t.id, { status: 'queued', assignedWorker, workerId: null,
+        await taskStore.update(t.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
           error: '出错优先重试排队中：前面正在下载的下完就优先续传（已转存分片不重下）' });
         await clearLease(t.id);
         return true;
@@ -1568,8 +1576,13 @@ module.exports = function createOffline(deps) {
       let attempts = 0;
       let httpRequeue = false;
       const httpTracker = makeStallTracker(task, () => { try { handle.abort && handle.abort.abort(); } catch {} try { handle.child && handle.child.kill(); } catch {} });
+      let lastSpeedAt = Date.now(), lastSpeedBytes = uploader.received;
       const httpStallTimer = setInterval(() => {
         if (handle.cancelled) return;
+        { const now = Date.now(), dt = (now - lastSpeedAt) / 1000;
+          if (dt >= 5) { const kbps = Math.max(0, Math.round((uploader.received - lastSpeedBytes) / dt / 1024));
+            taskStore.update(task.id, { speedKbs: kbps }).catch(() => {});
+            lastSpeedAt = now; lastSpeedBytes = uploader.received; } }
         if (httpTracker.tick(uploader.received) === 'requeue') {
           httpRequeue = true;
           try { handle.abort && handle.abort.abort(); } catch {}
@@ -1734,7 +1747,7 @@ module.exports = function createOffline(deps) {
         const note = btTracker.probing
           ? `找源中 ${btTracker.probeElapsedS()}/60秒：已连接 ${peers} 个源，还没开始下文件；满1分钟没找到就换下一个排队任务`
           : `边下边转存中：已连接 ${peers} 个源，速度 ${speed}，已下 ${fmtMB(dl)}${task.size ? ' / 共 ' + fmtMB(task.size) : ''}，已转存 ${fmtMB(task.uploadedBytes || 0)}（${task.chunkCount || 0} 片）`;
-        taskStore.update(task.id, { error: note }).catch(() => {});
+        taskStore.update(task.id, { error: note, speedKbs: Math.round((torrent.downloadSpeed || 0) / 1024) }).catch(() => {});
       }, 5000);
       handle.noteTimer = noteTimer;
       try {
@@ -2169,7 +2182,7 @@ module.exports = function createOffline(deps) {
           : ariaTracker.probing
             ? `找源中 ${ariaTracker.probeElapsedS()}/60秒：已连接 ${peers} 个源，还没开始下文件；满1分钟没找到就换下一个排队任务`
             : `找源/获取文件信息中：已连接 ${peers} 个源，还没开始下文件`;
-        taskStore.update(task.id, { error: note }).catch(() => {});
+        taskStore.update(task.id, { error: note, speedKbs: Math.round(parseSpeedKBs(speed)) }).catch(() => {});
       }
     });
     child.stderr.on('data', d => { tail = (tail + d).slice(-4000); });
@@ -2558,7 +2571,7 @@ module.exports = function createOffline(deps) {
           const now = Date.now();
           if (now - lastNoteAt < 3000 && pr.percent < 99) return;
           lastNoteAt = now;
-          taskStore.update(task.id, { progress: pr.percent,
+          taskStore.update(task.id, { progress: pr.percent, speedKbs: Math.round(parseSpeedKBs(pr.speed)),
             error: `来源 ${videoSite.sourceOf(task.link).icon} ${videoSite.sourceOf(task.link).label} · 下载中：${pr.percent}%${pr.speed ? ' · ' + pr.speed : ''}${pr.eta ? ' · 剩余 ' + pr.eta : ''}` }).catch(() => {});
         } });
       handle.child = spawnYtDlp.lastChild;
@@ -2788,7 +2801,7 @@ module.exports = function createOffline(deps) {
   async function requeueStalled(task, req, chatId, reason) {
     cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
     requeueReason.set(task.id, reason || '找源慢');
-    await taskStore.update(task.id, { status: 'queued', assignedWorker: '', workerId: null,
+    await taskStore.update(task.id, { status: 'queued', assignedWorker: '', workerId: null, speedKbs: 0,
       error: /找源1分钟/.test(reason || '')
         ? `找源1分钟没找到源，已换下一个排队任务继续；这个排队等待，本线冷却后或其他线路再找（已转存/断点保留）`
         : `强行重试 2 分钟仍无正常下载，已换下一个任务继续；这个冷却后自动重试，其他线路也可领（${reason || '找源慢'}）` }).catch(() => {});
@@ -3121,7 +3134,7 @@ module.exports = function createOffline(deps) {
           const pct = seg.match(/(\d+(?:\.\d+)?)\s*%/);
           const src = seg.match(/(\d+)\s*\/\s*(\d+)(?!\s*%)/);
           const speed = seg.match(/([\d.]+)\s*(KB|MB|KiB|MiB)\/s/i);
-          const patch = {};
+          const patch = { speedKbs: speed ? Math.round(parseSpeedKBs(speed[1] + speed[2] + '/s')) : 0 };
           if (pct) patch.progress = Math.min(99, Number(pct[1]));
           const streamNote = isEd2kStream(task) && task.uploadedBytes > 0
             ? `，已转存 ${fmtMB(task.uploadedBytes)}（${task.chunkCount || 0} 片）` : '';
@@ -3476,5 +3489,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, promoteDueAutoRetries, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS } };
+      failTask, promoteDueAutoRetries, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };

@@ -1254,7 +1254,7 @@ small{color:#9db8d6}
 .pbar.done{border:1px solid rgba(74,222,128,.5)}
 .plabel{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;font-weight:700}
 .plabel.downloading,.plabel.uploading{color:#7dd3fc}.plabel.queued{color:#c4b5fd}.plabel.paused{color:#a8b8cc}
-.plabel.failed,.plabel.cancelled{color:#fca5a5}.plabel.done{color:#86efac}
+.plabel.failed,.plabel.cancelled{color:#fca5a5}.plabel.done{color:#86efac}.speedkb{color:#fff;background:rgba(2,132,199,.55);border:1px solid rgba(125,211,252,.8);border-radius:999px;padding:1px 8px;white-space:nowrap}
 @media(max-width:560px){.pbar{min-width:120px}.plabel{font-size:12.5px}.stbadge{font-size:11.5px;padding:2px 9px}}
 video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background:#000;margin:10px 0;border:1px solid rgba(140,190,255,.25)}
 .btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.btnrow .btn,.btnrow button{padding:9px 15px;min-height:40px;font-size:14px}
@@ -1664,7 +1664,12 @@ app.get('/', requireAuthPage, async (req, res) => {
           :t.status==='paused'?'⏸️ 已暂停':t.status==='done'?'✅ 已完成'
           :retryWait?'XXX 出错 · '+retryCountdown
           :t.status==='failed'?'XXX 出错':'🚫 已取消')
-        +'</span><span>'+Math.round(pct)+'%</span></div>';
+        +'</span><span>'+Math.round(pct)+'%'
+        +(['downloading','uploading'].includes(t.status)
+          ? ' · <b class="speedkb">'+(Number(t.speedKBs)>0?Math.round(Number(t.speedKBs)).toLocaleString():'0')+' KB/s</b>'
+            +(Number(t.speedKBs)>=1024?' ('+(Number(t.speedKBs)/1024).toFixed(1)+' MB/s)':'')
+          : '')
+        +'</span></div>';
       const stBadge='<span class="stbadge '+stCls+'">'
         +(['downloading','uploading'].includes(t.status)?'<i></i>':'')
         +(prioQ?'⏳ 优先重试排队第'+pos+'位':normalQ?'⏳ 排队待下载第'+pos+'位'
@@ -1874,6 +1879,14 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
     link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',
+    speedKBs: (() => { if (!['downloading','uploading'].includes(t.status)) return 0;
+      const fresh = t.updatedAt && Date.now() - new Date(t.updatedAt).getTime() < 90000;
+      if (!fresh) return 0;
+      if (Number(t.speedKbs) > 0) return Math.round(Number(t.speedKbs));
+      const m = String(t.error || '').match(/速度\s*([\d.]+)\s*([KMG]i?B)\/s/i) || String(t.error || '').match(/·\s*([\d.]+)\s*([KMG]i?B)\/s/i);
+      if (!m) return 0;
+      const mul = { KB: 1, KIB: 1, MB: 1024, MIB: 1024, GB: 1048576, GIB: 1048576 };
+      return Math.round(Number(m[1]) * (mul[m[2].toUpperCase()] || 0)); })(),
     retryPhase: ar?.phase || '', retryAt: ar?.retryAt || null,
     retryFailures: ar?.failures || 0, retryQueuedAt: ar?.queuedAt || null,
   }); }) });
@@ -3406,7 +3419,7 @@ async function ensureTables() {
     // 边下边转存状态：模式/已转存字节/片数/分片记录/多文件进度，重启按已转存偏移续传
     for (const col of ['mode TEXT DEFAULT \'\'', 'uploaded_bytes BIGINT DEFAULT 0',
       'chunk_count INTEGER DEFAULT 0', 'chunks_json TEXT DEFAULT \'\'', 'stream_state TEXT DEFAULT \'\'',
-      'assigned_worker TEXT DEFAULT \'\'', 'worker_id TEXT DEFAULT \'\'',
+      'assigned_worker TEXT DEFAULT \'\'', 'worker_id TEXT DEFAULT \'\'', 'speed_kbs DOUBLE PRECISION DEFAULT 0',
       'lease_until TIMESTAMP(3)', 'heartbeat_at TIMESTAMP(3)'])
       await prisma.$executeRawUnsafe(`ALTER TABLE offline_tasks ADD COLUMN IF NOT EXISTS ${col}`);
     // 旧文件回填下载线路标记：按已完成任务的 share_code 对应 worker
