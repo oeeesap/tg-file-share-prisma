@@ -892,6 +892,33 @@ if(startAt>1)player.one('loadedmetadata',function(){player.currentTime(startAt);
 // 实时同步（2026-12-19：缓存只防抖 10 秒，打开/刷新立刻拉最新）；接口没通时账本 tv_channels 兜底出列表（无令牌则只能直连）。
 let tvCache = { at: 0, data: null };
 let tvDiag = { tokenOk: null, err: '', at: 0 };
+// 新增 CCTV 16 台直拉（2026-12-19 用户：只直拉新增 CCTV，其他不全量拉）：
+// 官方 CDN 直连源内置合并，不依赖源站频道同步/密钥；preferDirect 已含 myalicdn，
+// 默认手机直连。源站列表将来若含同名/同址台则以源站为准不重复。
+const CCTV_LOGO = 'https://upload.wikimedia.org/wikipedia/commons/d/d3/CCTVNewLogo.svg';
+const CCTV_BUILTIN = [
+  ['CCTV-1 综合（1080p）', 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1/index.m3u8', 'https://upload.wikimedia.org/wikipedia/commons/f/f6/CCTV-1_Logo.svg'],
+  ['CCTV-2 财经（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv2_1/index.m3u8'],
+  ['CCTV-3 综艺（720p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv3_1/index.m3u8'],
+  ['CCTV-4 中文国际（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv4_1/index.m3u8'],
+  ['CCTV-6 电影（720p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv6_1/index.m3u8'],
+  ['CCTV-7 国防军事（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv7_1/index.m3u8'],
+  ['CCTV-8 电视剧（720p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv8_1/index.m3u8'],
+  ['CCTV-9 纪录（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv9_1/index.m3u8'],
+  ['CCTV-10 科教（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv10_1/index.m3u8'],
+  ['CCTV-11 戏曲（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv11_1/index.m3u8'],
+  ['CCTV-12 社会与法（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv12_1/index.m3u8'],
+  ['CCTV-13 新闻（1080p）', 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv13_1/index.m3u8', 'https://upload.wikimedia.org/wikipedia/commons/0/06/CCTV-13_Logo.svg'],
+  ['CCTV-14 少儿（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv14_1/index.m3u8'],
+  ['CCTV-15 音乐（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv15_1/index.m3u8'],
+  ['CCTV-17 农业农村（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv17_1/index.m3u8'],
+  ['CCTV-4K 超高清（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv4k_1/index.m3u8'],
+].map(([name, url, logo], i) => ({ id: 'cctv-builtin-' + (i + 1), name, url,
+  logo: logo || CCTV_LOGO, group: '华语频道', favorite: false }));
+function mergeCctv(channels) {
+  const seen = new Set(channels.flatMap(c => [c.name, c.url]));
+  return [...channels, ...CCTV_BUILTIN.filter(c => !seen.has(c.name) && !seen.has(c.url))];
+}
 async function tvData(force) {
   // 有令牌缓存 30 秒防抖；没令牌的兜底只缓存 5 秒，避免令牌空窗被放大
   // （令牌为空时外部线路 /tv/proxy 必 401，电视台拉不到流，2026-12-19 IDX 实测）。
@@ -922,6 +949,7 @@ async function tvData(force) {
   }
   if (!data) data = { channels: [], proxyToken: '',
     error: '频道没取到：确认源站地址和即时触发密钥已填（/setup），或稍后刷新。', syncedAt: 0 };
+  data.channels = mergeCctv(data.channels);
   if (data && data.proxyToken) tvDiag = { tokenOk: true, err: '', at: Date.now() };
   tvCache = { at: Date.now(), data };
   return data;
@@ -1143,6 +1171,9 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/tv/favorite' && req.method === 'POST') {
       const j = JSON.parse(await readBody(req) || '{}');
       if (!j.id) return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '缺频道 id' }));
+      // 内置 CCTV 直拉台不在源站账本，收藏本地生效即可，不走源站同步
+      if (String(j.id).startsWith('cctv-builtin-'))
+        return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, favorite: !!j.favorite }));
       try {
         const r = await fetch(SOURCE_BASE + '/api/tv/channels-shared/' + encodeURIComponent(j.id) + '/favorite',
           { method: 'POST', headers: { 'x-refresh-key': cfg('REFRESH_KEY'), 'Content-Type': 'application/json' },
