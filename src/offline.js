@@ -998,6 +998,24 @@ module.exports = function createOffline(deps) {
     const ar = parseStateSafe(task && task.streamState).autoRetry;
     return ar && typeof ar === 'object' ? ar : null;
   };
+  // 反复出错/找不到源降队尾（用户 2026-12-20）：更新 queuedAt 到当前队尾，
+  // 排在重启优先/优先重试/普通排队之后，不挡正常任务；全是队尾任务时仍补满名额。
+  const queueDemotionOf = task => {
+    const v = parseStateSafe(task && task.streamState).queueDemotion;
+    return v && typeof v === 'object' ? v : null;
+  };
+  async function setQueueDemotion(task, reason, cooldownMs = 0) {
+    const cur = await taskStore.get(task.id).catch(() => null) || task;
+    const prev = queueDemotionOf(cur) || {};
+    const now = Date.now();
+    const value = { at: now, queuedAt: now, reason: String(reason || '反复出错/找不到源').slice(0, 160),
+      count: (Number(prev.count) || 0) + 1, cooldownUntil: cooldownMs ? now + cooldownMs : null };
+    await transitionNotifyState(cur, st => { st.queueDemotion = value; }).catch(() => {});
+    return value;
+  }
+  async function clearQueueDemotion(task) {
+    return transitionNotifyState(task, st => { delete st.queueDemotion; }).catch(() => ({ ok: false }));
+  }
   function isHardFailure(msg) {
     return /DRM|付费|会员|premium|私密|需登录|需要登录|登录后|年龄限制|地区限制|直播|不认识这个地址|地址无效|无效地址|文件不存在|资源不存在|页面不存在|HTTP\s*(404|410)|404\s*Not Found|410\s*Gone|种子文件是空|种子文件太大了|超过上限|磁盘空间不足|服务器空间不足|分片记录缺 sha256|位置不明|另一条线正在补这个分片/i
       .test(String(msg || ''));
@@ -1033,7 +1051,7 @@ module.exports = function createOffline(deps) {
       ar = { failures, phase: 'normal-queued', failedAt: now, retryAt: null,
         queuedAt: now, lastError: raw.slice(0, 200) };
       patch = { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
-        error: ('优先重试仍出错，已排队待下载：' + raw).slice(0, 300) };
+        error: ('优先重试仍出错，已分配到排队最后面：' + raw).slice(0, 300) };
     } else if (prev.phase === 'normal-active' || failures >= 3) {
       ar = { failures, phase: 'stopped', failedAt: now, retryAt: null, lastError: raw.slice(0, 200) };
       patch = { status: 'failed', workerId: null, speedKbs: 0,
@@ -1048,6 +1066,7 @@ module.exports = function createOffline(deps) {
     }
     if (progress != null) patch.progress = progress;
     await setAutoRetry(base, ar);
+    if (ar.phase === 'normal-queued') await setQueueDemotion(base, '优先重试仍出错：' + raw).catch(() => {});
     await setRestartPriority(base, null).catch(() => {});
     Object.assign(task, patch);
     await taskStore.update(task.id, patch);
@@ -1209,9 +1228,12 @@ module.exports = function createOffline(deps) {
     return v && typeof v === 'object' ? v : null;
   };
   const queueRankOf = t => restartPriorityOf(t)?.phase === 'restart-queued' ? 0
-    : autoRetryOf(t)?.phase === 'priority-queued' ? 1 : 2;
-  const queueTimeOf = t => Number(restartPriorityOf(t)?.queuedAt)
-    || Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
+    : autoRetryOf(t)?.phase === 'priority-queued' ? 1
+    : (queueDemotionOf(t) || autoRetryOf(t)?.phase === 'normal-queued') ? 3 : 2;
+  const queueTimeOf = t => queueRankOf(t) === 3
+    ? (Number(queueDemotionOf(t)?.queuedAt) || Number(autoRetryOf(t)?.queuedAt) || Date.now())
+    : Number(restartPriorityOf(t)?.queuedAt)
+      || Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
   async function setRestartPriority(task, value) {
     return transitionNotifyState(task, st => {
       if (value) st.restartPriority = value; else delete st.restartPriority;
@@ -2839,7 +2861,12 @@ module.exports = function createOffline(deps) {
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t)))
           .sort((a, b) => qRank(a) - qRank(b) || qTime(a) - qTime(b)
             || String(a.id).localeCompare(String(b.id)));
-        const eligible = queued.filter(t => !attemptedClaim.has(t.id) && (cooldownUntil.get(t.id) || 0) <= Date.now());
+        const readyQueued = queued.filter(t => !attemptedClaim.has(t.id)
+          && (cooldownUntil.get(t.id) || 0) <= Date.now()
+          && !(Number(queueDemotionOf(t)?.cooldownUntil) > Date.now()));
+        // 队尾冷却任务不挡正常任务；若只剩队尾任务，仍领最早队尾补满5条不空名额
+        const eligible = readyQueued.length ? readyQueued
+          : queued.filter(t => !attemptedClaim.has(t.id));
         // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
         const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT));
         if (!next) break;
@@ -2926,6 +2953,7 @@ module.exports = function createOffline(deps) {
         { const ar = autoRetryOf(next);
           if (ar && (ar.phase === 'priority-queued' || ar.phase === 'normal-queued'))
             await setAutoRetry(next, { ...ar, phase: ar.phase === 'priority-queued' ? 'priority-active' : 'normal-active' }).catch(() => {}); }
+        if (queueDemotionOf(next)) await clearQueueDemotion(next).catch(() => {});
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading'; next.workerId = WORKER_ID;
@@ -2955,14 +2983,15 @@ module.exports = function createOffline(deps) {
       for (let i = 0; i < queued.length; i++) {
         const cool = (cooldownUntil.get(queued[i].id) || 0) - Date.now();
         const arNote = autoRetryOf(queued[i]);
+        const demoteNote = queueDemotionOf(queued[i]);
         const pausedPrefix = restartPriorityOf(queued[i])?.phase === 'restart-queued'
           ? '重启优先恢复：' : pausedAutoQueueOf(queued[i]) ? '暂停自动入队：' : '';
         const note = pausedPrefix + ( /找源1分钟/.test(requeueReason.get(queued[i].id) || '') && cool > 0
             ? `找源1分钟没找到源，已换下一个排队任务；这个排队第 ${i + 1} 位等待再找（已转存/断点保留）`
             : arNote?.phase === 'priority-queued'
             ? `出错优先重试排队中：第 ${i + 1} 位，前面正在下载的下完就优先续传（已转存分片不重下）`
-            : arNote?.phase === 'normal-queued'
-              ? `优先重试仍出错，已排队待下载：第 ${i + 1} 位，轮到自动续传（${String(arNote.lastError || '').slice(0, 80)}）`
+            : demoteNote || arNote?.phase === 'normal-queued'
+              ? `已分配到排队最后面：第 ${i + 1} 位（${String(demoteNote?.reason || arNote?.lastError || '反复出错/找不到源').slice(0, 80)}；前面正常任务先下）`
               : cool > 0
             ? `强行重试 2 分钟仍无进度，已换下一个先下，这个约 ${Math.ceil(cool / 60000)} 分钟后自动重试（其他线路也可领）`
             : `排队中：${{ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线' }[WORKER_ID] || WORKER_ID}第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（本线最多 ${MAX_CONCURRENT} 个同时下载）`);
@@ -2993,11 +3022,13 @@ module.exports = function createOffline(deps) {
   async function requeueStalled(task, req, chatId, reason) {
     cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
     requeueReason.set(task.id, reason || '找源慢');
+    await setQueueDemotion(task, reason || '找不到源/反复无进度', 3 * 60 * 1000).catch(() => {});
     await setRestartPriority(task, null).catch(() => {});
-    await taskStore.update(task.id, { status: 'queued', assignedWorker: '', workerId: null, speedKbs: 0,
+    const assignedWorker = await assignWorker(task.kind).catch(() => WORKER_ID);
+    await taskStore.update(task.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
       error: /找源1分钟/.test(reason || '')
-        ? `找源1分钟没找到源，已换下一个排队任务继续；这个排队等待，本线冷却后或其他线路再找（已转存/断点保留）`
-        : `强行重试 2 分钟仍无正常下载，已换下一个任务继续；这个冷却后自动重试，其他线路也可领（${reason || '找源慢'}）` }).catch(() => {});
+        ? `找源1分钟没找到源，已分配到排队最后面；前面正常任务先下，这个轮到再找（已转存/断点保留）`
+        : `强行重试仍无正常下载，已分配到排队最后面；前面正常任务先下（${reason || '找源慢'}）` }).catch(() => {});
     const prisma = getPrisma();
     if (prisma) await prisma.$executeRawUnsafe(
       'UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1', task.id).catch(() => {});
@@ -3702,5 +3733,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
+      failTask, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };

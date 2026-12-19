@@ -84,10 +84,10 @@ async function round(r) {
   await T.failTask(await row(off, bad.id), '连接又被重置', null);
   cur = await row(off, bad.id);
   ar = T.autoRetryOf(cur);
-  assert.strictEqual(cur.status, 'queued', '优先仍错应直接排队待下载');
+  assert.strictEqual(cur.status, 'queued', '优先仍错应直接排队最后面');
   assert.strictEqual(ar.phase, 'normal-queued');
   assert.strictEqual(ar.retryAt, null, '不加长冷却');
-  assert.ok(/排队待下载/.test(cur.error), '排队待下载文案: ' + cur.error);
+  assert.ok(/排队最后面/.test(cur.error), '降队尾文案: ' + cur.error);
   // 普通顺序：更老的 ordinary 先领（release 后调度），bad 跟着排
   await sleep(800);
   assert.ok(T.activeTasks.has(uid + 'ordinary'), '普通排队按顺序先领 ordinary');
@@ -165,7 +165,7 @@ async function dedupeCap() {
   await dedupeCap();
   // UI 文案接线
   const src = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');
-  for (const k of ['retryPhase', 'priority-wait', '优先自动重试', '排队待下载', 'XXX 出错'])
+  for (const k of ['retryPhase', 'priority-wait', '优先自动重试', '排队最后面', 'XXX 出错'])
     assert.ok(src.includes(k), 'UI 应含 ' + k);
   console.log('AUTO_RETRY_TEST_PASS');
   process.exit(0);
