@@ -288,6 +288,32 @@ const PRESET_CHANNELS_V9 = [
   { name: "憨豆先生动画（1080p）", url: "https://amg00627-amg00627c23-samsung-au-4110.playouts.now.amagi.tv/playlist.m3u8", group: "儿童", logo: 'https://static.wixstatic.com/media/f272e7_4fbf5eb385de43608b173bce2d40e520~mv2.png' },
 ];
 
+// 央视官方 CDN 预置（2026-12-19 手机直连复测加回）：阿里/腾讯云官方分发
+// （myalicdn/myqcloud），清单+最高档子清单+分片实测 200/206，带 CORS 头
+// （阿里 *、腾讯回显 Origin），手机直连可播（preferDirect 已含两域名）。
+// HD 优先逐台选最高档：1/2/4/7/9/10/11/12/13/14/15/17/4K 为 1080p，
+// 3/6/8 官方最高只有 720p 已标注。CCTV-5/5+/16 主清单在但子清单 404
+// （体育/奥林匹克版权限制），不放，避免白屏。
+const CCTV_LOGO = 'https://upload.wikimedia.org/wikipedia/commons/d/d3/CCTVNewLogo.svg';
+const PRESET_CHANNELS_V10 = [
+  { name: 'CCTV-1 综合（1080p）', url: 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv1_1/index.m3u8', group: '华语频道', logo: 'https://upload.wikimedia.org/wikipedia/commons/f/f6/CCTV-1_Logo.svg' },
+  { name: 'CCTV-2 财经（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv2_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-3 综艺（720p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv3_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-4 中文国际（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv4_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-6 电影（720p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv6_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-7 国防军事（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv7_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-8 电视剧（720p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv8_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-9 纪录（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv9_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-10 科教（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv10_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-11 戏曲（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv11_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-12 社会与法（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv12_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-13 新闻（1080p）', url: 'https://ldncctvwbcdali.v.myalicdn.com/ldncctvwbcd/cdrmldcctv13_1/index.m3u8', group: '华语频道', logo: 'https://upload.wikimedia.org/wikipedia/commons/0/06/CCTV-13_Logo.svg' },
+  { name: 'CCTV-14 少儿（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv14_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-15 音乐（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv15_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-17 农业农村（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv17_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+  { name: 'CCTV-4K 超高清（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv4k_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
+];
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -470,7 +496,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -631,11 +657,23 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.name === '浙江国际频道（1080p）')) {
           await addChannels(PRESET_CHANNELS_V9);
         }
+        // 央视官方 CDN 预置只补一次（2026-12-19 手机直连复测加回，规则同上）
+        if (prisma) {
+          const doneCctvHd = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v15_cctv_hd'");
+          if (!doneCctvHd.length) {
+            await addChannels(PRESET_CHANNELS_V10);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v15_cctv_hd','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.name === 'CCTV-1 综合（1080p）')) {
+          await addChannels(PRESET_CHANNELS_V10);
+        }
         // 高清台标补填只补一次（2026-12-19 用户：台标要用高清）：只更新 logo
         // 为空的预置行（名称+地址完全一致），用户自己填的台标不覆盖。
         const allPresets = [...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3,
           ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6,
-          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9]
+          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10]
           .filter(c => c.logo);
         if (prisma) {
           const doneLogos = await prisma.$queryRawUnsafe(
