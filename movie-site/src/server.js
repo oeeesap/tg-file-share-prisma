@@ -629,17 +629,35 @@ function noteLineFail(l){ // 宽容判定（2026-12-19 IDX误判）：一次失�
   var old=pingCache[l.name];
   if(old&&old.ms!=null)pingCache[l.name]={ms:old.ms,at:Date.now()};
   renderLineBar();}
-function phonePing(l,timeoutMs){ // 手机实测延迟：no-cors（IDX等外部线/ping不带CORS头，cors会被浏览器拦下误判，旧版即如此）
+function phonePingOnce(l,timeoutMs){
   return new Promise(function(resolve){
     var t0=performance.now(),done=false;
     var ctl=(typeof AbortController!=='undefined')?new AbortController():null;
     var timer=setTimeout(function(){finish(null);if(ctl)try{ctl.abort();}catch(e){}},timeoutMs||4000);
     function finish(ms){if(done)return;done=true;clearTimeout(timer);resolve(ms);}
     try{var opt={cache:'no-store',mode:'no-cors'};if(ctl)opt.signal=ctl.signal;
-      fetch(l.base+'/ping?r='+Date.now(),opt).then(function(){finish(Math.round(performance.now()-t0));})
+      fetch(l.base+'/ping?r='+Date.now()+'-'+Math.random(),opt).then(function(){finish(Math.round(performance.now()-t0));})
       .catch(function(){finish(null);});
     }catch(e){finish(null);}
   });}
+function phonePing(l,timeoutMs){ // 精准延迟：先预热建连（TLS/DNS 不算进延迟），再连测 3 次取中位数
+  return phonePingOnce(l,timeoutMs).then(function(warm){
+    if(warm==null)return null;
+    var samples=[];
+    function next(n){
+      if(n>=3){
+        if(!samples.length)return null;
+        samples.sort(function(a,b){return a-b;});
+        return samples[Math.floor(samples.length/2)]; // 中位数，抗抖动尖峰
+      }
+      return phonePingOnce(l,timeoutMs).then(function(ms){
+        if(ms!=null)samples.push(ms);
+        return new Promise(function(res){setTimeout(res,60);}).then(function(){return next(n+1);});
+      });
+    }
+    return next(0);
+  });
+}
 function serverProbe(l,path,timeoutMs){ // 真实路径探活走本站服务端（无CORS问题，能看状态码分辨503网关页）
   return new Promise(function(resolve){
     var t0=performance.now(),done=false;
