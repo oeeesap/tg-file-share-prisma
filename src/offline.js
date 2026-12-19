@@ -1835,6 +1835,55 @@ module.exports = function createOffline(deps) {
     const i = NOTIFY_RESEND_20261220.findIndex(re => re.test(hay));
     return i < 0 ? null : i;
   };
+
+  // 圈出的 5 条里有的只有分享行、任务行已被去重/对不上：再按 FileShare
+  // 文件名补发，逐目标结果存 app_config 防重复，双私聊都 ok 才算 done。
+  async function resendShares20261220(excludeCodes) {
+    const prisma = getPrisma();
+    if (!prisma) return { matched: 0, done: 0, sent: 0 };
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT "shortCode","fileName","sizeBytes","createdAt" FROM "FileShare"
+       WHERE "createdAt" > NOW() - INTERVAL '3 days'
+       ORDER BY "createdAt" DESC LIMIT 200`).catch(() => []);
+    const byKey = new Map();
+    for (const r of rows) {
+      const k = NOTIFY_RESEND_20261220.findIndex(re => re.test(String(r.fileName || '')));
+      if (k < 0 || byKey.has(k)) continue; // 每片段最新一条
+      byKey.set(k, r);
+    }
+    let done = 0, sent = 0;
+    const targets = requiredNotifyTargets(null);
+    for (const r of byKey.values()) {
+      if (excludeCodes.has(r.shortCode)) { done++; continue; }
+      const markerKey = 'notifyResend20261220:' + r.shortCode;
+      const markerRows = await prisma.$queryRawUnsafe(
+        'SELECT value FROM app_config WHERE key=$1', markerKey).catch(() => []);
+      const marker = parseJsonSafe(markerRows[0]?.value, {});
+      if (marker.doneAt) { done++; continue; }
+      if (!targets.length) continue;
+      const results = { ...(marker.targets || {}) };
+      const text = `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n▶️ 播放地址：${playUrl(r.shortCode, null)}\n⬇️ 下载地址：${downloadUrl(r.shortCode, null)}\n🔗 分享页：${shareUrl(r.shortCode, null)}`;
+      for (const target of targets) {
+        if (results[target.label]?.ok) continue;
+        const res = await tgSend(target.id, text).catch(e => ({ ok: false, error: e.message }));
+        results[target.label] = res?.ok
+          ? { ok: true, at: Date.now(), messageId: res.result?.message_id || null }
+          : { ok: false, at: Date.now(), error: String(res?.error || res?.description || '发送失败').slice(0, 200) };
+      }
+      const complete = targets.every(t => results[t.label]?.ok);
+      noteNotifyResult({ id: 'share-' + r.shortCode, name: r.fileName, shareCode: r.shortCode }, results, complete);
+      await prisma.$executeRawUnsafe(
+        `CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)`).catch(() => {});
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO app_config(key,value) VALUES($1,$2)
+         ON CONFLICT(key) DO UPDATE SET value=$2`,
+        markerKey, JSON.stringify({ targets: results, doneAt: complete ? Date.now() : null })).catch(() => {});
+      console.log('按分享行补发完成通知', r.fileName, complete ? '双私聊成功' : '未全成功待重试');
+      if (complete) { done++; sent++; }
+      await sleepMs(1200);
+    }
+    return { matched: byKey.size, done, sent };
+  }
   let resendTimer = null;
   let resendRunning = false;
   let lastNotifyAlertAt = 0;
@@ -1869,6 +1918,14 @@ module.exports = function createOffline(deps) {
         lastResults: prevBacklog.lastResults || [], lastError: prevBacklog.lastError || null,
         resend20261220: { matched: exactIds.size,
           done: [...exactByKey.values()].filter(t => parseJsonSafe(t.streamState, {}).notifyResend20261220At).length } };
+      const shareResend = await resendShares20261220(
+        new Set([...exactByKey.values()].filter(t =>
+          parseJsonSafe(t.streamState, {}).notifyResend20261220At).map(t => t.shareCode))).catch(() => ({ matched: 0, done: 0, sent: 0 }));
+      state.notifyBacklog.resend20261220 = {
+        matched: Math.max(exactIds.size, shareResend.matched),
+        done: Math.max(state.notifyBacklog.resend20261220.done, shareResend.done),
+        shareMatched: shareResend.matched, shareDone: shareResend.done };
+      if (shareResend.sent) state.notifyBacklog.lastSent = shareResend.sent;
       if (!pending.length) return;
       if (!requiredNotifyTargets(null).length) {
         console.log('有未通知的完成任务', pending.length, '条，但必需私聊未配置，暂不标记');
