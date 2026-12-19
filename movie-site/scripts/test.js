@@ -30,7 +30,7 @@ assert(m.renderCinemaPage({ items: [], logo: 'data:,', sourceBase: 'https://exam
 // server 逻辑（不起监听）
 process.env.SITE_PASSWORD = 'test-only';
 process.env.SOURCE_BASE = 'https://example.invalid';
-process.env.PLAY_LINES = '[{"name":"线路甲","base":"https://a.example.invalid/"},{"name":"坏线路","base":"http://insecure.invalid"}]';
+process.env.PLAY_LINES = '[{"name":"线路甲","base":"https://a.example.invalid/"},{"name":"坏线路","base":"http://insecure.invalid"},{"name":"ProductEcho线路","base":"https://productecho-line.example.invalid"}]';
 delete require.cache[require.resolve('../src/server')];
 const srv = require('../src/server');
 assert.strictEqual(srv.playLines().length, 1, 'only https lines kept');

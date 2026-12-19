@@ -2,7 +2,7 @@
 process.env.DATA_DIR = '/tmp/tgfs-lines-test';
 process.env.SEED_CUSTOM_LINE_NAME='VPS线路';
 process.env.SEED_CUSTOM_LINE_HOST='seed-line.example.com';
-process.env.SEED_CUSTOM_LINES=JSON.stringify([{name:'法国VPS',host:'fr-tunnel.example.com',cc:'fr',country:'法国',note:'quick tunnel 重启会变址'}]);
+process.env.SEED_CUSTOM_LINES=JSON.stringify([{name:'法国VPS',host:'fr-tunnel.example.com',cc:'fr',country:'法国',note:'quick tunnel 重启会变址'},{name:'ProductEcho线路',host:'productecho-line.example.com',cc:'in',country:'印度',city:'孟买'}]);
 process.env.ADMIN_PASSWORD = 'testpass123';
 const fs = require('fs'); fs.rmSync('/tmp/tgfs-lines-test', { recursive: true, force: true });
 const assert = require('assert');
@@ -31,7 +31,8 @@ const srv = app.listen(0, async () => {
     assert.ok(html.includes('VPS线路') && html.includes('seed-line.example.com'));
     // 法国VPS 已退役剔除：种子里留着也不出现、不加回
     assert.ok(!html.includes('法国VPS') && !html.includes('fr-tunnel.example.com'));
-    assert.ok(!playLines().some(l => l.name === '法国VPS'));
+    assert.ok(!html.includes('ProductEcho线路') && !html.includes('productecho-line.example.com'));
+    assert.ok(!playLines().some(l => l.name === '法国VPS' || l.name === 'ProductEcho线路'));
     assert.ok(playLines().some(l => l.name === 'VPS线路' && l.host === 'seed-line.example.com' && l.custom));
     // 配置落盘
     const cfg = JSON.parse(fs.readFileSync('/tmp/tgfs-lines-test/tg-file-share-config.json', 'utf8'));

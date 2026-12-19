@@ -141,11 +141,12 @@ function normalizeCustomLine(name, rawHost) {
   const full = host + (u.port ? ':' + u.port : '') + pathPart;
   return { name: n, host: full };
 }
-// 已剔除的外部线路（2026-12-18 用户确认法国VPS隧道已断、剔除出去）：
-// 名字进退役名单后，种子预置/Prisma 备份合并都不会把它加回来，
-// 面板各处也不再显示；只删面板线路，不动那台 VPS 本身。
-const RETIRED_CUSTOM_LINE_NAMES = new Set(['法国VPS']);
-const isRetiredLine = l => RETIRED_CUSTOM_LINE_NAMES.has(String(l?.name || '').trim());
+// 已剔除的外部线路（2026-12-18 法国VPS隧道已断；2026-12-19 ProductEcho 工作区被停用）：
+// 名字进退役名单后，种子预置/账本备份合并都不会把它加回来，
+// 面板各处也不再显示；只删面板线路，不动外部平台本身。
+const RETIRED_CUSTOM_LINE_NAMES = new Set(['法国VPS', 'ProductEcho线路']);
+const isRetiredLine = l => RETIRED_CUSTOM_LINE_NAMES.has(String(l?.name || '').trim())
+  || /productecho/i.test(String(l?.name || '') + ' ' + String(l?.host || l?.base || ''));
 function customLines() {
   const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
   return list.filter(l => l && l.id && l.name && l.host && !isRetiredLine(l))
@@ -3274,7 +3275,7 @@ async function syncConfigWithDb() {
         const cur = Array.isArray(cfg.customLines) ? cfg.customLines : [];
         const hosts = new Set(cur.map(l => String(l.host).toLowerCase()));
         const deletedHosts = new Set((cfg.deletedSeedCustomLineHosts || []).map(h => String(h).toLowerCase()));
-        cfg.customLines = [...cur, ...saved.customLines.filter(l => !hosts.has(String(l.host).toLowerCase()) && !deletedHosts.has(String(l.host).toLowerCase()))].slice(0, 10);
+        cfg.customLines = [...cur, ...saved.customLines.filter(l => !isRetiredLine(l) && !hosts.has(String(l.host).toLowerCase()) && !deletedHosts.has(String(l.host).toLowerCase()))].slice(0, 10);
         try { saveCfg(); } catch {}
       }
       if (!cfg.downloadLineId && saved?.downloadLineId) cfg.downloadLineId = saved.downloadLineId;

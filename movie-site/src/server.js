@@ -71,10 +71,13 @@ function lineGeoDefaults(name) {
   for (const [re, g] of KNOWN_LINE_GEO) if (re.test(name)) return g;
   return {};
 }
+// 已剔除线路（2026-12-19 ProductEcho 工作区被停用，用户要求剔除）：
+// PLAY_LINES 环境变量里就算还留着也不显示，重启/热更新不会复活。
+const isRetiredPlayLine = x => /productecho/i.test(String(x?.name || '') + ' ' + String(x?.base || ''));
 function playLines() {
   try {
     const arr = JSON.parse(cfg('PLAY_LINES') || '[]');
-    const ok = arr.filter(x => x && x.name && /^https:\/\//.test(x.base || ''))
+    const ok = arr.filter(x => x && x.name && /^https:\/\//.test(x.base || '') && !isRetiredPlayLine(x))
       .map(x => {
         const name = String(x.name).slice(0, 24);
         const d = lineGeoDefaults(name);
