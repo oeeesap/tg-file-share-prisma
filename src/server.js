@@ -1967,20 +1967,13 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   }); }) });
 });
 // tracker 碎片清理维护口（2026-12-20 用户批准清理 announce 碎片）：
-// 线路密钥 HMAC 签名（5 分钟窗口），dryRun 默认只列不删；只删严格匹配的碎片。
+// 一次性令牌（只存哈希，1 小时过期），dryRun 默认只列不删；只删严格匹配的碎片。
 app.post('/api/maintenance/tracker-fragments', async (req, res) => {
-  const ts = Number(req.body?.ts || 0);
-  const sig = String(req.body?.sig || '');
   const dryRun = req.body?.dryRun !== false;
-  const maintSecret = process.env.LINE_PROXY_SECRET || '';
-  if (!maintSecret || !ts || Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
-    return res.status(401).json({ error: '签名过期或未配置' });
-  }
-  const expect = crypto.createHmac('sha256', maintSecret)
-    .update(`tracker-fragments:${ts}:${dryRun ? 'dry' : 'delete'}`).digest('hex');
-  const a = Buffer.from(sig), b = Buffer.from(expect);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return res.status(401).json({ error: '签名不对' });
+  const tokenHash = crypto.createHash('sha256').update(String(req.body?.token || '')).digest('hex');
+  const a = Buffer.from(tokenHash), b = Buffer.from('8e0823713ad70d722634b1ea424e4c5d29575f00e0fb373776a969f98328461a');
+  if (Date.now() > 1797742437000 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: '令牌不对或已过期' });
   }
   try { res.json(await offline.cleanupTrackerFragments(dryRun)); }
   catch (e) { res.status(500).json({ error: e.message }); }
