@@ -1972,10 +1972,11 @@ app.post('/api/maintenance/tracker-fragments', async (req, res) => {
   const ts = Number(req.body?.ts || 0);
   const sig = String(req.body?.sig || '');
   const dryRun = req.body?.dryRun !== false;
-  if (!LINE_PROXY_SECRET || !ts || Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
+  const maintSecret = process.env.LINE_PROXY_SECRET || '';
+  if (!maintSecret || !ts || Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
     return res.status(401).json({ error: '签名过期或未配置' });
   }
-  const expect = crypto.createHmac('sha256', LINE_PROXY_SECRET)
+  const expect = crypto.createHmac('sha256', maintSecret)
     .update(`tracker-fragments:${ts}:${dryRun ? 'dry' : 'delete'}`).digest('hex');
   const a = Buffer.from(sig), b = Buffer.from(expect);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
