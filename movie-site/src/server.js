@@ -33,7 +33,7 @@ const SOURCE_BASE = (cfg('SOURCE_BASE')).replace(/\/+$/, '');
 const DATA_DIR = DATA_DIR0;
 const DEMO_DATA = process.env.DEMO_DATA === '1'; // 仅本地验证用假数据，线上绝不开
 const TMDB_API_KEY = cfg('TMDB_API_KEY'); // 用户提供，走 env，绝不写进代码
-const SCAN_INTERVAL_MS = Math.max(60, Number(process.env.SCAN_INTERVAL_MIN || 5) * 60) * 1000; // 即时触发为主，5分钟兜底扫描（流量优化）
+const SCAN_INTERVAL_MS = Math.max(60, Number(process.env.SCAN_INTERVAL_MIN || 10) * 60) * 1000; // 主控低频：即时触发为主，10分钟兜底扫描+指纹跳过
 const tmdb = automation.createTmdbClient({ apiKey: TMDB_API_KEY });
 let autoState = automation.loadState(DATA_DIR);
 let scanning = null;
@@ -1028,8 +1028,8 @@ function startAutoPing(){
 }
 player.one('playing',function(){setTimeout(startAutoPing,20000);}); // 播放优先：缓冲站稳20秒再测速，探针不抢源站首字节
 setTimeout(startAutoPing,25000); // 没自动播放也测，但先让播放通道走稳
-setInterval(function(){if(document.hidden)return;pingLine();},60000); // 延迟自动监测：当前线路每60秒刷新
-setInterval(function(){if(document.hidden)return;pingAll(function(){});},300000); // 全线路延迟每3分钟刷新（探针很小、限并发3），播放中也不变灰
+setInterval(function(){if(document.hidden)return;pingLine();},120000); // 延迟自动监测（主控低频）：当前线路120秒刷新
+setInterval(function(){if(document.hidden)return;pingAll(function(){});},600000); // 主控低频：全线路延迟10分钟刷新（限并发2，保留上次已知值不变灰）
 // 播放器下方功能折叠+自动隐藏（用户 2026-12-18 23:16）：默认收起（记住手动展开），
 // 播放中无操作自动收起不挡画面，暂停/结束/点按画面自动展开；正在面板里操作
 // （点按/聚焦/拖滑杆）时不收，操作完再等一会儿收。开关与延迟徽章常驻可见。

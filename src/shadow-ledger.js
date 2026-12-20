@@ -275,7 +275,7 @@ function createShadowLedger(deps) {
   }
   function startTimers() {
     if (passive || timer) return;
-    timer = setInterval(() => replayCheck().catch(() => {}), 5 * 60 * 1000); timer.unref?.();
+    timer = setInterval(() => replayCheck().catch(() => {}), 15 * 60 * 1000); timer.unref?.(); // 主控低频：影子只读回放15分钟
     // 增量/快照同步默认不自动全量拉生产（防 Supabase egress）；只做只读回放保活。
     // 需要追平时管理员在 /setup 点“导入/同步快照”（优先本地备份，不烧生产流量）。
   }

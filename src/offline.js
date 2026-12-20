@@ -212,20 +212,24 @@ module.exports = function createOffline(deps) {
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
   const shardLock = createShardLock({ getPrisma, ownerId: WORKER_ID });
   const routeOf = () => String((deps.getDownloadWorkerRoute && deps.getDownloadWorkerRoute()) || cfg.downloadWorkerRoute || 'auto');
+  let workerTableReady = false;
   async function workerHeartbeat() {
     const prisma = getPrisma(); if (!prisma) return;
-    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS app_workers (
-      worker_id TEXT PRIMARY KEY, mode TEXT DEFAULT '', active INTEGER DEFAULT 0,
-      heartbeat_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`).catch(()=>{});
+    // 主控低频：建表只做一次，续租合并成一条 UPDATE，不再每分钟多条查询
+    if (!workerTableReady) {
+      await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS app_workers (
+        worker_id TEXT PRIMARY KEY, mode TEXT DEFAULT '', active INTEGER DEFAULT 0,
+        heartbeat_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`).catch(()=>{});
+      workerTableReady = true;
+    }
     await prisma.$executeRawUnsafe(
       `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at) VALUES($1,$2,$3,NOW())
        ON CONFLICT(worker_id) DO UPDATE SET mode=$2,active=$3,heartbeat_at=NOW()`,
       WORKER_ID, WORKER_MODE ? 'download-worker' : 'primary', activeTasks.size).catch(()=>{});
-    // 续租自己正在下的任务
-    for (const id of activeTasks)
+    if (activeTasks.size)
       await prisma.$executeRawUnsafe(
-        `UPDATE offline_tasks SET lease_until=NOW()+($2::int * INTERVAL '1 millisecond'), heartbeat_at=NOW()
-         WHERE id=$1 AND worker_id=$3`, id, LEASE_MS, WORKER_ID).catch(()=>{});
+        `UPDATE offline_tasks SET lease_until=NOW()+($1::int * INTERVAL '1 millisecond'), heartbeat_at=NOW()
+         WHERE id = ANY($2::text[]) AND worker_id=$3`, LEASE_MS, [...activeTasks], WORKER_ID).catch(()=>{});
   }
   async function workerFresh(id) {
     const prisma = getPrisma(); if (!prisma) return false;
@@ -2756,7 +2760,7 @@ module.exports = function createOffline(deps) {
       }
       return false;
     };
-    const metaTimer = setInterval(checkSpace, 1000);
+    const metaTimer = setInterval(checkSpace, 5000); // 主控低频：目录递归扫描 5 秒一次足够防爆盘
     console.log('离线任务启动 aria2', task.kind, task.hash || '', task.name);
     child.on('error', e => { // spawn 失败没人接会把整个面板进程打崩（页面闪退）
       clearInterval(metaTimer);
@@ -4082,18 +4086,18 @@ module.exports = function createOffline(deps) {
                AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => {});
         }
       } catch {}
-    }, 10000).unref?.(); // 10秒对账：重复行被删/同地址后到线尽快停引擎领下一个（轻量查询）
+    }, 20000).unref?.(); // 主控低频：20秒对账（重复行被删/同地址后到线停引擎，轻量查询）
     // 延迟几秒再出队：面板先起来、引擎延迟安装，别开机瞬间全挤在一起
     setTimeout(() => scheduleQueue().catch(() => {}), 8000);
-    setInterval(poll, 10000); // 电驴找源计时10秒一查，满60秒及时换线
-    setInterval(() => probeWatchdogTick().catch(() => {}), 5000).unref?.();
-    setInterval(() => scheduleQueue({ force: false }).catch(() => {}), 45000); // 队列看门狗+完成监测去重：名额释放漏了/重复排队也能自愈
-    setInterval(() => { if (activeTasks.size < MAX_CONCURRENT) scheduleQueue({ force: false }).catch(() => {}); }, 5000).unref?.(); // 有空名额5秒内补领，三线同时5条不空等
-    setInterval(() => promoteDueAutoRetries().catch(() => {}), 10000).unref?.(); // 出错2分钟优先重试到点入队
-    setInterval(async () => { // 新出现的暂停10秒内自动入队，不长期停 paused
+    setInterval(poll, 15000); // 主控低频：电驴找源计时15秒一查，满60秒换线精度足够
+    setInterval(() => probeWatchdogTick().catch(() => {}), 5000).unref?.(); // 纯内存计时，保60秒换线精度，不查库
+    setInterval(() => scheduleQueue({ force: false }).catch(() => {}), 120000); // 主控低频：队列看门狗2分钟（指纹跳过+事件触发为主）
+    setInterval(() => { if (activeTasks.size < MAX_CONCURRENT) scheduleQueue({ force: false }).catch(() => {}); }, 10000).unref?.(); // 空名额10秒内补领（指纹一行查询），5条不空等
+    setInterval(async () => { // 合并：出错重试到点+暂停自动入队，30秒一轮（原两个10秒定时器）
+      await promoteDueAutoRetries().catch(() => {});
       const n = await promotePausedTasks().catch(() => 0);
       if (n) scheduleQueue().catch(() => {});
-    }, 10000).unref?.();
+    }, 30000).unref?.();
     poll().catch(() => {});
   }
 

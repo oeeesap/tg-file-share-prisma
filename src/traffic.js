@@ -103,10 +103,14 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
       persistError = null; persistedAt = now();
     } catch (e) { persistError = String(e && e.message || e).slice(0, 160); }
   }
+  let lastSampleAt = 0;
   function sample() {
     let cur = null;
     try { cur = read(); } catch {}
     if (!cur) return summary();
+    // 主控低频：网卡计数没变就不重复 fsync 落盘（health 频繁打也不写盘，计数不丢）
+    if (state.last && cur.rx === state.last.rx && cur.tx === state.last.tx) return summary();
+    lastSampleAt = now();
     const t = now();
     if (!state.last) {
       state.last = { rx: cur.rx, tx: cur.tx, at: t };

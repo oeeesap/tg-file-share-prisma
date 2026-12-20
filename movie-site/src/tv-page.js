@@ -337,7 +337,7 @@ fetch('/api/line-geo',{cache:'no-store'}).then(function(r){return r.json();}).th
     if(g.note&&!l.note)l.note=g.note;}});});
   renderLineBar();
 }).catch(function(){});
-setInterval(function(){if(!document.hidden)pingLine();},30000);
+setInterval(function(){if(!document.hidden)pingLine();},60000); // 主控低频
 // ---- 外部线路整体优化（与影视播放页同一套，2026-12-19）----
 // 全线路限并发2测速不抢播放带宽；坏线标记失效并自动跳过；没手动选过自动选最快；
 // 卡顿自救：重连→切最快未试线→降档（hls 自动码率下限），HD优先不擅自降720除非自救。
@@ -416,8 +416,8 @@ function startAutoPing(){
   });
 }
 setTimeout(startAutoPing,2500); // 先播不等测速
-setInterval(function(){if(document.hidden)return;pingLine();},30000);
-setInterval(function(){if(document.hidden)return;pingAll();},300000);
+setInterval(function(){if(document.hidden)return;pingLine();},60000); // 主控低频
+setInterval(function(){if(document.hidden)return;pingAll();},600000); // 主控低频：全线10分钟
 // 卡顿自救（同影视页）：waiting 累计，先重连，再切最快未试线，最后降档保流畅
 var stallCount=0,lastStallAt=0,playStartedAt=0;
 player.on('waiting',function(){
@@ -589,7 +589,7 @@ function syncNow(){
     setSync('已同步 '+syncTime(j.syncedAt));
   }).catch(function(){syncBusy=false;setSync('同步失败，60 秒后重试');});
 }
-setInterval(syncNow,60000);
+setInterval(syncNow,120000); // 主控低频：收藏同步2分钟
 document.addEventListener('visibilitychange',function(){if(!document.hidden)syncNow();});
 if(!TV.syncedAt)syncNow();
 function toggleFav(c){

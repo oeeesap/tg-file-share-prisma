@@ -169,7 +169,7 @@ for (const k of ['chlogo', 'badgeText', 'badgeHue', 'grpsec', 'grphead', 'grpbod
   'tv-open-groups', 'openGroups', '个频道', 'aria-expanded', '正在播放 ', 'width:56px;height:38px'])
   assert(tvHtml.includes(k), 'tv logo/fold missing: ' + k);
 // 实时同步（2026-12-19）：60 秒后台对列表、收藏写回、同步状态可见
-for (const k of ['syncNow', 'setInterval(syncNow,60000)', '/api/tv/channels', '/api/tv/favorite',
+for (const k of ['syncNow', 'setInterval(syncNow,120000)', '/api/tv/channels', '/api/tv/favorite',
   'toggleFav', 'data-fav', 'syncState', '已同步 ', 'normalizeChannels', 'visibilitychange'])
   assert(tvHtml.includes(k), 'tv sync missing: ' + k);
 for (const k of ['manualSwitchLine','probeLineOnce','markLineBad','scheduleBadRetest','探活未通过，已按你的选择保留','manualLine=true','keepScroll','.chip.bad','linetoast','lineProbeUrl','/tv/proxy?u=','/api/line-probe','probeLineRetry','noteLineFail'])

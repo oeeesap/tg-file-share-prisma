@@ -43,7 +43,7 @@ const traffic = createTraffic({ dataDir: DATA_DIR, caps: {
   monthlyBytes: Number(process.env.TRAFFIC_LINE_MONTHLY_GB || 300) * 1e9,
 } });
 traffic.sample();
-setInterval(() => traffic.sample(), 60000).unref?.();
+setInterval(() => traffic.sample(), 120000).unref?.(); // 主控低频：流量采样2分钟（record落盘节流不变，计数不丢）
 // 生产/影子防填错格：Aiven 当前只是影子账本。用户误把 Aiven URI 填进生产格时，
 // 绝不能让它成为生产（空库会让任务/分享全消失）；除非显式 ALLOW_AIVEN_PRODUCTION=1
 // 表示已完成影子压测、正式迁移。误填的 cfg 值直接清掉，生产继续用环境变量里的 Supabase。
@@ -1072,7 +1072,7 @@ function scheduleLedgerBackup() {
       runLedgerBackup('auto').catch(() => {});
   };
   setTimeout(tick, 120000).unref?.(); // 开机 2 分钟后查：从没备份/超期就先备一份
-  setInterval(tick, 1800000).unref?.();
+  setInterval(tick, 3600000).unref?.(); // 主控低频：备份到期检查1小时（备份本身12小时不变）
 }
 
 // ---------- Web ----------
@@ -1821,8 +1821,8 @@ app.get('/', requireAuthPage, async (req, res) => {
       oout.textContent=j.ok?(j.alreadyDone?('✅ 这个种子已经下载完成了，不重复下载：'+j.task.name):j.duplicate?('ℹ️ 这个种子已经在下载了：'+j.task.name):('✅ 已开始离线下载种子：'+j.task.name+'，看下面任务列表进度')):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));}
       catch(err){oout.textContent='❌ 提交失败：'+err.message}
       loadTasks();};
-    loadTasks();setInterval(loadTasks,15000);
-    loadRecent();setInterval(loadRecent,30000); // 离线完成的文件不用刷新页面就出现在最近分享
+    loadTasks();setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 主控低频：面板30秒刷新，后台标签不刷
+    loadRecent();setInterval(()=>{if(!document.hidden)loadRecent();},60000); // 最近分享60秒刷新
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
     const qLink=new URLSearchParams(location.search).get('link');
     if(qLink){history.replaceState(null,'',location.pathname);
@@ -2704,9 +2704,9 @@ app.post('/api/download-worker', (req, res) => {
 });
 app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
-  if (!webhookDiag.infoAt || Date.now() - Date.parse(webhookDiag.infoAt) > 60000)
+  if (!webhookDiag.infoAt || Date.now() - Date.parse(webhookDiag.infoAt) > 300000)
     refreshWebhookInfo().catch(() => {});
-  if (BOT_TOKEN_2 && (!webhook2Diag.infoAt || Date.now() - Date.parse(webhook2Diag.infoAt) > 60000))
+  if (BOT_TOKEN_2 && (!webhook2Diag.infoAt || Date.now() - Date.parse(webhook2Diag.infoAt) > 300000))
     refreshWebhook2Info().catch(() => {});
   // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
   // health 被监控每分钟打：只查聚合计数+最新一条，不拉 list(200)（账本流量）
@@ -3684,7 +3684,7 @@ if (require.main === module) {
         // 看门狗：webhook 被别的实例抢走时华盛顿自动绑回（第二线不参与）
         setInterval(async () => { await refreshWebhookInfo().catch(() => {});
           if (!PASSIVE && cfg.publicHost && webhookDiag.info?.host && webhookDiag.info.host !== cfg.publicHost) bindWebhook(cfg.publicHost).catch(() => {});
-        }, 60 * 1000).unref?.(); });
+        }, 5 * 60 * 1000).unref?.(); }); // 主控低频：webhook看门狗5分钟（被抢5分钟内绑回）
   boot.then(() => (REDIRECT_ONLY || !hasConfig)
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
       : Promise.all([
@@ -3692,7 +3692,7 @@ if (require.main === module) {
           PASSIVE ? Promise.resolve() : transcode.init().catch(e => console.error('transcode init:', e.message)),
           // 双频道回填：开机 90 秒后扫一轮，之后每 30 分钟补一轮缺的镜像
           PASSIVE ? Promise.resolve() : Promise.resolve().then(() => {
-            setTimeout(() => backfillMirror('boot').catch(() => {}), 90000).unref?.();
+            setTimeout(() => backfillMirror('boot').catch(() => {}), 10 * 60000).unref?.(); // 主控低频：开机10分钟后再回填，错峰不抢下载/播放
             setInterval(() => backfillMirror('periodic').catch(() => {}), 6 * 3600 * 1000).unref?.(); // 镜像回填降频：每轮拉 chunks，30分钟一轮太烧账本流量
             scheduleLedgerBackup(); shadowLedger.init().catch(() => {});
           }),

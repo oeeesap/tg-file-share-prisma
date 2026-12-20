@@ -259,7 +259,7 @@ const cinemaScript = `
         };
         showPending(curLineId());
         setTimeout(measure,1200);
-        setInterval(measure,30000);
+        setInterval(measure,60000); // 主控低频：延迟60秒测
         document.addEventListener('click',e=>{
           const b=e.target.closest&&e.target.closest('[data-line]');
           if(b&&!b.disabled)window.__pingLineChanged(b.dataset.line);
