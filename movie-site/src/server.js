@@ -832,15 +832,36 @@ document.getElementById('copyBtn').onclick=function(){
     .catch(function(){prompt('复制播放地址',url);});
   setTimeout(function(){btn.textContent='复制播放地址';},2000);
 };
-// 继续观看进度：与海报墙共用 watch-progress
+// 记忆播放（断点续播）：与海报墙共用 watch-progress，按 shareCode 存；
+// 每5秒/暂停/离开保存，播完清记录。
+function loadProg(){ try{return JSON.parse(localStorage.getItem('watch-progress')||'{}');}catch(e){return{};} }
 function saveProg(){ try{
-  var p=JSON.parse(localStorage.getItem('watch-progress')||'{}');
-  p[CODE]={t:player.currentTime()||0,d:player.duration()||0,at:Date.now()};
+  var t=player.currentTime()||0,d=player.duration()||0;
+  if(!(d>0)||t<5)return;
+  var p=loadProg();
+  if(player.ended()||d-t<=30)delete p[CODE];
+  else p[CODE]={t:t,d:d,at:Date.now()};
   localStorage.setItem('watch-progress',JSON.stringify(p));
 }catch(e){} }
+function clearProg(){ try{var p=loadProg();delete p[CODE];
+  localStorage.setItem('watch-progress',JSON.stringify(p));}catch(e){} }
 var lastProgSave=0;
 player.on('timeupdate',function(){ var n=Date.now(); if(n-lastProgSave<5000)return; lastProgSave=n; saveProg(); });
-player.on('pause',saveProg); player.on('ended',saveProg);
+player.on('pause',saveProg); player.on('ended',clearProg);
+window.addEventListener('pagehide',saveProg);
+document.addEventListener('visibilitychange',function(){if(document.visibilityState==='hidden')saveProg();});
+function fmtProg(s){s=Math.floor(s);var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
+  return (h?h+':':'')+String(m).padStart(2,'0')+':'+String(x).padStart(2,'0');}
+function showResumeToast(t){
+  var d=document.createElement('div');d.setAttribute('role','status');
+  d.style.cssText='position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:9999;max-width:88vw;padding:11px 18px;border-radius:999px;background:rgba(8,26,56,.96);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:14px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.55);text-align:center';
+  d.textContent='已恢复到 '+fmtProg(t)+' ';
+  var b=document.createElement('button');b.type='button';b.textContent='从头播';
+  b.style.cssText='margin-left:8px;padding:4px 12px;border-radius:999px;border:1px solid rgba(125,211,252,.7);background:transparent;color:#7dd3fc;font-weight:700;cursor:pointer';
+  b.onclick=function(){clearProg();try{player.currentTime(0);}catch(e){}d.remove();};
+  d.appendChild(b);document.body.appendChild(d);
+  setTimeout(function(){d.remove();},6000);
+}
 // 自动选线：没手动选过就真实 ping 全部线路选最快；掉线（播放错误）自动切下一条
 var manualLine=false; try{manualLine=localStorage.getItem('movie-line-manual')==='1';}catch(e){}
 var pingAllRunning=false;
@@ -1093,9 +1114,9 @@ if(funcPanel)['pointerdown','focusin','input'].forEach(function(ev){
   funcPanel.addEventListener(ev,function(){scheduleFuncHide(8000);},{passive:true});
 });
 var startAt=0; var m=location.hash.match(/t=(\\d+)/); if(m)startAt=Number(m[1]);
-if(!startAt){ try{var p=JSON.parse(localStorage.getItem('watch-progress')||'{}')[CODE];
-  if(p&&p.t>5&&p.d>0&&p.t<p.d*0.98)startAt=p.t;}catch(e){} }
-if(startAt>1)player.one('loadedmetadata',function(){player.currentTime(startAt);});
+if(!startAt){ var p=loadProg()[CODE];
+  if(p&&p.t>10&&p.d>0&&p.d-p.t>30)startAt=p.t; }
+if(startAt>10)player.one('loadedmetadata',function(){player.currentTime(startAt);showResumeToast(startAt);});
 </script></body></html>`;
 }
 

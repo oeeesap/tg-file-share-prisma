@@ -2133,19 +2133,40 @@ app.get('/s/:code', async (req, res) => {
       head.addEventListener('click',()=>set(!body.classList.contains('open')));
       head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();set(!body.classList.contains('open'));}});
     })();
-    // 继续观看进度：按 code 存 localStorage，影视站大横幅/海报卡读取；#t= 带进度进来自动定位
+    // 记忆播放（断点续播）：按 shareCode 存 localStorage，每5秒/暂停/离开保存；
+    // 打开时进度>10秒且距结尾>30秒自动恢复并提示，可点从头播；播完清记录。
     (function(){
       const el=document.getElementById('player');if(!el)return;
       const code=${JSON.stringify(row.shortCode)},title=${JSON.stringify(movieSite.cleanTitle(row.fileName)).replace(/</g,'\\u003c')};
+      const load=()=>{try{return JSON.parse(localStorage.getItem('watch-progress')||'{}');}catch(e){return{};}};
       const save=()=>{try{if(!(el.duration>0)||el.currentTime<5)return;
-        const all=JSON.parse(localStorage.getItem('watch-progress')||'{}');
-        if(el.currentTime>el.duration*0.98)delete all[code];
+        const all=load();
+        if(el.ended||el.duration-el.currentTime<=30)delete all[code];
         else all[code]={t:el.currentTime,d:el.duration,at:Date.now(),title:title};
         localStorage.setItem('watch-progress',JSON.stringify(all));}catch(e){}};
+      const clear=()=>{try{const all=load();delete all[code];
+        localStorage.setItem('watch-progress',JSON.stringify(all));}catch(e){}};
       let last=0;el.addEventListener('timeupdate',()=>{const n=Date.now();if(n-last>5000){last=n;save();}});
-      el.addEventListener('pause',save);el.addEventListener('ended',save);
+      el.addEventListener('pause',save);el.addEventListener('ended',clear);
+      window.addEventListener('pagehide',save);
+      document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')save();});
+      const fmt=s=>{s=Math.floor(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
+        return (h?h+':':'')+String(m).padStart(2,'0')+':'+String(x).padStart(2,'0');};
+      const toast=t=>{
+        const d=document.createElement('div');d.setAttribute('role','status');
+        d.style.cssText='position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:9999;max-width:88vw;padding:11px 18px;border-radius:999px;background:rgba(8,26,56,.96);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:14px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.55);text-align:center';
+        d.textContent='已恢复到 '+fmt(t)+' ';
+        const b=document.createElement('button');b.type='button';b.textContent='从头播';
+        b.style.cssText='margin-left:8px;padding:4px 12px;border-radius:999px;border:1px solid rgba(125,211,252,.7);background:transparent;color:#7dd3fc;font-weight:700;cursor:pointer';
+        b.onclick=()=>{clear();try{el.currentTime=0;}catch(e){}d.remove();};
+        d.appendChild(b);document.body.appendChild(d);
+        setTimeout(()=>d.remove(),6000);};
       const m=String(location.hash||'').match(/#t=([0-9.]+)/);
-      if(m){const seek=()=>{try{el.currentTime=parseFloat(m[1]);}catch(e){}};
+      let resumeAt=m?parseFloat(m[1]):0;
+      if(!resumeAt){const p=load()[code];
+        if(p&&p.t>10&&p.d>0&&p.d-p.t>30)resumeAt=p.t;}
+      if(resumeAt>10){
+        const seek=()=>{try{el.currentTime=resumeAt;toast(resumeAt);}catch(e){}};
         if(el.readyState>=1)seek();else el.addEventListener('loadedmetadata',seek,{once:true});}
     })();
     ${cinemaScript}
