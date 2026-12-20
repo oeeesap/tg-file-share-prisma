@@ -1231,9 +1231,17 @@ const CCTV_BUILTIN = [
   ['CCTV-4K 超高清（1080p）', 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv4k_1/index.m3u8'],
 ].map(([name, url, logo], i) => ({ id: 'cctv-builtin-' + (i + 1), name, url,
   logo: logo || CCTV_LOGO, group: '华语频道', favorite: false }));
+// 湖北荆门新闻综合（2026-12-20 用户要钟祥/荆门台）：荆门广电官方 stream.jmtv.com.cn
+// 实测 200、ts 可下、1920x1080（路径虽 sd 实为高清）；钟祥综合 cjyun 源 403 防盗链未加死源。
+const LOCAL_BUILTIN = [
+  { id: 'jingmen-xwzh', name: '荆门新闻综合（1080p）',
+    url: 'https://stream.jmtv.com.cn/xwzh/sd/live.m3u8', logo: '',
+    group: '湖北地方', favorite: false },
+];
 function mergeCctv(channels) {
   const seen = new Set(channels.flatMap(c => [c.name, c.url]));
-  return [...channels, ...CCTV_BUILTIN.filter(c => !seen.has(c.name) && !seen.has(c.url))];
+  return [...channels, ...[...CCTV_BUILTIN, ...LOCAL_BUILTIN]
+    .filter(c => !seen.has(c.name) && !seen.has(c.url))];
 }
 async function tvData(force) {
   // 有令牌缓存 30 秒防抖；没令牌的兜底只缓存 5 秒，避免令牌空窗被放大
