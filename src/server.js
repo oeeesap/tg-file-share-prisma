@@ -2026,8 +2026,8 @@ app.get('/s/:code', async (req, res) => {
     return v.status === 'done' ? n
     : v.status === 'skipped' ? (v.quality === 1080 ? '兼容档（原画已兼容）' : `${n}（原画更低）`)
     : v.status === 'running' ? `${n} 生成中 ${v.progress || 0}%`
-    : v.status === 'failed' ? `${n} 生成失败`
-    : `${n} 排队中`; };
+    : v.status === 'failed' ? `${n}（未生成）`
+    : `${n}（未生成）`; };
   const qualityBar = kind === 'video' ? `<div class="btnrow" id="qbar">
     <span class="qnow" id="qnow">当前：原画</span><span class="qnow" id="bufnow" title="已缓冲时长（浏览器分段预取）">缓冲 --s</span>
     <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
@@ -2322,7 +2322,7 @@ app.get('/s/:code', async (req, res) => {
         return v.status==='done'?n
         :v.status==='skipped'?(v.quality===1080?'兼容档（原画已兼容）':n+'（原画更低）')
         :v.status==='running'?n+' 生成中 '+(v.progress||0)+'%'
-        :v.status==='failed'?n+' 生成失败':n+' 排队中';};
+        :v.status==='failed'?n+'（未生成）':n+'（未生成）';};
       const poll=async()=>{
         try{
           const r=await fetch('/api/variants/'+code);const j=await r.json();
@@ -2331,7 +2331,7 @@ app.get('/s/:code', async (req, res) => {
           for(const v of j.variants){
             const b=qbar.querySelector('[data-q="'+v.quality+'"]');if(!b)continue;
             b.textContent=(String(v.quality)===curQ?'✓ ':'')+label(v);b.disabled=v.status!=='done';
-            if(['queued','running','none'].includes(v.status))pending=true;
+            if(v.status==='running')pending=true; // 转码暂停时排队档不会生成，不再轮询打扰主控
           }
           const cv=j.variants.find(v=>v.quality===1080);
           if(cv&&cv.status==='done'&&window.__origStuck&&!curQ){

@@ -468,6 +468,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chip.bad{opacity:.42;filter:grayscale(1);border-style:dashed;border-color:rgba(148,163,184,.55);box-shadow:none;animation:none}
 .chip.bad .latms{color:#fca5a5;font-weight:800}
 .chip.probing{opacity:.72;cursor:wait}
+.chip.qbad{opacity:.45;filter:grayscale(.8);border-style:dashed;box-shadow:none;animation:none;cursor:not-allowed}
 #linetoast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(14px);z-index:9999;max-width:88vw;padding:11px 18px;border-radius:999px;background:rgba(8,26,56,.96);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:14px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .25s ease,transform .25s ease;text-align:center}
 #linetoast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #lineBar{overflow:hidden!important}
@@ -807,8 +808,10 @@ player.on('waiting',function(){
   if(manualLine&&stallCount>=10){showLineToast('当前线路较慢，已按你的选择锁定不自动切换');stallCount=0;return;}
   if(stallCount>=9&&now-lastSwitchAt>60000){
     var order=['','1080','720'],idx=order.indexOf(quality);
+    // 只降到已生成可播档，未生成档绝不自动切（转码暂停时切过去只会404闪跳）
+    while(idx>=0&&idx<order.length-1&&!variantDone(order[idx+1]))idx++;
     if(idx>=0&&idx<order.length-1){quality=order[idx+1];stallCount=0;
-      qBar.querySelectorAll('.chip').forEach(function(c){c.classList.toggle('on',c.textContent===({'':'原画','1080':'兼容档','720':'720p'})[quality]);});
+      markQualityChips();
       setLatBadgeStatus('网络慢，自动切到'+({'1080':'兼容档','720':'720p'})[quality]+'保流畅');
       applySrc(true);}
   }
@@ -816,14 +819,62 @@ player.on('waiting',function(){
 var stallResetTimer=null;
 player.on('playing',function(){if(stallResetTimer)return;stallResetTimer=setTimeout(function(){stallResetTimer=null;stallCount=0;},8000);});
 var qBar=document.getElementById('qBar');
+// 画质档位可用性（2026-12-20 480闪跳修复）：转码暂停/未生成档切过去 /p/?q= 回404，
+// 旧版当线路出错连环重连闪跳。未生成档禁用标注、点了只提示不切源；
+// 已生成档正常切换保进度；出错兜底自动回原画。
+var variantState={}, variantKnown=false;
+function variantDone(q){return q===''||(variantState[q]&&variantState[q].status==='done');}
+function variantLabel(q){
+  var n={'1080':'兼容档','720':'720p','480':'480p'}[q]||q;
+  var v=variantState[q];
+  if(!variantKnown)return n;
+  if(!v)return n+'（未生成）';
+  if(v.status==='done')return n;
+  if(v.status==='skipped')return q==='1080'?n+'（原画已兼容）':n+'（原画更低）';
+  if(v.status==='running')return n+' 生成中 '+Math.round(v.progress||0)+'%';
+  return n+'（未生成）';
+}
+function refreshQualityChips(){
+  qBar.querySelectorAll('.chip').forEach(function(c){
+    var q=c.dataset.q||'';
+    c.textContent=q?variantLabel(q):'原画';
+    var bad=q&&variantKnown&&!variantDone(q);
+    c.classList.toggle('qbad',!!bad);
+    c.setAttribute('aria-disabled',bad?'true':'false');
+    c.title=bad?variantLabel(q)+'，暂不可播，继续播原画':'';
+  });
+  markQualityChips();
+}
+function loadVariants(cb){
+  fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'})
+    .then(function(r){return r.json();})
+    .then(function(j){
+      variantState={};
+      (j&&j.variants||[]).forEach(function(v){variantState[String(v.quality)]=v;});
+      variantKnown=true; refreshQualityChips();
+      if(cb)cb(j);
+    }).catch(function(){ if(cb)cb(null); });
+}
 [['','原画'],['1080','兼容档'],['720','720p'],['480','480p']].forEach(function(pair){
-  var b=document.createElement('button');b.className='chip'+(pair[0]===quality?' on':'');b.textContent=pair[1];
-  b.onclick=function(){ if(pair[0]===quality)return; quality=pair[0]; try{localStorage.setItem('movie-quality',quality);}catch(e){}
-    qBar.querySelectorAll('.chip').forEach(function(c){c.classList.remove('on');});b.classList.add('on');
+  var b=document.createElement('button');b.className='chip'+(pair[0]===quality?' on':'');b.textContent=pair[1];b.dataset.q=pair[0];
+  b.onclick=function(){
+    if(pair[0]===quality)return;
+    if(pair[0]&&variantKnown&&!variantDone(pair[0])){
+      showLineToast(variantLabel(pair[0])+'，暂不可播，继续播'+(quality?variantLabel(quality):'原画'));
+      refreshQualityChips(); return; // 不切源、不闪跳、不报错循环
+    }
+    quality=pair[0]; try{localStorage.setItem('movie-quality',quality);}catch(e){}
+    markQualityChips();
     if(quality!=='1080')setPlayStatus(''); // 原画/其他档播放时不盖兼容版横幅
     if(quality==='1080'){try{player.muted(false);if(player.volume()===0)player.volume(1);}catch(e){}} // 兼容档 AAC 双声道，防误静音
     applySrc(true); };
   qBar.appendChild(b);
+});
+loadVariants(function(){
+  // 开播档若是未生成的720/480（不该发生）自动回原画；兼容档未生成走原有等待逻辑
+  if((quality==='720'||quality==='480')&&!variantDone(quality)){
+    quality=''; markQualityChips(); showLineToast('该画质未生成，已回原画播放'); applySrc(true);
+  }
 });
 document.getElementById('copyBtn').onclick=function(){
   var url=srcUrl(), btn=this;
@@ -906,7 +957,7 @@ function setPlayStatus(msg){
 }
 function markQualityChips(){
   qBar.querySelectorAll('.chip').forEach(function(c){
-    c.classList.toggle('on',c.textContent===({'':'原画','1080':'兼容档','720':'720p','480':'480p'})[quality]);});
+    c.classList.toggle('on',(c.dataset.q||'')===quality);});
 }
 function variantStatusText(v){
   if(!v)return '兼容版还没开始生成，正在排队…';
@@ -922,6 +973,7 @@ function pollVariant(){
     fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'})
       .then(function(r){return r.json();})
       .then(function(j){
+        variantState={};(j&&j.variants||[]).forEach(function(x){variantState[String(x.quality)]=x;});variantKnown=true;refreshQualityChips();
         var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
         if(v&&v.status==='done'){variantPollTimer=null;setPlayStatus('');playErrCount=0;applySrc(true);return;}
         var fb=j&&j.variants&&j.variants.filter(function(x){return (x.quality===720||x.quality===480)&&x.status==='done';})[0];
@@ -984,6 +1036,18 @@ player.on('error',function(){
         handleLineError();
       })
       .catch(function(){handleLineError();});
+    return;
+  }
+  if(quality==='720'||quality==='480'){
+    // 未生成档出错：查状态确认后自动回原画，不当线路问题连环切线闪跳
+    loadVariants(function(){
+      if(!variantDone(quality)){
+        var bad=variantLabel(quality); quality=''; playErrCount=0; lineErrorCount=0;
+        markQualityChips(); setPlayStatus('');
+        showLineToast(bad+'，已自动回原画播放'); applySrc(true); return;
+      }
+      handleLineError();
+    });
     return;
   }
   handleLineError();
