@@ -1306,7 +1306,7 @@ small{color:#9db8d6}
 .pbar.done{border:1px solid rgba(74,222,128,.5)}
 .plabel{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;font-weight:700}
 .plabel.downloading,.plabel.uploading{color:#7dd3fc}.plabel.queued{color:#c4b5fd}.plabel.paused{color:#a8b8cc}
-.plabel.failed,.plabel.cancelled{color:#fca5a5}.plabel.done{color:#86efac}@keyframes totalspeedGlow{0%,100%{box-shadow:0 0 8px rgba(168,85,247,.45);filter:brightness(1)}50%{box-shadow:0 0 22px rgba(192,132,252,.95),0 0 6px rgba(255,255,255,.6);filter:brightness(1.25)}}.totalspeed{animation:totalspeedGlow 1.2s ease-in-out infinite;display:inline-flex;align-items:center;gap:6px;color:#fff;background:linear-gradient(135deg,rgba(124,58,237,.85),rgba(168,85,247,.7));border:1px solid rgba(216,180,254,.95);border-radius:999px;padding:8px 14px;font-weight:800;white-space:nowrap;box-shadow:0 0 14px rgba(168,85,247,.5)}.totalspeed small{font-weight:600;opacity:.85}.speedkb{color:#fff;background:rgba(2,132,199,.55);border:1px solid rgba(125,211,252,.8);border-radius:999px;padding:1px 8px;white-space:nowrap}
+.plabel.failed,.plabel.cancelled{color:#fca5a5}.plabel.done{color:#86efac}@keyframes totalspeedGlow{0%,100%{box-shadow:0 0 8px rgba(168,85,247,.45);filter:brightness(1)}50%{box-shadow:0 0 22px rgba(192,132,252,.95),0 0 6px rgba(255,255,255,.6);filter:brightness(1.25)}}.totalspeed{animation:totalspeedGlow 1.2s ease-in-out infinite;display:inline-flex;align-items:center;gap:6px;color:#fff;background:linear-gradient(135deg,rgba(124,58,237,.85),rgba(168,85,247,.7));border:1px solid rgba(216,180,254,.95);border-radius:999px;padding:8px 14px;font-weight:800;white-space:nowrap;box-shadow:0 0 14px rgba(168,85,247,.5)}.totalspeed small{font-weight:600;opacity:.85}.dedupelog{margin:8px 0;padding:10px 12px;border:1px solid rgba(216,180,254,.45);border-radius:14px;background:rgba(124,58,237,.12)}.dedupelog h4{margin:0 0 6px;font-size:14px;color:#e9d5ff}.dedupelog .drow{padding:6px 0;border-top:1px dashed rgba(216,180,254,.25);font-size:13px;line-height:1.5;word-break:break-all}.dedupelog .drow:first-of-type{border-top:none}.dedupelog small{opacity:.85}.speedkb{color:#fff;background:rgba(2,132,199,.55);border:1px solid rgba(125,211,252,.8);border-radius:999px;padding:1px 8px;white-space:nowrap}
 @media(max-width:560px){.pbar{min-width:120px}.plabel{font-size:12.5px}.stbadge{font-size:11.5px;padding:2px 9px}}
 video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background:#000;margin:10px 0;border:1px solid rgba(140,190,255,.25)}
 .btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.btnrow .btn,.btnrow button{padding:9px 15px;min-height:40px;font-size:14px}
@@ -1605,6 +1605,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停后自动入队</button>
     <span class="totalspeed" id="totalSpeed" title="全部下载中任务实时速度合计">⚡ 总速度 0 KB/s</span>
     <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。三线同时下5个（华盛顿1/新加坡2/美国VPS2），其余紫色排队。</small></div>
+    <div class="dedupelog" id="odedupe">⏭️ 已剔除 … 条</div>
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
@@ -1667,6 +1668,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>null);
       if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
       otaskerr.innerHTML='';
+      $('odedupe').textContent='⏭️ 已剔除 '+(Number(j.dedupeCount)||0).toLocaleString()+' 条';
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
       if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
         const card=(ico,label,x)=>'<div class="tcard"><span class="tico">'+ico+'</span><b>'+label+' '+fm(x.total)+'</b><small><span class="dn">⬇ 下载 '+fm(x.rx)+'</span><br><span class="up">⬆ 上传 '+fm(x.tx)+'</span></small></div>';
@@ -1952,6 +1954,7 @@ app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
 });
 app.get('/api/offline', requireAuthApi, async (req, res) => {
   const tasks = await offline.listTasks().catch(() => []);
+  const dedupeCount = await offline.dedupeCount().catch(() => 0);
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
   const KIND_SOURCE = { 'magnet-bt': '🧲 磁力', torrent: '🧲 种子', ed2k: '🐴 电驴', http: '🔗 直链' };
   const autoRetryOf = t => { try { return JSON.parse(t.streamState || '{}').autoRetry || null; } catch { return null; } };
@@ -1959,7 +1962,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   const queueDemotionOf = t => { try { return JSON.parse(t.streamState || '{}').queueDemotion || null; } catch { return null; } };
   const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
-  res.json({ ok: true, engine: offline.health(), traffic: traffic.sample(), tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
+  res.json({ ok: true, engine: offline.health(), traffic: traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),

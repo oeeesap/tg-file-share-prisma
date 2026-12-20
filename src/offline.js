@@ -977,11 +977,140 @@ module.exports = function createOffline(deps) {
     return same.filter(t => isEarlierTask(t, task))
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt) || String(a.id).localeCompare(String(b.id)))[0] || null;
   }
-  const noteDedupe = (task, keeper, via) => {
-    state.dedupedDone = (state.dedupedDone || 0) + 1;
-    state.lastDedupe = { name: task.name || '', keeper: keeper ? (keeper.name || keeper.id) : '',
-      keeperStatus: keeper ? keeper.status : '', via, at: new Date().toISOString() };
+  // 重复剔除记录（用户 2026-12-20 要求面板可见）：提交剔除+后台跨线剔除都记
+  // 文件名/时间/原因/保留的那条/哪条线剔的。生产存账本 dedupe_log 表（五线
+  // 谁剔的华盛顿面板都看得到、重启不丢）；本地文件再存一份兜底，账本连不上
+  // 也不丢记录。只留最近 500 条（本地 200），不无限涨、不烧账本流量。
+  const DEDUPE_REASONS = {
+    'submit-existing': '提交时已在下载/排队，同地址不重复下',
+    'submit-done': '提交时已下载完成，不重复下',
+    'submit-history': '提交时历史库/影视站已入库，不再下载',
+    'submit-torrent-existing': '提交种子时已在下载/排队，同种子不重复下',
+    'submit-torrent-done': '提交种子时已下载完成，不重复下',
+    'submit-torrent-history': '提交种子时历史库/影视站已入库，不再下载',
+    'batch': '同一条消息里地址重复，批内剔除',
+    'scan': '后台跨线扫描：同地址已有保留任务，剔除重复行',
+    'queued-scan': '排队扫描：同地址重复排队行剔除',
+    'claim': '领取时发现同地址已有更早任务，剔除后到行',
+    'claim-guard': '领取守卫拦截：同地址已有保留任务',
+    'post-claim': '领取后复检：后到线剔除重复行',
+    'reconcile': '对账发现同地址重复，后到线停引擎剔除',
+    'history-address': '历史库同地址已入库，剔除重复任务',
+    'history-name-size': '历史库同名同大小已入库，剔除重复任务',
+    'history-claim': '领取时发现历史库已入库，剔除重复任务',
+    'retry-history': '重试时发现历史库已入库，剔除重复任务',
+    'retry-done': '重试时发现同地址已完成，剔除重复任务',
+    'finish-history': '下载完成时发现历史库已有，剔除重复任务',
   };
+  const dedupeLogFile = path.join(DATA_DIR, 'dedupe-log.json');
+  let dedupeLocal = null, dedupeLocalCount = 0, dedupeTableReady = false, dedupePruneN = 0;
+  let dedupeListCache = { at: 0, rows: null };
+  function loadDedupeLocal() {
+    if (dedupeLocal) return dedupeLocal;
+    try {
+      const raw = JSON.parse(fs.readFileSync(dedupeLogFile, 'utf8'));
+      if (Array.isArray(raw)) { dedupeLocal = raw; dedupeLocalCount = raw.length; }
+      else { dedupeLocal = Array.isArray(raw.rows) ? raw.rows : [];
+        dedupeLocalCount = Number(raw.count) || dedupeLocal.length; }
+    } catch { dedupeLocal = []; dedupeLocalCount = 0; }
+    return dedupeLocal;
+  }
+  function saveDedupeLocal() {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const tmp = dedupeLogFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify({ count: dedupeLocalCount, rows: loadDedupeLocal().slice(0, 200) }));
+      fs.renameSync(tmp, dedupeLogFile);
+    } catch {}
+  }
+  async function ensureDedupeTable(prisma) {
+    if (dedupeTableReady) return true;
+    const ok = await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS dedupe_log (
+      id TEXT PRIMARY KEY, name TEXT DEFAULT '', keeper_name TEXT DEFAULT '',
+      keeper_status TEXT DEFAULT '', reason TEXT DEFAULT '', via TEXT DEFAULT '',
+      worker_id TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`)
+      .then(() => true).catch(() => false);
+    if (ok) {
+      await prisma.$executeRawUnsafe(
+        'CREATE INDEX IF NOT EXISTS dedupe_log_created_idx ON dedupe_log(created_at DESC)').catch(() => {});
+      // 精准总数计数器：日志只留最近500条，总数靠计数器累加不封顶、不丢
+      await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS dedupe_counter (
+        id INTEGER PRIMARY KEY, n BIGINT NOT NULL DEFAULT 0)`).catch(() => {});
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO dedupe_counter(id,n) SELECT 1, COUNT(*) FROM dedupe_log
+         ON CONFLICT(id) DO NOTHING`).catch(() => {});
+      dedupeTableReady = true;
+    }
+    return ok;
+  }
+  const noteDedupe = (task, keeper, via) => {
+    const rec = { id: crypto.randomUUID(),
+      name: String((task && task.name) || '').slice(0, 300),
+      keeper: keeper ? String(keeper.name || keeper.id || '').slice(0, 300) : '',
+      keeperStatus: keeper ? (keeper.status || '') : '',
+      reason: DEDUPE_REASONS[via] || '同地址重复剔除',
+      via: via || '', workerId: WORKER_ID, at: new Date().toISOString() };
+    state.dedupedDone = (state.dedupedDone || 0) + 1;
+    state.lastDedupe = rec;
+    loadDedupeLocal(); dedupeLocalCount++;
+    dedupeLocal.unshift(rec);
+    dedupeLocal = dedupeLocal.slice(0, 200);
+    saveDedupeLocal();
+    dedupeListCache = { at: 0, rows: null };
+    const prisma = getPrisma();
+    if (prisma) (async () => {
+      if (!(await ensureDedupeTable(prisma))) return;
+      const ins = await prisma.$executeRawUnsafe(
+        `INSERT INTO dedupe_log(id,name,keeper_name,keeper_status,reason,via,worker_id,created_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8::timestamptz) ON CONFLICT(id) DO NOTHING`,
+        rec.id, rec.name, rec.keeper, rec.keeperStatus, rec.reason, rec.via, rec.workerId, rec.at)
+        .catch(() => 0);
+      if (Number(ins) > 0)
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO dedupe_counter(id,n) VALUES(1,1)
+           ON CONFLICT(id) DO UPDATE SET n=dedupe_counter.n+1`).catch(() => {});
+      if (++dedupePruneN % 20 === 0)
+        await prisma.$executeRawUnsafe(
+          `DELETE FROM dedupe_log WHERE id NOT IN
+           (SELECT id FROM dedupe_log ORDER BY created_at DESC LIMIT 500)`).catch(() => {});
+    })().catch(() => {});
+    return rec;
+  };
+  async function listDedupeLog(limit = 20) {
+    const n = Math.max(1, Math.min(100, Number(limit) || 20));
+    if (dedupeListCache.rows && Date.now() - dedupeListCache.at < 10000)
+      return dedupeListCache.rows.slice(0, n);
+    let rows = null;
+    const prisma = getPrisma();
+    if (prisma && await ensureDedupeTable(prisma)) {
+      const r = await prisma.$queryRawUnsafe(
+        `SELECT name,keeper_name,keeper_status,reason,via,worker_id,created_at
+         FROM dedupe_log ORDER BY created_at DESC LIMIT $1`, n).catch(() => null);
+      if (r) rows = r.map(x => ({ name: x.name || '', keeper: x.keeper_name || '',
+        keeperStatus: x.keeper_status || '', reason: x.reason || '', via: x.via || '',
+        workerId: x.worker_id || '',
+        at: x.created_at ? new Date(x.created_at).toISOString() : null }));
+    }
+    if (!rows || !rows.length) {
+      const local = loadDedupeLocal().slice(0, n);
+      if (local.length) rows = local;
+    }
+    rows = rows || [];
+    dedupeListCache = { at: Date.now(), rows };
+    return rows;
+  }
+  // 精准剔除总数（面板只显示这个数字）：账本计数器为准（五线都累加），
+  // 账本连不上时用本地计数兜底。
+  async function dedupeCount() {
+    loadDedupeLocal();
+    const prisma = getPrisma();
+    if (prisma && await ensureDedupeTable(prisma)) {
+      const r = await prisma.$queryRawUnsafe(
+        'SELECT n FROM dedupe_counter WHERE id=1').catch(() => null);
+      if (r && r[0]) return Math.max(Number(r[0].n) || 0, 0);
+    }
+    return dedupeLocalCount;
+  }
   let deduping = false; let lastDedupeAt = 0;
   async function dedupeDoneDuplicates(force = false) {
     // 跨线强制去重（用户规则）：三条线相同下载地址一律剔除、不重样下载。
@@ -1018,14 +1147,13 @@ module.exports = function createOffline(deps) {
           await taskStore.remove(t.id);
           releaseTask(t.id);
           removed++;
-          state.lastDedupe = { name: t.name || '', keeper: keeper.name || keeper.id,
-            keeperStatus: keeper.status, via: 'scan', at: new Date().toISOString() };
+          noteDedupe(t, keeper, 'scan');
           console.log('跨线去重：已剔除重复任务', t.name, '保留:', keeper.name, keeper.shareCode || keeper.status);
         }
       }
       const hist = await auditHistoricalDuplicates(force).catch(() => null);
       const totalRemoved = removed + (hist ? hist.removed : 0);
-      if (totalRemoved) state.dedupedDone = (state.dedupedDone || 0) + totalRemoved;
+      // dedupedDone 已由 noteDedupe 逐条累加（scan/history），这里不再重复加
       return totalRemoved;
     } catch (e) { console.error('跨线去重失败:', e.message); return removed; }
     finally { deduping = false; }
@@ -1278,6 +1406,7 @@ module.exports = function createOffline(deps) {
       let size = null; try { size = fs.statSync(f.path).size; } catch {}
       const hist = await findHistoricalDuplicate({ ...task, name: f.name, size }, { force: true }).catch(() => null);
       if (hist) {
+        noteDedupe({ name: f.name }, { name: hist.name, status: 'done' }, 'finish-history');
         await taskStore.remove(task.id); releaseTask(task.id);
         await auditHistoricalDuplicates(true).catch(() => {});
         return { fileName: hist.name, sizeBytes: size, shortCode: hist.shareCode, history: hist };
@@ -3643,14 +3772,17 @@ module.exports = function createOffline(deps) {
     const byAgeThenId = (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
       || String(a.id).localeCompare(String(b.id));
     const hist = await findHistoricalDuplicate(parsed).catch(() => null);
-    if (hist) { await auditHistoricalDuplicates().catch(() => {});
+    if (hist) { noteDedupe(parsed, { name: hist.name, status: 'done' }, 'submit-history');
+      await auditHistoricalDuplicates().catch(() => {});
       return { task: { id: hist.taskId || ('history:' + hist.shareCode), name: hist.name,
         shareCode: hist.shareCode, status: 'done' }, duplicate: true, alreadyDone: true, history: hist }; }
     const doneDup = tasks.filter(t => t.status === 'done' && sameTaskKey(t, parsed)).sort(byAgeThenId)[0];
-    if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
+    if (doneDup) { noteDedupe(parsed, doneDup, 'submit-done');
+      await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
     const existing = tasks.filter(t =>
       sameTaskKey(t, parsed) && ['downloading', 'uploading', 'queued'].includes(t.status)).sort(byAgeThenId)[0];
-    if (existing) { await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
+    if (existing) { noteDedupe(parsed, existing, 'submit-existing');
+      await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
     // 同一磁力之前失败/取消过：复活原任务续传（流式按已转存偏移，aria2 续传已下部分），不新建
     const failed = tasks.find(t => sameTaskKey(t, parsed) && ['failed', 'cancelled', 'paused'].includes(t.status));
     if (failed) {
@@ -3705,6 +3837,9 @@ module.exports = function createOffline(deps) {
       const key = taskKey({ link });
       if (key && seen.has(key)) {
         const first = seen.get(key);
+        let dupName = (first.task && first.task.name) || '';
+        if (!dupName) { try { dupName = parseLink(link).name; } catch {} }
+        noteDedupe({ name: dupName }, first.task || null, 'batch');
         results.push({ link, task: first.task || null, duplicate: true, batchDuplicate: true,
           alreadyDone: !!first.alreadyDone, error: first.error || undefined });
         continue;
@@ -4156,15 +4291,18 @@ module.exports = function createOffline(deps) {
     const pseudo = { link: 'torrent-file:' + buffer.toString('base64'),
       name: cleanShareName(meta.name || fileName), size: meta.size };
     const hist = await findHistoricalDuplicate(pseudo).catch(() => null);
-    if (hist) { await auditHistoricalDuplicates().catch(() => {});
+    if (hist) { noteDedupe(pseudo, { name: hist.name, status: 'done' }, 'submit-torrent-history');
+      await auditHistoricalDuplicates().catch(() => {});
       return { task: { id: hist.taskId || ('history:' + hist.shareCode), name: hist.name,
         shareCode: hist.shareCode, status: 'done' }, duplicate: true, alreadyDone: true, history: hist }; }
     const tasks = await taskStore.list(200);
     const doneDup = tasks.find(t => t.status === 'done' && sameTaskKey(t, pseudo));
-    if (doneDup) { await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
+    if (doneDup) { noteDedupe(pseudo, doneDup, 'submit-torrent-done');
+      await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
     const existing = tasks.find(t => sameTaskKey(t, pseudo)
       && ['downloading', 'uploading', 'queued'].includes(t.status));
-    if (existing) { await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
+    if (existing) { noteDedupe(pseudo, existing, 'submit-torrent-existing');
+      await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
     // 大种子走边下边转存，不再被卷大小拦
     const task = { id: crypto.randomUUID(), link: pseudo.link,
       kind: 'torrent', name: cleanShareName(meta.name || fileName), size: meta.size, hash: '', status: 'downloading', assignedWorker: await assignWorker('torrent') };
@@ -4182,6 +4320,7 @@ module.exports = function createOffline(deps) {
     if (t.status === 'done') return { ok: false, error: '这个任务已经完成了' };
     const hist = await findHistoricalDuplicate(t).catch(() => null);
     if (hist) {
+      noteDedupe(t, { name: hist.name, status: 'done' }, 'retry-history');
       await stopTask(t).catch(() => {});
       fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true });
       await taskStore.remove(t.id); releaseTask(t.id);
@@ -4191,6 +4330,7 @@ module.exports = function createOffline(deps) {
     // 下载完成监测：同地址已有完成任务，这个重复任务自动取消剔除，不再继续下
     const doneDup = tasks.find(x => x.id !== t.id && x.status === 'done' && sameTaskKey(x, t));
     if (doneDup) {
+      noteDedupe(t, doneDup, 'retry-done');
       await stopTask(t).catch(() => {});
       fs.rmSync(path.join(INCOMING, t.id), { recursive: true, force: true });
       await taskStore.remove(t.id);
@@ -4355,6 +4495,8 @@ module.exports = function createOffline(deps) {
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
     cleanupTrackerFragments, isTrackerFragment,
     taskCounts: () => taskStore.counts(),
+    dedupeLog: limit => listDedupeLog(limit),
+    dedupeCount: () => dedupeCount(),
     totalSpeed: () => taskStore.totalSpeed(),
     health: () => ({ workerId: WORKER_ID, workerMode: WORKER_MODE, downloadWorkerRoute: routeOf(), ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate),
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
@@ -4383,7 +4525,7 @@ module.exports = function createOffline(deps) {
       shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
+      taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, workerLoads, rebalanceQueuedAssignments, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       failTask, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };
