@@ -95,6 +95,11 @@ module.exports = function createTranscode(deps) {
   const BIN_DIR = path.join(DATA_DIR, 'ffmpeg');
   const BIN = path.join(BIN_DIR, 'ffmpeg');
   const memVariants = new Map(); // 无 Prisma 时的兜底（本地测试）
+  // 用户 2026-12-20 明确决定：先把转码停了，恢复等用户再说。
+  // 转码与流式下载+播放同挤 1vCPU/1GB 华盛顿，实例约每 100 秒被挤死重启，
+  // 外部线路全部回源失败。默认暂停（不删已生成档位、不清队列状态），
+  // 只有显式设 TRANSCODE_ENABLED=1 才恢复，不自动重启转码。
+  const PAUSED = process.env.TRANSCODE_ENABLED !== '1';
   const queue = []; // {code, quality}
   const queuedKeys = new Set();
   let running = null; // {code, quality, progress, startedAt}
@@ -188,6 +193,7 @@ module.exports = function createTranscode(deps) {
 
   async function enqueueShare(row, { force = false, priority = false } = {}) {
     if (!row || mediaKind(row.fileName, row.mimeType) !== 'video') return [];
+    if (PAUSED) return vstore.list(row.shortCode).catch(() => []); // 停转码：只读状态，不入队不写库
     const out = [];
     for (const q of QUALITIES) {
       const exist = await vstore.get(row.shortCode, q).catch(() => null);
@@ -251,6 +257,7 @@ module.exports = function createTranscode(deps) {
   }
 
   async function pump() {
+    if (PAUSED) { lastWaitReason = 'paused-by-user'; return; }
     if (running || !queue.length) return;
     // 流式下载(WebTorrent)+转码同跑实测把 1GB 实例挤爆重启（2026-12-16）：
     // 有流式下载时转码排队等待，下载结束自动开始；普通下载时单线程 nice 可共存
@@ -446,6 +453,7 @@ module.exports = function createTranscode(deps) {
       await prisma.$executeRawUnsafe(
         "UPDATE file_variants SET status='queued', progress=0 WHERE status='running'").catch(() => {});
     }
+    if (PAUSED) { lastWaitReason = 'paused-by-user'; console.log('转码已按用户要求暂停（TRANSCODE_ENABLED=1 才恢复）'); return; }
     // 补生成已有视频（含 730MB 那集）：最近的视频分享入队，逐个慢慢转
     setTimeout(async () => {
       try {
@@ -462,7 +470,8 @@ module.exports = function createTranscode(deps) {
   return {
     QUALITIES, enqueueShare, variantsFor, init,
     getVariant: (code, q) => vstore.get(code, q),
-    health: () => ({ ffmpeg: !!ffmpegBin(), queued: queue.length, waitReason: running ? '' : lastWaitReason,
+    health: () => ({ ffmpeg: !!ffmpegBin(), paused: PAUSED, queued: queue.length,
+      waitReason: PAUSED ? 'paused-by-user' : (running ? '' : lastWaitReason),
       queueQualities: queue.map(j => j.quality), lastFailure,
       nextQuality: queue.length ? (queue.some(j => j.quality === 1080) ? 1080
         : queue.some(j => j.quality === 720) ? 720 : queue[0].quality) : null,

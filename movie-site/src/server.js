@@ -873,7 +873,7 @@ function pingAll(cb){
       });
     });
   }
-  one();one();one();
+  one();one(); // 限并发2：探针全回源华盛顿，播放优先不抢源站
 }
 // 兼容版状态：MKV/HEVC 原画手机浏览器解不了，兼容档没生成好时 /p/?q=1080 回 404，
 // 旧版把这种错误当线路掉线连环切线/重连，画面一直闪（2026-12-20）。
@@ -967,15 +967,32 @@ player.on('error',function(){
   }
   handleLineError();
 });
+function showManualLineError(){
+  // 手动锁定出错：明确提示+一键切到推荐线，不擅自抢锁定，也不无限自动重连死循环
+  var el=document.getElementById('playStatus'); if(!el)return;
+  var best=bestUntriedLine();
+  el.style.display='block'; el.innerHTML='';
+  var msg=document.createElement('div');
+  msg.textContent=LINES[lineIdx].name+' 出错，已停止自动重连（你手动锁定的线路不会被自动换走）。';
+  el.appendChild(msg);
+  if(best>=0){
+    var btn=document.createElement('button'); btn.type='button';
+    btn.textContent='一键切到 '+LINES[best].name;
+    btn.style.cssText='margin-top:10px;padding:10px 18px;border-radius:999px;border:1px solid #7dd3fc;background:#0ea5e9;color:#fff;font-size:15px;font-weight:700';
+    btn.onclick=function(){ playErrCount=0; lineErrorCount=0; setPlayStatus('');
+      manualSwitchLine(best,function(idx){ lineIdx=idx; renderLineBar(); applySrc(true); }); };
+    el.appendChild(btn);
+  }
+}
 function handleLineError(){
+  if(manualLine){ // 手动绝对锁定：只原线重连一次，仍出错就停下给一键切线
+    if(lineErrorCount>=2){ showManualLineError(); return; }
+    setLatBadgeStatus('当前线路出错，自动重连（已锁定不切换）…');
+    setTimeout(function(){applySrc(true);},3000);return;}
   if(playErrCount>4){ // 有上限：不再无限闪烁重试
     setPlayStatus('播放多次出错，已停止自动重试。可以换一条线路，或稍后再点播放。');
     return;
   }
-  if(manualLine){ // 手动绝对锁定：出错只原线重连+提示，永不自动切走；重连间隔拉开防闪
-    setLatBadgeStatus('当前线路出错，自动重连（已锁定不切换）…');
-    if(lineErrorCount===3)showLineToast('当前线路多次出错，已锁定不自动切换，可手动换线');
-    setTimeout(function(){applySrc(true);},3000);return;}
   if(!switchLine(bestUntriedLine(),'线路掉线，自动切到',true))
     setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');
 }
@@ -1009,10 +1026,10 @@ function startAutoPing(){
   }
   });
 }
-player.one('playing',function(){setTimeout(startAutoPing,8000);}); // 先让首屏缓冲站稳再测速，不抢带宽
-setTimeout(startAutoPing,12000); // 没自动播放也测，延迟图标尽快出来
+player.one('playing',function(){setTimeout(startAutoPing,20000);}); // 播放优先：缓冲站稳20秒再测速，探针不抢源站首字节
+setTimeout(startAutoPing,25000); // 没自动播放也测，但先让播放通道走稳
 setInterval(function(){if(document.hidden)return;pingLine();},60000); // 延迟自动监测：当前线路每60秒刷新
-setInterval(function(){if(document.hidden)return;pingAll(function(){});},180000); // 全线路延迟每3分钟刷新（探针很小、限并发3），播放中也不变灰
+setInterval(function(){if(document.hidden)return;pingAll(function(){});},300000); // 全线路延迟每3分钟刷新（探针很小、限并发3），播放中也不变灰
 // 播放器下方功能折叠+自动隐藏（用户 2026-12-18 23:16）：默认收起（记住手动展开），
 // 播放中无操作自动收起不挡画面，暂停/结束/点按画面自动展开；正在面板里操作
 // （点按/聚焦/拖滑杆）时不收，操作完再等一会儿收。开关与延迟徽章常驻可见。

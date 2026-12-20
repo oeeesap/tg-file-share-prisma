@@ -373,7 +373,7 @@ function pingAll(cb){
       });
     });
   }
-  one();one();one();
+  one();one(); // 限并发2：探针全回源华盛顿，播放优先不抢源站
 }
 function bestUntriedLine(){
   var cand=[];
@@ -417,7 +417,7 @@ function startAutoPing(){
 }
 setTimeout(startAutoPing,2500); // 先播不等测速
 setInterval(function(){if(document.hidden)return;pingLine();},30000);
-setInterval(function(){if(document.hidden)return;pingAll();},180000);
+setInterval(function(){if(document.hidden)return;pingAll();},300000);
 // 卡顿自救（同影视页）：waiting 累计，先重连，再切最快未试线，最后降档保流畅
 var stallCount=0,lastStallAt=0,playStartedAt=0;
 player.on('waiting',function(){
