@@ -7,7 +7,7 @@
 ## 这条线是什么
 - Firebase Studio（IDX）第四条下载线，试用定位（可丢弃工人），账号为 xielin1919 开头的小号
 - 工作区名 `mg`（该账号现有 Node 工作区；新建工作区已被 Firebase Studio 禁用，只能用现有工作区）
-- `WORKER_MODE=download-worker`、`WORKER_ID=idx`，同时下载 2 条（cap2；四线合计华盛顿1+新加坡2+美国VPS2+IDX2=7）
+- `WORKER_MODE=download-worker`、`WORKER_ID=idx`，同时下载 3 条（cap3，2026-12-20晚用户批准2→3；五线合计华盛顿1+新加坡2+美国VPS2+IDX3+idx路线-tw3=11）
 - 配置高、带宽大，实测下载明显快于其他线；稳定后可考虑 cap 提到 3–4（改代码 `WORKER_CAPS.idx` + IDX 工作区 `git pull` 重启预览）
 - 跑下载 worker + 转码（2026-12-20 用户批准转码搬 IDX 慢慢转：脚本设 TRANSCODE_WORKER=idx，单任务、下载满暂停 ffmpeg 让路、每 5 分钟扫账本入队；华盛顿保持暂停），不绑机器人 webhook（华盛顿主控绑）、不发完成通知（华盛顿统一发，防双发）
 - **数据不在本机**：分片在电报双频道、账本在云 Postgres，这条线只是工人，挂了不丢已下内容，任务租约过期后其他线接管、恢复后断点继续
@@ -121,7 +121,7 @@
 - 已验证在线 HTTP 200；预览地址变了就加新删旧（PyMonitor 无编辑入口），名称仍带邮箱头
 
 ### 恢复路径
-1. **进程挂/代码更新**：登录 xielin5533 账号 → 只进 `tw` 工作区（勿进 us）→ `cd ~/tw/tg-file-share-prisma && git pull` → 只重启 8081 预览 → 验证 `/health`：`workerId=idx-tw`、`cap=3`、active 领满 3、`transcode.paused=true`；源站 totalCap=10；`ss` 确认 8080 xray 原进程仍在
+1. **进程挂/代码更新**：登录 xielin5533 账号 → 只进 `tw` 工作区（勿进 us）→ `cd ~/tw/tg-file-share-prisma && git pull` → 只重启 8081 预览 → 验证 `/health`：`workerId=idx-tw`、`cap=3`、active 领满 3、`transcode.paused=true`；源站 totalCap=11；`ss` 确认 8080 xray 原进程仍在
 2. **配置丢失**：打开预览 `/setup` 重填生产连接串+管理密码同填保存，重启 8081 后按上验证
 3. **dev.nix 改动丢失**：按上节补 aria2/ffmpeg + 8081 previews，**不动 onStart**，重建环境后验证
 4. **磁盘满**：按上节查占用、经用户确认只删缓存（如 docker 缓存），保活/模拟器/其他项目不动

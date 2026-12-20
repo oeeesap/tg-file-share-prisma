@@ -1,5 +1,5 @@
 'use strict';
-// 台湾 IDX 下载线 idx-tw（2026-12-20）：cap3、总cap10、selector/徽章台湾国旗+idx路线-tw标签、
+// 台湾 IDX 下载线 idx-tw（2026-12-20）：cap3、总cap11、selector/徽章台湾国旗+idx路线-tw标签、
 // 脚本参数化 WORKER_ID/PORT8081、转码只 idx(1919) 不在 idx-tw 启用。
 const assert = require('assert');
 const fs = require('fs');
