@@ -575,12 +575,32 @@ document.getElementById('vwrap').addEventListener('pointerdown',function(e){
 player.on('pause',function(){document.body.classList.remove('is-playing');});
 function srcUrl(){var b=LINES[lineIdx].base;return b+'/p/'+CODE+(quality?'?q='+quality:'');}
 var switchingUntil=0;
+// 切线/切画质保进度（2026-12-20 用户报切外部线路重新播放）：
+// 出错后 currentTime 可能被浏览器清零，切前现取会拿到0从头播。
+// 持续记最后真实进度+播放意图，切后 loadedmetadata/canplay 双重 seek 回去。
+var lastPlayTime=0, intendPlaying=false;
+player.on('timeupdate',function(){var t=player.currentTime()||0;if(t>0)lastPlayTime=t;});
+player.on('playing',function(){intendPlaying=true;});
+player.on('pause',function(){if(Date.now()>switchingUntil&&!player.ended())intendPlaying=false;});
 function applySrc(keepTime){
-  var t=keepTime?player.currentTime():0, wasPlaying=!player.paused();
+  var cur=player.currentTime()||0;
+  var t=keepTime?(cur>1?cur:lastPlayTime):0;
+  var wasPlaying=!player.paused()||intendPlaying;
   if(keepTime)switchingUntil=Date.now()+8000; // 切线重载期不计卡顿，防连环误切
   var url=srcUrl();
   player.src({src:url,type:'video/mp4'});
-  player.one('loadedmetadata',function(){ if(t>1)player.currentTime(t); if(wasPlaying||keepTime)player.play().catch(function(){}); });
+  var restored=false;
+  function restore(){
+    if(restored)return;
+    try{
+      if(t>1&&Math.abs((player.currentTime()||0)-t)>1)player.currentTime(t);
+      if(wasPlaying||keepTime)player.play().catch(function(){});
+      if(t<=1||Math.abs((player.currentTime()||0)-t)<=2)restored=true;
+    }catch(e){}
+  }
+  player.one('loadedmetadata',restore);
+  player.one('canplay',restore);
+  setTimeout(restore,4000);
   document.getElementById('kmBtn').href='intent://'+url.replace(/^https?:\\/\\//,'')+'#Intent;scheme=https;package=com.kmplayer;type=video/*;end';
   document.getElementById('vlcBtn').href='vlc://'+url;
   pingLine();

@@ -2228,6 +2228,11 @@ app.get('/s/:code', async (req, res) => {
       };
       window.__syncExtPlayers=syncExt;
       let seq=0;
+      // 切线保进度：出错后 currentTime 可能清零，持续记最后真实进度+播放意图
+      window.__lastPlayTime=0;window.__intendPlaying=false;
+      el.addEventListener('timeupdate',()=>{if(el.currentTime>0)window.__lastPlayTime=el.currentTime;});
+      el.addEventListener('playing',()=>{window.__intendPlaying=true;});
+      el.addEventListener('pause',()=>{if(!el.ended)window.__intendPlaying=false;});
       const apply=(id,reload)=>{
         const b=bar.querySelector('[data-line="'+id+'"]');
         if(!b||b.disabled)return false;
@@ -2246,7 +2251,7 @@ app.get('/s/:code', async (req, res) => {
         syncExt();
         if(reload){
           warm(b.dataset.host,true);
-          const t=el.currentTime||0,wasPlaying=!el.paused&&!el.ended,rate=el.playbackRate;
+          const curT=el.currentTime||0,t=curT>1?curT:(window.__lastPlayTime||0),wasPlaying=(!el.paused&&!el.ended)||window.__intendPlaying,rate=el.playbackRate;
           const done=ok=>{
             if(mySeq!==seq)return;
             b.classList.remove('switching');
@@ -2298,7 +2303,7 @@ app.get('/s/:code', async (req, res) => {
       mark('');
       qbar.addEventListener('click',e=>{
         const b=e.target.closest('.qbtn');if(!b||b.disabled)return;
-        const q=b.dataset.q,t=player.currentTime||0,wasPlaying=!player.paused;
+        const q=b.dataset.q,curT=player.currentTime||0,t=curT>1?curT:(window.__lastPlayTime||0),wasPlaying=!player.paused||window.__intendPlaying;
         if(q===curQ&&player.src)return; // 同档位不重载
         window.__curQ=q;mark(q);
         if(window.__syncExtPlayers)window.__syncExtPlayers();
