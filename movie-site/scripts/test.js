@@ -68,7 +68,7 @@ for (const k of ['/vendor/video.min.js', '/vendor/video-js.min.css', 'videojs(',
   'nativeLockBtn', '🔒 小锁', 'lockAfterFs', 'lockAfterNativeExit'])
   assert(src.includes(k), 'server missing: ' + k);
 assert(!/postgres:\/\/[^\s"']+:[^\s"']+@/.test(src), 'no real db string in code');
-for (const k of ['bestUntriedLine', 'switchLine', 'lineScores', '缓冲慢，自动切到', '限并发1条顺序测', 'switchingUntil', '进度保留'])
+for (const k of ['bestUntriedLine', 'switchLine', 'lineScores', '缓冲慢，自动切到', '限并发3条测', 'switchingUntil', '进度保留'])
   assert(src.includes(k), 'stall line-switch missing: ' + k);
 // 手动点失效线先探活（2026-12-19 IDX 掉线）：不切过去再跳回、不打断播放，置灰+提示+2分钟重测
 for (const k of ['manualSwitchLine', 'probeLineOnce', 'markLineBad', 'scheduleBadRetest',

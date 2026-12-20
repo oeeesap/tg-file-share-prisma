@@ -176,7 +176,7 @@ function $(id){return document.getElementById(id);}
 var pingCache={};
 function flagHtml(l){return l.cc?'<img class="flagimg" src="https://flagcdn.com/w40/'+l.cc+'.png" alt="">':'<span>🌐</span>';}
 function latColor(ms){return ms==null?'#94a3b8':ms<=400?'#22c55e':ms<=800?'#f97316':'#ef4444';}
-function lineMs(l){var h=pingCache[l.name];if(!h||Date.now()-h.at>120000)return null;return h.ms;}
+function lineMs(l){var h=pingCache[l.name];if(!h||Date.now()-h.at>600000)return null;return h.ms;} // 保留上次已知延迟10分钟，一轮测不到不立刻变灰
 function lineBad(l){var h=pingCache[l.name];return !!(h&&h.bad&&Date.now()-h.at<120000);}
 
 // 手动点线先探活（用户 2026-12-19）：失效线（如 IDX 掉线）不切过去再跳回、不打断播放；
@@ -201,7 +201,7 @@ function noteLineFail(l){ // 宽容判定（2026-12-19 IDX误判）：一次失�
   var old=pingCache[l.name];
   if(old&&old.ms!=null)pingCache[l.name]={ms:old.ms,at:Date.now()};
   renderLineBar();}
-function phonePing(l,timeoutMs){ // 手机实测延迟：no-cors（IDX等外部线/ping不带CORS头，cors会被浏览器拦下误判，旧版即如此）
+function phonePingOnce(l,timeoutMs){ // 手机实测延迟：no-cors（IDX等外部线/ping不带CORS头，cors会被浏览器拦下误判）
   return new Promise(function(resolve){
     var t0=performance.now(),done=false;
     var ctl=(typeof AbortController!=='undefined')?new AbortController():null;
@@ -212,6 +212,24 @@ function phonePing(l,timeoutMs){ // 手机实测延迟：no-cors（IDX等外部�
       .catch(function(){finish(null);});
     }catch(e){finish(null);}
   });}
+function phonePing(l,timeoutMs){ // 精准延迟：预热建连（TLS/DNS不计，慢线冷启动给足8秒）后连测2次取较小值
+  var warmTimeout=Math.max(timeoutMs||8000,8000);
+  return phonePingOnce(l,warmTimeout).then(function(warm){
+    if(warm==null)return phonePingOnce(l,warmTimeout).then(function(w2){return w2==null?null:phonePingSamples(l);});
+    return phonePingSamples(l);
+  });
+}
+function phonePingSamples(l){
+  var samples=[];
+  function next(n){
+    if(n>=2)return samples.length?Math.min.apply(null,samples):null;
+    return phonePingOnce(l,6000).then(function(ms){
+      if(ms!=null)samples.push(ms);
+      return new Promise(function(res){setTimeout(res,60);}).then(function(){return next(n+1);});
+    });
+  }
+  return next(0);
+}
 function serverProbe(l,path,timeoutMs){ // 真实路径探活走本站服务端（无CORS问题，能看状态码分辨503网关页）
   return new Promise(function(resolve){
     var t0=performance.now(),done=false;
@@ -261,7 +279,7 @@ function manualSwitchLine(i,doSwitch){
   showLineToast('已切换到 '+l.name);
   probeLineRetry(l).then(function(r){
     if(r.ok){noteLineOk(l,null);return;}
-    return phonePing(l,4000).then(function(ms){
+    return phonePing(l,8000).then(function(ms){
       if(ms!=null)noteLineOk(l,ms);
       else showLineToast(l.name+' 探活未通过，已按你的选择保留');
     });
@@ -304,7 +322,7 @@ function pingLine(){
   var name=LINES[lineIdx].name,seq=++pingLine.seq,hit=pingCache[name];
   if(hit&&Date.now()-hit.at<15000){renderLineBar();return;}
   setLatBadgeStatus(name+' 测速中…'); // 切线立即显示测速中，不留旧线延迟（徽章竞态修复）
-  phonePing(LINES[lineIdx],4000).then(function(ms){
+  phonePing(LINES[lineIdx],8000).then(function(ms){
     if(seq!==pingLine.seq)return;
     if(ms!=null)noteLineOk(LINES[lineIdx],ms);else noteLineFail(LINES[lineIdx]);
   });
@@ -325,27 +343,37 @@ setInterval(function(){if(!document.hidden)pingLine();},30000);
 // 卡顿自救：重连→切最快未试线→降档（hls 自动码率下限），HD优先不擅自降720除非自救。
 var lineScores={},triedLines={},lastSwitchAt=0,manualLine=false;
 try{manualLine=localStorage.getItem('movie-line-manual')==='1';}catch(e){}
+var pingAllRunning=false;
 function pingAll(cb){
-  // 限并发1条顺序测+间隔（旧版只测当前线；新版全线测速不能把IDX等小代理冲垮）：
-  // 手机no-cors测真实延迟，服务端探/ping状态码分辨503；失败宽容计数，连续3次才标失效不清延迟
+  // 限并发3条测（顺序测13条要近1分钟，测完前面的已过期变灰）；手机no-cors测真实延迟，
+  // 服务端探/ping状态码分辨502；手机测不到但服务端通=线活着，保留旧延迟不计数失败；
+  // 连续3次才标失效（双探针都失败），不清延迟。
+  if(pingAllRunning){if(cb)cb(LINES.map(function(l){return {name:l.name,ms:lineMs(l)};}));return;}
   var results=LINES.map(function(l){return {name:l.name,ms:null};}), done=0, next=0;
   if(!LINES.length)return cb&&cb(results);
+  pingAllRunning=true;
   function one(){
     if(next>=LINES.length)return;
     var i=next++, l=LINES[i];
-    function fin(){ if(++done===LINES.length){if(cb)cb(results);} else setTimeout(one,200); }
-    phonePing(l,4000).then(function(ms){
-      if(ms==null){noteLineFail(l);fin();return;}
-      serverProbe(l,'/ping',5000).then(function(r){
+    function fin(){ if(++done===LINES.length){pingAllRunning=false;if(cb)cb(results);} else one(); }
+    phonePing(l,8000).then(function(ms){
+      if(ms==null){
+        serverProbe(l,'/ping',9000).then(function(r){
+          if(r.ok){results[i].ms=lineMs(l);noteLineOk(l,null);}
+          else noteLineFail(l);
+          fin();});
+        return;
+      }
+      serverProbe(l,'/ping',9000).then(function(r){
         if(r.ok){results[i].ms=ms;lineScores[i]=ms;noteLineOk(l,ms);fin();return;}
-        setTimeout(function(){serverProbe(l,'/ping',5000).then(function(r2){
+        setTimeout(function(){serverProbe(l,'/ping',9000).then(function(r2){
           if(r2.ok){results[i].ms=ms;lineScores[i]=ms;noteLineOk(l,ms);}
           else noteLineFail(l);
           fin();});},600);
       });
     });
   }
-  one();
+  one();one();one();
 }
 function bestUntriedLine(){
   var cand=[];
@@ -382,14 +410,14 @@ function startAutoPing(){
     results.forEach(function(r,i){if(r.ms!==null&&r.ms<bestMs){bestMs=r.ms;best=i;}});
     var cur=results[lineIdx]&&results[lineIdx].ms;
     // 当前线失效或明显更慢、且没手动选过、刚开播/未播才自动切，不中途打断
-    if(!manualLine&&best!==lineIdx&&(cur===null||bestMs<cur*0.7)&&(!current||Date.now()-playStartedAt<30000)){
+    if(!manualLine&&best!==lineIdx&&bestMs<800&&(lineBad(LINES[lineIdx])||(cur!==null&&cur>800&&bestMs<cur*0.5))&&(!current||Date.now()-playStartedAt<30000)){
       switchLine(best,'自动选最快线路');
     }else prewarmLine(bestUntriedLine());
   });
 }
 setTimeout(startAutoPing,2500); // 先播不等测速
 setInterval(function(){if(document.hidden)return;pingLine();},30000);
-setInterval(function(){if(document.hidden||(current&&!player.paused()))return;pingAll();},120000);
+setInterval(function(){if(document.hidden)return;pingAll();},180000);
 // 卡顿自救（同影视页）：waiting 累计，先重连，再切最快未试线，最后降档保流畅
 var stallCount=0,lastStallAt=0,playStartedAt=0;
 player.on('waiting',function(){

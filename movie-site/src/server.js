@@ -594,7 +594,7 @@ function pingLine(){
   var hit=pingCache[name];
   if(hit&&Date.now()-hit.at<15000){renderLineBar();return;}
   setLatBadgeStatus(name+' 测速中…'); // 切线立即显示测速中，不留旧线延迟（徽章竞态修复）
-  phonePing(LINES[lineIdx],4000).then(function(ms){
+  phonePing(LINES[lineIdx],8000).then(function(ms){
     if(seq!==pingLine.seq)return;
     if(ms!=null)noteLineOk(LINES[lineIdx],ms); else noteLineFail(LINES[lineIdx]);
   });
@@ -606,7 +606,7 @@ var lineBar=document.getElementById('lineScroll');
 function escH(t){return String(t==null?'':t).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 function flagHtml(l){return l.cc?'<img class="flagimg" src="https://flagcdn.com/w40/'+l.cc+'.png" alt="">':'<span>🌐</span>';}
 function latColor(ms){return ms==null?'#94a3b8':ms<=400?'#22c55e':ms<=800?'#f97316':'#ef4444';}
-function lineMs(l){var h=pingCache[l.name];if(!h||Date.now()-h.at>120000)return null;return h.ms;}
+function lineMs(l){var h=pingCache[l.name];if(!h||Date.now()-h.at>600000)return null;return h.ms;} // 保留上次已知延迟10分钟，一轮测不到不立刻变灰
 function lineBad(l){var h=pingCache[l.name];return !!(h&&h.bad&&Date.now()-h.at<120000);}
 
 // 手动点线先探活（用户 2026-12-19）：失效线（如 IDX 掉线）不切过去再跳回、不打断播放；
@@ -640,23 +640,23 @@ function phonePingOnce(l,timeoutMs){
       .catch(function(){finish(null);});
     }catch(e){finish(null);}
   });}
-function phonePing(l,timeoutMs){ // 精准延迟：先预热建连（TLS/DNS 不算进延迟），再连测 3 次取中位数
-  return phonePingOnce(l,timeoutMs).then(function(warm){
-    if(warm==null)return null;
-    var samples=[];
-    function next(n){
-      if(n>=3){
-        if(!samples.length)return null;
-        samples.sort(function(a,b){return a-b;});
-        return samples[Math.floor(samples.length/2)]; // 中位数，抗抖动尖峰
-      }
-      return phonePingOnce(l,timeoutMs).then(function(ms){
-        if(ms!=null)samples.push(ms);
-        return new Promise(function(res){setTimeout(res,60);}).then(function(){return next(n+1);});
-      });
-    }
-    return next(0);
+function phonePing(l,timeoutMs){ // 精准延迟：预热建连（TLS/DNS不计，慢线冷启动给足8秒）后连测2次取较小值
+  var warmTimeout=Math.max(timeoutMs||8000,8000);
+  return phonePingOnce(l,warmTimeout).then(function(warm){
+    if(warm==null)return phonePingOnce(l,warmTimeout).then(function(w2){return w2==null?null:phonePingSamples(l);});
+    return phonePingSamples(l);
   });
+}
+function phonePingSamples(l){
+  var samples=[];
+  function next(n){
+    if(n>=2)return samples.length?Math.min.apply(null,samples):null;
+    return phonePingOnce(l,6000).then(function(ms){
+      if(ms!=null)samples.push(ms);
+      return new Promise(function(res){setTimeout(res,60);}).then(function(){return next(n+1);});
+    });
+  }
+  return next(0);
 }
 function serverProbe(l,path,timeoutMs){ // 真实路径探活走本站服务端（无CORS问题，能看状态码分辨503网关页）
   return new Promise(function(resolve){
@@ -707,7 +707,7 @@ function manualSwitchLine(i,doSwitch){
   showLineToast('已切换到 '+l.name);
   probeLineRetry(l).then(function(r){
     if(r.ok){noteLineOk(l,null);return;}
-    return phonePing(l,4000).then(function(ms){
+    return phonePing(l,8000).then(function(ms){
       if(ms!=null)noteLineOk(l,ms);
       else showLineToast(l.name+' 探活未通过，已按你的选择保留');
     });
@@ -843,27 +843,37 @@ player.on('timeupdate',function(){ var n=Date.now(); if(n-lastProgSave<5000)retu
 player.on('pause',saveProg); player.on('ended',saveProg);
 // 自动选线：没手动选过就真实 ping 全部线路选最快；掉线（播放错误）自动切下一条
 var manualLine=false; try{manualLine=localStorage.getItem('movie-line-manual')==='1';}catch(e){}
+var pingAllRunning=false;
 function pingAll(cb){
-  // 限并发1条顺序测+间隔（旧版只测当前线；新版全线测速不能把IDX等小代理冲垮）：
-  // 手机no-cors测真实延迟，服务端探/ping状态码分辨503；失败宽容计数，连续3次才标失效不清延迟
+  // 限并发3条测（顺序测13条要近1分钟，测完前面的已过期变灰）；手机no-cors测真实延迟，
+  // 服务端探/ping状态码分辨502；手机测不到但服务端通=线活着，保留旧延迟不计数失败；
+  // 连续3次才标失效（双探针都失败），不清延迟。
+  if(pingAllRunning){if(cb)cb(LINES.map(function(l){return {name:l.name,ms:lineMs(l)};}));return;}
   var results=LINES.map(function(l){return {name:l.name,ms:null};}), done=0, next=0;
   if(!LINES.length)return cb&&cb(results);
+  pingAllRunning=true;
   function one(){
     if(next>=LINES.length)return;
     var i=next++, l=LINES[i];
-    function fin(){ if(++done===LINES.length){if(cb)cb(results);} else setTimeout(one,200); }
-    phonePing(l,4000).then(function(ms){
-      if(ms==null){noteLineFail(l);fin();return;}
-      serverProbe(l,'/ping',5000).then(function(r){
+    function fin(){ if(++done===LINES.length){pingAllRunning=false;if(cb)cb(results);} else one(); }
+    phonePing(l,8000).then(function(ms){
+      if(ms==null){
+        serverProbe(l,'/ping',9000).then(function(r){
+          if(r.ok){results[i].ms=lineMs(l);noteLineOk(l,null);}
+          else noteLineFail(l);
+          fin();});
+        return;
+      }
+      serverProbe(l,'/ping',9000).then(function(r){
         if(r.ok){results[i].ms=ms;lineScores[i]=ms;noteLineOk(l,ms);fin();return;}
-        setTimeout(function(){serverProbe(l,'/ping',5000).then(function(r2){
+        setTimeout(function(){serverProbe(l,'/ping',9000).then(function(r2){
           if(r2.ok){results[i].ms=ms;lineScores[i]=ms;noteLineOk(l,ms);}
           else noteLineFail(l);
           fin();});},600);
       });
     });
   }
-  one();
+  one();one();one();
 }
 // 兼容版状态：MKV/HEVC 原画手机浏览器解不了，兼容档没生成好时 /p/?q=1080 回 404，
 // 旧版把这种错误当线路掉线连环切线/重连，画面一直闪（2026-12-20）。
@@ -993,8 +1003,8 @@ function startAutoPing(){
   results.forEach(function(r,i){ if(r.ms!==null&&r.ms<bestMs&&!lineOverCap(i)){bestMs=r.ms;best=i;} });
   // 迟滞：已顺畅开播就不中途切线；只有当前线测不到/很慢且候选快一倍以上才切
   var cur=results[lineIdx]&&results[lineIdx].ms;
-  if(!manualLine&&best!==lineIdx&&player.currentTime()<15
-    &&(cur===null||(cur>800&&bestMs<cur*0.5))){
+  if(!manualLine&&best!==lineIdx&&player.currentTime()<15&&bestMs<800
+    &&(lineBad(LINES[lineIdx])||(cur!==null&&cur>800&&bestMs<cur*0.5))){
     switchLine(best,'自动选最快线路');
   }
   });
@@ -1002,7 +1012,7 @@ function startAutoPing(){
 player.one('playing',function(){setTimeout(startAutoPing,8000);}); // 先让首屏缓冲站稳再测速，不抢带宽
 setTimeout(startAutoPing,12000); // 没自动播放也测，延迟图标尽快出来
 setInterval(function(){if(document.hidden)return;pingLine();},60000); // 延迟自动监测：当前线路每60秒刷新
-setInterval(function(){if(document.hidden||!player.paused())return;pingAll(function(){});},120000); // 全线路测速只在暂停时跑，不跟播放抢带宽
+setInterval(function(){if(document.hidden)return;pingAll(function(){});},180000); // 全线路延迟每3分钟刷新（探针很小、限并发3），播放中也不变灰
 // 播放器下方功能折叠+自动隐藏（用户 2026-12-18 23:16）：默认收起（记住手动展开），
 // 播放中无操作自动收起不挡画面，暂停/结束/点按画面自动展开；正在面板里操作
 // （点按/聚焦/拖滑杆）时不收，操作完再等一会儿收。开关与延迟徽章常驻可见。
@@ -1477,7 +1487,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const r = await fetch(line.base + probePath, {
           headers: range ? { Range: 'bytes=0-1023' } : {},
-          signal: AbortSignal.timeout(6000), redirect: 'follow',
+          signal: AbortSignal.timeout(8000), redirect: 'follow',
         });
         const ct = String(r.headers.get('content-type') || '').toLowerCase();
         const ok = (r.status === 200 || r.status === 206) && !ct.includes('text/html')
