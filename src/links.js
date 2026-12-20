@@ -17,15 +17,19 @@ function isOwnShareLink(link, ownHosts = []) {
   return !!(m && ownHosts.some(h => h && m[1].toLowerCase() === String(h).toLowerCase()));
 }
 
-// 判断 pos 处的 scheme 是不是上一个 http/ftp 地址查询参数里嵌套的地址
+// 判断 pos 处的 scheme 是不是上一个地址参数里嵌套的地址
+// 典型：magnet:?xt=...&tr=http://tracker/announce&tr=https://tracker2/announce
+// tr= 的值本身是 http 地址，绝不能切出来当独立任务（曾入队大量 announce 碎片），
+// magnet 本体也不能在 &tr= 处被截断丢 tracker。同理 http 的 ?redirect=https://…
 function isNestedInQuery(text, pos) {
-  const before = text.slice(Math.max(0, pos - 80), pos);
-  // ?url= / &redirect= / =https%3A 这类：紧挨 scheme 前是 = 且同一 token 内有 ? 或 &
-  if (!/=$/.test(before)) return false;
-  const tokenStart = Math.max(before.lastIndexOf(' '), before.lastIndexOf('\n'),
-    before.lastIndexOf('\t'), before.lastIndexOf('\r'));
-  const token = before.slice(tokenStart + 1);
-  return /^(https?|ftp):\/\//i.test(token) && /[?&]/.test(token);
+  // 紧挨 scheme 前必须是参数赋值号 =（&tr= / ?url= / &redirect=）
+  if (text[pos - 1] !== '=') return false;
+  // 同一 token（上一个空白到 pos）须以已知 scheme 开头且带参数分隔
+  let tokenStart = pos - 1;
+  while (tokenStart > 0 && !/\s/.test(text[tokenStart - 1])) tokenStart--;
+  const token = text.slice(tokenStart, pos);
+  return /^(ed2k:\/\/|magnet:\?|thunder:\/\/|qqdl:\/\/|flashget:\/\/|https?:\/\/|ftp:\/\/)/i.test(token)
+    && /[?&]/.test(token);
 }
 
 function extractDownloadLinksDetailed(text, opts = {}) {

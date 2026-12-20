@@ -94,6 +94,10 @@ function parseLink(raw, depth = 0) {
         size: null, hash: videoSite.videoHash(link) };
     }
     const name = safeDecode(path.basename(u.pathname)) || u.hostname;
+    // 防御：magnet 的 &tr= tracker 碎片（…/announce、…/announce&tr=…）永不入队
+    if (/^announce(\.php)?$/i.test(name.split('&')[0])
+      && (/[?&]tr=|&tr=/.test(link) || /tracker/i.test(u.hostname) || /^\/announce(\.php)?$/i.test(u.pathname)))
+      throw new Error('这是磁力地址里的 tracker 参数，不是下载地址，已忽略');
     return { kind: 'http', url: link, name, size: null, hash: null };
   }
   if (/^ftp:\/\//i.test(link)) {

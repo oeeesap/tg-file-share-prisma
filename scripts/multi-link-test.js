@@ -32,6 +32,16 @@ assert.deepStrictEqual(extractDownloadLinks(`${thunder} qqdl://QUFB flashget://Q
 // http 查询参数嵌套地址不误拆
 assert.deepStrictEqual(extractDownloadLinks('https://example.com/go?redirect=https://other.example/a.mp4'),
   ['https://example.com/go?redirect=https://other.example/a.mp4']);
+// magnet 带多个 &tr= tracker（http/https/udp 混合）：完整一条，碎片永不切出
+const magTr = n => `magnet:?xt=urn:btih:${String(n).repeat(40).slice(0, 40)}&dn=S02E0${n}.mp4`
+  + '&tr=http://tracker.example.com:6969/announce&tr=udp://tracker2.example.com:1337/announce'
+  + '&tr=https://tracker3.example.com/announce';
+assert.deepStrictEqual(extractDownloadLinks(magTr(9)), [magTr(9)]);
+assert.deepStrictEqual(extractDownloadLinks([magTr(9), magTr(8), magTr(7)].join('\n')),
+  [magTr(9), magTr(8), magTr(7)]);
+assert.deepStrictEqual(extractDownloadLinks(magTr(9) + magTr(8)), [magTr(9), magTr(8)]);
+assert.ok(!extractDownloadLinks(magTr(9)).some(l => /announce/.test(l) && !l.startsWith('magnet:')),
+  'announce 碎片不能单独成任务');
 // 自家地址只跳过该条
 const det = extractDownloadLinksDetailed(`https://own.example/p/CODE ${ed('A.mp4', 1)} https://own.example/s/CODE2`,
   { ownHosts: ['own.example'] });
@@ -96,6 +106,19 @@ assert.strictEqual(extractDownloadLinks(many).length, 200);
   const again10 = await offline.createTasks(ten, null, null, {});
   assert.strictEqual(again10.summary.duplicate, 10, JSON.stringify(again10.summary));
   assert.strictEqual((await offline.listTasks()).filter(t => /^TEN\d\.mp4$/.test(t.name)).length, 10);
+  // 带 tr 的 magnet 批量：完整入队、批内重复剔除、无 announce 碎片任务
+  const trBatch = await offline.createTasks([magTr(9), magTr(8), magTr(9)].join('\n'), null, null, {});
+  assert.strictEqual(trBatch.total, 3, JSON.stringify(trBatch.summary));
+  assert.strictEqual(trBatch.summary.duplicate, 1, JSON.stringify(trBatch.summary));
+  assert.strictEqual(trBatch.summary.started + trBatch.summary.queued, 2, JSON.stringify(trBatch.summary));
+  const trNames = (await taskStore.list(100)).map(t => t.name);
+  assert.ok(!trNames.some(n => /^announce/.test(n)), '不能有 announce 碎片任务: ' + trNames.join(','));
+  // 再扔同样带 tr 的 magnet：与队列重复全剔除
+  const trAgain = await offline.createTasks(magTr(9) + '\n' + magTr(8), null, null, {});
+  assert.strictEqual(trAgain.summary.duplicate, 2, JSON.stringify(trAgain.summary));
+  // tracker 碎片单独扔也被拒
+  assert.throws(() => offline.parseLink('http://tracker.example.com:6969/announce&tr=udp://x:1/announce'),
+    /tracker/);
 
   // 接线断言：四入口都走批量
   const src = fs.readFileSync(require('path').join(__dirname, '../src/server.js'), 'utf8');
