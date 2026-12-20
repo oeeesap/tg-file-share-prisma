@@ -1306,7 +1306,7 @@ small{color:#9db8d6}
 .pbar.done{border:1px solid rgba(74,222,128,.5)}
 .plabel{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;font-weight:700}
 .plabel.downloading,.plabel.uploading{color:#7dd3fc}.plabel.queued{color:#c4b5fd}.plabel.paused{color:#a8b8cc}
-.plabel.failed,.plabel.cancelled{color:#fca5a5}.plabel.done{color:#86efac}.speedkb{color:#fff;background:rgba(2,132,199,.55);border:1px solid rgba(125,211,252,.8);border-radius:999px;padding:1px 8px;white-space:nowrap}
+.plabel.failed,.plabel.cancelled{color:#fca5a5}.plabel.done{color:#86efac}.totalspeed{display:inline-flex;align-items:center;gap:6px;color:#fff;background:linear-gradient(135deg,rgba(124,58,237,.85),rgba(168,85,247,.7));border:1px solid rgba(216,180,254,.95);border-radius:999px;padding:8px 14px;font-weight:800;white-space:nowrap;box-shadow:0 0 14px rgba(168,85,247,.5)}.totalspeed small{font-weight:600;opacity:.85}.speedkb{color:#fff;background:rgba(2,132,199,.55);border:1px solid rgba(125,211,252,.8);border-radius:999px;padding:1px 8px;white-space:nowrap}
 @media(max-width:560px){.pbar{min-width:120px}.plabel{font-size:12.5px}.stbadge{font-size:11.5px;padding:2px 9px}}
 video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background:#000;margin:10px 0;border:1px solid rgba(140,190,255,.25)}
 .btnrow{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.btnrow .btn,.btnrow button{padding:9px 15px;min-height:40px;font-size:14px}
@@ -1603,6 +1603,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
     <button id="resumeAllBtn" type="button">▶️ 一键全部下载</button>
     <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停后自动入队</button>
+    <span class="totalspeed" id="totalSpeed" title="全部下载中任务实时速度合计">⚡ 总速度 0 KB/s</span>
     <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。三线同时下5个（华盛顿1/新加坡2/美国VPS2），其余紫色排队。</small></div>
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
@@ -1658,6 +1659,11 @@ app.get('/', requireAuthPage, async (req, res) => {
         +'</small></div><a class="btn" href="/d/'+x.code+'">下载</a></div>').join('')
         ||'<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
       }catch{}}
+    const fmtTotalSpeed=n=>{n=Math.max(0,Math.round(Number(n)||0));
+      return '⚡ 总速度 '+n.toLocaleString()+' KB/s'+(n>=1024?' ('+(n/1024).toFixed(1)+' MB/s)':'');};
+    async function loadTotalSpeed(){if(document.hidden)return;
+      try{const r=await fetch('/api/offline/total-speed');const j=await r.json().catch(()=>null);
+        if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);}catch{}}
     async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>null);
       if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
       otaskerr.innerHTML='';
@@ -1695,6 +1701,7 @@ app.get('/', requireAuthPage, async (req, res) => {
         sortedTasks.filter(t=>t.status==='queued')
           .sort((a,b)=>qRank(a)-qRank(b)||qTime(a)-qTime(b)||String(a.id).localeCompare(String(b.id)))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
+      if($('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(sortedTasks.filter(t=>['downloading','uploading'].includes(t.status)).reduce((a,t)=>a+(Number(t.speedKBs)||0),0));
       const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx'?'IDX线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
@@ -1827,7 +1834,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       oout.textContent=j.ok?(j.alreadyDone?('✅ 这个种子已经下载完成了，不重复下载：'+j.task.name):j.duplicate?('ℹ️ 这个种子已经在下载了：'+j.task.name):('✅ 已开始离线下载种子：'+j.task.name+'，看下面任务列表进度')):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));}
       catch(err){oout.textContent='❌ 提交失败：'+err.message}
       loadTasks();};
-    loadTasks();setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 主控低频：面板30秒刷新，后台标签不刷
+    loadTasks();loadTotalSpeed();setInterval(loadTotalSpeed,1000);setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 主控低频：面板30秒刷新，后台标签不刷
     loadRecent();setInterval(()=>{if(!document.hidden)loadRecent();},60000); // 最近分享60秒刷新
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
     const qLink=new URLSearchParams(location.search).get('link');
@@ -1931,6 +1938,17 @@ app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent')
     res.json({ ok: true, duplicate: !!duplicate, alreadyDone: !!alreadyDone,
       task: { id: task.id, name: task.name, kind: task.kind, status: task.status, shareCode: task.shareCode || '' } });
   } catch (e) { res.status(400).json({ error: e.message }); }
+});
+// 总速度轻量口：每秒刷新只查一行聚合（900ms 缓存护主控），不拉任务列表/账本大字段。
+let totalSpeedCache = { at: 0, body: null };
+app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
+  if (totalSpeedCache.body && Date.now() - totalSpeedCache.at < 900)
+    return res.json(totalSpeedCache.body);
+  const r = await offline.totalSpeed().catch(() => null);
+  const body = r ? { ok: true, totalKBs: r.totalKBs, active: r.active }
+    : { ok: false, totalKBs: 0, active: 0 };
+  if (r) totalSpeedCache = { at: Date.now(), body };
+  res.json(body);
 });
 app.get('/api/offline', requireAuthApi, async (req, res) => {
   const tasks = await offline.listTasks().catch(() => []);

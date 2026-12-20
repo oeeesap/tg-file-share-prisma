@@ -775,6 +775,22 @@ module.exports = function createOffline(deps) {
       for (const t of memTasks.values()) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
       return { byStatus, last: null };
     },
+    // 总速度：只汇总下载/转存中且 90 秒内有更新的任务 speed_kbs（真实落库速度），一行聚合不拉任务列表。
+    async totalSpeed() {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT COALESCE(SUM(speed_kbs),0)::float AS total, COUNT(*)::int AS n
+           FROM offline_tasks WHERE status IN ('downloading','uploading')
+             AND updated_at > NOW() - INTERVAL '90 seconds'`).catch(() => null);
+        if (!rows || !rows.length) return null;
+        return { totalKBs: Math.round(Number(rows[0].total) || 0), active: Number(rows[0].n) || 0 };
+      }
+      let total = 0, n = 0;
+      for (const t of memTasks.values())
+        if (['downloading','uploading'].includes(t.status)) { total += Number(t.speedKbs) || 0; n++; }
+      return { totalKBs: Math.round(total), active: n };
+    },
     async get(id) {
       const prisma = getPrisma();
       if (prisma) {
@@ -4319,6 +4335,7 @@ module.exports = function createOffline(deps) {
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
     cleanupTrackerFragments, isTrackerFragment,
     taskCounts: () => taskStore.counts(),
+    totalSpeed: () => taskStore.totalSpeed(),
     health: () => ({ workerId: WORKER_ID, workerMode: WORKER_MODE, downloadWorkerRoute: routeOf(), ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate),
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
