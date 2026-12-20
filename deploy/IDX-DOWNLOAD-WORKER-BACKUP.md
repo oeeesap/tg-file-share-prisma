@@ -9,7 +9,7 @@
 - 工作区名 `mg`（该账号现有 Node 工作区；新建工作区已被 Firebase Studio 禁用，只能用现有工作区）
 - `WORKER_MODE=download-worker`、`WORKER_ID=idx`，同时下载 2 条（cap2；四线合计华盛顿1+新加坡2+美国VPS2+IDX2=7）
 - 配置高、带宽大，实测下载明显快于其他线；稳定后可考虑 cap 提到 3–4（改代码 `WORKER_CAPS.idx` + IDX 工作区 `git pull` 重启预览）
-- 只跑下载 worker，不绑机器人 webhook（华盛顿主控绑）、不转码、不发完成通知（华盛顿统一发，防双发）
+- 跑下载 worker + 转码（2026-12-20 用户批准转码搬 IDX 慢慢转：脚本设 TRANSCODE_WORKER=idx，单任务、下载满暂停 ffmpeg 让路、每 5 分钟扫账本入队；华盛顿保持暂停），不绑机器人 webhook（华盛顿主控绑）、不发完成通知（华盛顿统一发，防双发）
 - **数据不在本机**：分片在电报双频道、账本在云 Postgres，这条线只是工人，挂了不丢已下内容，任务租约过期后其他线接管、恢复后断点继续
 - **掉线保活由用户自己安排**（与原有保活同一套），Muse 不负责唤醒/保活这条线
 
@@ -24,7 +24,7 @@
 |---|---|---|
 | 账号 | xielin1919 开头小号 | 记事本登记全称；登录前先确认账号，别串号；密码走安全卡/已保存登录，**永不进仓库/聊天/记事本** |
 | 工作区 | `mg`（Node 工作区） | 本文 + 记事本；换账号时在新账号现有工作区重建（新建已被禁用） |
-| `.idx/dev.nix` 改动 | 工作区内 | 见下节：packages 加 `pkgs.aria2`、previews 加 web 预览指向 8081；改前备份原文件（如 `/tmp/dev.nix.bak`），**保留原有包和 onStart/xray 配置不动** |
+| `.idx/dev.nix` 改动 | 工作区内 | 见下节：packages 加 `pkgs.aria2`（建议再加 `pkgs.ffmpeg` 供转码，缺了程序会下载静态包兜底）、previews 加 web 预览指向 8081；改前备份原文件（如 `/tmp/dev.nix.bak`），**保留原有包和 onStart/xray 配置不动** |
 | 代码 | GitHub `oeeesap/tg-file-share-prisma` main | 工作区内 `git clone` / `git pull` 拉取；记下当时 commit 短哈希便于对齐四线 |
 | 启动脚本 | 仓库 `deploy/idx-download-worker.sh` | 在 GitHub，恢复时直接用；密钥不进脚本 |
 | 配置（密钥类） | 工作区 `.idx-worker-data/` | 值只存在工作区与管理员手里；恢复时在 /setup 重填，**永不进仓库** |
@@ -42,7 +42,7 @@
 脚本已设：`WORKER_MODE=download-worker`、`WORKER_ID=idx`、`PORT=8081`、`DATA_DIR=<工作区>/.idx-worker-data`、`RESTART_ON_SETUP=1`
 /setup 填：生产账本连接串、`ADMIN_PASSWORD`（管理密码）
 一般不填：`BOT_TOKEN` / `BOT_TOKEN_2`（worker 不绑 webhook，完成通知华盛顿统一发）
-不要设：`TRANSCODE_ENABLED=1`（转码暂停中，用户决定恢复前不设）、`STANDBY`（那是源站备用机用的）
+转码：脚本已设 `TRANSCODE_WORKER=idx`（只 IDX 转）；不要在华盛顿设 `TRANSCODE_ENABLED=1`（主控保持暂停）、`STANDBY`（那是源站备用机用的）
 
 ## 监控状态码（200-399，不要改成仅 302）
 - 预览地址需带对应账号的 `authuser` 参数，未登录访问会 302 跳 Google 登录
@@ -76,5 +76,5 @@
 ## 日常自愈（已内置）
 - 启动脚本内 node 崩溃原地 5 秒重启；/setup 保存后退出码 42 自动重启生效
 - 任务租约过期后其他线接管，本线恢复后自动重新领任务，已转存分片保留、断点续传
-- 主控低频规则同样适用：后台轮询已降频，播放/下载优先，转码保持暂停
+- 主控低频规则同样适用：后台轮询已降频，播放/下载优先，转码在 IDX 慢慢转、下载满自动暂停让路
 - 所有数据不能随便清除：`.idx-worker-data/` 里的配置和计数不要随手删，清理先经用户同意

@@ -97,9 +97,14 @@ module.exports = function createTranscode(deps) {
   const memVariants = new Map(); // 无 Prisma 时的兜底（本地测试）
   // 用户 2026-12-20 明确决定：先把转码停了，恢复等用户再说。
   // 转码与流式下载+播放同挤 1vCPU/1GB 华盛顿，实例约每 100 秒被挤死重启，
-  // 外部线路全部回源失败。默认暂停（不删已生成档位、不清队列状态），
-  // 只有显式设 TRANSCODE_ENABLED=1 才恢复，不自动重启转码。
-  const PAUSED = process.env.TRANSCODE_ENABLED !== '1';
+  // 外部线路全部回源失败。默认暂停（不删已生成档位、不清队列状态）。
+  // 2026-12-20 晚用户批准把转码搬到 IDX 慢慢转：只有设了
+  // TRANSCODE_WORKER=<本线WORKER_ID> 的线（IDX 脚本设 idx）才跑转码，
+  // 华盛顿不设 TRANSCODE_ENABLED 保持暂停；单任务、nice19、下载满时暂停 ffmpeg。
+  const WORKER_ID = deps.workerId || 'was';
+  const TRANSCODE_WORKER = String(process.env.TRANSCODE_WORKER || '');
+  const IS_TC_WORKER = !!TRANSCODE_WORKER && TRANSCODE_WORKER === WORKER_ID;
+  const PAUSED = !(process.env.TRANSCODE_ENABLED === '1' || IS_TC_WORKER);
   const queue = []; // {code, quality}
   const queuedKeys = new Set();
   let running = null; // {code, quality, progress, startedAt}
@@ -115,21 +120,26 @@ module.exports = function createTranscode(deps) {
   // ---------- 存储：Prisma file_variants 表，重启不丢 ----------
   const variantCache = new Map(); // code -> {at,rows} 只缓存已完成版本（chunks 大）
   const vstore = {
-    async get(code, quality) {
-      const rows = await this.list(code);
+    async get(code, quality, opts) {
+      const rows = await this.list(code, opts);
       return rows.find(v => v.quality === Number(quality)) || null;
     },
-    async list(code) {
+    // withChunks=false 时不拉 chunks_json（账本流量大头）：入队判断/状态查询走轻量版，
+    // 只有播放取分片、重转失败恢复旧档时才拉全量。轻量结果不进全量缓存。
+    async list(code, { withChunks = true } = {}) {
       const hit = variantCache.get(code);
       if (hit && Date.now() - hit.at < 300000) return hit.rows;
       const prisma = getPrisma();
       let rows;
       if (prisma) {
+        const cols = withChunks
+          ? 'id,share_code,quality,status,progress,size,chunks_json,error,attempts,updated_at'
+          : "id,share_code,quality,status,progress,size,'' AS chunks_json,error,attempts,updated_at";
         const raw = await prisma.$queryRawUnsafe(
-          'SELECT id,share_code,quality,status,progress,size,chunks_json,error,attempts,updated_at FROM file_variants WHERE share_code=$1 ORDER BY quality DESC', code).catch(() => []);
+          `SELECT ${cols} FROM file_variants WHERE share_code=$1 ORDER BY quality DESC`, code).catch(() => []);
         rows = raw.map(mapRow);
       } else rows = [...memVariants.values()].filter(v => v.shareCode === code);
-      if (rows.length && rows.every(v => v.status === 'done'))
+      if (withChunks && rows.length && rows.every(v => v.status === 'done'))
         variantCache.set(code, { at: Date.now(), rows });
       return rows;
     },
@@ -193,10 +203,10 @@ module.exports = function createTranscode(deps) {
 
   async function enqueueShare(row, { force = false, priority = false } = {}) {
     if (!row || mediaKind(row.fileName, row.mimeType) !== 'video') return [];
-    if (PAUSED) return vstore.list(row.shortCode).catch(() => []); // 停转码：只读状态，不入队不写库
+    if (PAUSED) return vstore.list(row.shortCode, { withChunks: false }).catch(() => []); // 停转码：只读状态，不入队不写库
     const out = [];
     for (const q of QUALITIES) {
-      const exist = await vstore.get(row.shortCode, q).catch(() => null);
+      const exist = await vstore.get(row.shortCode, q, { withChunks: false }).catch(() => null);
       // 旧版把 5.1 AAC 误判已兼容并 skipped：兼容档旧 skipped 重新探测一次，
       // 新版 skipped 带 compat-v2 标记才长期跳过。
       if (exist && exist.status === 'skipped'
@@ -276,18 +286,19 @@ module.exports = function createTranscode(deps) {
     // 华盛顿流式下载长期占 1 条（排队几十个），streaming>0 就无限等则永远转不出来。
     // ffmpeg 已全单线程+nice19+ultrafast，RSS 低时允许任一档与 1 条流式共存（一次只转一档）
     const coexist = streaming <= 1 && active <= 1 && rssMB < 450;
-    if ((streaming > 0 || active >= 2) && !coexist) {
+    // IDX 转码线配置高：允许与下载共存起转，下载满载时 runJob 里 SIGSTOP 暂停 ffmpeg 让路
+    if (!IS_TC_WORKER && (streaming > 0 || active >= 2) && !coexist) {
       lastWaitReason = `download-busy streaming=${streaming} active=${active} rss=${Math.round(rssMB)}MB next=${nextQuality}`;
       schedulePump(30000); return;
     }
-    if (rssMB > 620) { lastWaitReason = 'rss-high'; schedulePump(30000); return; }
+    if (rssMB > (IS_TC_WORKER ? 1200 : 620)) { lastWaitReason = 'rss-high'; schedulePump(30000); return; }
     lastWaitReason = '';
     const job = ci > 0 ? queue.splice(ci, 1)[0] : queue.shift();
     queuedKeys.delete(keyOf(job.code, job.quality));
     running = { code: job.code, quality: job.quality, progress: 0, startedAt: Date.now(), phase: 'probe', outputBytes: 0 };
     try {
       // 已转好的识别跳过（另一线刚补完同一档位就不重复转）
-      const exist = await vstore.get(job.code, job.quality).catch(() => null);
+      const exist = await vstore.get(job.code, job.quality, { withChunks: false }).catch(() => null);
       if (!job.regenerate && exist?.status === 'done') {
         console.log('转码跳过：这一档已补好，不重复转', job.code, job.quality);
       } else {
@@ -387,9 +398,29 @@ module.exports = function createTranscode(deps) {
       }
     };
     let exitSignal = null;
+    // 下载优先（IDX 转码线）：本线下载满载时 SIGSTOP 暂停 ffmpeg，空出名额再 SIGCONT，
+    // 不抢下载带宽/CPU；单任务低优先级慢慢转。nice 进程 exec 成 ffmpeg，同 pid 可停。
+    let pausedForDownload = false;
+    const dlTimer = IS_TC_WORKER ? setInterval(() => {
+      try {
+        const busy = isDownloadBusy();
+        const active = typeof busy === 'object' ? (busy.active || 0) : busy;
+        const cap = typeof busy === 'object' ? (busy.cap || busy.maxConcurrent || 2) : 2;
+        if (!pausedForDownload && active >= cap) {
+          pausedForDownload = true; if (running) running.pausedForDownload = true;
+          child.kill('SIGSTOP'); console.log(`转码暂停让下载 ${code} ${quality}p active=${active}/${cap}`);
+        } else if (pausedForDownload && active < cap) {
+          pausedForDownload = false; if (running) running.pausedForDownload = false;
+          lastOutputAt = Date.now(); child.kill('SIGCONT');
+          console.log(`转码恢复 ${code} ${quality}p active=${active}/${cap}`);
+        }
+        if (pausedForDownload) lastOutputAt = Date.now(); // 暂停期间不算卡死
+      } catch {}
+    }, 10000) : null;
+    if (dlTimer?.unref) dlTimer.unref();
     const stallTimer = setInterval(() => {
       // 输入分片拼装卡死/ffmpeg 挂起：180 秒无输出无进度就杀掉报错，不占队列无限挂
-      if (Date.now() - lastOutputAt > 180000 && !uploadError) {
+      if (!pausedForDownload && Date.now() - lastOutputAt > 180000 && !uploadError) {
         uploadError = new Error('转码卡住 180 秒无输出（输入分片拼装或解码挂起），已终止');
         try { child.kill('SIGKILL'); } catch {}
       }
@@ -411,7 +442,7 @@ module.exports = function createTranscode(deps) {
       child.on('error', e => { uploadError = uploadError || e; resolve(-1); });
       child.on('close', async (code2, signal) => {
         exitSignal = signal || null;
-        clearInterval(stallTimer);
+        clearInterval(stallTimer); if (dlTimer) clearInterval(dlTimer);
         await flushing.catch(() => {});
         if (!uploadError && code2 === 0) {
           try { await flush(true); } catch (e) { uploadError = e; }
@@ -441,42 +472,46 @@ module.exports = function createTranscode(deps) {
   }
 
   async function variantsFor(row) {
-    const list = await vstore.list(row.shortCode).catch(() => []);
+    const list = await vstore.list(row.shortCode, { withChunks: false }).catch(() => []);
     const byQ = new Map(list.map(v => [v.quality, v]));
     return QUALITIES.map(q => byQ.get(q) || { shareCode: row.shortCode, quality: q, status: 'none', progress: 0 });
   }
 
+  async function scanRecent(limit) {
+    // 转码线自己扫账本入队：华盛顿暂停时打开分享页不写队列，靠这里发现待转档位。
+    // 已 done/skipped/failed满3次的 enqueueShare 内部跳过，重复扫不重复转（单owner锁再兜底）。
+    const rows = await listShares(limit).catch(() => []);
+    for (const row of rows.filter(r => mediaKind(r.fileName, r.mimeType) === 'video'
+      && Number(r.sizeBytes || 0) >= 5 * 1048576))
+      await enqueueShare(row).catch(() => {});
+  }
   async function init() {
-    // 重启恢复：running 的档位重新排队（半成品分片在频道里成孤儿，不影响原画）
+    if (PAUSED) { lastWaitReason = 'paused-by-user'; console.log('转码在本线暂停（TRANSCODE_WORKER=' + (TRANSCODE_WORKER || '未设') + ' 本线=' + WORKER_ID + '）'); return; }
+    // 重启恢复：只有转码线自己把 running 档位重新排队（华盛顿重启不能把 IDX 正在转的打回队列）
     const prisma = getPrisma();
     if (prisma) {
       await prisma.$executeRawUnsafe(
         "UPDATE file_variants SET status='queued', progress=0 WHERE status='running'").catch(() => {});
     }
-    if (PAUSED) { lastWaitReason = 'paused-by-user'; console.log('转码已按用户要求暂停（TRANSCODE_ENABLED=1 才恢复）'); return; }
-    // 补生成已有视频（含 730MB 那集）：最近的视频分享入队，逐个慢慢转
-    setTimeout(async () => {
-      try {
-        const rows = await listShares(20).catch(() => []);
-        for (const row of rows.filter(r => mediaKind(r.fileName, r.mimeType) === 'video'
-          && Number(r.sizeBytes || 0) >= 5 * 1048576).slice(0, 3))
-          await enqueueShare(row).catch(() => {});
-      } catch (e) { console.error('transcode init scan:', e.message); }
-    }, 45000).unref?.();
-    schedulePump(60000); // 面板和下载先稳定，再开始吃 CPU
+    console.log('转码在本线启用 worker=' + WORKER_ID + '（单任务/下载优先/慢慢转）');
+    // 补生成已有视频：最近的视频分享入队，逐个慢慢转；之后每 5 分钟扫一轮发现新片
+    setTimeout(() => scanRecent(IS_TC_WORKER ? 60 : 20).catch(e => console.error('transcode init scan:', e.message)),
+      IS_TC_WORKER ? 30000 : 45000).unref?.();
+    if (IS_TC_WORKER) setInterval(() => scanRecent(60).catch(() => {}), 5 * 60000).unref?.();
+    schedulePump(IS_TC_WORKER ? 35000 : 60000); // 面板和下载先稳定，再开始吃 CPU
     setInterval(() => { if (queue.length && !running) schedulePump(1000); }, 20000).unref?.();
   }
 
   return {
     QUALITIES, enqueueShare, variantsFor, init,
     getVariant: (code, q) => vstore.get(code, q),
-    health: () => ({ ffmpeg: !!ffmpegBin(), paused: PAUSED, queued: queue.length,
+    health: () => ({ ffmpeg: !!ffmpegBin(), paused: PAUSED, worker: WORKER_ID, transcodeWorker: TRANSCODE_WORKER || null, enabledHere: !PAUSED, queued: queue.length,
       waitReason: PAUSED ? 'paused-by-user' : (running ? '' : lastWaitReason),
       queueQualities: queue.map(j => j.quality), lastFailure,
       nextQuality: queue.length ? (queue.some(j => j.quality === 1080) ? 1080
         : queue.some(j => j.quality === 720) ? 720 : queue[0].quality) : null,
       running: running ? { code: running.code, quality: running.quality, progress: running.progress,
-        phase: running.phase || '', outputMB: Math.round((running.outputBytes || 0) / 1048576 * 10) / 10,
+        phase: running.phase || '', pausedForDownload: !!running.pausedForDownload, outputMB: Math.round((running.outputBytes || 0) / 1048576 * 10) / 10,
         runningS: Math.round((Date.now() - running.startedAt) / 1000) } : null }),
     _test: { parseProbe, parseProgressTime, ffmpegArgs, vstore, queue },
   };

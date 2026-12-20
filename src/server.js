@@ -971,7 +971,11 @@ const transcode = require('./transcode')({
   isDownloadBusy: () => offline.health(),
   shardLock, workerId: WORKER_ID,
 });
-onShareSaved = row => (PASSIVE ? null : transcode.enqueueShare(row)); // 转码只华盛顿
+// 转码只在指定线跑（2026-12-20 用户批准搬 IDX）：TRANSCODE_WORKER=idx 时 IDX 线转，
+// 华盛顿不设 TRANSCODE_ENABLED 保持暂停，不拖主控。下载完成在本线入队，另有定时扫账本兜底。
+const TRANSCODE_HERE = process.env.TRANSCODE_ENABLED === '1'
+  || (!!process.env.TRANSCODE_WORKER && process.env.TRANSCODE_WORKER === WORKER_ID);
+onShareSaved = row => (TRANSCODE_HERE ? transcode.enqueueShare(row) : null);
 
 // ---------- Prisma 账本预防备份：防 Prisma 被删账本没了、分片对不上号 ----------
 // 每 12 小时自动导出全部账本表+机器人配置，管理密码加密后存持久卷并发送到备份频道
@@ -2463,7 +2467,7 @@ app.get('/api/variants/:code', async (req, res) => {
   const row = await store.byCode(req.params.code).catch(() => null);
   if (!row) return res.status(404).json({ ok: false, error: 'not found' });
   // 有人打开播放页查状态 = 正在等这部：优先排队转码（影视站轮询也走这里）
-  if (!PASSIVE) transcode.enqueueShare(row, { priority: true }).catch(() => {});
+  if (TRANSCODE_HERE) transcode.enqueueShare(row, { priority: true }).catch(() => {});
   const variants = await transcode.variantsFor(row).catch(() => []);
   res.json({ ok: true, variants: variants.map(v => ({ quality: v.quality, status: v.status,
     progress: v.progress || 0, size: v.size != null ? String(v.size) : null, error: v.error || '' })) });
@@ -3727,7 +3731,7 @@ if (require.main === module) {
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
       : Promise.all([
           STANDBY ? Promise.resolve() : offline.init().catch(e => console.error('offline init:', e.message)),
-          PASSIVE ? Promise.resolve() : transcode.init().catch(e => console.error('transcode init:', e.message)),
+          TRANSCODE_HERE ? transcode.init().catch(e => console.error('transcode init:', e.message)) : Promise.resolve(),
           // 双频道回填：开机 90 秒后扫一轮，之后每 30 分钟补一轮缺的镜像
           PASSIVE ? Promise.resolve() : Promise.resolve().then(() => {
             setTimeout(() => backfillMirror('boot').catch(() => {}), 10 * 60000).unref?.(); // 主控低频：开机10分钟后再回填，错峰不抢下载/播放

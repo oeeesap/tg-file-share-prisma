@@ -10,7 +10,7 @@ if [ ! -f src/server.js ]; then
   exit 1
 fi
 command -v aria2c >/dev/null 2>&1 || echo "提示: 未检测到 aria2c，程序会尝试后台安装；装不上时磁力走 WebTorrent 兜底"
-command -v ffmpeg >/dev/null 2>&1 || echo "提示: 未检测到 ffmpeg（下载线不需要转码，可忽略）"
+command -v ffmpeg >/dev/null 2>&1 || echo "提示: 未检测到 ffmpeg，转码会尝试下载静态包；也可在 .idx/dev.nix packages 加 pkgs.ffmpeg 后重建环境"
 if [ ! -d node_modules ]; then
   npm install --omit=dev --ignore-scripts
   npm install prisma@^6 --no-save --ignore-scripts
@@ -18,14 +18,15 @@ if [ ! -d node_modules ]; then
 fi
 export WORKER_MODE=download-worker
 export WORKER_ID=idx
+export TRANSCODE_WORKER=idx # 转码搬到 IDX 慢慢转（单任务/下载满暂停让路）；华盛顿保持暂停
 export DATA_DIR="${DATA_DIR:-$PWD/.idx-worker-data}"
 export PORT="${PORT:-8080}"
 export RESTART_ON_SETUP=1
 mkdir -p "$DATA_DIR"
-echo "IDX 下载线启动: WORKER_ID=idx cap=2 PORT=$PORT DATA_DIR=$DATA_DIR"
+echo "IDX 下载线启动: WORKER_ID=idx cap=2 转码=idx PORT=$PORT DATA_DIR=$DATA_DIR"
 echo "首次请打开预览地址 /setup 填生产连接串+管理密码（一起填）"
 while true; do
-  node --max-old-space-size=512 src/server.js
+  node --max-old-space-size=1024 src/server.js
   code=$?
   if [ "$code" = "42" ]; then echo "配置已更新，重启生效"; continue; fi
   echo "node 退出 code=$code，5 秒后重启（任务在账本里，断点续传）"
