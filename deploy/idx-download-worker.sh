@@ -1,5 +1,5 @@
 #!/bin/bash
-# Firebase Studio / IDX 试用下载线（cap 1，WORKER_ID=idx）
+# Firebase Studio / IDX 试用下载线（cap 2，WORKER_ID=idx）
 # 用法：在 IDX 工作区终端运行 bash idx-download-worker.sh
 # 首次运行后打开 IDX 预览端口的 /setup，填生产连接串 + 管理密码（同一次保存一起填）。
 # 密钥不写进脚本；配置存工作区 .idx-worker-data/（勿提交公开仓）。
@@ -22,7 +22,7 @@ export DATA_DIR="${DATA_DIR:-$PWD/.idx-worker-data}"
 export PORT="${PORT:-8080}"
 export RESTART_ON_SETUP=1
 mkdir -p "$DATA_DIR"
-echo "IDX 下载线启动: WORKER_ID=idx cap=1 PORT=$PORT DATA_DIR=$DATA_DIR"
+echo "IDX 下载线启动: WORKER_ID=idx cap=2 PORT=$PORT DATA_DIR=$DATA_DIR"
 echo "首次请打开预览地址 /setup 填生产连接串+管理密码（一起填）"
 while true; do
   node --max-old-space-size=512 src/server.js
