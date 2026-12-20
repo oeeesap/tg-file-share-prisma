@@ -331,7 +331,7 @@ module.exports = function createOffline(deps) {
         .sort((a, b) => loads[a] - loads[b])[0];
       if (!to) break;
       await taskStore.update(t.id, { assignedWorker: to,
-        error: (pausedAutoQueueOf(t) ? '暂停自动入队：' : '') + '排队中：已分配到' + ({ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': '台湾·台北IDX线' }[to] || to) + '，前面完成自动开始' }).catch(() => {});
+        error: (pausedAutoQueueOf(t) ? '暂停自动入队：' : '') + '排队中：已分配到' + ({ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw' }[to] || to) + '，前面完成自动开始' }).catch(() => {});
       t.assignedWorker = to;
       loads[from]--; loads[to]++; moved++;
       console.log('排队再平衡:', t.name, from, '->', to);
@@ -3497,7 +3497,7 @@ module.exports = function createOffline(deps) {
               ? `已分配到排队最后面：第 ${i + 1} 位（${String(demoteNote?.reason || arNote?.lastError || '反复出错/找不到源').slice(0, 80)}；前面正常任务先下）`
               : cool > 0
             ? `强行重试 2 分钟仍无进度，已换下一个先下，这个约 ${Math.ceil(cool / 60000)} 分钟后自动重试（其他线路也可领）`
-            : `排队中：${{ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': '台湾·台北IDX线' }[WORKER_ID] || WORKER_ID}第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（本线最多 ${MAX_CONCURRENT} 个同时下载）`);
+            : `排队中：${{ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw' }[WORKER_ID] || WORKER_ID}第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（本线最多 ${MAX_CONCURRENT} 个同时下载）`);
         if (queued[i].error !== note) await taskStore.update(queued[i].id, { error: note }).catch(() => {});
       }
     } catch (e) { console.error('scheduleQueue:', e.message); }
@@ -3532,7 +3532,7 @@ module.exports = function createOffline(deps) {
   async function requeueStalledInner(task, req, chatId, reason) {
     requeueReason.set(task.id, reason || '找源慢');
     await setRestartPriority(task, null).catch(() => {});
-    const lineName = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': '台湾·台北IDX线' };
+    const lineName = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw' };
     if (/找源1分钟/.test(reason || '')) {
       const cur = await taskStore.get(task.id).catch(() => null) || task;
       const prev = sourceProbeOf(cur) || {};

@@ -80,7 +80,7 @@
 - 所有数据不能随便清除：`.idx-worker-data/` 里的配置和计数不要随手删，清理先经用户同意
 
 ## 台湾 IDX 第五下载线 idx-tw（2026-12-20 新增）
-- `WORKER_ID=idx-tw`、cap2，五线合计华盛顿1+新加坡2+美国VPS2+IDX2+台湾IDX2=9；面板标签「台湾·台北IDX第五线」+台湾国旗图片徽章，selector 可手动选，自动分流按心跳/负载参与，掉线华盛顿接管。
+- `WORKER_ID=idx-tw`、cap2，五线合计华盛顿1+新加坡2+美国VPS2+IDX2+台湾IDX2=9；面板标签「idx路线-tw」+台湾国旗图片徽章，selector 可手动选，自动分流按心跳/负载参与，掉线华盛顿接管。
 - 启动脚本已参数化：`WORKER_ID=idx-tw PORT=8081 bash deploy/idx-download-worker.sh`；数据目录默认 `.idx-tw-worker-data/`。
 - **转码不启用**：脚本仅 `WORKER_ID=idx`（1919 线）设 `TRANSCODE_WORKER=idx`，idx-tw 明确 unset，转码只在 1919 慢慢转。
 - 部署同上 A 节：现有 tw 工作区（台湾）clone/pull、dev.nix packages 加 `pkgs.aria2` + previews 指向 8081、**保留原有包和 onStart/xray 不动**、重建环境、预览 `/setup` 填生产连接串+管理密码同一次保存；验证 `/health` workerId=idx-tw/cap=2/active 领任务、源站 totalCap=9。账号全称/预览地址只记记事本，不进公开仓；掉线保活用户安排；上线后 PyMonitor 外部线路组加监控（名称带邮箱头，状态码 200-399）。

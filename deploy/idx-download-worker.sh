@@ -1,5 +1,5 @@
 #!/bin/bash
-# Firebase Studio / IDX 下载线（cap 2；WORKER_ID 参数化：idx=1919试用线含转码，idx-tw=台湾·台北第五线只下载）
+# Firebase Studio / IDX 下载线（cap 2；WORKER_ID 参数化：idx=1919试用线含转码，idx-tw=idx路线-tw只下载）
 # 台湾线用法：WORKER_ID=idx-tw PORT=8081 bash deploy/idx-download-worker.sh
 # 用法：在 IDX 工作区终端运行 bash idx-download-worker.sh
 # 首次运行后打开 IDX 预览端口的 /setup，填生产连接串 + 管理密码（同一次保存一起填）。
