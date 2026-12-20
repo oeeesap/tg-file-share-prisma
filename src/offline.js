@@ -775,21 +775,41 @@ module.exports = function createOffline(deps) {
       for (const t of memTasks.values()) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
       return { byStatus, last: null };
     },
-    // 总速度：只汇总下载/转存中且 90 秒内有更新的任务 speed_kbs（真实落库速度），一行聚合不拉任务列表。
+    // 总速度：五线全汇总，与面板单任务同一算法对账（speed_kbs 优先，
+    // 为 0 时解析备注里的速度）；30 秒内有更新才算，防旧速度残留。
+    // 只查下载中任务的速度小字段（最多十几行），不拉 chunks 等大字段。
     async totalSpeed() {
+      const speedOf = (kbs, error) => {
+        if (Number(kbs) > 0) return Math.round(Number(kbs));
+        const m = String(error || '').match(/速度\s*([\d.]+)\s*([KMG]i?B)\/s/i)
+          || String(error || '').match(/·\s*([\d.]+)\s*([KMG]i?B)\/s/i);
+        if (!m) return 0;
+        const mul = { KB: 1, KIB: 1, MB: 1024, MIB: 1024, GB: 1048576, GIB: 1048576 };
+        return Math.round(Number(m[1]) * (mul[m[2].toUpperCase()] || 0));
+      };
       const prisma = getPrisma();
       if (prisma) {
         const rows = await prisma.$queryRawUnsafe(
-          `SELECT COALESCE(SUM(speed_kbs),0)::float AS total, COUNT(*)::int AS n
+          `SELECT worker_id, assigned_worker, speed_kbs, error
            FROM offline_tasks WHERE status IN ('downloading','uploading')
-             AND updated_at > NOW() - INTERVAL '90 seconds'`).catch(() => null);
-        if (!rows || !rows.length) return null;
-        return { totalKBs: Math.round(Number(rows[0].total) || 0), active: Number(rows[0].n) || 0 };
+             AND updated_at > NOW() - INTERVAL '30 seconds'`).catch(() => null);
+        if (!rows) return null;
+        let total = 0; const byWorker = {};
+        for (const r of rows) {
+          const v = speedOf(r.speed_kbs, r.error); total += v;
+          const w = r.worker_id || r.assigned_worker || 'was';
+          byWorker[w] = (byWorker[w] || 0) + v;
+        }
+        return { totalKBs: Math.round(total), active: rows.length, byWorker };
       }
-      let total = 0, n = 0;
+      let total = 0, n = 0; const byWorker = {};
       for (const t of memTasks.values())
-        if (['downloading','uploading'].includes(t.status)) { total += Number(t.speedKbs) || 0; n++; }
-      return { totalKBs: Math.round(total), active: n };
+        if (['downloading','uploading'].includes(t.status)) {
+          const v = speedOf(t.speedKbs, t.error); total += v; n++;
+          const w = t.workerId || t.assignedWorker || 'was';
+          byWorker[w] = (byWorker[w] || 0) + v;
+        }
+      return { totalKBs: Math.round(total), active: n, byWorker };
     },
     async get(id) {
       const prisma = getPrisma();
@@ -2227,7 +2247,7 @@ module.exports = function createOffline(deps) {
       const httpStallTimer = setInterval(() => {
         if (handle.cancelled) return;
         { const now = Date.now(), dt = (now - lastSpeedAt) / 1000;
-          if (dt >= 5) { const kbps = Math.max(0, Math.round((uploader.received - lastSpeedBytes) / dt / 1024));
+          if (dt >= 2) { const kbps = Math.max(0, Math.round((uploader.received - lastSpeedBytes) / dt / 1024));
             taskStore.update(task.id, { speedKbs: kbps }).catch(() => {});
             lastSpeedAt = now; lastSpeedBytes = uploader.received; } }
         { const ht = httpTracker.tick(uploader.received);
@@ -2236,7 +2256,7 @@ module.exports = function createOffline(deps) {
           try { handle.abort && handle.abort.abort(); } catch {}
           try { handle.child && handle.child.kill(); } catch {}
           } }
-      }, 5000);
+      }, 2000);
       try {
       for (;;) {
         if (handle.cancelled) return; // cancelTask 已处理状态
@@ -2391,7 +2411,7 @@ module.exports = function createOffline(deps) {
         } else if (st && st.bytes < STREAM_STORE_LOW && rssMB < 650) {
           try { client.throttleDownload(-1); } catch {}
         }
-        if (++noteTick % 3) return; // 备注 15 秒写一次，刹车 5 秒一次
+        ++noteTick; // 备注/速度 5 秒写一次（总速度实时对账），刹车同频
         const peers = torrent.numPeers || 0;
         state.streamPeers = peers; state.streamDownloadedMB = Math.round(dl / 1048576);
         state.streamSpeedKBs = Math.round((torrent.downloadSpeed || 0) / 1024);
@@ -2825,7 +2845,7 @@ module.exports = function createOffline(deps) {
         }
       }
       // 找源阶段也要有动静：每 15 秒把连接数/速度写进任务备注，别让用户以为没反应
-      if (Date.now() - lastNote > 15000 && (sum.peers != null || sum.metadata)) {
+      if (Date.now() - lastNote > 3000 && (sum.peers != null || sum.metadata)) {
         lastNote = Date.now();
         const peers = sum.peers ?? '0';
         const speed = sum.speed || '0B';

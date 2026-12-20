@@ -1662,7 +1662,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     const fmtTotalSpeed=n=>{n=Math.max(0,Math.round(Number(n)||0));
       return '⚡ 总速度 '+n.toLocaleString()+' KB/s'+(n>=1024?' ('+(n/1024).toFixed(1)+' MB/s)':'');};
     async function loadTotalSpeed(){if(document.hidden)return;
-      try{const r=await fetch('/api/offline/total-speed');const j=await r.json().catch(()=>null);
+      try{const r=await fetch('/api/offline/total-speed?t='+Date.now(),{cache:'no-store'});const j=await r.json().catch(()=>null);
         if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);}catch{}}
     async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>null);
       if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
@@ -1701,7 +1701,7 @@ app.get('/', requireAuthPage, async (req, res) => {
         sortedTasks.filter(t=>t.status==='queued')
           .sort((a,b)=>qRank(a)-qRank(b)||qTime(a)-qTime(b)||String(a.id).localeCompare(String(b.id)))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
-      if($('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(sortedTasks.filter(t=>['downloading','uploading'].includes(t.status)).reduce((a,t)=>a+(Number(t.speedKBs)||0),0));
+      // 总速度只由 1 秒轮询更新，任务列表刷新不覆盖，防两个快照打架跳数
       const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx'?'IDX线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
@@ -1939,13 +1939,13 @@ app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent')
       task: { id: task.id, name: task.name, kind: task.kind, status: task.status, shareCode: task.shareCode || '' } });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
-// 总速度轻量口：每秒刷新只查一行聚合（900ms 缓存护主控），不拉任务列表/账本大字段。
+// 总速度轻量口：每秒刷新只查一行聚合（400ms 缓存护主控），不拉任务列表/账本大字段。
 let totalSpeedCache = { at: 0, body: null };
 app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
-  if (totalSpeedCache.body && Date.now() - totalSpeedCache.at < 900)
+  if (totalSpeedCache.body && Date.now() - totalSpeedCache.at < 400)
     return res.json(totalSpeedCache.body);
   const r = await offline.totalSpeed().catch(() => null);
-  const body = r ? { ok: true, totalKBs: r.totalKBs, active: r.active }
+  const body = r ? { ok: true, totalKBs: r.totalKBs, active: r.active, byWorker: r.byWorker || {} }
     : { ok: false, totalKBs: 0, active: 0 };
   if (r) totalSpeedCache = { at: Date.now(), body };
   res.json(body);
@@ -1973,7 +1973,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     size: t.size != null ? String(t.size) : null,
     link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',
     speedKBs: (() => { if (!['downloading','uploading'].includes(t.status)) return 0;
-      const fresh = t.updatedAt && Date.now() - new Date(t.updatedAt).getTime() < 90000;
+      const fresh = t.updatedAt && Date.now() - new Date(t.updatedAt).getTime() < 30000;
       if (!fresh) return 0;
       if (Number(t.speedKbs) > 0) return Math.round(Number(t.speedKbs));
       const m = String(t.error || '').match(/速度\s*([\d.]+)\s*([KMG]i?B)\/s/i) || String(t.error || '').match(/·\s*([\d.]+)\s*([KMG]i?B)\/s/i);
