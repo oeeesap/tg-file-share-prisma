@@ -358,7 +358,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 2, 'idx-tw': 2 }; // 五线总 cap 9（台湾IDX 2026-12-20 新增 cap2）
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 2, 'idx-tw': 3 }; // 五线总 cap 10（台湾IDX 2026-12-20 用户批准 cap2→3）
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] || 1;
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;

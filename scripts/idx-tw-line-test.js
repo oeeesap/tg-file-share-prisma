@@ -1,12 +1,12 @@
 'use strict';
-// 台湾 IDX 下载线 idx-tw（2026-12-20）：cap2、总cap9、selector/徽章台湾国旗+idx路线-tw标签、
+// 台湾 IDX 下载线 idx-tw（2026-12-20）：cap3、总cap10、selector/徽章台湾国旗+idx路线-tw标签、
 // 脚本参数化 WORKER_ID/PORT8081、转码只 idx(1919) 不在 idx-tw 启用。
 const assert = require('assert');
 const fs = require('fs');
 const off = fs.readFileSync(__dirname + '/../src/offline.js', 'utf8');
 const srv = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');
 const sh = fs.readFileSync(__dirname + '/../deploy/idx-download-worker.sh', 'utf8');
-assert.ok(off.includes("'idx-tw': 2"), 'idx-tw cap2');
+assert.ok(off.includes("'idx-tw': 3"), 'idx-tw cap3');
 assert.ok(off.includes("workerFresh('idx-tw')"), 'idx-tw 心跳参与分流');
 assert.ok(off.includes("route === 'idx-tw'"), '手动选台湾线');
 assert.ok(off.includes("IN ('sin','vps-us','idx','idx-tw')"), '台湾线掉线华盛顿接管');

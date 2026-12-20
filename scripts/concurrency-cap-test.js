@@ -50,8 +50,8 @@ async function testCaps() {
     assert.strictEqual(off._test.MAX_CONCURRENT, cap, worker + ' cap');
     const h = off.health();
     assert.strictEqual(h.cap, cap, 'health cap ' + worker);
-    assert.deepStrictEqual(h.workerCaps, { was: 1, sin: 2, 'vps-us': 2, idx: 2, 'idx-tw': 2 }, 'health workerCaps 五线');
-    assert.strictEqual(h.totalCap, 9, '五线总cap=9');
+    assert.deepStrictEqual(h.workerCaps, { was: 1, sin: 2, 'vps-us': 2, idx: 2, 'idx-tw': 3 }, 'health workerCaps 五线');
+    assert.strictEqual(h.totalCap, 10, '五线总cap=10');
     // 批量10个分到本线4个排队：只领满 cap，其余排队
     for (let i = 0; i < 4; i++) await mkQueued(off, worker + i, worker, (4 - i) * 60000);
     await off._test.scheduleQueue();
