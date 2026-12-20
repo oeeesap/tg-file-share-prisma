@@ -1,0 +1,20 @@
+'use strict';
+// 台湾 IDX 下载线 idx-tw（2026-12-20）：cap2、总cap9、selector/徽章台湾国旗台北标签、
+// 脚本参数化 WORKER_ID/PORT8081、转码只 idx(1919) 不在 idx-tw 启用。
+const assert = require('assert');
+const fs = require('fs');
+const off = fs.readFileSync(__dirname + '/../src/offline.js', 'utf8');
+const srv = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');
+const sh = fs.readFileSync(__dirname + '/../deploy/idx-download-worker.sh', 'utf8');
+assert.ok(off.includes("'idx-tw': 2"), 'idx-tw cap2');
+assert.ok(off.includes("workerFresh('idx-tw')"), 'idx-tw 心跳参与分流');
+assert.ok(off.includes("route === 'idx-tw'"), '手动选台湾线');
+assert.ok(off.includes("IN ('sin','vps-us','idx','idx-tw')"), '台湾线掉线华盛顿接管');
+assert.ok(off.includes('台湾·台北IDX线'), '队列文案台北标签');
+assert.ok(srv.includes('value="idx-tw"') && srv.includes('台湾·台北 IDX（第五线）'), 'selector 台湾线');
+assert.ok(srv.includes('flagcdn.com/w40/tw.png') && srv.includes('台湾·台北IDX第五线'), '台湾国旗图片徽章');
+assert.ok(srv.includes("'idx-tw'"), '任务接口/路由认 idx-tw');
+assert.ok(sh.includes('WORKER_ID="${WORKER_ID:-idx}"'), '脚本 WORKER_ID 参数化');
+assert.ok(sh.includes('PORT:-8081'), '默认端口8081');
+assert.ok(sh.includes('if [ "$WORKER_ID" = "idx" ]; then export TRANSCODE_WORKER=idx; else unset TRANSCODE_WORKER; fi'), '转码只 idx 启用，idx-tw 不启用');
+console.log('IDX_TW_LINE_TEST_PASS');

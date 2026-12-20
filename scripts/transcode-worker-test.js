@@ -21,5 +21,7 @@ assert.strictEqual(health({ TRANSCODE_ENABLED: '1' }, 'was').paused, false, '显
 // IDX 启动脚本必须带 TRANSCODE_WORKER=idx，且不动 8080 保活约定
 const sh = require('fs').readFileSync('deploy/idx-download-worker.sh', 'utf8');
 assert.ok(sh.includes('export TRANSCODE_WORKER=idx'));
+assert.ok(sh.includes('else unset TRANSCODE_WORKER'), 'idx-tw 不启用转码');
+assert.strictEqual(health({ TRANSCODE_WORKER: 'idx' }, 'idx-tw').paused, true, '台湾线不转码');
 assert.ok(!sh.includes('TRANSCODE_ENABLED=1'));
 console.log('TRANSCODE_WORKER_TEST_PASS');

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Firebase Studio / IDX 试用下载线（cap 2，WORKER_ID=idx）
+# Firebase Studio / IDX 下载线（cap 2；WORKER_ID 参数化：idx=1919试用线含转码，idx-tw=台湾·台北第五线只下载）
+# 台湾线用法：WORKER_ID=idx-tw PORT=8081 bash deploy/idx-download-worker.sh
 # 用法：在 IDX 工作区终端运行 bash idx-download-worker.sh
 # 首次运行后打开 IDX 预览端口的 /setup，填生产连接串 + 管理密码（同一次保存一起填）。
 # 密钥不写进脚本；配置存工作区 .idx-worker-data/（勿提交公开仓）。
@@ -17,13 +18,15 @@ if [ ! -d node_modules ]; then
   npx prisma generate
 fi
 export WORKER_MODE=download-worker
-export WORKER_ID=idx
-export TRANSCODE_WORKER=idx # 转码搬到 IDX 慢慢转（单任务/下载满暂停让路）；华盛顿保持暂停
-export DATA_DIR="${DATA_DIR:-$PWD/.idx-worker-data}"
-export PORT="${PORT:-8080}"
+export WORKER_ID="${WORKER_ID:-idx}"
+# 转码只在 1919 的 idx 线跑（单任务/下载满暂停让路）；idx-tw 等其他线不启用转码
+if [ "$WORKER_ID" = "idx" ]; then export TRANSCODE_WORKER=idx; else unset TRANSCODE_WORKER; fi
+if [ "$WORKER_ID" = "idx" ]; then DEFAULT_DATA_DIR="$PWD/.idx-worker-data"; else DEFAULT_DATA_DIR="$PWD/.${WORKER_ID}-worker-data"; fi
+export DATA_DIR="${DATA_DIR:-$DEFAULT_DATA_DIR}"
+export PORT="${PORT:-8081}"
 export RESTART_ON_SETUP=1
 mkdir -p "$DATA_DIR"
-echo "IDX 下载线启动: WORKER_ID=idx cap=2 转码=idx PORT=$PORT DATA_DIR=$DATA_DIR"
+echo "IDX 下载线启动: WORKER_ID=$WORKER_ID cap=2 转码=${TRANSCODE_WORKER:-不启用} PORT=$PORT DATA_DIR=$DATA_DIR"
 echo "首次请打开预览地址 /setup 填生产连接串+管理密码（一起填）"
 while true; do
   node --max-old-space-size=1024 src/server.js
