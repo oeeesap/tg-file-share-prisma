@@ -4259,6 +4259,41 @@ module.exports = function createOffline(deps) {
     releaseTask(id);
     return true;
   }
+  // tracker 碎片清理（2026-12-20 用户批准）：magnet 的 &tr= 参数曾被切成
+  // announce 碎片任务入队。严格匹配：kind=http、未完成、无分享码，且
+  // name 是 announce/announce&tr=… 或 link 路径以 /announce 结尾带 tr 参数。
+  // 剧集/正常任务/已完成/分享绝不命中。dryRun 只列不删。
+  function isTrackerFragment(t) {
+    if (!t || t.kind !== 'http' || t.status === 'done' || t.shareCode) return false;
+    const name = String(t.name || '').trim();
+    const link = String(t.link || '').trim();
+    if (/^announce(\.php)?(&tr=.*)?$/i.test(name)) return true;
+    if (/^https?:\/\/[^/]+\/announce(\.php)?(&tr=.*)?$/i.test(link)) return true;
+    try {
+      const u = new URL(link);
+      const base = safeDecode(path.basename(u.pathname)) || '';
+      if (/^announce(\.php)?$/i.test(base.split('&')[0])
+        && (/[?&]tr=|&tr=/.test(link) || /tracker/i.test(u.hostname)
+          || /^\/announce(\.php)?$/i.test(u.pathname))) return true;
+    } catch { /* link 不是完整 URL 时只认 name 规则 */ }
+    return false;
+  }
+  async function cleanupTrackerFragments(dryRun = true) {
+    const tasks = await taskStore.list(500).catch(() => []);
+    const hits = tasks.filter(isTrackerFragment);
+    const sample = hits.slice(0, 10).map(t => ({ id: t.id, name: t.name,
+      kind: t.kind, status: t.status,
+      link: String(t.link || '').slice(0, 120) }));
+    if (dryRun) return { ok: true, dryRun: true, matched: hits.length, sample };
+    let deleted = 0; const failed = [];
+    for (const t of hits) {
+      const r = await deleteTask(t.id).catch(e => ({ ok: false, error: e.message }));
+      if (r.ok) deleted++; else failed.push({ id: t.id, error: r.error || '' });
+      await new Promise(r2 => setTimeout(r2, 50)); // 主控低频，逐条轻删
+    }
+    return { ok: failed.length === 0, dryRun: false, matched: hits.length,
+      deleted, failed, sample };
+  }
   // 只有删除才移除任务记录和本地残留；已转存到电报的分片/已生成分享不删
   async function deleteTask(id) {
     const t = await taskStore.getLight(id).catch(() => null); // 按id查，老任务不在list(50)里也不能看不见
@@ -4280,6 +4315,7 @@ module.exports = function createOffline(deps) {
       });
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
+    cleanupTrackerFragments, isTrackerFragment,
     taskCounts: () => taskStore.counts(),
     health: () => ({ workerId: WORKER_ID, workerMode: WORKER_MODE, downloadWorkerRoute: routeOf(), ed2k: !!njBin(), ed2kRunning: state.amuleRunning, aria2: hasBin('aria2c'), ytdlp: !!ytdlpCmd(), ytdlpImpersonate: !!(ytdlpCmd() && ytdlpCmd().impersonate),
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
