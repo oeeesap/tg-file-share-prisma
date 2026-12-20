@@ -1,0 +1,33 @@
+#!/bin/bash
+# Firebase Studio / IDX 试用下载线（cap 1，WORKER_ID=idx）
+# 用法：在 IDX 工作区终端运行 bash idx-download-worker.sh
+# 首次运行后打开 IDX 预览端口的 /setup，填生产连接串 + 管理密码（同一次保存一起填）。
+# 密钥不写进脚本；配置存工作区 .idx-worker-data/（勿提交公开仓）。
+set -u
+cd "$(dirname "$0")/.." 2>/dev/null || true
+if [ ! -f src/server.js ]; then
+  echo "未找到 src/server.js，请先 git clone https://github.com/oeeesap/tg-file-share-prisma.git 并在仓库根目录运行"
+  exit 1
+fi
+command -v aria2c >/dev/null 2>&1 || echo "提示: 未检测到 aria2c，程序会尝试后台安装；装不上时磁力走 WebTorrent 兜底"
+command -v ffmpeg >/dev/null 2>&1 || echo "提示: 未检测到 ffmpeg（下载线不需要转码，可忽略）"
+if [ ! -d node_modules ]; then
+  npm install --omit=dev --ignore-scripts
+  npm install prisma@^6 --no-save --ignore-scripts
+  npx prisma generate
+fi
+export WORKER_MODE=download-worker
+export WORKER_ID=idx
+export DATA_DIR="${DATA_DIR:-$PWD/.idx-worker-data}"
+export PORT="${PORT:-8080}"
+export RESTART_ON_SETUP=1
+mkdir -p "$DATA_DIR"
+echo "IDX 下载线启动: WORKER_ID=idx cap=1 PORT=$PORT DATA_DIR=$DATA_DIR"
+echo "首次请打开预览地址 /setup 填生产连接串+管理密码（一起填）"
+while true; do
+  node --max-old-space-size=512 src/server.js
+  code=$?
+  if [ "$code" = "42" ]; then echo "配置已更新，重启生效"; continue; fi
+  echo "node 退出 code=$code，5 秒后重启（任务在账本里，断点续传）"
+  sleep 5
+done

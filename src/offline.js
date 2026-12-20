@@ -258,7 +258,7 @@ module.exports = function createOffline(deps) {
   // 各线总负载 = 已分配 queued + downloading + uploading（不只看 active）。
   // 批量创建时 active 不变、queued 逐个增长，必须把排队算进去才分得开。
   async function workerLoads() {
-    const loads = { was: 0, sin: 0, 'vps-us': 0 };
+    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0 };
     const prisma = getPrisma();
     if (prisma) {
       const rows = await prisma.$queryRawUnsafe(
@@ -279,16 +279,17 @@ module.exports = function createOffline(deps) {
   async function onlineWorkers() {
     // 测试可注入 workerIds 模拟三线在线；生产按心跳判活，离线线不分配
     if (Array.isArray(deps.workerIds)) return deps.workerIds;
-    const [sin, vps] = await Promise.all([workerFresh('sin'), workerFresh('vps-us')]);
-    return ['was', ...(sin ? ['sin'] : []), ...(vps ? ['vps-us'] : [])];
+    const [sin, vps, idx] = await Promise.all([workerFresh('sin'), workerFresh('vps-us'), workerFresh('idx')]);
+    return ['was', ...(sin ? ['sin'] : []), ...(vps ? ['vps-us'] : []), ...(idx ? ['idx'] : [])];
   }
   const assignBias = (id, kind) => kind === 'ed2k'
-    ? ({ sin: 0, 'vps-us': 0.1, was: 0.3 })[id] ?? 0.2
-    : ({ was: 0, 'vps-us': 0.1, sin: 0.2 })[id] ?? 0.2;
+    ? ({ sin: 0, 'vps-us': 0.1, idx: 0.2, was: 0.3 })[id] ?? 0.2
+    : ({ was: 0, 'vps-us': 0.1, sin: 0.2, idx: 0.3 })[id] ?? 0.2;
   async function assignWorker(kind) {
     const route = routeOf();
     if (route === 'sin') return (await workerFresh('sin')) || (Array.isArray(deps.workerIds) && deps.workerIds.includes('sin')) ? 'sin' : 'was';
     if (route === 'vps-us') return (await workerFresh('vps-us')) || (Array.isArray(deps.workerIds) && deps.workerIds.includes('vps-us')) ? 'vps-us' : 'was';
+    if (route === 'idx') return (await workerFresh('idx')) || (Array.isArray(deps.workerIds) && deps.workerIds.includes('idx')) ? 'idx' : 'was';
     if (route === 'was') { reserveAssign('was'); return 'was'; }
     // 自动均衡（用户重要分配规则）：按各线 queued+downloading+uploading
     // 总负载选最闲的，一次扔 10 个大致 4/3/3 分到三线；电驴同负载优先
@@ -329,7 +330,7 @@ module.exports = function createOffline(deps) {
         .sort((a, b) => loads[a] - loads[b])[0];
       if (!to) break;
       await taskStore.update(t.id, { assignedWorker: to,
-        error: (pausedAutoQueueOf(t) ? '暂停自动入队：' : '') + '排队中：已分配到' + ({ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线' }[to] || to) + '，前面完成自动开始' }).catch(() => {});
+        error: (pausedAutoQueueOf(t) ? '暂停自动入队：' : '') + '排队中：已分配到' + ({ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线' }[to] || to) + '，前面完成自动开始' }).catch(() => {});
       t.assignedWorker = to;
       loads[from]--; loads[to]++; moved++;
       console.log('排队再平衡:', t.name, from, '->', to);
@@ -356,7 +357,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2 };
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 1 };
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] || 1;
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;
@@ -1534,7 +1535,7 @@ module.exports = function createOffline(deps) {
     for (const t of tasks.filter(x => mine(x) && ['downloading', 'uploading'].includes(x.status))
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)
         || String(a.id).localeCompare(String(b.id)))) {
-      const originalWorker = ['was', 'sin', 'vps-us'].includes(t.workerId || t.assignedWorker)
+      const originalWorker = ['was', 'sin', 'vps-us', 'idx'].includes(t.workerId || t.assignedWorker)
         ? (t.workerId || t.assignedWorker) : WORKER_ID;
       const now = Date.now();
       const note = '重启优先恢复：排队最前，马上断点续传（已转存分片不重下）';
@@ -3495,7 +3496,7 @@ module.exports = function createOffline(deps) {
               ? `已分配到排队最后面：第 ${i + 1} 位（${String(demoteNote?.reason || arNote?.lastError || '反复出错/找不到源').slice(0, 80)}；前面正常任务先下）`
               : cool > 0
             ? `强行重试 2 分钟仍无进度，已换下一个先下，这个约 ${Math.ceil(cool / 60000)} 分钟后自动重试（其他线路也可领）`
-            : `排队中：${{ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线' }[WORKER_ID] || WORKER_ID}第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（本线最多 ${MAX_CONCURRENT} 个同时下载）`);
+            : `排队中：${{ was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线' }[WORKER_ID] || WORKER_ID}第 ${i + 1} 位，前面任务完成/失败/取消后自动开始（本线最多 ${MAX_CONCURRENT} 个同时下载）`);
         if (queued[i].error !== note) await taskStore.update(queued[i].id, { error: note }).catch(() => {});
       }
     } catch (e) { console.error('scheduleQueue:', e.message); }
@@ -3530,12 +3531,12 @@ module.exports = function createOffline(deps) {
   async function requeueStalledInner(task, req, chatId, reason) {
     requeueReason.set(task.id, reason || '找源慢');
     await setRestartPriority(task, null).catch(() => {});
-    const lineName = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线' };
+    const lineName = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线' };
     if (/找源1分钟/.test(reason || '')) {
       const cur = await taskStore.get(task.id).catch(() => null) || task;
       const prev = sourceProbeOf(cur) || {};
       const tried = [...new Set([...(prev.tried || []), WORKER_ID])];
-      const online = await onlineWorkers().catch(() => ['was', 'sin', 'vps-us']);
+      const online = await onlineWorkers().catch(() => ['was', 'sin', 'vps-us', 'idx']);
       const loads = await workerLoads().catch(() => ({}));
       const nextLine = online.filter(id => !tried.includes(id))
         .sort((a, b) => (loads[a] || 0) - (loads[b] || 0))[0];
@@ -4086,7 +4087,7 @@ module.exports = function createOffline(deps) {
           if (prisma) await prisma.$executeRawUnsafe(
             `UPDATE offline_tasks SET status='queued', assigned_worker='was', worker_id='',
                lease_until=NULL, error='下载线掉线，华盛顿接管续传…', updated_at=NOW()
-             WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','vps-us')
+             WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','vps-us','idx')
                AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => {});
         }
       } catch {}
@@ -4321,7 +4322,7 @@ module.exports = function createOffline(deps) {
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, cap: MAX_CONCURRENT, maxConcurrent: MAX_CONCURRENT,
-      workerCaps: WORKER_CAPS, totalCap: 5,
+      workerCaps: WORKER_CAPS, totalCap: 6,
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: Math.round([...EvictStore.byTask.values()].reduce((a, x) => a + (x.bytes || 0), 0) / 1048576),
       streamStores: EvictStore.byTask.size, rssMB: Math.round(process.memoryUsage().rss / 1048576),

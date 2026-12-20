@@ -1586,8 +1586,8 @@ app.get('/', requireAuthPage, async (req, res) => {
     <select id="dlLine"><optgroup label="自带线路"><option value="local"${downloadLine() ? '' : ' selected'}>华盛顿（本机直连 · 美国）</option>${BUILTIN_LINES.filter(l => l.host).map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}）</option>`).join('')}</optgroup>${customLines().length ? `<optgroup label="外部线路">${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</optgroup>` : ''}</select>
     <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链从这条线路出口取源、视频解析先走这条' : '华盛顿本机直连'}。切换只影响之后新开始/重试的任务，正在下的不断。</small></p>
     <label><small>下载机器（华盛顿原线 / 新加坡第二线 / 美国VPS第三线 / 自动分流；三条线全套协议边下边转存，通知仍华盛顿统一发）</small></label>
-    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（电驴优先新加坡）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="sin"${cfg.downloadWorkerRoute==='sin'?' selected':''}>新加坡（第二线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option></select>
-    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡第二线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
+    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（电驴优先新加坡）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="sin"${cfg.downloadWorkerRoute==='sin'?' selected':''}>新加坡（第二线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option></select>
+    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡第二线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='idx'?'IDX试用线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="4" placeholder="把地址粘贴到这里，可一次粘多个（无数量上限，换行或空格分隔，全部入队）：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
@@ -1675,7 +1675,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
-      const taskLineRank={was:0,sin:1,'vps-us':2};
+      const taskLineRank={was:0,sin:1,'vps-us':2,idx:3};
       const qRank=t=>t.restartPhase==='restart-queued'?0:t.sourceProbePhase==='rotate-queued'?1:t.retryPhase==='priority-queued'?2:(t.queueDemoted||t.retryPhase==='normal-queued')?4:3;
       const qTime=t=>qRank(t)===4?(Number(t.demotedQueuedAt)||Number(t.retryQueuedAt)||Date.now()):Number(t.restartQueuedAt)||Number(t.sourceProbeQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
       const sortedTasks=[...j.tasks].sort((a,b)=>
@@ -1689,7 +1689,7 @@ app.get('/', requireAuthPage, async (req, res) => {
         sortedTasks.filter(t=>t.status==='queued')
           .sort((a,b)=>qRank(a)-qRank(b)||qTime(a)-qTime(b)||String(a.id).localeCompare(String(b.id)))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
-      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':'华盛顿线';
+      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx'?'IDX线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
       const stCls=['downloading','uploading','queued','paused','failed','cancelled','done'].includes(t.status)?t.status:'queued';
@@ -1942,8 +1942,8 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     error: t.error, shareCode: t.shareCode, mode: t.mode,
     worker: (() => { const w = ['downloading','uploading'].includes(t.status)
         ? (t.workerId || t.assignedWorker) : (t.assignedWorker || t.workerId);
-      return ['sin','vps-us'].includes(w) ? w : 'was'; })(),
-    assignedWorker: ['sin', 'vps-us'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
+      return ['sin','vps-us','idx'].includes(w) ? w : 'was'; })(),
+    assignedWorker: ['sin', 'vps-us', 'idx'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
     createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
@@ -2708,11 +2708,11 @@ app.all('/dl-fetch', async (req, res) => {
 app.post('/api/download-worker', (req, res) => {
   if (!isAuthed(req) || !isUnlockedReq(req)) return res.status(401).json({ error: '先登录' });
   const route = String(req.body?.route || 'auto');
-  if (!['auto', 'was', 'sin', 'vps-us'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
+  if (!['auto', 'was', 'sin', 'vps-us', 'idx'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
   cfg.downloadWorkerRoute = route;
   try { saveCfg(); } catch {}
   backupConfigToDb().catch(() => {});
-  res.json({ ok: true, route, name: route === 'sin' ? '新加坡第二线' : route === 'vps-us' ? '美国VPS第三线' : route === 'was' ? '华盛顿原线' : '自动分流' });
+  res.json({ ok: true, route, name: route === 'sin' ? '新加坡第二线' : route === 'vps-us' ? '美国VPS第三线' : route === 'idx' ? 'IDX试用线' : route === 'was' ? '华盛顿原线' : '自动分流' });
 });
 app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
