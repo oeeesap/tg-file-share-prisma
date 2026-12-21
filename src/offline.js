@@ -237,10 +237,11 @@ module.exports = function createOffline(deps) {
   // worker 模式不发通知（华盛顿统一发）、不抢 webhook/转码/备份/镜像（server 层关）。
   const WORKER_ID = String(deps.workerId || process.env.WORKER_ID || 'was');
   const WORKER_MODE = !!(deps.workerMode || process.env.WORKER_MODE === 'download-worker');
-  // 下载线名单（2026-12-21 新增 idx-fr：IDX fr 工作区 cap3，法国旗只是标记区分，出口地区未实测）：
-  // 自动分流只分 sin/idx/idx-tw/idx-fr；华盛顿 was 实例已删、美国 VPS 停用，
-  // 两者不再自动分配，只保留手动可选和历史任务徽章/名称。
-  const AUTO_WORKERS = ['sin', 'idx', 'idx-tw', 'idx-fr'];
+  // 下载线名单（2026-12-21 晚：新加坡 sin 实例已被删、用户决定不碰 Unikraft，
+  // 下载线整 9 条 = idx3+idx-tw3+idx-fr3；idx-fr 法国旗只是标记，出口未实测）：
+  // 自动分流只分 idx/idx-tw/idx-fr；sin/was/vps-us 不再分配新任务，
+  // 只保留历史任务徽章/名称（sin 掉线接管名单保留，回收旧任务）。
+  const AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr'];
   const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr' };
   const LEASE_MS = 3 * 60 * 1000;
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
@@ -314,17 +315,17 @@ module.exports = function createOffline(deps) {
     return AUTO_WORKERS.filter((id, i) => fresh[i]);
   }
   const assignBias = (id, kind) => kind === 'ed2k'
-    ? ({ sin: 0, idx: 0.2, 'idx-tw': 0.25, 'idx-fr': 0.3 })[id] ?? 0.2
-    : ({ idx: 0, 'idx-tw': 0.05, 'idx-fr': 0.1, sin: 0.2 })[id] ?? 0.2;
+    ? ({ idx: 0, 'idx-tw': 0.05, 'idx-fr': 0.1 })[id] ?? 0.2
+    : ({ idx: 0, 'idx-tw': 0.05, 'idx-fr': 0.1 })[id] ?? 0.2;
   async function assignWorker(kind) {
     const route = routeOf();
     // 手动选线绝对尊重（含 was/vps-us 历史线和 idx-fr）：线暂时离线也先排到该线，
-    // 不偷偷改分到 was；闲线偷活/再平衡规则照旧。
-    if (route !== 'auto' && WORKER_NAMES[route]) { reserveAssign(route); return route; }
+    // 不偷偷改分到 was；闲线偷活/再平衡规则照旧。sin 实例已删，旧配置若还选着
+    // sin 也不再分配新任务，落到下面自动分流三线。
+    if (route !== 'auto' && route !== 'sin' && WORKER_NAMES[route]) { reserveAssign(route); return route; }
     // 自动均衡（用户重要分配规则）：按各线 queued+downloading+uploading
-    // 总负载选最闲的，一次扔多个大致均分到在线的自动候选线；电驴同负载优先
-    // 新加坡（bias<1 不破坏均衡）。离线线不参与；全离线时先排到候选线等它回来，
-    // 也不分给已删的 was / 停用的 vps-us。
+    // 总负载选最闲的，一次扔多个大致均分到在线的自动候选线（idx/idx-tw/idx-fr）。
+    // 离线线不参与；全离线时先排到候选线等它回来，也不分给已删的 sin/was / 停用的 vps-us。
     const [online, loads] = await Promise.all([onlineWorkers(), workerLoads()]);
     const candidates = online.length ? online : AUTO_WORKERS;
     const pick = candidates
@@ -393,7 +394,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3 }; // 自动四线 cap 共11（新加坡2+IDX3+idx-tw3+idx-fr3）；was/vps-us 只保留手动/历史
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3 }; // 自动三线 cap 共9（IDX3+idx-tw3+idx-fr3）；sin/was/vps-us 只保留历史徽章
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] || 1;
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;

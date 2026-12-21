@@ -1652,9 +1652,9 @@ app.get('/', requireAuthPage, async (req, res) => {
     <label><small>下载线路（五条自带 + 外部线路都可切换；只对 http/https 直链和视频网站解析生效，磁力/种子/电驴是 P2P 直连本机找源，选线路也不生效）</small></label>
     <select id="dlLine"><optgroup label="自带线路"><option value="local"${downloadLine() ? '' : ' selected'}>华盛顿（本机直连 · 美国）</option>${BUILTIN_LINES.filter(l => l.host).map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}）</option>`).join('')}</optgroup>${customLines().length ? `<optgroup label="外部线路">${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</optgroup>` : ''}</select>
     <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链从这条线路出口取源、视频解析先走这条' : '华盛顿本机直连'}。切换只影响之后新开始/重试的任务，正在下的不断。</small></p>
-    <label><small>下载机器（自动分流：新加坡 / IDX / idx路线-tw / idx路线-fr；华盛顿原线已删、美国VPS停用，只保留手动/历史。idx路线-fr 法国旗只是标记区分，出口地区未实测。全套协议边下边转存，通知仍主控统一发）</small></label>
-    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（电驴优先新加坡）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="sin"${cfg.downloadWorkerRoute==='sin'?' selected':''}>新加坡（第二线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option><option value="idx-tw"${cfg.downloadWorkerRoute==='idx-tw'?' selected':''}>idx路线-tw</option><option value="idx-fr"${cfg.downloadWorkerRoute==='idx-fr'?' selected':''}>idx路线-fr</option></select>
-    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡第二线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='idx-tw'?'idx路线-tw':cfg.downloadWorkerRoute==='idx-fr'?'idx路线-fr':cfg.downloadWorkerRoute==='idx'?'IDX试用线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
+    <label><small>下载机器（自动分流：IDX / idx路线-tw / idx路线-fr 共9条；新加坡实例已删、华盛顿原线已删、美国VPS停用，只保留历史徽章。idx路线-fr 法国旗只是标记区分，出口地区未实测。全套协议边下边转存，通知仍主控统一发）</small></label>
+    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（IDX/idx路线-tw/idx路线-fr）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option><option value="idx-tw"${cfg.downloadWorkerRoute==='idx-tw'?' selected':''}>idx路线-tw</option><option value="idx-fr"${cfg.downloadWorkerRoute==='idx-fr'?' selected':''}>idx路线-fr</option></select>
+    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡已删，自动分流三线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='idx-tw'?'idx路线-tw':cfg.downloadWorkerRoute==='idx-fr'?'idx路线-fr':cfg.downloadWorkerRoute==='idx'?'IDX试用线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="4" placeholder="把地址粘贴到这里，可一次粘多个（无数量上限，换行或空格分隔，全部入队）：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
@@ -1665,7 +1665,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <button id="resumeAllBtn" type="button">▶️ 一键全部下载</button>
     <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停后自动入队</button>
     <span class="totalspeed" id="totalSpeed" title="全部下载中任务实时速度合计">⚡ 总速度 0 KB/s</span>
-    <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。自动分流四线同时下11个（新加坡2/IDX3/idx路线-tw3/idx路线-fr3），其余紫色排队。</small></div>
+    <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。自动分流三线同时下9个（IDX3/idx路线-tw3/idx路线-fr3），其余紫色排队。</small></div>
     <div class="dedupelog" id="odedupe">⏭️ 已剔除 … 条</div>
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
@@ -2827,11 +2827,11 @@ app.all('/dl-fetch', async (req, res) => {
 app.post('/api/download-worker', (req, res) => {
   if (!isAuthed(req) || !isUnlockedReq(req)) return res.status(401).json({ error: '先登录' });
   const route = String(req.body?.route || 'auto');
-  if (!['auto', 'was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
+  if (!['auto', 'was', 'vps-us', 'idx', 'idx-tw', 'idx-fr'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
   cfg.downloadWorkerRoute = route;
   try { saveCfg(); } catch {}
   backupConfigToDb().catch(() => {});
-  res.json({ ok: true, route, name: route === 'sin' ? '新加坡第二线' : route === 'vps-us' ? '美国VPS第三线' : route === 'idx-tw' ? 'idx路线-tw' : route === 'idx-fr' ? 'idx路线-fr' : route === 'idx' ? 'IDX试用线' : route === 'was' ? '华盛顿原线' : '自动分流' });
+  res.json({ ok: true, route, name: route === 'vps-us' ? '美国VPS第三线' : route === 'idx-tw' ? 'idx路线-tw' : route === 'idx-fr' ? 'idx路线-fr' : route === 'idx' ? 'IDX试用线' : route === 'was' ? '华盛顿原线' : '自动分流' });
 });
 app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
