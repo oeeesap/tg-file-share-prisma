@@ -121,7 +121,10 @@ let WEBHOOK_SECRET_2 = process.env.WEBHOOK_SECRET_2 || cfg.webhookSecret2 || '';
 const OLD_HOST = 'late-glitter-u7cam392.sfo.unikraft.app';
 const NEW_HOST = 'restless-snowflake-j97asogl.was.unikraft.app';
 // 对外链接域名（机器人/分享页发的播放下载分享链接统一用它）；webhook 仍只绑 unikraft 原域名，不动
-const LINK_HOST = String(process.env.LINK_HOST || cfg.linkHost || 'yss.xccde.nyc.mn').replace(/^https?:\/\//,'').replace(/\/$/,'');
+const normalizeLinkHost = v => String(v || '').trim().replace(/^https?:\/\//i, '').split(/[/?#]/)[0].replace(/:\d+$/, '').toLowerCase();
+// 对外域名（用户 2026-12-21 问域名被封能否替换）：账本只存短码，地址现拼；
+// /setup 改这一格即全站分享/播放/下载显示自动换新域名，不用改账本、不用重启 IDX。
+let LINK_HOST = normalizeLinkHost(cfg.linkHost || process.env.LINK_HOST || 'yss.xccde.nyc.mn'); // /setup 改过的域名优先于环境变量，重启不被压回去
 const hostOf = req => String(req?.headers?.host || '').split(':')[0].toLowerCase();
 const REDIRECT_ONLY = process.env.REDIRECT_ONLY === '1' || cfg.publicHost === OLD_HOST;
 // 第二下载线（新加坡）：WORKER_MODE=download-worker 时只下载转存写账本，
@@ -1006,7 +1009,8 @@ const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null
 // Aiven 影子账本（不切生产）：/setup 填连接串加密存卷，导入快照+只读回放，health 看状态
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
-  getAdminPassword: () => ADMIN_PASSWORD, cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE });
+  getAdminPassword: () => ADMIN_PASSWORD, cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
+  getTrafficSnapshot: () => traffic.snapshot() });
 async function sendBackupToChannel(buf, name, caption) {
   // 主频道+备份频道各发一份，防任一频道被冻结；并行发送（顺序发两遍容易
   // 拖过代理超时，前端只看到「备份失败」），一边失败不影响另一边，
@@ -2814,7 +2818,7 @@ app.get('/health', async (req, res) => {
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
       running: backupState.running, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
     transcode: transcode.health(), shareDup: await store.dupStats().catch(() => null),
-    webhookHost: webhookBoundHost || cfg.publicHost || null,
+    webhookHost: webhookBoundHost || cfg.publicHost || null, linkHost: LINK_HOST,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
     downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(), workerId: WORKER_ID, workerMode: WORKER_MODE, standby: STANDBY, downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
@@ -2954,6 +2958,8 @@ app.get('/setup', async (req, res) => {
       <input name="addressChatId" placeholder="-1001234567890" autocomplete="off">
       <label><small>🔒 面板第二层密码（更牢固：登录管理密码后，还要输这一层才能看见下载/播放/电视台；分享链接不受影响。设一个和管理密码不一样的，至少4位，记牢。留空=不改，填 clear=清除第二层）</small></label>
       <input type="password" name="panelPassword" placeholder="留空不改 / clear 清除" autocomplete="new-password">
+      <label><small>🌐 对外域名（当前 ${esc(LINK_HOST)}；分享/播放/下载地址都按它现拼，账本只存短码。万一原域名被封，把新域名填这里保存，全站显示自动替换，不用改账本。留空=不改）</small></label>
+      <input name="linkHost" placeholder="如 new.example.com（不用写 https://）" autocomplete="off">
       <label><small>🎬 独立影视站地址（入库完成立刻触发它自动匹配海报；如 https://movie-site-xxxx.was.unikraft.app，留空=不改）</small></label>
       <input name="movieSiteUrl" placeholder="https://影视站域名" autocomplete="off">
       <label><small>🎬 影视站即时触发密钥（与影视站 /setup 的 REFRESH_KEY 填同一个；留空=不改）</small></label>
@@ -2977,7 +2983,7 @@ app.get('/setup', async (req, res) => {
       <button type="button" id="bkrestore">上传并恢复账本</button>
     </form><p id="bkout"></p></div>
     <div class="card"><div class="sec"><span class="chip">🪞</span>Aiven 影子账本（不切生产）</div>
-    <p><small>把 Aiven Free PostgreSQL 的 Service URI 填这里（和上面生产连接串分开，千万别填错格）。加密存服务器持久卷、不回显；保存后点“导入/同步快照”，优先用本地最新账本备份导入，不烧 Supabase 流量；校验行数/shareCode/分片后，每 5 分钟只读回放压测。连接池固定 3，未来三线+影视总计不超过 12。生产账本不动。</small></p>
+    <p><small>把 Aiven Free PostgreSQL 的 Service URI 填这里（和上面生产连接串分开，千万别填错格）。加密存服务器持久卷、不回显；保存后点“导入/同步快照”，优先用本地最新账本备份导入，不烧 Supabase 流量；校验行数/shareCode/分片后，每 5 分钟只读回放压测。同步时流量数字也一并存进影子账本（就几个数字，不占地方），主控丢了也能补回。连接池固定 3，未来三线+影视总计不超过 12。生产账本不动。</small></p>
     <form id="shf"><label><small>管理密码（已登录可留空）</small></label><input type="password" name="shPassword" autocomplete="current-password">
     <label><small>Aiven 影子连接串（留空=不改；填 clear=清除影子配置）</small></label><input type="password" name="shadowDatabaseUrl" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
     <button type="button" id="shsave">保存影子连接串</button><button type="button" id="shimport">导入/同步快照并校验</button><button type="button" id="shcheck">立即只读回放检查</button></form><p id="shout"></p></div>
@@ -3200,6 +3206,16 @@ app.post('/setup', async (req, res) => {
       PANEL_PASSWORD_HASH = ''; cfg.panelPasswordHash = '';
       panelMsg = '面板第二层锁已清除，恢复只用管理密码登录。';
     }
+    let linkMsg = '';
+    if (b.linkHost) {
+      const lh = normalizeLinkHost(b.linkHost);
+      if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(lh))
+        return res.status(400).json({ error: '对外域名格式不对，填如 new.example.com（不用写 https://）' });
+      cfg.linkHost = lh; LINK_HOST = lh;
+      if (BASE_URL && !process.env.BASE_URL) { BASE_URL = ''; delete cfg.baseUrl; }
+      linkMsg = `对外域名已换成 ${lh}，分享/播放/下载地址显示已自动替换（账本短码不变）。`
+        + (process.env.BASE_URL ? '注意：本机 BASE_URL 环境变量还压着旧地址，要同步改它。' : '');
+    }
     if (b.movieSiteUrl) cfg.movieSiteUrl = String(b.movieSiteUrl).trim().replace(/\/+$/, '');
     if (b.movieRefreshKey) cfg.movieRefreshKey = String(b.movieRefreshKey).trim();
     if (!cfg.webhookSecret && !process.env.WEBHOOK_SECRET) cfg.webhookSecret = crypto.randomBytes(24).toString('hex');
@@ -3217,7 +3233,7 @@ app.post('/setup', async (req, res) => {
       const j2 = await bindWebhook2(cfg.publicHost);
       hookMsg += j2?.ok ? '第二机器人 webhook 已绑定。' : '第二机器人 webhook 绑定失败：' + (j2?.description || '');
     }
-    hookMsg += bot2Msg + panelMsg;
+    hookMsg += bot2Msg + panelMsg + linkMsg;
     setAuthCookie(req, res); setUnlockCookie(req, res); // 刚设第二层别把自己锁在外面，本机直接解锁
     res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${storageMsg}${hookMsg}重启后刷新首页，配置状态应全绿。` });
     if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
@@ -3280,7 +3296,7 @@ async function restoreLedgerFromBuffer(buf, sourceName) {
   // 配置只在当前没配置机器人时才恢复，避免覆盖正在用的配置
   let cfgMsg = '';
   if (data.config && !BOT_TOKEN) {
-    const saved = { ...data.config }; delete saved.publicHost; delete saved.baseUrl;
+    const saved = { ...data.config }; delete saved.publicHost; delete saved.baseUrl; delete saved.linkHost;
     Object.assign(cfg, saved);
     BOT_TOKEN = saved.botToken || BOT_TOKEN;
     BOT_USERNAME = saved.botUsername || BOT_USERNAME;
@@ -3764,7 +3780,7 @@ async function syncConfigWithDb() {
       const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
       if (rows?.[0]?.value) {
         const saved = JSON.parse(rows[0].value);
-        delete saved.publicHost; delete saved.baseUrl; // 域名是实例自己的，恢复旧域名会把 webhook 绑回旧实例
+        delete saved.publicHost; delete saved.baseUrl; delete saved.linkHost; // 域名是实例自己的，恢复旧域名会把 webhook 绑回旧实例
         BOT_TOKEN = saved.botToken || ''; STORAGE_CHAT_ID = saved.storageChatId || STORAGE_CHAT_ID;
         OWNER_CHAT_ID = saved.ownerChatId || OWNER_CHAT_ID;
         STORAGE_CHAT_TITLE = saved.storageChatTitle || STORAGE_CHAT_TITLE;

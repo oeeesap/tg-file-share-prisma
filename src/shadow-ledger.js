@@ -164,16 +164,18 @@ async function readTables(db) {
 }
 
 function createShadowLedger(deps) {
-  const { getProductionPrisma, getProductionUrl, getAdminPassword, cfg, saveCfg, backupDir, passive } = deps;
+  const { getProductionPrisma, getProductionUrl, getAdminPassword, cfg, saveCfg, backupDir, passive, getTrafficSnapshot } = deps;
   const state = { configured: false, state: 'unconfigured', poolLimit: POOL_LIMIT, startedAt: null,
     lastSyncAt: cfg.shadowLastSyncAt || null, lastCheckAt: null, lastOkAt: null, checks: 0, failures: 0,
     lastLatencyMs: null, p95LatencyMs: null, counts: cfg.shadowCounts || null, verify: cfg.shadowVerify || null,
-    source: cfg.shadowSource || null, lastError: cfg.shadowLastError || '', progress: null, importStartedAt: null, importElapsedS: null };
+    source: cfg.shadowSource || null, lastError: cfg.shadowLastError || '', progress: null, importStartedAt: null, importElapsedS: null,
+    trafficInShadow: !!cfg.shadowTrafficAt, trafficAt: cfg.shadowTrafficAt || null };
   let db = null, url = '', timer = null, syncTimer = null, busy = false;
   const latencies = [];
   function persist() {
     cfg.shadowLastSyncAt = state.lastSyncAt; cfg.shadowCounts = state.counts;
     cfg.shadowVerify = state.verify; cfg.shadowSource = state.source; cfg.shadowLastError = state.lastError;
+    cfg.shadowTrafficAt = state.trafficAt;
     try { saveCfg(); } catch {}
   }
   async function connect(raw) {
@@ -237,6 +239,14 @@ function createShadowLedger(deps) {
         && expected.shareCodeHash === actual.shareCodeHash
         && expected.shareChunks.hash === actual.shareChunks.hash
         && expected.taskChunks.hash === actual.taskChunks.hash;
+      // 流量数字也存影子（用户 2026-12-21：就是个数字不占内存）：写 tv_meta 专用键，
+      // 在校验计数之后写，免得 tv_meta 多一行把校验判不一致；下次同步 prune 会先删再重写。
+      const trafficSnap = snap.data.traffic || (getTrafficSnapshot ? getTrafficSnapshot() : null);
+      if (trafficSnap) {
+        await db.$executeRawUnsafe('INSERT INTO tv_meta (key,value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value',
+          '__traffic_snapshot', JSON.stringify(trafficSnap));
+        state.trafficInShadow = true; state.trafficAt = new Date().toISOString();
+      }
       state.lastSyncAt = new Date().toISOString(); state.counts = actual.counts;
       state.verify = { ok, at: state.lastSyncAt, expected, actual, result };
       state.source = snap.source; state.state = ok ? 'verified' : 'verify-failed';
@@ -296,7 +306,8 @@ function createShadowLedger(deps) {
       checks: state.checks, failures: state.failures, lastLatencyMs: state.lastLatencyMs,
       p95LatencyMs: state.p95LatencyMs, counts: state.counts,
       verifyOk: state.verify ? !!state.verify.ok : null, source: state.source, progress: state.progress,
-      importStartedAt: state.importStartedAt, importElapsedS: state.importElapsedS, lastError: state.lastError || null };
+      importStartedAt: state.importStartedAt, importElapsedS: state.importElapsedS, lastError: state.lastError || null,
+      trafficInShadow: state.trafficInShadow, trafficAt: state.trafficAt };
   }
   function startImport() {
     if (!db) throw new Error('先在 /setup 保存影子连接串');
