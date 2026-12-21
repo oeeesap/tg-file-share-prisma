@@ -131,7 +131,7 @@ let WEBHOOK_SECRET_2 = process.env.WEBHOOK_SECRET_2 || cfg.webhookSecret2 || '';
 // 这样电报里旧的 /s/、/d/ 链接自动变成新链接；旧实例不绑 webhook、不装离线引擎、不抢机器人。
 const OLD_HOST = 'late-glitter-u7cam392.sfo.unikraft.app';
 const NEW_HOST = 'restless-snowflake-j97asogl.was.unikraft.app';
-// 对外链接域名（机器人/分享页发的播放下载分享链接统一用它）；webhook 仍只绑 unikraft 原域名，不动
+// 对外链接域名（机器人/分享页发的播放下载分享链接统一用它）；webhook 也绑它（主控迁 IDX 后靠 yss Worker 转发，2026-12-21）
 const normalizeLinkHost = v => String(v || '').trim().replace(/^https?:\/\//i, '').split(/[/?#]/)[0].replace(/:\d+$/, '').toLowerCase();
 // 对外域名（用户 2026-12-21 问域名被封能否替换）：账本只存短码，地址现拼；
 // /setup 改这一格即全站分享/播放/下载显示自动换新域名，不用改账本、不用重启 IDX。
@@ -593,8 +593,19 @@ function recordUpdate(body, unauthorized = false, bot = 'main') {
   cfg.lastUpdates = webhookDiag.lastUpdates;
   try { saveCfg(); } catch {}
 }
+// webhook 绑定目标：主控域名 LINK_HOST（yss.xccde.nyc.mn，Worker 转发到 IDX 主控）。
+// 旧逻辑只允许 *.unikraft.app，主控迁 IDX 后本地改的 yss 绑定没进 GitHub，
+// keepalive 拉新代码重启后 secret 被账本旧值覆盖又不重绑，Telegram 投递全 401
+// （2026-12-21 用户批量磁力没入队实测）。允许 LINK_HOST/cfg.publicHost/unikraft。
+const webhookTargetHost = () => LINK_HOST || cfg.publicHost || '';
+const webhookHostAllowed = host => !!host && !host.includes('localhost') && host !== OLD_HOST
+  && (host === LINK_HOST || host === cfg.publicHost || host.endsWith('.unikraft.app'));
+let lastWebhookBindAt = 0, lastWebhook2BindAt = 0;
 async function bindWebhook(host) {
-  if (PASSIVE || !BOT_TOKEN || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null; // 第二线绝不绑 webhook；webhook 只绑 unikraft 原域名
+  host = host || webhookTargetHost();
+  if (PASSIVE || !BOT_TOKEN || REDIRECT_ONLY || !webhookHostAllowed(host)) return null; // 第二线/待命绝不绑 webhook
+  if (!WEBHOOK_SECRET) { WEBHOOK_SECRET = cfg.webhookSecret || crypto.randomBytes(24).toString('hex'); cfg.webhookSecret = WEBHOOK_SECRET; try { saveCfg(); } catch {} }
+  lastWebhookBindAt = Date.now();
   const j = await tg('setWebhook', { url: `https://${host}/webhook`, secret_token: WEBHOOK_SECRET || undefined, allowed_updates: ['message', 'channel_post', 'edited_channel_post', 'my_chat_member'] }).catch(() => null);
   if (j?.ok) { webhookBoundHost = host; console.log('webhook 已绑到', host); refreshWebhookInfo().catch(() => {}); }
   else console.error('webhook 绑定失败:', j?.description || '无响应');
@@ -617,19 +628,35 @@ async function refreshWebhook2Info() {
   }
 }
 async function bindWebhook2(host) {
-  if (PASSIVE || !BOT_TOKEN_2 || !host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY || !host.endsWith('.unikraft.app')) return null;
+  host = host || webhookTargetHost();
+  if (PASSIVE || !BOT_TOKEN_2 || REDIRECT_ONLY || !webhookHostAllowed(host)) return null;
+  if (!WEBHOOK_SECRET_2) { WEBHOOK_SECRET_2 = cfg.webhookSecret2 || crypto.randomBytes(24).toString('hex'); cfg.webhookSecret2 = WEBHOOK_SECRET_2; try { saveCfg(); } catch {} }
+  lastWebhook2BindAt = Date.now();
   const j = await tg2('setWebhook', { url: `https://${host}/webhook2`, secret_token: WEBHOOK_SECRET_2 || undefined, allowed_updates: ['message'] }).catch(() => null);
   if (j?.ok) { webhook2BoundHost = host; console.log('第二机器人 webhook 已绑到', host); refreshWebhook2Info().catch(() => {}); }
   else console.error('第二机器人 webhook 绑定失败:', j?.description || '无响应');
   return j;
 }
+// webhook 自愈：Telegram 侧 host 不是 LINK_HOST、或最近错误 401（secret 不一致），
+// 用当前 secret 重绑 LINK_HOST。限频 5 分钟/机器人，health 和看门狗都可调。
+function maybeHealWebhooks() {
+  if (PASSIVE || REDIRECT_ONLY) return;
+  const target = webhookTargetHost(); if (!target) return;
+  const bad = info => info && (info.host !== target || /401/.test(String(info.lastError || '')));
+  if (BOT_TOKEN && bad(webhookDiag.info) && Date.now() - lastWebhookBindAt > 5 * 60 * 1000)
+    bindWebhook(target).catch(() => {});
+  if (BOT_TOKEN_2 && bad(webhook2Diag.info) && Date.now() - lastWebhook2BindAt > 5 * 60 * 1000)
+    bindWebhook2(target).catch(() => {});
+}
 function noteHost(req) {
   if (PASSIVE) return; // 第二线/待命不记域名、不绑 webhook
-  const host = req?.headers?.host;
-  if (!host || host.includes('localhost') || hostOf(req) === OLD_HOST || REDIRECT_ONLY || !hostOf(req).endsWith('.unikraft.app')) return; // 只记 unikraft 原域名，yss 访问不改 publicHost/webhook
-  if (cfg.publicHost !== host) { cfg.publicHost = host; try { saveCfg(); } catch {} }
-  if (BOT_TOKEN && webhookBoundHost !== host) bindWebhook(host).catch(() => {});
-  if (BOT_TOKEN_2 && webhook2BoundHost !== host) bindWebhook2(host).catch(() => {});
+  const host = hostOf(req);
+  if (!host || host.includes('localhost') || host === OLD_HOST || REDIRECT_ONLY) return;
+  if (host !== LINK_HOST && !host.endsWith('.unikraft.app')) return; // 只认主控域名/unikraft 原域名
+  if (host.endsWith('.unikraft.app') && cfg.publicHost !== host) { cfg.publicHost = host; try { saveCfg(); } catch {} }
+  const target = webhookTargetHost();
+  if (BOT_TOKEN && webhookBoundHost !== target) bindWebhook(target).catch(() => {});
+  if (BOT_TOKEN_2 && webhook2BoundHost !== target) bindWebhook2(target).catch(() => {});
 }
 
 /** 完成地址另发一份到地址频道（只地址不分片）。失败只记日志：
@@ -2812,6 +2839,7 @@ app.get('/health', async (req, res) => {
     refreshWebhookInfo().catch(() => {});
   if (BOT_TOKEN_2 && (!webhook2Diag.infoAt || Date.now() - Date.parse(webhook2Diag.infoAt) > 300000))
     refreshWebhook2Info().catch(() => {});
+  maybeHealWebhooks(); // host 不对/401 就限频重绑当前 secret
   // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
   // health 被监控每分钟打：只查聚合计数+最新一条，不拉 list(200)（账本流量）
   const counts = await offline.taskCounts().catch(() => ({ byStatus: {}, last: null }));
@@ -3258,14 +3286,14 @@ app.post('/setup', async (req, res) => {
     // 本机域名先记住：这次 BOT_TOKEN 可能还没从 Prisma 恢复绑不了，重启恢复后靠它自动绑
     if (req.headers.host && req.headers.host.endsWith('.unikraft.app')) cfg.publicHost = req.headers.host;
     saveCfg();
-    // 自动绑 webhook 到本域名
+    // 自动绑 webhook 到主控域名 LINK_HOST（yss），用当前 secret
     let hookMsg = '';
-    if (BOT_TOKEN && cfg.publicHost) {
-      const j = await bindWebhook(cfg.publicHost);
+    if (BOT_TOKEN && webhookTargetHost()) {
+      const j = await bindWebhook(webhookTargetHost());
       hookMsg = j?.ok ? 'webhook 已绑定。' : 'webhook 绑定失败：' + (j?.description || '');
     }
-    if (BOT_TOKEN_2 && cfg.publicHost) {
-      const j2 = await bindWebhook2(cfg.publicHost);
+    if (BOT_TOKEN_2 && webhookTargetHost()) {
+      const j2 = await bindWebhook2(webhookTargetHost());
       hookMsg += j2?.ok ? '第二机器人 webhook 已绑定。' : '第二机器人 webhook 绑定失败：' + (j2?.description || '');
     }
     hookMsg += bot2Msg + panelMsg + linkMsg;
@@ -3911,13 +3939,13 @@ if (require.main === module) {
   const hasConfig = !!(cfg.databaseUrl || process.env.DATABASE_URL || BOT_TOKEN);
   const boot = REDIRECT_ONLY ? Promise.resolve()
     : ensureTables().then(syncConfigWithDb)
-      .then(() => PASSIVE ? null : bindWebhook(cfg.publicHost)) // 第二线绝不绑 webhook 抢机器人
-      .then(() => PASSIVE ? null : bindWebhook2(cfg.publicHost))
-      .then(() => { refreshWebhookInfo().catch(() => {});
-        // 看门狗：webhook 被别的实例抢走时华盛顿自动绑回（第二线不参与）
-        setInterval(async () => { await refreshWebhookInfo().catch(() => {});
-          if (!PASSIVE && cfg.publicHost && webhookDiag.info?.host && webhookDiag.info.host !== cfg.publicHost) bindWebhook(cfg.publicHost).catch(() => {});
-        }, 5 * 60 * 1000).unref?.(); }); // 主控低频：webhook看门狗5分钟（被抢5分钟内绑回）
+      .then(() => PASSIVE ? null : bindWebhook(webhookTargetHost())) // 启动主动重绑 LINK_HOST 当前 secret 自愈；第二线绝不绑
+      .then(() => PASSIVE ? null : bindWebhook2(webhookTargetHost()))
+      .then(() => { refreshWebhookInfo().catch(() => {}); refreshWebhook2Info().catch(() => {});
+        // 看门狗：webhook 被抢/host 不对/401 时自动绑回 LINK_HOST（第二线不参与）
+        setInterval(async () => { await refreshWebhookInfo().catch(() => {}); await refreshWebhook2Info().catch(() => {});
+          maybeHealWebhooks();
+        }, 5 * 60 * 1000).unref?.(); }); // 主控低频：webhook看门狗5分钟
   boot.then(() => (REDIRECT_ONLY || !hasConfig)
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
       : Promise.all([
@@ -3937,4 +3965,4 @@ if (require.main === module) {
       if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
     });
 }
-module.exports = { app, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
+module.exports = { app, webhookTargetHost, webhookHostAllowed, maybeHealWebhooks, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
