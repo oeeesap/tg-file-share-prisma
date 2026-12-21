@@ -58,7 +58,7 @@ async function exportLedger(prisma, extra = {}) {
     app: 'tg-file-share-prisma', kind: 'ledger-backup', version: 1,
     createdAt: new Date().toISOString(),
     counts: Object.fromEntries(TABLES.map(t => [t, tables[t].length])),
-    tables, config: extra.config || null,
+    tables, config: extra.config || null, traffic: extra.traffic || null,
   };
 }
 

@@ -365,6 +365,23 @@ function normalizeDatabaseUrl(raw) {
   let u = String(raw || '').trim();
   u = u.replace(/^(DATABASE_URL|DIRECT_URL)\s*=\s*/i, '').trim();
   if ((u.startsWith('"') && u.endsWith('"')) || (u.startsWith("'") && u.endsWith("'"))) u = u.slice(1, -1).trim();
+  // Supabase 连接池：6543 transaction 池必须 pgbouncer=true 禁预处理语句，
+  // 否则 Prisma 报 42P05 prepared statement "s0" already exists（2026-12-21 新主控实测）；
+  // pooler 主机（5432 session 池）限连接数，防多线占满 pool_size 报 EMAXCONNSESSION。
+  // 已显式填的参数不覆盖。
+  try {
+    const url = new URL(u);
+    const host = url.hostname.toLowerCase();
+    const isPooler = host.includes('pooler.supabase.com') || host.includes('.pooler.') || url.port === '6543';
+    if (isPooler) {
+      if (url.port === '6543') {
+        if (!url.searchParams.has('pgbouncer')) url.searchParams.set('pgbouncer', 'true');
+        if (!url.searchParams.has('pool_timeout')) url.searchParams.set('pool_timeout', '20');
+      }
+      if (!url.searchParams.has('connection_limit')) url.searchParams.set('connection_limit', '3');
+      u = url.toString();
+    }
+  } catch {}
   return u;
 }
 const isAccelerateUrl = u => /^prisma(\+postgres)?:\/\//i.test(u || '');
@@ -1035,7 +1052,8 @@ async function runLedgerBackup(reason = 'manual') {
       webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
       botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '',
       customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
-      deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] } });
+      deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] },
+      traffic: traffic.snapshot() });
     const name = ledgerBackup.backupFileName();
     const buf = ledgerBackup.encryptBackup(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -2912,6 +2930,8 @@ app.delete('/api/lines/:id', (req, res) => {
 
 // ---------- 配置页：Prisma 连接串 / 机器人 token 在这里填，存持久卷，不回显 ----------
 app.get('/setup', async (req, res) => {
+  let localBackups = [];
+  try { localBackups = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')).sort().reverse().slice(0, 14); } catch {}
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
@@ -2949,7 +2969,10 @@ app.get('/setup', async (req, res) => {
       <input type="password" name="bkPassword" autocomplete="current-password">
       <button type="button" id="bknow">立即备份一份</button>
       <button type="button" id="bkdl">下载最新备份</button>
-      <label><small>恢复：选择备份文件（.tgfsbak，从备份频道下载的那个）</small></label>
+      <label><small>恢复（不用上传）：从服务器本地备份恢复，选一份点恢复（默认最新）</small></label>
+      <select name="bkLocalFile">${localBackups.map((f, i) => `<option value="${esc(f)}">${esc(f)}${i === 0 ? '（最新）' : ''}</option>`).join('') || '<option value="">本地还没有备份</option>'}</select>
+      <button type="button" id="bklocal">从服务器本地备份恢复</button>
+      <label><small>或恢复：选择备份文件（.tgfsbak，从备份频道下载的那个）</small></label>
       <input type="file" name="bkFile" accept=".tgfsbak">
       <button type="button" id="bkrestore">上传并恢复账本</button>
     </form><p id="bkout"></p></div>
@@ -3003,6 +3026,14 @@ app.get('/setup', async (req, res) => {
       const blob=await r.blob();const a=document.createElement('a');
       a.href=URL.createObjectURL(blob);a.download=(r.headers.get('content-disposition')||'').split('filename=')[1]||'ledger-backup.tgfsbak';
       a.click();URL.revokeObjectURL(a.href);bkout.textContent='✅ 已下载，存好这个文件。';};
+    bklocal.onclick=async()=>{const f=document.querySelector('[name=bkLocalFile]').value;
+      if(!confirm('确定从服务器本地备份'+(f?' '+f:'')+'恢复账本吗？只补缺失记录和流量，不覆盖现有数据。'))return;
+      bkout.textContent='恢复中…（批量补回，可能要等几十秒，别重复点）';
+      try{
+        const r=await fetch('/api/backup-restore-local',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw(),file:f})});
+        const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
+        bkout.textContent=j.ok?('✅ '+j.msg):('❌ 恢复失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。恢复只补缺失、可重复点，再点一次即可。');
+      }catch(e){bkout.textContent='❌ 恢复请求中断：'+e.message+'。可能已部分补回，恢复只补缺失、可重复点，再点一次即可。';}};
     bkrestore.onclick=async()=>{const f=document.querySelector('[name=bkFile]').files[0];
       if(!f){bkout.textContent='❌ 先选择备份文件';return;}
       if(!confirm('确定恢复账本吗？只补缺失记录，不覆盖现有数据。'))return;
@@ -3232,34 +3263,58 @@ app.post('/api/backup-download', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 const uploadBackup = multer({ storage: multer.memoryStorage(), limits: { fileSize: 64 * 1024 * 1024 } });
+// 恢复共用：上传文件 / 服务器本地备份都走这里。只补缺失、不覆盖；
+// 流量按日合并补回（旧主控备份灌新主控累加、重复恢复不重复计，见 traffic.mergeSnapshot）。
+async function restoreLedgerFromBuffer(buf, sourceName) {
+  const plain = ledgerBackup.decryptBackup(buf, ADMIN_PASSWORD);
+  const data = JSON.parse(plain.toString());
+  await ensureTables(); // 新库先建表再灌记录
+  const result = await ledgerBackup.importLedger(prisma, data);
+  const sum = Object.entries(result).map(([t, r]) =>
+    `${t} 补回 ${r.inserted}/${r.total}${r.missingTable ? '（表不存在已跳过）' : ''}${r.failed ? `（${r.failed} 行失败：${(r.errors || []).join('；')}）` : ''}`).join(' · ');
+  let trafficMsg = '';
+  if (data.traffic) {
+    const m = traffic.mergeSnapshot(data.traffic, data.createdAt || sourceName || '');
+    if (m.days) trafficMsg = `流量已合并补回 ${m.days} 天（新增下载 ${(m.addedRx / 1e9).toFixed(2)}GB / 上传 ${(m.addedTx / 1e9).toFixed(2)}GB）。`;
+  }
+  // 配置只在当前没配置机器人时才恢复，避免覆盖正在用的配置
+  let cfgMsg = '';
+  if (data.config && !BOT_TOKEN) {
+    const saved = { ...data.config }; delete saved.publicHost; delete saved.baseUrl;
+    Object.assign(cfg, saved);
+    BOT_TOKEN = saved.botToken || BOT_TOKEN;
+    BOT_USERNAME = saved.botUsername || BOT_USERNAME;
+    if (saved.botToken2 && saved.botToken2 !== BOT_TOKEN) BOT_TOKEN_2 = saved.botToken2;
+    STORAGE_CHAT_ID = saved.storageChatId || STORAGE_CHAT_ID;
+    BACKUP_CHAT_ID = saved.backupChatId || BACKUP_CHAT_ID;
+    ADDRESS_CHAT_ID = saved.addressChatId || ADDRESS_CHAT_ID;
+    OWNER_CHAT_ID = saved.ownerChatId || OWNER_CHAT_ID;
+    try { saveCfg(); } catch {}
+    cfgMsg = '机器人配置也已恢复，重启后生效。';
+  }
+  return { ok: true, result, msg: `账本恢复完成（备份于 ${data.createdAt || '未知时间'}${sourceName ? '，' + sourceName : ''}）：${sum}。${trafficMsg}${cfgMsg}刷新首页看记录回来没。` };
+}
 app.post('/api/backup-restore', uploadBackup.single('file'), async (req, res) => {
   try {
     if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再恢复）' });
     if (!prisma) return res.status(400).json({ error: 'Prisma 还没连上：先把新库直连串填到上面保存建表，再来恢复' });
-    if (!req.file) return res.status(400).json({ error: '先选择备份文件' });
-    const plain = ledgerBackup.decryptBackup(req.file.buffer, ADMIN_PASSWORD);
-    const data = JSON.parse(plain.toString());
-    await ensureTables(); // 新库先建表再灌记录
-    const result = await ledgerBackup.importLedger(prisma, data);
-    const sum = Object.entries(result).map(([t, r]) =>
-      `${t} 补回 ${r.inserted}/${r.total}${r.missingTable ? '（表不存在已跳过）' : ''}${r.failed ? `（${r.failed} 行失败：${(r.errors || []).join('；')}）` : ''}`).join(' · ');
-    // 配置只在当前没配置机器人时才恢复，避免覆盖正在用的配置
-    let cfgMsg = '';
-    if (data.config && !BOT_TOKEN) {
-      const saved = { ...data.config }; delete saved.publicHost; delete saved.baseUrl;
-      Object.assign(cfg, saved);
-      BOT_TOKEN = saved.botToken || BOT_TOKEN; BOT2_USERNAME = saved.bot2Username || BOT2_USERNAME;
-      BOT_USERNAME = saved.botUsername || BOT_USERNAME;
-      if (saved.botToken2 && saved.botToken2 !== BOT_TOKEN) BOT_TOKEN_2 = saved.botToken2;
-      STORAGE_CHAT_ID = saved.storageChatId || STORAGE_CHAT_ID;
-      BACKUP_CHAT_ID = saved.backupChatId || BACKUP_CHAT_ID;
-      ADDRESS_CHAT_ID = saved.addressChatId || ADDRESS_CHAT_ID;
-      OWNER_CHAT_ID = saved.ownerChatId || OWNER_CHAT_ID;
-      try { saveCfg(); } catch {}
-      cfgMsg = '机器人配置也已恢复，重启后生效。';
-    }
-    res.json({ ok: true, result, msg: `账本恢复完成（备份于 ${data.createdAt || '未知时间'}）：${sum}。${cfgMsg}刷新首页看记录回来没。` });
+    if (!req.file) return res.status(400).json({ error: '先选择备份文件，或点「从服务器本地备份恢复」不用上传' });
+    res.json(await restoreLedgerFromBuffer(req.file.buffer, '上传文件'));
   } catch (e) { console.error('backup-restore error:', e); res.status(400).json({ error: String((e && e.message) || e || '恢复失败，未知错误') }); }
+});
+// 从服务器本地备份恢复：备份本就存持久卷，不用下载再上传（IDX 接管点不到本地文件时用这个）。
+// 可选 file=文件名（只认备份目录里的 .tgfsbak），不填用最新一份。
+app.post('/api/backup-restore-local', async (req, res) => {
+  try {
+    if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再恢复）' });
+    if (!prisma) return res.status(400).json({ error: 'Prisma 还没连上：先把新库直连串填到上面保存建表，再来恢复' });
+    const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
+    if (!files.length) return res.status(404).json({ error: '服务器本地还没有备份，先点「立即备份一份」，或上传频道里的备份文件恢复' });
+    const want = path.basename(String(req.body?.file || ''));
+    const name = want ? files.find(f => f === want) : files[0];
+    if (!name) return res.status(404).json({ error: '本地没有这份备份：' + want });
+    res.json(await restoreLedgerFromBuffer(fs.readFileSync(path.join(BACKUP_DIR, name)), '本地备份 ' + name));
+  } catch (e) { console.error('backup-restore-local error:', e); res.status(400).json({ error: String((e && e.message) || e || '恢复失败，未知错误') }); }
 });
 
 // ---------- 第二入口机器人 webhook（如 @xlooop_bot） ----------

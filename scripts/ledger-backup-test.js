@@ -26,12 +26,13 @@ const bk = require('../src/backup');
   const srcPrisma = { $queryRawUnsafe: async sql => {
     const m = sql.match(/FROM "(\w+)"/); return tables[m[1]] || [];
   } };
-  const data = await bk.exportLedger(srcPrisma, { config: { botToken: 'secret-token' } });
+  const data = await bk.exportLedger(srcPrisma, { config: { botToken: 'secret-token' }, traffic: { since: 123, days: { '2026-12-20': { rx: 1, tx: 2 } } } });
   assert.strictEqual(data.counts.FileShare, 1);
   assert.strictEqual(data.tables.FileShare[0].sizeBytes.$bigint, '12345678901');
   const round = JSON.parse(bk.decryptBackup(
     bk.encryptBackup(Buffer.from(JSON.stringify(data)), 'pw1234'), 'pw1234').toString());
   assert.strictEqual(round.config.botToken, 'secret-token');
+  assert.strictEqual(round.traffic.days['2026-12-20'].rx, 1, '备份应带流量快照');
 
   // 恢复：按列类型转换、只补缺失（ON CONFLICT DO NOTHING）、多余列忽略
   const colTypes = {
@@ -104,7 +105,8 @@ const bk = require('../src/backup');
   // 接线断言：定时、频道发送、setup 卡、恢复入口、health
   const server = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
   for (const needle of ['scheduleLedgerBackup()', 'runLedgerBackup', 'sendBackupToChannel',
-    '/api/backup-now', '/api/backup-download', '/api/backup-restore', '账本备份（防 Prisma 出事）',
+    '/api/backup-now', '/api/backup-download', '/api/backup-restore', '/api/backup-restore-local',
+    '从服务器本地备份恢复', 'bklocal', 'mergeSnapshot', 'traffic.snapshot()', 'pgbouncer', '账本备份（防 Prisma 出事）',
     'ledgerBackup: { lastOkAt'])
     assert(server.includes(needle), 'server.js 缺接线: ' + needle);
 

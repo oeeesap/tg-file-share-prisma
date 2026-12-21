@@ -76,13 +76,14 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
   const file = path.join(dataDir || '/data', 'traffic.json');
   const read = readNetDev || (() => parseNetDev(fs.readFileSync('/proc/net/dev', 'utf8')));
   const now = nowFn || Date.now;
-  let state = { last: null, days: {}, since: null };
+  let state = { last: null, days: {}, since: null, mergedTraffic: {} };
   // 主文件损坏/丢失时回退 .bak，计数绝不因重启清零（用户规则：所有数据不能随便清除）
   for (const f of [file, file + '.bak']) {
     try {
       const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
       if (raw && typeof raw === 'object' && raw.days) {
-        state = { last: raw.last || null, days: raw.days || {}, since: raw.since || null };
+        state = { last: raw.last || null, days: raw.days || {}, since: raw.since || null,
+          mergedTraffic: raw.mergedTraffic || {} };
         break;
       }
     } catch {}
@@ -210,7 +211,73 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
       last30: sumRange(addDays(today, -29), today),
     };
   }
-  return { sample, summary, record, _state: () => state };
+  // 备份用快照：每日桶+起始时间，进账本备份一起加密存频道/持久卷
+  function snapshot() {
+    return { since: state.since, days: JSON.parse(JSON.stringify(state.days || {})) };
+  }
+  /** 从备份合并流量（主控迁移/恢复时补回旧流量，绝不清零现有）：
+   *  - 同一统计源（since 相同，如恢复自己更新的备份）：按日取较大值；
+   *  - 不同统计源（旧主控备份灌进新主控）：按日累加，但记录每个来源
+   *    已贡献量，重复恢复同一份/更新的同源备份只补增量，不重复计。
+   *  routes/lines 分账同样合并。返回 {days, addedRx, addedTx, mode}。 */
+  function mergeSnapshot(snap, sourceId) {
+    const days = snap && typeof snap === 'object' ? snap.days : null;
+    if (!days || typeof days !== 'object') return { days: 0, addedRx: 0, addedTx: 0, mode: 'none' };
+    const lineage = String(snap.since || sourceId || 'unknown');
+    const sameLineage = !!(state.since && snap.since && String(state.since) === String(snap.since));
+    if (!state.mergedTraffic) state.mergedTraffic = {};
+    const contrib = sameLineage ? null
+      : (state.mergedTraffic[lineage] || (state.mergedTraffic[lineage] = {}));
+    let addedRx = 0, addedTx = 0, dayCount = 0;
+    const mergeBucket = (target, src, seen) => {
+      for (const k of ['rx', 'tx']) {
+        const v = Math.max(0, Number(src && src[k]) || 0);
+        if (sameLineage) {
+          if (v > (target[k] || 0)) { if (target === curDay) { if (k === 'rx') addedRx += v - (target[k] || 0); else addedTx += v - (target[k] || 0); } target[k] = v; }
+        } else {
+          const prev = Math.max(0, Number(seen && seen[k]) || 0);
+          const delta = Math.max(0, v - prev);
+          if (delta) { target[k] = (target[k] || 0) + delta; if (target === curDay) { if (k === 'rx') addedRx += delta; else addedTx += delta; } }
+          if (seen) seen[k] = Math.max(prev, v);
+        }
+      }
+    };
+    let curDay = null;
+    for (const [key, srcDay] of Object.entries(days)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || !srcDay || typeof srcDay !== 'object') continue;
+      dayCount++;
+      const day = state.days[key] || (state.days[key] = { rx: 0, tx: 0 });
+      curDay = day;
+      const seenDay = contrib ? (contrib[key] || (contrib[key] = { rx: 0, tx: 0 })) : null;
+      mergeBucket(day, srcDay, seenDay);
+      if (srcDay.routes && typeof srcDay.routes === 'object') {
+        if (!day.routes) day.routes = {};
+        if (seenDay && !seenDay.routes) seenDay.routes = {};
+        for (const [kind, r] of Object.entries(srcDay.routes)) {
+          if (!['local', 'vps', 'builtin'].includes(kind) || !r) continue;
+          const t = day.routes[kind] || (day.routes[kind] = { rx: 0, tx: 0 });
+          const seen = seenDay ? (seenDay.routes[kind] || (seenDay.routes[kind] = { rx: 0, tx: 0 })) : null;
+          mergeBucket(t, r, seen);
+        }
+      }
+      if (srcDay.lines && typeof srcDay.lines === 'object') {
+        if (!day.lines) day.lines = {};
+        if (seenDay && !seenDay.lines) seenDay.lines = {};
+        for (const [id, l] of Object.entries(srcDay.lines)) {
+          if (!l || typeof l !== 'object') continue;
+          const t = day.lines[id] || (day.lines[id] = { name: l.name || id, kind: l.kind || 'vps', rx: 0, tx: 0 });
+          if (l.name) t.name = l.name;
+          const seen = seenDay ? (seenDay.lines[id] || (seenDay.lines[id] = { rx: 0, tx: 0 })) : null;
+          mergeBucket(t, l, seen);
+        }
+      }
+    }
+    curDay = null;
+    if (snap.since && (!state.since || Number(snap.since) < Number(state.since))) state.since = snap.since;
+    if (dayCount) save();
+    return { days: dayCount, addedRx, addedTx, mode: sameLineage ? 'max' : 'add' };
+  }
+  return { sample, summary, record, snapshot, mergeSnapshot, _state: () => state };
 }
 
 module.exports = { createTraffic, parseNetDev, dayKey, weekStartKey, addDays, classifyRoute };

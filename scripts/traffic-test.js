@@ -66,4 +66,34 @@ const srv = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');
 for (const k of ['今日流量来源（自动识别）', '外部VPS线路', '当前服务器直达', 'classifyRoute', '&via='])
   assert(srv.includes(k), 'server missing: ' + k);
 assert(fs.readFileSync(__dirname + '/../src/tv.js', 'utf8').includes('&via='), 'tv via missing');
+// 备份流量合并：旧主控备份灌新主控累加、重复恢复不重复计、同源取较大
+const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'traffic3-'));
+const trNew = createTraffic({ dataDir: dir3, readNetDev: () => ({ rx: 0, tx: 0 }), nowFn: () => Date.UTC(2026, 11, 21, 4, 0) });
+trNew.sample();
+const oldSnap = { since: Date.UTC(2026, 11, 16, 0, 0), days: {
+  '2026-12-20': { rx: 1000, tx: 2000, routes: { vps: { rx: 100, tx: 900 } },
+    lines: { 'custom-seed-def': { name: '法国VPS', kind: 'vps', rx: 100, tx: 900 } } },
+  '2026-12-21': { rx: 500, tx: 600 } } };
+let m = trNew.mergeSnapshot(oldSnap, '2026-12-21T00:31:00Z');
+assert.strictEqual(m.mode, 'add'); assert.strictEqual(m.addedRx, 1500); assert.strictEqual(m.addedTx, 2600);
+assert.strictEqual(trNew.summary().month.total, 4100);
+assert.strictEqual(trNew.summary().since, oldSnap.since);
+m = trNew.mergeSnapshot(oldSnap, '2026-12-21T00:31:00Z'); // 重复恢复不重复计
+assert.strictEqual(m.addedRx + m.addedTx, 0);
+assert.strictEqual(trNew.summary().month.total, 4100);
+// 更新的同源备份只补增量
+const oldSnap2 = JSON.parse(JSON.stringify(oldSnap));
+oldSnap2.days['2026-12-21'] = { rx: 800, tx: 600 };
+m = trNew.mergeSnapshot(oldSnap2, '2026-12-21T12:31:00Z');
+assert.strictEqual(m.addedRx, 300); assert.strictEqual(trNew.summary().month.total, 4400);
+// 自己更新的备份（since 相同）按日取较大，不累加
+const selfSnap = trNew.snapshot();
+selfSnap.days['2026-12-21'].rx += 100;
+m = trNew.mergeSnapshot(selfSnap, 'self');
+assert.strictEqual(m.mode, 'max'); assert.strictEqual(m.addedRx, 100);
+assert.strictEqual(trNew.summary().month.total, 4500);
+// 重启后合并记录还在，重复恢复仍不重复计
+const trNew2 = createTraffic({ dataDir: dir3, readNetDev: () => ({ rx: 0, tx: 0 }), nowFn: () => Date.UTC(2026, 11, 21, 4, 0) });
+assert.strictEqual(trNew2.mergeSnapshot(oldSnap2, 'x').addedRx, 0);
+assert.strictEqual(trNew2.summary().month.total, 4500);
 console.log('TRAFFIC_TEST_PASS');
