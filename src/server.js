@@ -20,7 +20,7 @@ const { createShardLock, singleFlight } = require('./shard-lock');
 const { extractDownloadLinksDetailed } = require('./links');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
 const ledgerBackup = require('./backup');
-const { createShadowLedger } = require('./shadow-ledger');
+const { createShadowLedger, encryptUrl: encryptLedgerUrl, decryptUrl: decryptLedgerUrl, countsDiff } = require('./shadow-ledger');
 const panelLock = require('./panel-lock');
 const videoSite = require('./video-site');
 const lineProxyMod = require('./line-proxy');
@@ -38,22 +38,33 @@ function saveCfg() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
 }
+// /setup 保存/账本切换后重启生效：部署脚本设 RESTART_ON_SETUP=1，退出 42 由保活拉起
+function scheduleSetupRestart() {
+  if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
+}
 const traffic = createTraffic({ dataDir: DATA_DIR, caps: {
   dailyBytes: Number(process.env.TRAFFIC_LINE_DAILY_GB || 20) * 1e9,
   monthlyBytes: Number(process.env.TRAFFIC_LINE_MONTHLY_GB || 300) * 1e9,
 } });
 traffic.sample();
 setInterval(() => traffic.sample(), 120000).unref?.(); // 主控低频：流量采样2分钟（record落盘节流不变，计数不丢）
-// 生产/影子防填错格：Aiven 当前只是影子账本。用户误把 Aiven URI 填进生产格时，
-// 绝不能让它成为生产（空库会让任务/分享全消失）；除非显式 ALLOW_AIVEN_PRODUCTION=1
-// 表示已完成影子压测、正式迁移。误填的 cfg 值直接清掉，生产继续用环境变量里的 Supabase。
+// 生产/影子防填错格：Aiven 平时只是影子账本。用户误把 Aiven URI 填进生产格时，
+// 绝不能让它成为生产（空库会让任务/分享全消失）；除非已在 /setup 点「切Aiven为生产账本」
+// （cfg.allowAivenProduction 持久化）或显式 ALLOW_AIVEN_PRODUCTION=1 表示正式迁移。
+// 误填的 cfg 值直接清掉，生产继续用环境变量里的 Supabase。
 const dbProviderOf = raw => {
   try { const h = new URL(String(raw || '')).hostname.toLowerCase();
     return h.includes('aivencloud.com') ? 'aiven' : h.includes('supabase') ? 'supabase'
       : h.includes('prisma.io') ? 'prisma' : h.includes('neon') ? 'neon' : h ? 'other' : 'none';
   } catch { return 'none'; }
 };
-const aivenProductionAllowed = () => process.env.ALLOW_AIVEN_PRODUCTION === '1';
+const aivenProductionAllowed = () => process.env.ALLOW_AIVEN_PRODUCTION === '1' || cfg.allowAivenProduction === true;
+// 影子转生产后 cfg 是准绳：启动脚本可能还导出旧环境变量，cfg 已切 Aiven 就以 cfg 为准，
+// 免得切了却还连 Supabase 分叉；回滚后 cfg 是 Supabase、环境变量残留 Aiven 也以 cfg 为准。
+if (cfg.databaseUrl && dbProviderOf(cfg.databaseUrl) === 'aiven' && aivenProductionAllowed())
+  process.env.DATABASE_URL = cfg.databaseUrl;
+else if (cfg.databaseUrl && dbProviderOf(cfg.databaseUrl) !== 'aiven' && dbProviderOf(process.env.DATABASE_URL) === 'aiven')
+  process.env.DATABASE_URL = cfg.databaseUrl;
 if (!aivenProductionAllowed() && (dbProviderOf(cfg.databaseUrl) === 'aiven' || dbProviderOf(process.env.DATABASE_URL) === 'aiven')) {
   // 启动脚本会先把 cfg.databaseUrl 导出成环境变量，只清 cfg 不够，必须连环境变量一起清，
   // 否则进程仍连 Aiven、与新加坡/VPS 的 Supabase 分叉（2026-12-20 实测）。
@@ -705,7 +716,7 @@ async function saveShare({ file, chatId, messageId, uploaderId, caption, chunks,
         messageId: messageId ?? null,
         uploaderId: uploaderId != null ? String(uploaderId) : null,
         caption: caption || null,
-        downloadWorker: downloadWorker || null, // 哪条线路下的：was/sin/vps-us
+        downloadWorker: downloadWorker || null, // 哪条线路下的：was/sin/vps-us/idx/idx-tw/idx-fr
         chunks: chunks?.length ? JSON.stringify(chunks) : null,
       });
       // 钩子在 worker 模式下不转码、可能不返回 Promise：必须包一层，
@@ -1277,6 +1288,7 @@ h1{font-size:24px;margin:6px 0 14px}h2{font-size:19px;margin:2px 0 8px;word-brea
 .workerbadge.vps{color:#f3e8ff;background:linear-gradient(145deg,rgba(147,51,234,.45),rgba(107,33,168,.45));border:1px solid rgba(216,180,254,.6)}
 .workerbadge.idx{color:#ffedd5;background:linear-gradient(145deg,rgba(234,88,12,.45),rgba(154,52,18,.45));border:1px solid rgba(253,186,116,.6)}
 .workerbadge.idxtw{color:#ffe4e6;background:linear-gradient(145deg,rgba(225,29,72,.45),rgba(136,19,55,.45));border:1px solid rgba(253,164,175,.6)}
+.workerbadge.idxfr{color:#eff6ff;background:linear-gradient(90deg,rgba(37,99,235,.55),rgba(248,250,252,.35),rgba(220,38,38,.55));border:1px solid rgba(191,219,254,.65)}
 .sec .chip{width:30px;height:30px;flex:0 0 30px;display:grid;place-items:center;border-radius:10px;background:linear-gradient(145deg,rgba(56,189,248,.35),rgba(37,99,235,.35));border:1px solid rgba(140,190,255,.4);font-size:15px}
 .sec small{margin-left:auto;font-weight:500;text-align:right}
 .notice{border-color:rgba(250,204,21,.45);background:linear-gradient(160deg,rgba(250,204,21,.12),rgba(255,255,255,.04))}
@@ -1613,9 +1625,9 @@ app.get('/', requireAuthPage, async (req, res) => {
     <label><small>下载线路（五条自带 + 外部线路都可切换；只对 http/https 直链和视频网站解析生效，磁力/种子/电驴是 P2P 直连本机找源，选线路也不生效）</small></label>
     <select id="dlLine"><optgroup label="自带线路"><option value="local"${downloadLine() ? '' : ' selected'}>华盛顿（本机直连 · 美国）</option>${BUILTIN_LINES.filter(l => l.host).map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}）</option>`).join('')}</optgroup>${customLines().length ? `<optgroup label="外部线路">${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</optgroup>` : ''}</select>
     <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链从这条线路出口取源、视频解析先走这条' : '华盛顿本机直连'}。切换只影响之后新开始/重试的任务，正在下的不断。</small></p>
-    <label><small>下载机器（华盛顿原线 / 新加坡第二线 / 美国VPS第三线 / 自动分流；三条线全套协议边下边转存，通知仍华盛顿统一发）</small></label>
-    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（电驴优先新加坡）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="sin"${cfg.downloadWorkerRoute==='sin'?' selected':''}>新加坡（第二线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option><option value="idx-tw"${cfg.downloadWorkerRoute==='idx-tw'?' selected':''}>idx路线-tw</option></select>
-    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡第二线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='idx-tw'?'idx路线-tw':cfg.downloadWorkerRoute==='idx'?'IDX试用线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
+    <label><small>下载机器（自动分流：新加坡 / IDX / idx路线-tw / idx路线-fr；华盛顿原线已删、美国VPS停用，只保留手动/历史。idx路线-fr 法国旗只是标记区分，出口地区未实测。全套协议边下边转存，通知仍主控统一发）</small></label>
+    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（电驴优先新加坡）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="sin"${cfg.downloadWorkerRoute==='sin'?' selected':''}>新加坡（第二线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option><option value="idx-tw"${cfg.downloadWorkerRoute==='idx-tw'?' selected':''}>idx路线-tw</option><option value="idx-fr"${cfg.downloadWorkerRoute==='idx-fr'?' selected':''}>idx路线-fr</option></select>
+    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡第二线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='idx-tw'?'idx路线-tw':cfg.downloadWorkerRoute==='idx-fr'?'idx路线-fr':cfg.downloadWorkerRoute==='idx'?'IDX试用线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="4" placeholder="把地址粘贴到这里，可一次粘多个（无数量上限，换行或空格分隔，全部入队）：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
@@ -1626,7 +1638,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     <button id="resumeAllBtn" type="button">▶️ 一键全部下载</button>
     <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停后自动入队</button>
     <span class="totalspeed" id="totalSpeed" title="全部下载中任务实时速度合计">⚡ 总速度 0 KB/s</span>
-    <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。三线同时下5个（华盛顿1/新加坡2/美国VPS2），其余紫色排队。</small></div>
+    <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。自动分流四线同时下11个（新加坡2/IDX3/idx路线-tw3/idx路线-fr3），其余紫色排队。</small></div>
     <div class="dedupelog" id="odedupe">⏭️ 已剔除 … 条</div>
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
@@ -1674,7 +1686,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'XXX 出错',cancelled:'🚫 已取消',paused:'⏸️ 已暂停'};
     let recentRows=[],recentShowAll=false;
     function renderRecent(){const rows=recentRows;
-      const dwb=w=>w==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':w==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':w==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':w==='idx'?'<span class="workerbadge idx">IDX线下</span>':w==='was'?'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
+      const dwb=w=>w==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':w==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':w==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':w==='idx-fr'?'<span class="workerbadge idxfr"><img src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':w==='idx'?'<span class="workerbadge idx">IDX线下</span>':w==='was'?'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
       const shown=recentShowAll?rows:rows.slice(0,30);
       $('recentList').innerHTML=(shown.map(x=>'<div class="row"><div>'+dwb(x.downloadWorker)+'<a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
         +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads
@@ -1716,7 +1728,7 @@ app.get('/', requireAuthPage, async (req, res) => {
       // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
-      const taskLineRank={was:0,sin:1,'vps-us':2,idx:3,'idx-tw':4};
+      const taskLineRank={was:0,sin:1,'vps-us':2,idx:3,'idx-tw':4,'idx-fr':5};
       const qRank=t=>t.restartPhase==='restart-queued'?0:t.sourceProbePhase==='rotate-queued'?1:t.retryPhase==='priority-queued'?2:(t.queueDemoted||t.retryPhase==='normal-queued')?4:3;
       const qTime=t=>qRank(t)===4?(Number(t.demotedQueuedAt)||Number(t.retryQueuedAt)||Date.now()):Number(t.restartQueuedAt)||Number(t.sourceProbeQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
       const sortedTasks=[...j.tasks].sort((a,b)=>
@@ -1731,7 +1743,7 @@ app.get('/', requireAuthPage, async (req, res) => {
           .sort((a,b)=>qRank(a)-qRank(b)||qTime(a)-qTime(b)||String(a.id).localeCompare(String(b.id)))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
       // 总速度只由 1 秒轮询更新，任务列表刷新不覆盖，防两个快照打架跳数
-      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx'?'IDX线':'华盛顿线';
+      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx-fr'?'idx路线-fr':w==='idx'?'IDX线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
       const stCls=['downloading','uploading','queued','paused','failed','cancelled','done'].includes(t.status)?t.status:'queued';
@@ -1774,7 +1786,7 @@ app.get('/', requireAuthPage, async (req, res) => {
         +(restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
           :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
       const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
-      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
+      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
       return '<div class="row task-'+stCls+'"><div style="flex:1;min-width:0">'+stBadge+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
       +(restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
         :restartActive?'⬇️ 重启优先恢复 · 断点续传中'
@@ -1996,8 +2008,8 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     error: t.error, shareCode: t.shareCode, mode: t.mode,
     worker: (() => { const w = ['downloading','uploading'].includes(t.status)
         ? (t.workerId || t.assignedWorker) : (t.assignedWorker || t.workerId);
-      return ['sin','vps-us','idx','idx-tw'].includes(w) ? w : 'was'; })(),
-    assignedWorker: ['sin', 'vps-us', 'idx', 'idx-tw'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
+      return ['was','sin','vps-us','idx','idx-tw','idx-fr'].includes(w) ? w : 'was'; })(),
+    assignedWorker: ['was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
     createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
@@ -2788,11 +2800,11 @@ app.all('/dl-fetch', async (req, res) => {
 app.post('/api/download-worker', (req, res) => {
   if (!isAuthed(req) || !isUnlockedReq(req)) return res.status(401).json({ error: '先登录' });
   const route = String(req.body?.route || 'auto');
-  if (!['auto', 'was', 'sin', 'vps-us', 'idx', 'idx-tw'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
+  if (!['auto', 'was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
   cfg.downloadWorkerRoute = route;
   try { saveCfg(); } catch {}
   backupConfigToDb().catch(() => {});
-  res.json({ ok: true, route, name: route === 'sin' ? '新加坡第二线' : route === 'vps-us' ? '美国VPS第三线' : route === 'idx-tw' ? 'idx路线-tw' : route === 'idx' ? 'IDX试用线' : route === 'was' ? '华盛顿原线' : '自动分流' });
+  res.json({ ok: true, route, name: route === 'sin' ? '新加坡第二线' : route === 'vps-us' ? '美国VPS第三线' : route === 'idx-tw' ? 'idx路线-tw' : route === 'idx-fr' ? 'idx路线-fr' : route === 'idx' ? 'IDX试用线' : route === 'was' ? '华盛顿原线' : '自动分流' });
 });
 app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
@@ -2818,6 +2830,7 @@ app.get('/health', async (req, res) => {
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     traffic: traffic.sample(),
     dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''),
+    ledgerPromote: { available: true, allowAivenProduction: aivenProductionAllowed(), hasRollback: !!cfg.prevDatabaseUrlEnc },
     shadowLedger: shadowLedger.health(),
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
@@ -2944,12 +2957,12 @@ app.get('/setup', async (req, res) => {
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
-    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(panelSet(), '面板第二层锁：' + (panelSet() ? '已启用（登录后还要输第二层密码）' : '未启用（在下面设置）'))}${st(!!prisma, '生产账本：' + dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') + '（Aiven 只是影子，未切生产）')}${st(shadowLedger.health().configured, 'Aiven 影子账本：' + shadowLedger.health().state + (shadowLedger.health().verifyOk ? '，校验通过' : ''))}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
+    ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(panelSet(), '面板第二层锁：' + (panelSet() ? '已启用（登录后还要输第二层密码）' : '未启用（在下面设置）'))}${st(!!prisma, '生产账本：' + dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') + (dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '（Aiven 已是生产账本，影子同步已停）' : '（Aiven 只是影子，未切生产）'))}${st(shadowLedger.health().configured, 'Aiven 影子账本：' + shadowLedger.health().state + (shadowLedger.health().verifyOk ? '，校验通过' : ''))}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
       <input type="password" name="adminPassword" required autocomplete="current-password">
-      <label><small>生产账本连接串（当前 Supabase，留空=不改；⚠️ Aiven 是影子账本，不要填这里，填下面影子卡）</small></label>
+      <label><small>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '生产账本连接串（当前 Aiven，留空=不改；切回 Supabase 用下面 Aiven 卡的回滚按钮，别手填长串）' : '生产账本连接串（当前 Supabase，留空=不改；⚠️ Aiven 是影子账本，不要填这里，填下面影子卡）'}</small></label>
       <input type="password" name="databaseUrl" placeholder="postgres://…@db.prisma.io:5432/postgres?sslmode=require" autocomplete="off">
       <label><small>机器人 BOT_TOKEN（@BotFather 给的，留空=不改）</small></label>
       <input type="password" name="botToken" placeholder="123456:ABC…" autocomplete="off">
@@ -2987,11 +3000,12 @@ app.get('/setup', async (req, res) => {
       <input type="file" name="bkFile" accept=".tgfsbak">
       <button type="button" id="bkrestore">上传并恢复账本</button>
     </form><p id="bkout"></p></div>
-    <div class="card"><div class="sec"><span class="chip">🪞</span>Aiven 影子账本（不切生产）</div>
-    <p><small>把 Aiven Free PostgreSQL 的 Service URI 填这里（和上面生产连接串分开，千万别填错格）。加密存服务器持久卷、不回显；保存后点“导入/同步快照”，优先用本地最新账本备份导入，不烧 Supabase 流量；校验行数/shareCode/分片后，每 5 分钟只读回放压测。同步时流量数字也一并存进影子账本（就几个数字，不占地方），主控丢了也能补回。连接池固定 3，未来三线+影视总计不超过 12。生产账本不动。</small></p>
-    <form id="shf"><label><small>管理密码（已登录可留空）</small></label><input type="password" name="shPassword" autocomplete="current-password">
+    <div class="card"><div class="sec"><span class="chip">🪞</span>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? 'Aiven 生产账本（影子同步已停）' : 'Aiven 影子账本（不切生产）'}</div>
+    <p><small>把 Aiven Free PostgreSQL 的 Service URI 填这里（和上面生产连接串分开，千万别填错格）。加密存服务器持久卷、不回显；保存后点“导入/同步快照”，优先用本地最新账本备份导入，不烧 Supabase 流量；校验行数/shareCode/分片后，每 5 分钟只读回放压测。同步时流量数字也一并存进影子账本（就几个数字，不占地方），主控丢了也能补回。连接池固定 3，未来三线+影视总计不超过 12。</small></p>
+    <p><small><b>切 Aiven 为生产：</b>先点上面账本备份「立即备份一份」，再点「导入/同步快照并校验」，校验通过且计数与生产一致才能切（不一致会拒绝并报数，不硬切）。切后主控生产账本=Aiven，Supabase 保留只读回滚（旧串加密存本机，可一键切回）；<b>但各下载线和影视站还要逐个换成同一条 Aiven 连接串，否则会和主控分叉。</b>切换需在本卡填管理密码并二次确认，保存后自动重启生效，不用手填长串。</small></p>
+    <form id="shf"><label><small>管理密码（保存/同步已登录可留空；切Aiven为生产/切回Supabase必须填）</small></label><input type="password" name="shPassword" autocomplete="current-password">
     <label><small>Aiven 影子连接串（留空=不改；填 clear=清除影子配置）</small></label><input type="password" name="shadowDatabaseUrl" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
-    <button type="button" id="shsave">保存影子连接串</button><button type="button" id="shimport">导入/同步快照并校验</button><button type="button" id="shcheck">立即只读回放检查</button></form><p id="shout"></p></div>
+    <button type="button" id="shsave">保存影子连接串</button><button type="button" id="shimport">导入/同步快照并校验</button><button type="button" id="shcheck">立即只读回放检查</button>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '' : '<button type="button" id="shpromote">切Aiven为生产账本</button>'}${cfg.prevDatabaseUrlEnc ? '<button type="button" id="shrollback">切回Supabase（回滚）</button>' : ''}</form><p id="shout"></p></div>
     <div class="card"><div class="sec"><span class="chip">🌐</span>自定义外部线路</div>
     <p><small>把外部节点（比如 VPN 服务器上跑的反代）的域名加进来，保存后分享页和电视台的线路列表里就能切换，延迟真实实测。外部节点要先做好 HTTP 反代转发到源站 https://${LINK_HOST}（保留 Range 和路径，/ping、/p/、/tv/proxy 都要能通）；只有 VPN 没有反代是接不进来的。</small></p>
     <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}${l.note ? ' · ' + esc(l.note) : ''}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
@@ -3021,6 +3035,19 @@ app.get('/setup', async (req, res) => {
           j=await r3.json().catch(()=>j);if(j.shadow)shShow(j.shadow);}}
       }catch(e){shout.textContent='❌ 影子账本请求中断：'+e.message+'。后台可能还在跑，刷新页面看影子状态，别重复点导入。';}};
     shsave.onclick=()=>shCall('save');shimport.onclick=()=>shCall('import');shcheck.onclick=()=>shCall('check');
+    const shSwitch=async(action,label)=>{
+      const pw=document.querySelector('[name=shPassword]').value||prompt('输入管理密码（切换账本需要）')||'';
+      if(!pw){shout.textContent='❌ 没填管理密码，已取消切换';return;}
+      if(!confirm(label+'？\n\n切后主控生产账本随之切换并自动重启生效。各下载线和影视站还要逐个换同一条连接串，否则分叉。'))return;
+      if(!confirm('再次确认：'+label+'？影子计数与生产不一致会被拒绝，不会硬切。'))return;
+      shout.textContent=label+'处理中…别重复点';
+      try{
+        const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,adminPassword:pw})});
+        const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
+        shout.textContent=j.ok?('✅ '+j.msg):('❌ '+label+'失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,300)||'服务器没返回原因'));
+      }catch(e){shout.textContent='❌ 请求中断：'+e.message+'。可能已保存并在重启，稍等刷新页面看生产账本是哪家，别重复点。';}};
+    const shp=document.getElementById('shpromote');if(shp)shp.onclick=()=>shSwitch('promote','切Aiven为生产账本');
+    const shr=document.getElementById('shrollback');if(shr)shr.onclick=()=>shSwitch('rollback','切回Supabase');
     const bkPw=()=>document.querySelector('[name=bkPassword]').value;
     bknow.onclick=async()=>{bkout.textContent='备份中…（导出账本+双频道发送，可能要几十秒，别重复点）';
       try{
@@ -3101,7 +3128,7 @@ app.post('/setup', async (req, res) => {
       if (!/^postgres(ql)?:\/\//.test(u))
         return res.status(400).json({ error: '连接串格式不对，应以 postgres:// 开头（直连串，含 @db.prisma.io:5432）' });
       if (dbProviderOf(u) === 'aiven' && !aivenProductionAllowed())
-        return res.status(400).json({ error: '这是 Aiven 影子账本连接串，不能填生产格（会把生产切到空库）。请填到下面「Aiven 影子账本」卡；生产格留空不改。' });
+        return res.status(400).json({ error: '这是 Aiven 影子账本连接串，不能填生产格（会把生产切到空库）。请填到下面「Aiven 影子账本」卡，同步校验通过后点「切Aiven为生产账本」；生产格留空不改。' });
       // 保存前先真连一次，连不上当场报错，不让用户保存完才发现没连上
       try {
         const { PrismaClient } = require('@prisma/client');
@@ -3116,6 +3143,9 @@ app.post('/setup', async (req, res) => {
         return res.status(400).json({ error: 'Prisma 连不上：' + sanitizeDbError(e.message, u) + '。检查是否复制了直连串（postgres://…@db.prisma.io:5432/…?sslmode=require）、是否复制完整。' });
       }
       cfg.databaseUrl = u;
+      // 手填非 Aiven 生产串=人工改生产，清转生产标志和旧回滚串，免得回滚按钮覆盖新串
+      if (dbProviderOf(u) === 'aiven') cfg.allowAivenProduction = true;
+      else { delete cfg.allowAivenProduction; delete cfg.prevDatabaseUrlEnc; }
     }
     if (b.botToken) {
       const t = String(b.botToken).trim();
@@ -3241,7 +3271,7 @@ app.post('/setup', async (req, res) => {
     hookMsg += bot2Msg + panelMsg + linkMsg;
     setAuthCookie(req, res); setUnlockCookie(req, res); // 刚设第二层别把自己锁在外面，本机直接解锁
     res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${storageMsg}${hookMsg}重启后刷新首页，配置状态应全绿。` });
-    if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
+    scheduleSetupRestart();
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -3249,11 +3279,73 @@ app.post('/setup', async (req, res) => {
 
 // ---------- 账本备份：手动备份 / 下载 / 恢复（管理密码或已登录） ----------
 const backupAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk(req.body?.adminPassword);
+// ---------- Aiven 影子转生产 / 切回 Supabase（2026-12-21 Supabase egress 超额） ----------
+// 只用已保存的影子串，用户不手填长串；影子校验通过且计数与生产一致才切，
+// 旧生产串加密保留可一键回滚。切后影子与生产同库，shadow 同步/回放自动停。
+async function productionCounts() {
+  const counts = {};
+  for (const t of ledgerBackup.TABLES) {
+    const rows = await prisma.$queryRawUnsafe('SELECT count(*)::int AS n FROM "' + t + '"');
+    counts[t] = Number(rows?.[0]?.n ?? 0);
+  }
+  return counts;
+}
+function aivenProductionUrl(raw) {
+  const u = new URL(normalizeDatabaseUrl(raw));
+  if (!u.searchParams.has('connection_limit')) u.searchParams.set('connection_limit', '3');
+  if (!u.searchParams.has('pool_timeout')) u.searchParams.set('pool_timeout', '20');
+  if (!u.searchParams.has('sslmode')) u.searchParams.set('sslmode', 'require');
+  return u.toString();
+}
+async function promoteShadowToProduction() {
+  if (!prisma) throw new Error('生产账本未连接，不能切换');
+  const curUrl = process.env.DATABASE_URL || cfg.databaseUrl || '';
+  if (dbProviderOf(curUrl) === 'aiven') throw new Error('Aiven 已经是生产账本，不用再切');
+  const sh = shadowLedger.health();
+  if (sh.state !== 'verified' || !sh.verifyOk)
+    throw new Error('影子账本还没校验通过（当前状态 ' + sh.state + '），先点「导入/同步快照并校验」通过后再切');
+  const shadowUrl = shadowLedger.promotionUrl();
+  if (!shadowUrl || dbProviderOf(shadowUrl) !== 'aiven')
+    throw new Error('没找到已保存的 Aiven 影子连接串，先在影子卡保存并同步校验');
+  const diff = countsDiff(sh.counts, await productionCounts());
+  if (diff.length)
+    throw new Error('影子计数与生产不一致，已拒绝切换：'
+      + diff.map(d => d.table + ' 影子' + d.shadow + '/生产' + d.production).join('，')
+      + '。先点账本备份「立即备份一份」，再「导入/同步快照并校验」，然后立刻切。');
+  if (curUrl) cfg.prevDatabaseUrlEnc = encryptLedgerUrl(curUrl, ADMIN_PASSWORD);
+  cfg.databaseUrl = aivenProductionUrl(shadowUrl);
+  cfg.allowAivenProduction = true;
+  cfg.ledgerPromotedAt = new Date().toISOString();
+  saveCfg();
+  return '已切 Aiven 为生产账本，正在重启生效（约半分钟）。重启后刷新看生产账本=aiven；各下载线和影视站还要逐个换同一条 Aiven 连接串，否则分叉。Supabase 旧串已加密保留，可在本卡一键切回。';
+}
+async function rollbackToPrevProduction() {
+  if (!cfg.prevDatabaseUrlEnc) throw new Error('没有保留的旧生产连接串，不能一键切回');
+  let prev = '';
+  try { prev = decryptLedgerUrl(cfg.prevDatabaseUrlEnc, ADMIN_PASSWORD); }
+  catch { throw new Error('旧生产连接串解不开（管理密码可能变过），不能一键切回'); }
+  if (!prev || dbProviderOf(prev) === 'aiven') throw new Error('保留的旧串不是 Supabase，已拒绝切回');
+  cfg.databaseUrl = normalizeDatabaseUrl(prev);
+  delete cfg.allowAivenProduction;
+  delete cfg.prevDatabaseUrlEnc;
+  cfg.ledgerRolledBackAt = new Date().toISOString();
+  saveCfg();
+  return '已切回 Supabase，正在重启生效（约半分钟）。注意：Aiven 当生产期间的新数据不会自动回 Supabase；各下载线和影视站也要逐个换回 Supabase，否则分叉。';
+}
 app.post('/api/shadow-ledger', async (req, res) => {
   try {
     if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再操作）' });
     if (PASSIVE) return res.status(400).json({ error: '影子账本只在华盛顿总控跑' });
     const action = String(req.body?.action || '');
+    if (action === 'promote' || action === 'rollback') {
+      // 切换生产账本比普通影子操作严：必须显式填管理密码，已登录也不能免
+      if (!passwordOk(req.body?.adminPassword))
+        return res.status(401).json({ error: '切换账本需要填管理密码（在本卡管理密码格填，或弹窗输入）' });
+      const msg = action === 'promote' ? await promoteShadowToProduction() : await rollbackToPrevProduction();
+      res.json({ ok: true, msg, shadow: shadowLedger.health() });
+      scheduleSetupRestart();
+      return;
+    }
     let shadow;
     if (action === 'save') {
       const v = String(req.body?.shadowDatabaseUrl || '').trim();
@@ -3364,7 +3456,7 @@ app.post('/webhook2', async (req, res) => {
       const tasks = await offline.listTasks().catch(() => []);
       const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消', paused: '⏸️ 已暂停' };
       return void send2(tasks.length ? tasks.slice(0, 10).map(t =>
-        `${(t.workerId||t.assignedWorker)==='sin'?'🇸🇬 新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'🇺🇸 美国VPS第三线':'🇺🇸 华盛顿原线'} · ${t.name}\n${st[t.status] || t.status}${t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}`).join('\n\n')
+        `${(t.workerId||t.assignedWorker)==='sin'?'新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'美国VPS第三线':(t.workerId||t.assignedWorker)==='idx-tw'?'idx路线-tw':(t.workerId||t.assignedWorker)==='idx-fr'?'idx路线-fr':(t.workerId||t.assignedWorker)==='idx'?'IDX试用线':'华盛顿原线'} · ${t.name}\n${st[t.status] || t.status}${t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
     if (action === 'link') {
@@ -3578,7 +3670,7 @@ app.post('/webhook', async (req, res) => {
       const tasks = await offline.listTasks().catch(() => []);
       const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中（前面完成自动开始）', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消', paused: '⏸️ 已暂停' };
       return void tgSend(chatId, tasks.length ? tasks.slice(0, 10).map(t =>
-        `${(t.workerId||t.assignedWorker)==='sin'?'🇸🇬 新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'🇺🇸 美国VPS第三线':'🇺🇸 华盛顿原线'} · ${t.kind === 'video' ? videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label + ' · ' : ''}${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
+        `${(t.workerId||t.assignedWorker)==='sin'?'新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'美国VPS第三线':(t.workerId||t.assignedWorker)==='idx-tw'?'idx路线-tw':(t.workerId||t.assignedWorker)==='idx-fr'?'idx路线-fr':(t.workerId||t.assignedWorker)==='idx'?'IDX试用线':'华盛顿原线'} · ${t.kind === 'video' ? videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label + ' · ' : ''}${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
     if (extractDownloadLinksDetailed(text, { ownHosts: ownHosts() }).links.length

@@ -30,6 +30,19 @@ function assertShadowUrl(raw, productionUrl) {
     throw new Error('影子库不能和生产库是同一个，已拒绝');
   return u;
 }
+function sameDatabaseUrl(a, b) {
+  try { return !!a && !!b && urlFingerprint(a) === urlFingerprint(b); } catch { return false; }
+}
+// 影子转生产前计数比对：返回不一致的表清单（空数组=一致），不一致就拒绝切换
+function countsDiff(shadowCounts, productionCounts) {
+  const diff = [];
+  for (const t of TABLES) {
+    const sh = Number(shadowCounts?.[t]), pr = Number(productionCounts?.[t]);
+    if (!Number.isFinite(sh) || !Number.isFinite(pr) || sh !== pr)
+      diff.push({ table: t, shadow: Number.isFinite(sh) ? sh : null, production: Number.isFinite(pr) ? pr : null });
+  }
+  return diff;
+}
 function withPoolLimit(raw, limit = POOL_LIMIT) {
   const u = new URL(normalizeUrl(raw));
   u.searchParams.set('connection_limit', String(Math.max(1, Math.min(3, Number(limit) || POOL_LIMIT))));
@@ -165,7 +178,7 @@ async function readTables(db) {
 
 function createShadowLedger(deps) {
   const { getProductionPrisma, getProductionUrl, getAdminPassword, cfg, saveCfg, backupDir, passive, getTrafficSnapshot } = deps;
-  const state = { configured: false, state: 'unconfigured', poolLimit: POOL_LIMIT, startedAt: null,
+  const state = { configured: false, sameAsProduction: false, state: 'unconfigured', poolLimit: POOL_LIMIT, startedAt: null,
     lastSyncAt: cfg.shadowLastSyncAt || null, lastCheckAt: null, lastOkAt: null, checks: 0, failures: 0,
     lastLatencyMs: null, p95LatencyMs: null, counts: cfg.shadowCounts || null, verify: cfg.shadowVerify || null,
     source: cfg.shadowSource || null, lastError: cfg.shadowLastError || '', progress: null, importStartedAt: null, importElapsedS: null,
@@ -204,7 +217,7 @@ function createShadowLedger(deps) {
     timer = syncTimer = null;
     if (db) await db.$disconnect().catch(() => {});
     db = null; url = ''; delete cfg.shadowDatabaseUrlEnc;
-    Object.assign(state, { configured: false, state: 'unconfigured', lastError: '' }); persist();
+    Object.assign(state, { configured: false, sameAsProduction: false, state: 'unconfigured', lastError: '' }); persist();
     return health();
   }
   async function snapshotFromLocalBackup() {
@@ -217,6 +230,9 @@ function createShadowLedger(deps) {
     } catch (e) { return { error: '本地账本备份解不开：' + sanitize(e.message, '') }; }
   }
   async function importSnapshot() {
+    if (state.sameAsProduction || sameDatabaseUrl(url, getProductionUrl())) {
+      state.sameAsProduction = true; state.state = 'production'; return health();
+    }
     if (!db) throw new Error('先在 /setup 保存影子连接串');
     if (busy) throw new Error('影子同步正在跑');
     busy = true; state.state = 'syncing'; state.lastError = ''; state.progress = { stage: 'snapshot', doneRows: 0, totalRows: null };
@@ -260,6 +276,9 @@ function createShadowLedger(deps) {
     } finally { busy = false; }
   }
   async function replayCheck() {
+    if (state.sameAsProduction || sameDatabaseUrl(url, getProductionUrl())) {
+      state.sameAsProduction = true; state.state = 'production'; return health();
+    }
     if (!db || busy) return health();
     const t0 = Date.now();
     try {
@@ -292,15 +311,30 @@ function createShadowLedger(deps) {
   async function init() {
     if (passive) return health();
     try {
-      if (process.env.SHADOW_DATABASE_URL) { await connect(process.env.SHADOW_DATABASE_URL); state.source = 'env'; }
-      else if (cfg.shadowDatabaseUrlEnc) { await connect(decryptUrl(cfg.shadowDatabaseUrlEnc, getAdminPassword())); state.source = 'setup-encrypted'; }
+      let raw = '', src = '';
+      if (process.env.SHADOW_DATABASE_URL) { raw = process.env.SHADOW_DATABASE_URL; src = 'env'; }
+      else if (cfg.shadowDatabaseUrlEnc) { raw = decryptUrl(cfg.shadowDatabaseUrlEnc, getAdminPassword()); src = 'setup-encrypted'; }
       else return health();
+      // 影子已转生产（2026-12-21 切 Aiven）：同库就停同步/回放，别自己刷自己
+      if (sameDatabaseUrl(raw, getProductionUrl())) {
+        state.configured = true; state.sameAsProduction = true; state.state = 'production';
+        state.source = src; state.lastError = ''; url = normalizeUrl(raw);
+        return health();
+      }
+      await connect(raw); state.source = src;
       await ensureShadowTables(db); startTimers(); replayCheck().catch(() => {});
     } catch (e) { state.configured = true; state.state = 'error'; state.lastError = sanitize(e.message, url); }
     return health();
   }
+  // 转生产时取已保存的影子串（只给服务端内部用，绝不回显到页面/health）
+  function promotionUrl() {
+    if (url) return url;
+    if (process.env.SHADOW_DATABASE_URL) return normalizeUrl(process.env.SHADOW_DATABASE_URL);
+    if (cfg.shadowDatabaseUrlEnc) return decryptUrl(cfg.shadowDatabaseUrlEnc, getAdminPassword());
+    return '';
+  }
   function health() {
-    return { configured: state.configured, state: state.state, poolLimit: state.poolLimit,
+    return { configured: state.configured, sameAsProduction: state.sameAsProduction, state: state.state, poolLimit: state.poolLimit,
       poolBudget: 'was3+sin3+vps3+movie2<=12', startedAt: state.startedAt,
       lastSyncAt: state.lastSyncAt, lastCheckAt: state.lastCheckAt, lastOkAt: state.lastOkAt,
       checks: state.checks, failures: state.failures, lastLatencyMs: state.lastLatencyMs,
@@ -310,6 +344,9 @@ function createShadowLedger(deps) {
       trafficInShadow: state.trafficInShadow, trafficAt: state.trafficAt };
   }
   function startImport() {
+    if (state.sameAsProduction || sameDatabaseUrl(url, getProductionUrl())) {
+      state.sameAsProduction = true; state.state = 'production'; return health();
+    }
     if (!db) throw new Error('先在 /setup 保存影子连接串');
     if (busy) return health();
     // 后台跑：导入可能几十秒到几分钟，HTTP 请求等到底会被代理超时打断，
@@ -317,8 +354,8 @@ function createShadowLedger(deps) {
     importSnapshot().catch(() => {});
     return health();
   }
-  return { init, save, clear, importSnapshot, startImport, replayCheck, health };
+  return { init, save, clear, importSnapshot, startImport, replayCheck, health, promotionUrl };
 }
 
-module.exports = { POOL_LIMIT, normalizeUrl, assertShadowUrl, withPoolLimit, encryptUrl, decryptUrl,
+module.exports = { POOL_LIMIT, normalizeUrl, assertShadowUrl, sameDatabaseUrl, countsDiff, withPoolLimit, encryptUrl, decryptUrl,
   summarizeTables, ensureShadowTables, syncSnapshot, createShadowLedger };

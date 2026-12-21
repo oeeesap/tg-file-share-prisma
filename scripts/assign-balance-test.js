@@ -1,6 +1,7 @@
 'use strict';
 // 批量分配均衡反复测试（用户 2026-12-20 重要分配规则）：
-// 同时扔10个地址不能只有一条线排队，三条线自动分配排队（大致4/3/3）；
+// 同时扔10个地址不能只有一条线排队，自动四线（sin/idx/idx-tw/idx-fr）分配排队；
+// was 已删、vps-us 停用，自动分流不再分给它们（2026-12-21）。
 // 考虑现有负载/离线线/电驴偏好；手动选线仍尊重；已堆一条线的排队再平衡；
 // 重复剔除后补领下一个。纯内存账本，不碰生产。
 const fs = require('fs');
@@ -18,7 +19,7 @@ function makeOffline(opts = {}) {
     tgSend: async () => {}, downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
     cfg: opts.cfg || {}, saveCfg: () => {}, getNotifyChatId: () => null,
     getPrisma: () => null, ready: () => ({ ok: true }), workerId: 'was',
-    workerIds: opts.workerIds || ['was', 'sin', 'vps-us'],
+    workerIds: opts.workerIds || ['sin', 'idx', 'idx-tw', 'idx-fr'],
   });
 }
 const mag = n => `magnet:?xt=urn:btih:${String(n).padStart(2, '0').repeat(20)}&dn=m${n}.mp4`;
@@ -45,18 +46,17 @@ async function testBatch10() {
     const tasks = (await off._test.taskStore.list(100)).filter(t => /^m\d+\.mp4$/.test(t.name));
     assert.strictEqual(tasks.length, 10);
     const d = dist(tasks);
-    // was 已有 5 个 downloading 负载，10 个新任务应优先分给 sin/vps，不堆 was
-    assert.ok((d.sin || 0) >= 3 && (d['vps-us'] || 0) >= 3,
-      `第${round}轮三线都要分到: ${JSON.stringify(d)}`);
-    assert.ok((d.was || 0) <= 2, `第${round}轮 was 已忙不应再堆: ${JSON.stringify(d)}`);
+    assert.ok(d.sin && d.idx && d['idx-tw'] && d['idx-fr'],
+      `第${round}轮自动四线都要分到: ${JSON.stringify(d)}`);
+    assert.ok(!d.was && !d['vps-us'], `第${round}轮不分 was/vps-us: ${JSON.stringify(d)}`);
   }
-  console.log('1 批量10个三线分配（考虑现有负载）10轮通过');
+  console.log('1 批量10个自动四线分配（考虑现有负载）10轮通过');
 }
 
 async function testAssignPure10() {
   // 无现有负载：连续 assign 10 次（每建一个后续看得到前一个）应 4/3/3
-  for (const [kind, expect] of [['magnet-bt', { was: 4, sin: 3, 'vps-us': 3 }],
-                                ['ed2k', { sin: 4, was: 3, 'vps-us': 3 }]]) {
+  for (const [kind, expect] of [['magnet-bt', { idx: 3, 'idx-tw': 3, 'idx-fr': 2, sin: 2 }],
+                                ['ed2k', { sin: 3, idx: 3, 'idx-tw': 2, 'idx-fr': 2 }]]) {
     const off = makeOffline();
     const picks = [];
     for (let i = 0; i < 10; i++) {
@@ -67,14 +67,14 @@ async function testAssignPure10() {
         name: 't' + i + '.mp4', size: 100, hash: '', status: 'queued', assignedWorker: w });
     }
     assert.deepStrictEqual(dist(picks.map(w => ({ assignedWorker: w }))), expect,
-      `${kind} 10个应4/3/3: ${picks.join(',')}`);
+      `${kind} 10个四线均衡: ${picks.join(',')}`);
   }
-  console.log('2 无负载10个4/3/3（电驴偏新加坡）通过');
+  console.log('2 无负载10个四线均衡（电驴偏新加坡）通过');
 }
 
 async function testOfflineAndManual() {
-  // 新加坡离线：只分 was/vps
-  const off = makeOffline({ workerIds: ['was', 'vps-us'] });
+  // 只有 idx/idx-fr 在线：只分这两条，was/vps-us 不自动分配
+  const off = makeOffline({ workerIds: ['was', 'vps-us', 'idx', 'idx-fr'] });
   const picks = [];
   for (let i = 0; i < 10; i++) {
     const w = await off._test.assignWorker('magnet-bt');
@@ -82,10 +82,10 @@ async function testOfflineAndManual() {
     await off._test.taskStore.create({ id: 'o' + i, link: mag(i + 1), kind: 'magnet-bt',
       name: 'o' + i + '.mp4', size: 100, hash: '', status: 'queued', assignedWorker: w });
   }
-  assert.ok(!picks.includes('sin'), '离线线不分配');
-  assert.deepStrictEqual(dist(picks.map(w => ({ assignedWorker: w }))), { was: 5, 'vps-us': 5 });
+  assert.ok(!picks.includes('sin') && !picks.includes('was') && !picks.includes('vps-us'), '离线/退役线不分配');
+  assert.deepStrictEqual(dist(picks.map(w => ({ assignedWorker: w }))), { idx: 5, 'idx-fr': 5 });
   // 手动选线尊重：选 sin 全给 sin，选 was 全给 was
-  for (const route of ['sin', 'was', 'vps-us']) {
+  for (const route of ['sin', 'was', 'vps-us', 'idx-fr']) {
     const m = makeOffline({ cfg: { downloadWorkerRoute: route } });
     for (let i = 0; i < 3; i++)
       assert.strictEqual(await m._test.assignWorker('magnet-bt'), route, '手动选线尊重 ' + route);
@@ -104,12 +104,13 @@ async function testRebalancePiled() {
     t.createdAt = new Date(Date.now() - (9 - i) * 60000);
   }
   const moved = await rebalanceQueuedAssignments(await taskStore.list(100), true);
-  assert.strictEqual(moved, 6, '应搬走6个到闲线');
+  assert.strictEqual(moved, 9, '退役线 was 排队全搬到自动候选线');
   const d = dist(await taskStore.list(100));
-  assert.deepStrictEqual(d, { was: 3, sin: 3, 'vps-us': 3 }, '再平衡后3/3/3: ' + JSON.stringify(d));
+  assert.ok(!d.was && !d['vps-us'] && d.sin && d.idx && d['idx-tw'] && d['idx-fr'],
+    '再平衡后四线均衡: ' + JSON.stringify(d));
   // 已均衡再跑不搬
   assert.strictEqual(await rebalanceQueuedAssignments(await taskStore.list(100), true), 0);
-  console.log('4 已堆一条线排队再平衡3/3/3通过');
+  console.log('4 已堆退役线排队再平衡到自动四线通过');
 }
 
 async function testDedupeThenClaimNext() {

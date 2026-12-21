@@ -56,7 +56,7 @@ async function mk(off, id, worker, ageMs, extra = {}) {
     const rows = await taskStore.list(100);
     assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-source-old')), 4);
     assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-error-old')), 4);
-    assert.ok(queueDemotionOf(rows.find(t => t.id === 'bad-source-old')).reason.includes('三条线都找过'));
+    assert.ok(queueDemotionOf(rows.find(t => t.id === 'bad-source-old')).reason.includes('各条线都找过'));
     assert.ok(/排队最后面/.test(rows.find(t => t.id === 'bad-error-old').error));
     await scheduleQueue();
     assert.deepStrictEqual([...activeTasks].sort(), ['normal-1', 'normal-2'],

@@ -1,6 +1,7 @@
 #!/bin/bash
-# Firebase Studio / IDX 下载线（idx cap3 / idx-tw cap3；WORKER_ID 参数化：idx=1919试用线含转码，idx-tw=idx路线-tw只下载）
+# Firebase Studio / IDX 下载线（idx/idx-tw/idx-fr 均 cap3；WORKER_ID 参数化：idx=1919试用线含转码，idx-tw/idx-fr 只下载）
 # 台湾线用法：WORKER_ID=idx-tw PORT=8081 bash deploy/idx-download-worker.sh
+# fr 线用法：WORKER_ID=idx-fr PORT=8081 bash deploy/idx-download-worker.sh（法国旗只是标记，出口地区未实测）
 # 用法：在 IDX 工作区终端运行 bash idx-download-worker.sh
 # 首次运行后打开 IDX 预览端口的 /setup，填生产连接串 + 管理密码（同一次保存一起填）。
 # 密钥不写进脚本；配置存工作区 .idx-worker-data/（勿提交公开仓）。
@@ -26,7 +27,7 @@ export DATA_DIR="${DATA_DIR:-$DEFAULT_DATA_DIR}"
 export PORT="${PORT:-8081}"
 export RESTART_ON_SETUP=1
 mkdir -p "$DATA_DIR"
-echo "IDX 下载线启动: WORKER_ID=$WORKER_ID cap=2 转码=${TRANSCODE_WORKER:-不启用} PORT=$PORT DATA_DIR=$DATA_DIR"
+echo "IDX 下载线启动: WORKER_ID=$WORKER_ID cap=3 转码=${TRANSCODE_WORKER:-不启用} PORT=$PORT DATA_DIR=$DATA_DIR"
 echo "首次请打开预览地址 /setup 填生产连接串+管理密码（一起填）"
 while true; do
   node --max-old-space-size=1024 src/server.js

@@ -18,7 +18,7 @@ function makeOffline(workerId = 'was') {
     tgSend: async () => {}, downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
     cfg: {}, saveCfg: () => {}, getNotifyChatId: () => null,
     getPrisma: () => null, ready: () => ({ ok: true }), workerId,
-    workerIds: ['was', 'sin', 'vps-us'],
+    workerIds: ['sin', 'idx', 'idx-tw', 'idx-fr'],
   });
 }
 const mag = n => `magnet:?xt=urn:btih:${String(n).padStart(2, '0').repeat(20)}&dn=p${n}.mp4`;
@@ -57,7 +57,7 @@ async function testBatchDistribution20() {
     assert.ok(queued.every(t => /暂停自动入队/.test(t.error)), '文案显示暂停自动入队');
     assert.ok(queued.every(t => t.uploadedBytes > 0 && t.chunkCount > 0), '断点/已转存保留');
     const d = dist(queued);
-    assert.deepStrictEqual(Object.keys(d).sort(), ['sin', 'vps-us', 'was'], '三线都分到');
+    assert.deepStrictEqual(Object.keys(d).sort(), ['idx', 'idx-fr', 'idx-tw', 'sin'], '自动四线都分到，不分 was/vps-us');
     assert.ok(Math.max(...Object.values(d)) - Math.min(...Object.values(d)) <= 1,
       `第${round}轮分布均衡 ${JSON.stringify(d)}`);
     assert.strictEqual(rows.find(t => t.id === 'done1').status, 'done');
@@ -65,7 +65,7 @@ async function testBatchDistribution20() {
     assert.strictEqual(rows.find(t => t.id === 'hard1').status, 'failed', '硬错误不误入队');
     assert.strictEqual(await promotePausedTasks(true), 0, '重复扫描不重复入队');
   }
-  console.log('1 暂停批量12个三线均衡入队20轮通过');
+  console.log('1 暂停批量12个自动四线均衡入队20轮通过');
 }
 
 async function testDedupeAndLease() {

@@ -25,8 +25,8 @@ assert(offlineSrc.includes('activeTaskInfo') && offlineSrc.includes('reconcileAc
 assert(serverSrc.includes('Promise.resolve().then(() => onShareSaved(row))'), '入库钩子不返回Promise也不能拖失败（新加坡完成收尾）');
 assert(!serverSrc.includes('onShareSaved(row).catch'), '禁止对可能undefined的钩子返回值直接.catch');
 console.log('WORKER_FINISH_HOOK_TEST_PASS');
-assert(offlineSrc.includes("workerFresh('vps-us')"), '第三线心跳参与分流');
-assert(offlineSrc.includes("IN ('sin','vps-us','idx','idx-tw')"), '外部线掉线华盛顿接管');
+assert(offlineSrc.includes("AUTO_WORKERS = ['sin', 'idx', 'idx-tw', 'idx-fr']"), '自动候选四线，was/vps-us 不自动分配');
+assert(offlineSrc.includes("IN ('sin','idx','idx-tw','idx-fr','vps-us')"), '外部线掉线换线接管');
 assert(serverSrc.includes('workerbadge vps') && serverSrc.includes('美国VPS第三线'), '第三线徽章区分');
 assert(serverSrc.includes("'vps-us'"), '下载机器可选第三线');
 console.log('THIRD_LINE_TEST_PASS');
