@@ -3028,7 +3028,7 @@ app.get('/setup', async (req, res) => {
       try{
         const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,adminPassword:document.querySelector('[name=shPassword]').value,shadowDatabaseUrl:document.querySelector('[name=shadowDatabaseUrl]').value})});
         const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
-        if(!j.ok){shout.textContent='❌ 影子账本失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因');return;}
+        if(!j.ok){shout.textContent='❌ 影子账本失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,200)||'服务器没返回原因');return;}
         shShow(j.shadow);
         if(action==='import'){for(let i=0;i<200&&j.shadow.state==='syncing';i++){await new Promise(r2=>setTimeout(r2,3000));
           const r3=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'status',adminPassword:document.querySelector('[name=shPassword]').value})});
@@ -3038,13 +3038,13 @@ app.get('/setup', async (req, res) => {
     const shSwitch=async(action,label)=>{
       const pw=document.querySelector('[name=shPassword]').value||prompt('输入管理密码（切换账本需要）')||'';
       if(!pw){shout.textContent='❌ 没填管理密码，已取消切换';return;}
-      if(!confirm(label+'？\n\n切后主控生产账本随之切换并自动重启生效。各下载线和影视站还要逐个换同一条连接串，否则分叉。'))return;
+      if(!confirm(label+'？切后主控生产账本随之切换并自动重启生效。各下载线和影视站还要逐个换同一条连接串，否则分叉。'))return;
       if(!confirm('再次确认：'+label+'？影子计数与生产不一致会被拒绝，不会硬切。'))return;
       shout.textContent=label+'处理中…别重复点';
       try{
         const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,adminPassword:pw})});
         const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
-        shout.textContent=j.ok?('✅ '+j.msg):('❌ '+label+'失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,300)||'服务器没返回原因'));
+        shout.textContent=j.ok?('✅ '+j.msg):('❌ '+label+'失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,300)||'服务器没返回原因'));
       }catch(e){shout.textContent='❌ 请求中断：'+e.message+'。可能已保存并在重启，稍等刷新页面看生产账本是哪家，别重复点。';}};
     const shp=document.getElementById('shpromote');if(shp)shp.onclick=()=>shSwitch('promote','切Aiven为生产账本');
     const shr=document.getElementById('shrollback');if(shr)shr.onclick=()=>shSwitch('rollback','切回Supabase');
@@ -3056,7 +3056,7 @@ app.get('/setup', async (req, res) => {
         const ch=j.channels||{};
         const chText='主频道'+(ch.primary?'✅':'❌'+(ch.errors&&ch.errors.primary?'（'+ch.errors.primary+'）':''))+' 备份频道'+(ch.backup?'✅':'❌'+(ch.errors&&ch.errors.backup?'（'+ch.errors.backup+'）':''));
         bkout.textContent=j.ok?('✅ 已备份 '+j.file+'，文件记录 '+(j.counts&&j.counts.FileShare)+' 条，'+chText)
-          :('❌ 备份失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。刷新页面看上次备份时间，刚更新过就是已备好、只是响应没回来。');
+          :('❌ 备份失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。刷新页面看上次备份时间，刚更新过就是已备好、只是响应没回来。');
       }catch(e){bkout.textContent='❌ 备份请求中断：'+e.message+'。刷新页面看上次备份时间，刚更新过就是已备好；没更新再点一次。';}};
     bkdl.onclick=async()=>{bkout.textContent='下载中…';
       const r=await fetch('/api/backup-download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
@@ -3070,7 +3070,7 @@ app.get('/setup', async (req, res) => {
       try{
         const r=await fetch('/api/backup-restore-local',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw(),file:f})});
         const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
-        bkout.textContent=j.ok?('✅ '+j.msg):('❌ 恢复失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。恢复只补缺失、可重复点，再点一次即可。');
+        bkout.textContent=j.ok?('✅ '+j.msg):('❌ 恢复失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。恢复只补缺失、可重复点，再点一次即可。');
       }catch(e){bkout.textContent='❌ 恢复请求中断：'+e.message+'。可能已部分补回，恢复只补缺失、可重复点，再点一次即可。';}};
     bkrestore.onclick=async()=>{const f=document.querySelector('[name=bkFile]').files[0];
       if(!f){bkout.textContent='❌ 先选择备份文件';return;}
@@ -3081,7 +3081,7 @@ app.get('/setup', async (req, res) => {
         const r=await fetch('/api/backup-restore',{method:'POST',body:fd});
         const txt=await r.text();
         let j={};try{j=JSON.parse(txt);}catch{}
-        bkout.textContent=j.ok?('✅ '+j.msg):('❌ 恢复失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。恢复只补缺失、可重复上传，再点一次即可。');
+        bkout.textContent=j.ok?('✅ '+j.msg):('❌ 恢复失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。恢复只补缺失、可重复上传，再点一次即可。');
       }catch(e){bkout.textContent='❌ 恢复请求中断：'+e.message+'。可能已部分补回，恢复只补缺失、可重复上传，再点一次即可。';}};
     lf.onsubmit=async e=>{e.preventDefault();lout.textContent='添加并测试中…';
       const fd=new FormData(lf);

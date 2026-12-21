@@ -56,5 +56,6 @@ const read = p => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
   const shadowSrc = read('src/shadow-ledger.js');
   for (const n of ['sameAsProduction', "state.state = 'production'", 'promotionUrl'])
     assert(shadowSrc.includes(n), 'shadow 缺接线 ' + n);
+  assert(!srv.includes('？\\n'), 'setup内联脚本confirm不能含单反斜杠n，模板渲染后会断脚本');
   console.log('AIVEN_PROMOTE_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });
