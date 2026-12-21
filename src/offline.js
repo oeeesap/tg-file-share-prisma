@@ -758,14 +758,17 @@ module.exports = function createOffline(deps) {
     async listDuplicateCandidates(limit = 200) {
       const prisma = getPrisma();
       if (prisma) {
+        // 列必须带 o. 前缀：不带前缀 id/hash/link 在 o/d 两表间歧义，
+        // 整查报错被 catch 吞成空，扫描等于没跑（2026-12-21 failed 重复行不清实测）
         const rows = await prisma.$queryRawUnsafe(
-          `SELECT ${TASK_LIST_COLS} FROM offline_tasks o
+          `SELECT ${taskListCols('o.')} FROM offline_tasks o
            WHERE o.status IN ('done','queued','downloading','uploading','paused','failed','cancelled')
              AND EXISTS (SELECT 1 FROM offline_tasks d WHERE d.id<>o.id
                AND d.status IN ('done','queued','downloading','uploading','paused','failed','cancelled')
                AND ((COALESCE(o.hash,'')<>'' AND lower(COALESCE(d.hash,''))=lower(o.hash))
                     OR (COALESCE(o.link,'')<>'' AND d.link=o.link)))
-           ORDER BY o.created_at ASC LIMIT $1`, limit).catch(() => []);
+           ORDER BY CASE WHEN o.status IN ('failed','cancelled') THEN 0 ELSE 1 END,
+             o.created_at ASC LIMIT $1`, limit).catch(() => []);
         return rows.map(mapTaskRow);
       }
       return [...memTasks.values()];
@@ -1187,7 +1190,7 @@ module.exports = function createOffline(deps) {
     deduping = true;
     let removed = 0;
     try {
-      const tasks = await taskStore.listDuplicateCandidates(200).catch(() => []);
+      const tasks = await taskStore.listDuplicateCandidates(500).catch(() => []);
       const byKey = new Map();
       for (const t of tasks) {
         if (!['done', 'queued', 'downloading', 'uploading', 'paused', 'failed', 'cancelled'].includes(t.status)) continue;

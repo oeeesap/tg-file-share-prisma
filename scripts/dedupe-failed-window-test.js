@@ -17,6 +17,9 @@ const offline = createOffline({
 });
 const { taskStore, dedupeDoneDuplicates, sameTaskKey, normalizeBtih, btihBase32 } = offline._test;
 (async () => {
+  // 候选查询列带 o. 前缀防歧义整查失败
+  const offlineSrc = fs.readFileSync(require('path').join(__dirname, '..', 'src/offline.js'), 'utf8');
+  assert.ok(offlineSrc.includes("taskListCols('o.')"), 'listDuplicateCandidates 必须用带前缀投影');
   // 4) 表清单
   assert.ok(backup.TABLES.includes('dedupe_log') && backup.TABLES.includes('dedupe_counter'), backup.TABLES.join(','));
   // 3) btih 两种写法
