@@ -1672,15 +1672,20 @@ app.get('/', requireAuthPage, async (req, res) => {
     initFold('fold-recent','recentHead','recentList');
     const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
     const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'XXX 出错',cancelled:'🚫 已取消',paused:'⏸️ 已暂停'};
-    async function loadRecent(){try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
-      if(!Array.isArray(rows))return;
-      $('recentCnt').textContent=rows.length;
+    let recentRows=[],recentShowAll=false;
+    function renderRecent(){const rows=recentRows;
       const dwb=w=>w==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':w==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':w==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':w==='idx'?'<span class="workerbadge idx">IDX线下</span>':w==='was'?'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
-      $('recentList').innerHTML=rows.slice(0,30).map(x=>'<div class="row"><div>'+dwb(x.downloadWorker)+'<a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
+      const shown=recentShowAll?rows:rows.slice(0,30);
+      $('recentList').innerHTML=(shown.map(x=>'<div class="row"><div>'+dwb(x.downloadWorker)+'<a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
         +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads
         +(x.createdAt?' · '+new Date(x.createdAt).toLocaleString('zh-CN'):'')
         +'</small></div><a class="btn" href="/d/'+x.code+'">下载</a></div>').join('')
+        +(rows.length>30?'<button type="button" id="recentMore" style="width:100%;margin-top:8px">'+(recentShowAll?'收起，只看最近 30 条':'显示全部 '+rows.length+' 条')+'</button>':''))
         ||'<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
+      const more=$('recentMore');if(more)more.onclick=()=>{recentShowAll=!recentShowAll;renderRecent();};}
+    async function loadRecent(){try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
+      if(!Array.isArray(rows))return;
+      recentRows=rows;$('recentCnt').textContent=rows.length;renderRecent();
       }catch{}}
     const fmtTotalSpeed=n=>{n=Math.max(0,Math.round(Number(n)||0));
       return '⚡ 总速度 '+n.toLocaleString()+' KB/s'+(n>=1024?' ('+(n/1024).toFixed(1)+' MB/s)':'');};
