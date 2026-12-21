@@ -15,6 +15,7 @@ const { execFile, spawn } = require('child_process');
 const videoSite = require('./video-site');
 const { extractDownloadLinks, extractDownloadLinksDetailed } = require('./links');
 const { createShardLock } = require('./shard-lock');
+const sharePage = require('./share-page');
 
 const MIME_BY_EXT = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mov: 'video/quicktime',
@@ -249,6 +250,69 @@ module.exports = function createOffline(deps) {
   const CF_WORKER = 'cf-http';
   const cfEligible = (kind, link) => kind === 'http' && /^https?:\/\//i.test(String(link || 'https://'));
   let cfLastSeenAt = 0; // cf 线最近心跳（claim 轮询/分片回传时更新），防 idx 线偷走它的排队任务
+  // HTML 分享页探源解析（2026-12-22）：分享页地址被任何线抢走都会把
+  // HTML 当文件下坏（cf 下出 2.7kB 网页、idx 线转存大小对不上）。
+  // 分配前（createTask）+ 领取时（本地线/cf 兜底已排队旧任务）统一探：
+  // 只探像分享页的地址（无文件扩展名），真直链不探；结果短缓存，
+  // 批量提交时预热并发探，不逐个串行拖慢。探不动不判死，引擎侧兜底。
+  const shareProbeCache = new Map(); // link -> {at, promise}
+  function resolveShareCached(link, name) {
+    if (deps.sharePageProbe === false || !sharePage.isSharePageCandidate(link))
+      return Promise.resolve({ resolved: false });
+    const hit = shareProbeCache.get(link);
+    if (hit && Date.now() - hit.at < 120000) return hit.promise;
+    const promise = sharePage.resolveSharePage(link, {
+      name, fetchImpl: deps.sharePageFetch, timeoutMs: deps.sharePageTimeoutMs,
+      allowPrivate: !!deps.sharePageAllowPrivate,
+    }).catch(() => ({ resolved: false }));
+    shareProbeCache.set(link, { at: Date.now(), promise });
+    if (shareProbeCache.size > 200) {
+      for (const [k, v] of shareProbeCache)
+        if (Date.now() - v.at > 120000) shareProbeCache.delete(k);
+    }
+    return promise;
+  }
+  // 批量预热：并发 4 路探分享页，createTask 逐个入队时直接吃缓存结果
+  function prewarmShareProbes(links) {
+    const cands = [...new Set((links || []).filter(l => sharePage.isSharePageCandidate(l)))];
+    let i = 0;
+    const worker = async () => { while (i < cands.length) await resolveShareCached(cands[i++]); };
+    for (let k = 0; k < Math.min(4, cands.length); k++) worker().catch(() => {});
+  }
+  const sharePageOf = task => {
+    const v = parseStateSafe(task && task.streamState).sharePage;
+    return v && typeof v === 'object' ? v : null;
+  };
+  // 已排队/失败的旧分享页任务领取前改写：提取直链换 link+name，
+  // 之前按分享页存的 HTML 分片作废清零（不删电报消息，只清计数重下）；
+  // HTML 没直链返回 {htmlNoLink,error} 由调用方明确失败。
+  async function resolveTaskSharePage(task) {
+    if (!task || task.kind !== 'http' || sharePageOf(task)) return { resolved: false };
+    const r = await resolveShareCached(task.link, task.name);
+    if (r.htmlNoLink) return r;
+    if (!r.resolved) {
+      if (r.name && r.name !== task.name) {
+        task.name = cleanShareName(r.name);
+        await taskStore.update(task.id, { name: task.name }).catch(() => {});
+      }
+      return r;
+    }
+    const from = task.link;
+    const hadShards = Number(task.uploadedBytes || 0) > 0 || Number(task.chunkCount || 0) > 0;
+    task.link = r.link;
+    if (r.name) task.name = cleanShareName(r.name);
+    task.size = null; // 分享页探到的旧大小（如 9 字节）不可信，真大小下载时探
+    const patch = { link: task.link, name: task.name, size: null };
+    if (hadShards) Object.assign(patch, { uploadedBytes: 0, chunkCount: 0,
+      chunksJson: '[]', mode: '', progress: 0 });
+    Object.assign(task, patch);
+    await taskStore.update(task.id, patch).catch(() => {});
+    await transitionNotifyState(task, st => {
+      st.sharePage = { from, at: Date.now() };
+    }).catch(() => {});
+    console.log('分享页已解析改写直链', task.name, hadShards ? '(旧HTML分片计数清零)' : '');
+    return r;
+  }
   const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'cf-http': 'cf-http线' };
   const LEASE_MS = 3 * 60 * 1000;
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
@@ -722,7 +786,7 @@ module.exports = function createOffline(deps) {
   // ---------- 任务存储：Prisma offline_tasks 表，没有库时内存 ----------
   const TASK_STATE_KEYS = ['notifyChatId','notifyState','notifiedDone','notifyTargets',
     'notifyResend20261220StartedAt','notifyResend20261220At','autoRetry','queueDemotion',
-    'sourceProbe','restartPriority','pausedAutoQueue'];
+    'sourceProbe','restartPriority','pausedAutoQueue','sharePage'];
   const taskListCols = (p = '') => `${p}id,${p}kind,${p}name,${p}size,${p}hash,${p}status,${p}progress,${p}error,${p}share_code,${p}mode,
     ${p}uploaded_bytes,${p}chunk_count,${p}assigned_worker,${p}worker_id,${p}lease_until,${p}created_at,${p}updated_at,${p}speed_kbs,
     CASE WHEN COALESCE(${p}hash,'')<>'' THEN ''
@@ -745,10 +809,10 @@ module.exports = function createOffline(deps) {
       if (prisma) {
         await prisma.$executeRawUnsafe(
           `INSERT INTO offline_tasks (id,link,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,chunks_json,stream_state,assigned_worker,created_at,updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','',$8,0,0,'','',$9,NOW(),NOW())`,
-          t.id, t.link, t.kind, t.name, t.size != null ? BigInt(t.size) : null, t.hash || '', t.status, t.mode || '', t.assignedWorker || WORKER_ID);
+           VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','',$8,0,0,'',$10,$9,NOW(),NOW())`,
+          t.id, t.link, t.kind, t.name, t.size != null ? BigInt(t.size) : null, t.hash || '', t.status, t.mode || '', t.assignedWorker || WORKER_ID, t.streamState || '');
       } else memTasks.set(t.id, { ...t, progress: 0, error: '', shareCode: '', mode: t.mode || '',
-        uploadedBytes: 0, chunkCount: 0, chunksJson: '', streamState: '', createdAt: new Date() });
+        uploadedBytes: 0, chunkCount: 0, chunksJson: '', streamState: t.streamState || '', createdAt: new Date() });
       return t;
     },
     async list(limit = 30) {
@@ -965,7 +1029,7 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name', size: 'size',
-          mode: 'mode', uploadedBytes: 'uploaded_bytes', chunkCount: 'chunk_count', chunksJson: 'chunks_json', streamState: 'stream_state', assignedWorker: 'assigned_worker', workerId: 'worker_id', speedKbs: 'speed_kbs' };
+          link: 'link', mode: 'mode', uploadedBytes: 'uploaded_bytes', chunkCount: 'chunk_count', chunksJson: 'chunks_json', streamState: 'stream_state', assignedWorker: 'assigned_worker', workerId: 'worker_id', speedKbs: 'speed_kbs' };
         // 单条 UPDATE 原子落库：逐列更新时进程重启/断连会撕裂，
         // uploaded_bytes 先落、chunks_json 没落，续传偏移比实际分片记录多一片，
         // 最后分片数对不上（2026-12-16 实测 332/333 片卡 99%）
@@ -1560,7 +1624,7 @@ module.exports = function createOffline(deps) {
     }).catch(() => ({ ok: false }));
   }
   function isHardFailure(msg) {
-    return /DRM|付费|会员|premium|私密|需登录|需要登录|登录后|年龄限制|地区限制|直播|不认识这个地址|地址无效|无效地址|文件不存在|资源不存在|页面不存在|HTTP\s*(404|410)|404\s*Not Found|410\s*Gone|种子文件是空|种子文件太大了|超过上限|磁盘空间不足|服务器空间不足|分片记录缺 sha256|位置不明|另一条线正在补这个分片/i
+    return /DRM|付费|会员|premium|私密|需登录|需要登录|登录后|年龄限制|地区限制|直播|不认识这个地址|地址无效|无效地址|文件不存在|资源不存在|页面不存在|HTTP\s*(404|410)|404\s*Not Found|410\s*Gone|种子文件是空|种子文件太大了|超过上限|磁盘空间不足|服务器空间不足|分片记录缺 sha256|位置不明|另一条线正在补这个分片|HTML 分享页.*没找到文件直链/i
       .test(String(msg || ''));
   }
   async function setAutoRetry(task, ar) {
@@ -2112,6 +2176,19 @@ module.exports = function createOffline(deps) {
     for (const cand of candidates) {
       const full = await taskStore.get(cand.id).catch(() => null);
       if (!full || !cfEligible(full.kind, full.link)) continue;
+      // 已排队旧分享页任务：给 cf 前先解析改写直链，HTML 没直链明确失败
+      // 不再把网页发给 cf 下（新任务 createTask 已解析，这里兜底存量）
+      if (full.status === 'queued') {
+        const sr = await resolveTaskSharePage(full).catch(() => ({ resolved: false }));
+        if (sr.htmlNoLink) {
+          await setAutoRetry(full, { failures: 1, phase: 'hard', failedAt: Date.now(),
+            retryAt: null, lastError: sr.error }).catch(() => {});
+          await taskStore.update(full.id, { status: 'failed', workerId: '', speedKbs: 0,
+            error: (sr.error + ' XXX 出错：这类错误自动重试也没用，已停下等手动处理').slice(0, 300) }).catch(() => {});
+          continue;
+        }
+        if (!cfEligible(full.kind, full.link)) continue;
+      }
       // 领取前剔除：同地址已有完成版/更早任务，后到行删掉领下一个（重要指令）
       const hist = await findHistoricalDuplicate(full).catch(() => null);
       if (hist) { await taskStore.remove(full.id); noteDedupe(full, { name: hist.name, status: 'done' }, 'history-claim'); continue; }
@@ -3903,6 +3980,30 @@ module.exports = function createOffline(deps) {
         // 启动引擎前按 id 拉完整一行（link/chunks/stream_state），只拉这一行。
         const fullNext = await taskStore.get(next.id).catch(() => null);
         if (fullNext) Object.assign(next, fullNext);
+        // 已排队旧分享页任务：启动引擎前解析改写直链（新任务分配前已解析），
+        // 免得 idx/华盛顿线把 HTML 当文件下坏；没直链明确失败释放名额领下一个
+        if (next.kind === 'http') {
+          const sr = await resolveTaskSharePage(next).catch(() => ({ resolved: false }));
+          if (sr.htmlNoLink) {
+            const nChat0 = (pendingCtx.get(next.id) || {}).chatId || persistedNotify(next);
+            pendingCtx.delete(next.id);
+            await failTask(next, sr.error, nChat0);
+            continue;
+          }
+          if (sr.resolved) {
+            activeTaskInfo.set(next.id, { ...next, status: 'downloading', claimedAt: Date.now() });
+            // 改写后可能与已有直链任务重复：后到行剔除，引擎不启动
+            const keeper2 = await findDuplicateKeeper(next).catch(() => null);
+            if (keeper2) {
+              activeStreamTasks.delete(next.id); activeTaskInfo.delete(next.id); activeTasks.delete(next.id);
+              cooldownUntil.delete(next.id);
+              await taskStore.remove(next.id); dropFromSnapshot(next.id);
+              noteDedupe(next, keeper2, 'post-claim');
+              console.log('分享页改写后去重：剔除重复任务', next.name, '保留:', keeper2.name || keeper2.id);
+              continue;
+            }
+          }
+        }
         const ctx = pendingCtx.get(next.id) || {};
         pendingCtx.delete(next.id);
         next.status = 'downloading'; next.workerId = WORKER_ID;
@@ -4047,28 +4148,55 @@ module.exports = function createOffline(deps) {
       throw new Error(`文件 ${fmtSize(parsed.size)} 超过上限 ${MAX_LABEL}`);
     const r = ready();
     if (!r.ok) throw new Error(r.error);
+    // 分配前探源：HTML 分享页先提取真实直链改写再分线，cf/idx 都下真文件；
+    // 页面里没文件直链直接明确报错，不入队把网页当文件下。
+    if (parsed.kind === 'http') {
+      const sr = await resolveShareCached(parsed.url, parsed.name);
+      if (sr.htmlNoLink) throw new Error(sr.error);
+      if (sr.resolved) {
+        parsed.originalUrl = parsed.url;
+        parsed.url = sr.link;
+        if (sr.name) parsed.name = sr.name;
+        parsed.size = null;
+      } else {
+        if (sr.name) parsed.name = sr.name;
+        if (sr.size && !parsed.size) parsed.size = sr.size;
+      }
+    }
     await cleanupStale();
     // 电驴大文件走边下边转存（连续前缀满 4MB 转存+打洞释放），不被卷大小拦
-    const tasks = await taskStore.findSameAddress(parsed);
+    let tasks = await taskStore.findSameAddress(parsed);
+    if (parsed.originalUrl) {
+      // 改写前已按分享页地址建的旧任务也要认（去重不因改写失效）
+      const orig = await taskStore.findSameAddress(
+        { kind: 'http', url: parsed.originalUrl, hash: null }).catch(() => []);
+      const seenIds = new Set(tasks.map(t => t.id));
+      tasks = tasks.concat(orig.filter(t => !seenIds.has(t.id)));
+    }
+    const sameAny = t => sameTaskKey(t, parsed)
+      || (parsed.originalUrl && taskKey(t) === taskKey({ link: parsed.originalUrl }));
     // 下载完成监测：这个地址已经下好过，不再排队重复下，直接回已完成任务（含分享码）；
     // 顺带把队列里同地址的旧重复任务一并取消剔除
     // 同地址已有重复行时认最早那条（keeper），别把通知挂到稍后会被剔除的重复行上
     const byAgeThenId = (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
       || String(a.id).localeCompare(String(b.id));
-    const hist = await findHistoricalDuplicate(parsed).catch(() => null);
+    const hist = await findHistoricalDuplicate(parsed).catch(() => null)
+      || (parsed.originalUrl
+        ? await findHistoricalDuplicate({ ...parsed, url: parsed.originalUrl, link: parsed.originalUrl }).catch(() => null)
+        : null);
     if (hist) { noteDedupe(parsed, { name: hist.name, status: 'done' }, 'submit-history');
       await auditHistoricalDuplicates().catch(() => {});
       return { task: { id: hist.taskId || ('history:' + hist.shareCode), name: hist.name,
         shareCode: hist.shareCode, status: 'done' }, duplicate: true, alreadyDone: true, history: hist }; }
-    const doneDup = tasks.filter(t => t.status === 'done' && sameTaskKey(t, parsed)).sort(byAgeThenId)[0];
+    const doneDup = tasks.filter(t => t.status === 'done' && sameAny(t)).sort(byAgeThenId)[0];
     if (doneDup) { noteDedupe(parsed, doneDup, 'submit-done');
       await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
     const existing = tasks.filter(t =>
-      sameTaskKey(t, parsed) && ['downloading', 'uploading', 'queued'].includes(t.status)).sort(byAgeThenId)[0];
+      sameAny(t) && ['downloading', 'uploading', 'queued'].includes(t.status)).sort(byAgeThenId)[0];
     if (existing) { noteDedupe(parsed, existing, 'submit-existing');
       await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
     // 同一磁力之前失败/取消过：复活原任务续传（流式按已转存偏移，aria2 续传已下部分），不新建
-    const failed = tasks.filter(t => sameTaskKey(t, parsed) && ['failed', 'cancelled', 'paused'].includes(t.status))
+    const failed = tasks.filter(t => sameAny(t) && ['failed', 'cancelled', 'paused'].includes(t.status))
       .sort((a, b) => (Number(b.uploadedBytes) || 0) - (Number(a.uploadedBytes) || 0) || byAgeThenId(a, b))[0];
     if (failed) {
       const dir = path.join(INCOMING, failed.id);
@@ -4081,6 +4209,19 @@ module.exports = function createOffline(deps) {
           await taskStore.update(failed.id, { error: msg, progress: 0 });
           throw new Error(msg);
         }
+      }
+      if (parsed.originalUrl && failed.link !== parsed.url) {
+        const fullFailed = await taskStore.get(failed.id).catch(() => null);
+        if (fullFailed) Object.assign(failed, fullFailed);
+        failed.link = parsed.url; failed.name = cleanShareName(parsed.name);
+        failed.size = parsed.size || null;
+        failed.uploadedBytes = 0; failed.chunkCount = 0; failed.chunksJson = '[]'; failed.mode = '';
+        await taskStore.update(failed.id, { link: failed.link, name: failed.name,
+          size: failed.size, uploadedBytes: 0, chunkCount: 0, chunksJson: '[]',
+          mode: '', progress: 0 }).catch(() => {});
+        await transitionNotifyState(failed, st => {
+          st.sharePage = { from: parsed.originalUrl, at: Date.now() };
+        }).catch(() => {});
       }
       failed.status = 'downloading';
       await setAutoRetry(failed, { failures: 0, phase: 'manual-active' }).catch(() => {});
@@ -4101,6 +4242,8 @@ module.exports = function createOffline(deps) {
     }
     const task = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
       name: cleanShareName(parsed.name), size: parsed.size, hash: parsed.hash || '', status: 'downloading',
+      streamState: parsed.originalUrl
+        ? JSON.stringify({ sharePage: { from: parsed.originalUrl, at: Date.now() } }) : '',
       assignedWorker: await assignWorker(parsed.kind, parsed.url) };
     await taskStore.create(task);
     console.log('离线任务已建', task.kind, task.hash || '', task.name);
@@ -4116,6 +4259,7 @@ module.exports = function createOffline(deps) {
    */
   async function createTasks(rawText, req, chatId, opts = {}) {
     const { links, skippedOwn } = extractDownloadLinksDetailed(rawText, { ownHosts: opts.ownHosts || [] });
+    prewarmShareProbes(links); // 分享页探源并发预热，批量不逐个串行等
     const results = [];
     const seen = new Map(); // 批内去重：canonical key -> 第一条结果
     for (const link of links) {
@@ -4820,5 +4964,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
+      failTask, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };
