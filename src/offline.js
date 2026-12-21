@@ -1545,7 +1545,7 @@ module.exports = function createOffline(deps) {
       while (pos < stat.size || (stat.size === 0 && pos === 0)) {
         const n = fs.readSync(fd, buf, 0, CHUNK_BYTES, pos);
         if (n <= 0 && stat.size > 0) break;
-        chunks.push(await sendChunkToTelegram(buf.subarray(0, n), cleanShareName(fileName), 'application/octet-stream'));
+        chunks.push(await uploadChunkRetry(buf.subarray(0, n), fileName)); // 429 按 retry after 等待重试，不把下完的文件判失败
         pos += n;
         if (n === 0) break;
       }
@@ -1627,6 +1627,25 @@ module.exports = function createOffline(deps) {
     return /DRM|付费|会员|premium|私密|需登录|需要登录|登录后|年龄限制|地区限制|直播|不认识这个地址|地址无效|无效地址|文件不存在|资源不存在|页面不存在|HTTP\s*(404|410)|404\s*Not Found|410\s*Gone|种子文件是空|种子文件太大了|超过上限|磁盘空间不足|服务器空间不足|分片记录缺 sha256|位置不明|另一条线正在补这个分片|HTML 分享页.*没找到文件直链/i
       .test(String(msg || ''));
   }
+  // 引擎内部销毁/电报限流不是任务本身的错（2026-12-22 tw/fr 磁力全 XXX）：
+  // WebTorrent client.destroy() 第二次调用会同步抛 'client already destroyed'
+  // （停引擎后 finally 再 destroy、或 client 内部出错自毁后 finally 再 destroy），
+  // 旧代码把这个掩盖性错误当下载失败、还二次 failTask 烧光重试次数停在
+  // 「已停下点继续」。这类错误永不判停：直接回队列，下一轮新建引擎断点续传。
+  // 电报 429 Too Many Requests 同理：等 retry after 后自动重试，不判死。
+  const isEngineDestroyedError = msg =>
+    /client already destroyed|client is destroyed|torrent is destroyed|swarm already destroyed/i.test(String(msg || ''));
+  const isTelegramRateLimit = msg =>
+    /Too Many Requests|retry after \d+/i.test(String(msg || ''));
+  const rateLimitWaitMs = msg => {
+    const m = String(msg || '').match(/retry after (\d+)/i);
+    return (m ? Math.min(300, Number(m[1])) : 30) * 1000;
+  };
+  // 幂等销毁 WebTorrent client：已销毁/重复调用都不抛，不掩盖原始错误
+  function destroyBtClient(client) {
+    if (!client || client.destroyed) return;
+    try { client.destroy(() => {}); } catch {}
+  }
   async function setAutoRetry(task, ar) {
     // transitionNotifyState 是通用 CAS 合并写（定义在完成通知处，函数声明提升）
     return transitionNotifyState(task, st => {
@@ -1653,8 +1672,19 @@ module.exports = function createOffline(deps) {
     const failures = (Number(prev.failures) || 0) + 1;
     const now = Date.now();
     const raw = String(msg || '下载出错');
-    let patch, ar, notifyText = null;
-    if (isHardFailure(raw)) {
+    let patch, ar, notifyText = null, demoteCooldownMs = 0;
+    if (isEngineDestroyedError(raw) || isTelegramRateLimit(raw)) {
+      // 引擎已销毁/电报限流：不计失败次数、不判停，直接回队列自动重试。
+      // 冷却防引擎秒毁时紧循环重领；429 按 retry after 等够再领。
+      const assignedWorker = await assignWorker(base.kind, base.link).catch(() => WORKER_ID);
+      demoteCooldownMs = isTelegramRateLimit(raw) ? rateLimitWaitMs(raw) + 5000 : 30000;
+      ar = { failures: 0, phase: 'priority-queued', failedAt: now, retryAt: null,
+        queuedAt: now, lastError: raw.slice(0, 200) };
+      patch = { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
+        error: (isTelegramRateLimit(raw)
+          ? '电报限流，稍等自动重试转存（已下载/已转存分片不重下）：'
+          : '下载引擎已重建，自动回队列断点续传（已转存分片不重下）：') + raw.slice(0, 160) };
+    } else if (isHardFailure(raw)) {
       ar = { failures, phase: 'hard', failedAt: now, retryAt: null, lastError: raw.slice(0, 200) };
       patch = { status: 'failed', workerId: null, speedKbs: 0,
         error: (raw.slice(0, 220) + ' XXX 出错：这类错误自动重试也没用，已停下等手动处理').slice(0, 300) };
@@ -1681,6 +1711,7 @@ module.exports = function createOffline(deps) {
     if (progress != null) patch.progress = progress;
     await setAutoRetry(base, ar);
     if (ar.phase === 'normal-queued') await setQueueDemotion(base, '优先重试仍出错：' + raw).catch(() => {});
+    if (demoteCooldownMs) await setQueueDemotion(base, raw, demoteCooldownMs).catch(() => {});
     await setRestartPriority(base, null).catch(() => {});
     Object.assign(task, patch);
     await taskStore.update(task.id, patch);
@@ -1714,6 +1745,29 @@ module.exports = function createOffline(deps) {
             error: (String(t.error || '下载出错').slice(0, 220) + ' XXX 出错：2分钟后优先自动重试（断点续传）').slice(0, 300) }).catch(() => {});
           return true;
         }).catch(() => ({ skipped: true }));
+        continue;
+      }
+      // 存量已停任务若是引擎销毁/电报限流造成的（2026-12-22 大批 XXX），
+      // 自动捞回队列重试，不等用户逐个点继续；真硬错误/真重试耗尽不动。
+      if (['stopped', 'hard'].includes(ar.phase)
+        && (isEngineDestroyedError(ar.lastError || t.error) || isTelegramRateLimit(ar.lastError || t.error))) {
+        if (isTelegramRateLimit(ar.lastError || t.error)
+          && (ar.failedAt || 0) + rateLimitWaitMs(ar.lastError || t.error) > Date.now()) continue;
+        const r = await shardLock.withLock('auto-retry:' + t.id, 30000, async () => {
+          const cur = await taskStore.get(t.id).catch(() => null);
+          const curAr = cur && autoRetryOf(cur);
+          if (!cur || cur.status !== 'failed' || !curAr
+            || !['stopped', 'hard'].includes(curAr.phase)) return false;
+          const assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
+          await setAutoRetry(cur, { failures: 0, phase: 'priority-queued',
+            failedAt: curAr.failedAt || Date.now(), retryAt: null, queuedAt: Date.now(),
+            lastError: curAr.lastError || '' });
+          await taskStore.update(t.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
+            error: '引擎/限流问题已自动恢复排队，断点续传（已转存分片不重下）' });
+          await clearLease(t.id);
+          return true;
+        }).catch(() => ({ skipped: true }));
+        if (!r.skipped && r.result) { promoted++; console.log('引擎销毁/限流失败自动回队列', t.name); }
         continue;
       }
       if (ar.phase !== 'priority-wait' || !ar.retryAt || ar.retryAt > Date.now()) continue;
@@ -1920,7 +1974,7 @@ module.exports = function createOffline(deps) {
   }
   async function uploadChunkRetry(buf, name) {
     let lastErr;
-    for (let a = 0; a < 4; a++) {
+    for (let a = 0; a < 6; a++) {
       try { return await sendChunkToTelegram(buf, cleanShareName(name), 'application/octet-stream'); }
       catch (e) {
         lastErr = e;
@@ -1930,7 +1984,7 @@ module.exports = function createOffline(deps) {
         await new Promise(r => setTimeout(r, wait));
       }
     }
-    throw new Error('分片转存电报失败（重试4次）：' + lastErr.message);
+    throw new Error('分片转存电报失败（重试6次）：' + lastErr.message);
   }
   // 分片上传器：攒满 4MB 就上传并落库，内存里只留不到一片的尾巴
   class ChunkUploader {
@@ -2825,10 +2879,11 @@ module.exports = function createOffline(deps) {
 
   // 磁力/种子流式：WebTorrent 顺序下载 + 内存分片存储淘汰 + 限速，逐文件转存
   async function runBtStream(task, req, chatId) {
-    const handle = { stream: true, cancelled: false,
-      destroy() { this.cancelled = true; if (this.client) this.client.destroy(() => {}); } };
-    running.set(task.id, handle);
     let client = null;
+    const destroyClient = () => { const c = client; client = null; handle.client = null; destroyBtClient(c); };
+    const handle = { stream: true, cancelled: false,
+      destroy() { this.cancelled = true; destroyClient(); } };
+    running.set(task.id, handle);
     try {
       let WebTorrent;
       try { WebTorrent = require('webtorrent'); }
@@ -2958,8 +3013,7 @@ module.exports = function createOffline(deps) {
         // 探明是小文件：切回原 aria2 路径，不回归
         task.mode = '';
         await taskStore.update(task.id, { mode: '', error: '' });
-        if (client) client.destroy(() => {});
-        client = null;
+        destroyClient();
         if (running.get(task.id) === handle) running.delete(task.id);
         return runAria2(task, req, chatId);
       }
@@ -3113,14 +3167,12 @@ module.exports = function createOffline(deps) {
       }
     } catch (e) {
       if (e.requeue && !handle.cancelled) {
-        if (client) client.destroy(() => {});
-        client = null;
+        destroyClient();
         if (running.get(task.id) === handle) running.delete(task.id);
         return requeueStalled(task, req, chatId, handle.btRequeue === 'rotate' ? '找源1分钟没找到源，已换下一个排队任务（已转存分片保留）' : '强行重试 2 分钟仍无进度，已转存分片保留续传');
       }
       if (e.fallbackAria2 && !handle.cancelled) {
-        if (client) client.destroy(() => {});
-        client = null;
+        destroyClient();
         task.mode = '';
         await taskStore.update(task.id, { mode: '',
           error: '找源慢，换 aria2 先拿文件信息，拿到后自动边下边转存…' }).catch(() => {});
@@ -3130,7 +3182,7 @@ module.exports = function createOffline(deps) {
       if (!handle.cancelled) failTask(task, e.message, chatId);
     } finally {
       if (handle.noteTimer) clearInterval(handle.noteTimer);
-      if (client) client.destroy(() => {});
+      destroyClient();
       if (running.get(task.id) === handle) running.delete(task.id);
     }
   }
@@ -4964,5 +5016,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
+      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };
