@@ -2849,6 +2849,7 @@ app.post('/api/cf-http/chunk', express.raw({ type: '*/*', limit: '5mb' }), async
         totalSize: Number(req.headers['x-total-size']) || null,
         name: req.headers['x-file-name'] ? decodeURIComponent(String(req.headers['x-file-name'])) : '',
         speedKbs: Number(req.headers['x-speed-kbs']) || 0,
+        contentType: String(req.headers['x-source-content-type'] || ''),
       });
     res.status(r.status).json(r.body);
   } catch (e) { res.status(500).json({ error: e.message }); }

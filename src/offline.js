@@ -2157,6 +2157,13 @@ module.exports = function createOffline(deps) {
         return { status: 409, body: { error: '任务不在 cf-http 线下载中', taskStatus: t.status } };
       if (!Buffer.isBuffer(buf) || !buf.length || buf.length > CHUNK_BYTES)
         return { status: 400, body: { error: '分片大小不对' } };
+      // 主控兜底：源站 HTML 页（拦截/登录页）冒充文件，首片就拒，
+      // Worker 收到 400 会判失败回队列换 idx 线，绝不当完成存。
+      const srcType = String(meta.contentType || '').toLowerCase();
+      const taskExt = (String(t.name || '').match(/\.([a-z0-9]{1,8})$/i) || [])[1] || '';
+      if (/text\/html|application\/xhtml/.test(srcType)
+          && !['html', 'htm'].includes(taskExt.toLowerCase()))
+        return { status: 400, body: { error: '源站返回 HTML 页，不是文件' } };
       const chunks = parseJsonSafe(t.chunksJson, []);
       const uploaded = chunks.reduce((a, c) => a + (Number(c.size) || 0), 0);
       const sha = crypto.createHash('sha256').update(buf).digest('hex');
