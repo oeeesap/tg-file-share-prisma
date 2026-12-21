@@ -242,7 +242,14 @@ module.exports = function createOffline(deps) {
   // 自动分流只分 idx/idx-tw/idx-fr；sin/was/vps-us 不再分配新任务，
   // 只保留历史任务徽章/名称（sin 掉线接管名单保留，回收旧任务）。
   const AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr'];
-  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr' };
+  // Cloudflare Workers http 线（2026-12-22 用户定）：只接 http/https 直链，
+  // 磁力/ed2k/torrent/ftp/视频解析一律不接。Worker 边下边切 4MB 分片回传
+  // 主控内部接口，主控存频道+记账本；机器人/账本密钥不进 Worker，
+  // Worker 只持一把与主控共享的内部接口密钥（CF_HTTP_KEY，secret 注入）。
+  const CF_WORKER = 'cf-http';
+  const cfEligible = (kind, link) => kind === 'http' && /^https?:\/\//i.test(String(link || 'https://'));
+  let cfLastSeenAt = 0; // cf 线最近心跳（claim 轮询/分片回传时更新），防 idx 线偷走它的排队任务
+  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'cf-http': 'cf-http线' };
   const LEASE_MS = 3 * 60 * 1000;
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
   const shardLock = createShardLock({ getPrisma, ownerId: WORKER_ID });
@@ -289,7 +296,7 @@ module.exports = function createOffline(deps) {
   // 各线总负载 = 已分配 queued + downloading + uploading（不只看 active）。
   // 批量创建时 active 不变、queued 逐个增长，必须把排队算进去才分得开。
   async function workerLoads() {
-    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0, 'idx-tw': 0, 'idx-fr': 0 };
+    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0, 'idx-tw': 0, 'idx-fr': 0, 'cf-http': 0 };
     const prisma = getPrisma();
     if (prisma) {
       const rows = await prisma.$queryRawUnsafe(
@@ -307,29 +314,36 @@ module.exports = function createOffline(deps) {
     for (const id of Object.keys(loads)) loads[id] += pendingAssignCount(id);
     return loads;
   }
-  async function onlineWorkers() {
+  async function onlineWorkers(kind, link) {
     // 测试可注入 workerIds 模拟各线在线；生产按心跳判活，离线线不分配。
-    // 自动候选只有 AUTO_WORKERS，was/vps-us 即使有心跳也不自动分配。
-    if (Array.isArray(deps.workerIds)) return deps.workerIds.filter(id => AUTO_WORKERS.includes(id));
-    const fresh = await Promise.all(AUTO_WORKERS.map(id => workerFresh(id)));
-    return AUTO_WORKERS.filter((id, i) => fresh[i]);
+    // 自动候选 AUTO_WORKERS 三线；cf-http 只在 http/https 直链时加入候选，
+    // was/vps-us 即使有心跳也不自动分配。
+    const pool = cfEligible(kind, link) ? [...AUTO_WORKERS, CF_WORKER] : AUTO_WORKERS;
+    if (Array.isArray(deps.workerIds)) return deps.workerIds.filter(id => pool.includes(id));
+    const fresh = await Promise.all(pool.map(id => workerFresh(id)));
+    const online = pool.filter((id, i) => fresh[i]);
+    if (online.includes(CF_WORKER)) cfLastSeenAt = Date.now();
+    return online;
   }
-  const assignBias = (id, kind) => kind === 'ed2k'
-    ? ({ idx: 0, 'idx-tw': 0.05, 'idx-fr': 0.1 })[id] ?? 0.2
-    : ({ idx: 0, 'idx-tw': 0.05, 'idx-fr': 0.1 })[id] ?? 0.2;
-  async function assignWorker(kind) {
+  const assignBias = id => ({ idx: 0, 'idx-tw': 0.02, 'idx-fr': 0.04, 'cf-http': 0 })[id] ?? 0.2;
+  async function assignWorker(kind, link, opts = {}) {
     const route = routeOf();
     // 手动选线绝对尊重（含 was/vps-us 历史线和 idx-fr）：线暂时离线也先排到该线，
     // 不偷偷改分到 was；闲线偷活/再平衡规则照旧。sin 实例已删，旧配置若还选着
-    // sin 也不再分配新任务，落到下面自动分流三线。
-    if (route !== 'auto' && route !== 'sin' && WORKER_NAMES[route]) { reserveAssign(route); return route; }
+    // sin 也不再分配新任务，落到下面自动分流。手动选 cf-http 也只接 http 直链，
+    // 其他协议落自动分流，绝不把磁力/ed2k 塞给 cf 线。
+    if (route !== 'auto' && route !== 'sin' && WORKER_NAMES[route]
+      && !(route === CF_WORKER && !cfEligible(kind, link))
+      && !(opts.excludeCf && route === CF_WORKER)) { reserveAssign(route); return route; }
     // 自动均衡（用户重要分配规则）：按各线 queued+downloading+uploading
     // 总负载选最闲的，一次扔多个大致均分到在线的自动候选线（idx/idx-tw/idx-fr）。
     // 离线线不参与；全离线时先排到候选线等它回来，也不分给已删的 sin/was / 停用的 vps-us。
-    const [online, loads] = await Promise.all([onlineWorkers(), workerLoads()]);
-    const candidates = online.length ? online : AUTO_WORKERS;
+    const [online, loads] = await Promise.all([onlineWorkers(kind, link), workerLoads()]);
+    const candidates = (online.length ? online : AUTO_WORKERS)
+      .filter(id => !(opts.excludeCf && id === CF_WORKER));
+    // 按 cap 归一化负载：cf-http cap2、idx 三线各 cap3，http 任务大致 2:9 分给 cf
     const pick = candidates
-      .map(id => ({ id, score: (loads[id] || 0) + assignBias(id, kind) }))
+      .map(id => ({ id, score: (loads[id] || 0) / (WORKER_CAPS[id] || 3) + assignBias(id) }))
       .sort((a, b) => a.score - b.score)[0]?.id || 'idx';
     reserveAssign(pick);
     return pick;
@@ -343,6 +357,9 @@ module.exports = function createOffline(deps) {
     lastRebalanceAt = Date.now();
     const online = await onlineWorkers().catch(() => []);
     if (!online.length) return 0;
+    const cfFresh = Date.now() - cfLastSeenAt < 150000
+      || !!(await workerFresh(CF_WORKER).catch(() => null));
+    if (cfFresh) cfLastSeenAt = Date.now();
     const loads = {};
     for (const id of online) loads[id] = 0;
     let total = 0;
@@ -360,7 +377,9 @@ module.exports = function createOffline(deps) {
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     for (const t of queuedDesc) {
       const from = t.assignedWorker || 'was';
-      const retired = !(from in loads); // was/vps-us 旧排队：自动模式下搬到候选线，不留在死线
+      // cf-http 的 http 排队任务不搬走（它自己 cron 领）；cf 掉线或误分了非 http 才搬回 idx 三线
+      if (from === CF_WORKER && cfFresh && cfEligible(t.kind, t.link)) continue;
+      const retired = !(from in loads); // was/vps-us/cf-http(掉线) 旧排队：搬到候选线，不留在死线
       if (!retired && loads[from] <= cap) continue;
       const to = online.filter(id => id !== from && (retired || loads[id] < cap))
         .sort((a, b) => loads[a] - loads[b])[0];
@@ -394,7 +413,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3 }; // 自动三线 cap 共9（IDX3+idx-tw3+idx-fr3）；sin/was/vps-us 只保留历史徽章
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2 }; // 自动三线 cap 共9（IDX3+idx-tw3+idx-fr3）；sin/was/vps-us 只保留历史徽章
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] || 1;
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;
@@ -1578,7 +1597,7 @@ module.exports = function createOffline(deps) {
       notifyText = `❌ 离线下载失败：${task.name}\n${raw.slice(0, 200)}`;
     } else if (prev.phase === 'priority-active') {
       // 优先重试仍出错：直接普通排队待下载（队尾顺序靠 queuedAt 排），不加冷却
-      const assignedWorker = await assignWorker(base.kind).catch(() => WORKER_ID);
+      const assignedWorker = await assignWorker(base.kind, base.link).catch(() => WORKER_ID);
       ar = { failures, phase: 'normal-queued', failedAt: now, retryAt: null,
         queuedAt: now, lastError: raw.slice(0, 200) };
       patch = { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
@@ -1639,7 +1658,7 @@ module.exports = function createOffline(deps) {
         const curAr = cur && autoRetryOf(cur);
         if (!cur || cur.status !== 'failed' || !curAr || curAr.phase !== 'priority-wait'
           || curAr.retryAt > Date.now()) return false;
-        const assignedWorker = await assignWorker(cur.kind).catch(() => WORKER_ID);
+        const assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
         await setAutoRetry(cur, { ...curAr, phase: 'priority-queued', queuedAt: Date.now() });
         await taskStore.update(t.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
           error: '出错优先重试排队中：前面正在下载的下完就优先续传（已转存分片不重下）' });
@@ -1694,7 +1713,7 @@ module.exports = function createOffline(deps) {
           const leaseFresh = t.workerId && t.workerId !== WORKER_ID
             && t.leaseUntil && new Date(t.leaseUntil).getTime() > Date.now();
           if (leaseFresh) { waiting++; continue; } // 等原线停引擎/租约过期，防双下
-          const assignedWorker = await assignWorker(t.kind).catch(() => WORKER_ID);
+          const assignedWorker = await assignWorker(t.kind, t.link).catch(() => WORKER_ID);
           const now = Date.now();
           const note = '暂停自动入队：排队中，前面任务完成自动开始（断点/已转存分片保留）';
           const prisma = getPrisma();
@@ -2029,18 +2048,198 @@ module.exports = function createOffline(deps) {
     console.log('流式缺口定位: 缺第', lo + 1, '片, 补', buf.length, '字节');
     await uploader.insertChunkAt(lo, buf);
   }
-  async function finishStreamFile(task, uploader, fileName, fileSize, req) {
+  async function finishStreamFile(task, uploader, fileName, fileSize, req, workerId) {
     const chunks = await uploader.finish();
     const row = await saveShare({
       file: { fileId: chunks[0].fileId, fileUniqueId: chunks[0].fileUniqueId,
         fileName: cleanShareName(fileName), mimeType: mimeOf(fileName),
         sizeBytes: BigInt(fileSize != null ? fileSize : uploader.uploaded) },
-      chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'offline', chunks, downloadWorker: WORKER_ID,
+      chatId: chunks[0].chatId, messageId: chunks[0].messageId, uploaderId: 'offline', chunks, downloadWorker: workerId || WORKER_ID,
     });
     // 不在这里发地址消息：完成通知统一由 notifyDoneOnce 发一条（旧版这里发📥、
     // 完成处再发✅、重启再补发，一次完成收到多条，2026-12-16 实测）
     return row;
   }
+
+  // ---------- Cloudflare Workers http 下载线（cf-http）主控侧 ----------
+  // Worker 只做取源+切 4MB 分片，逐片 POST 回主控；存频道、记账本、完成
+  // 通知全在主控走现有链路。单主人：领取用与 idx 线同一套原子租约+防重复
+  // 守卫 SQL，剔除规则不变；分片只接受 offset==已存偏移的顺序追加，
+  // 重发同片（sha 相同）幂等跳过，offset 对不上回 409 带期望偏移让
+  // Worker 从已存偏移 Range 续传。失败回队列换 idx 线（分片保留续传），
+  // 永不删任务。cap 2：同时最多 2 条 cf 任务在下。
+  const cfChunkLocks = new Map();
+  const cfLock = (id, fn) => {
+    const prev = cfChunkLocks.get(id) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    cfChunkLocks.set(id, run.catch(() => {}));
+    return run;
+  };
+  async function cfHeartbeat(active) {
+    cfLastSeenAt = Date.now();
+    const prisma = getPrisma(); if (!prisma) return;
+    if (!workerTableReady) {
+      await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS app_workers (
+        worker_id TEXT PRIMARY KEY, mode TEXT DEFAULT '', active INTEGER DEFAULT 0,
+        heartbeat_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`).catch(() => {});
+      workerTableReady = true;
+    }
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at) VALUES($1,'cf-http',$2,NOW())
+       ON CONFLICT(worker_id) DO UPDATE SET mode='cf-http',active=$2,heartbeat_at=NOW()`,
+      CF_WORKER, Number(active) || 0).catch(() => {});
+  }
+  const cfTaskPayload = t => {
+    const chunks = parseJsonSafe(t.chunksJson, []);
+    const offset = chunks.reduce((a, c) => a + (Number(c.size) || 0), 0);
+    return { id: t.id, link: t.link, name: t.name, size: t.size || null,
+      offset, chunkCount: chunks.length, chunkBytes: CHUNK_BYTES };
+  };
+  async function cfClaim() {
+    const all = await taskStore.listByStatuses(['queued', 'downloading'], 200).catch(() => []);
+    const mineCf = all.filter(t => t.assignedWorker === CF_WORKER || t.workerId === CF_WORKER);
+    const active = mineCf.filter(t => t.status === 'downloading'
+      && t.leaseUntil && new Date(t.leaseUntil).getTime() > Date.now()).length;
+    await cfHeartbeat(active);
+    if (active >= WORKER_CAPS[CF_WORKER]) return { ok: true, task: null, active };
+    // 先续租约过期的 cf 在下任务（Worker 重启/超时后断点续传），再领排队新任务
+    const candidates = mineCf
+      .filter(t => cfEligible(t.kind, t.link)
+        && (t.status === 'queued'
+          || (t.status === 'downloading' && (!t.leaseUntil || new Date(t.leaseUntil).getTime() <= Date.now()))))
+      .sort((a, b) => (a.status === b.status ? 0 : a.status === 'downloading' ? -1 : 1)
+        || new Date(a.createdAt) - new Date(b.createdAt));
+    for (const cand of candidates) {
+      const full = await taskStore.get(cand.id).catch(() => null);
+      if (!full || !cfEligible(full.kind, full.link)) continue;
+      // 领取前剔除：同地址已有完成版/更早任务，后到行删掉领下一个（重要指令）
+      const hist = await findHistoricalDuplicate(full).catch(() => null);
+      if (hist) { await taskStore.remove(full.id); noteDedupe(full, { name: hist.name, status: 'done' }, 'history-claim'); continue; }
+      const keeper = await findDuplicateKeeper(full).catch(() => null);
+      if (keeper) { await taskStore.remove(full.id); noteDedupe(full, keeper, 'claim'); continue; }
+      const prisma = getPrisma();
+      if (prisma) {
+        const claimed = await prisma.$executeRawUnsafe(
+          `UPDATE offline_tasks AS o SET status='downloading', worker_id=$2, assigned_worker=$2,
+             lease_until=NOW()+($3::int * INTERVAL '1 millisecond'), heartbeat_at=NOW(),
+             mode='stream', error='cf-http线下载中：边下边切4MB分片回传主控…', updated_at=NOW()
+           WHERE o.id=$1 AND (o.status='queued'
+             OR (o.status='downloading' AND (o.lease_until IS NULL OR o.lease_until < NOW())))
+             AND (o.lease_until IS NULL OR o.lease_until < NOW() OR o.worker_id=$2)
+             AND NOT EXISTS (
+               SELECT 1 FROM offline_tasks d
+               WHERE d.id<>o.id
+                 AND d.status IN ('done','queued','downloading','uploading','paused')
+                 AND ((COALESCE(o.hash,'')<>'' AND lower(COALESCE(d.hash,''))=lower(o.hash))
+                      OR d.link=o.link)
+                 AND (d.status='done' OR d.created_at<o.created_at
+                      OR (d.created_at=o.created_at AND d.id<o.id)))`,
+          full.id, CF_WORKER, LEASE_MS).catch(() => 0);
+        if (!Number(claimed)) continue; // 被别线抢了/守卫拦下，领下一个
+      } else {
+        full.status = 'downloading'; full.workerId = CF_WORKER; full.assignedWorker = CF_WORKER;
+        full.leaseUntil = new Date(Date.now() + LEASE_MS); full.mode = 'stream';
+        await taskStore.update(full.id, { status: 'downloading', workerId: CF_WORKER,
+          assignedWorker: CF_WORKER, mode: 'stream', error: 'cf-http线下载中：边下边切4MB分片回传主控…' });
+      }
+      const fresh = await taskStore.get(full.id).catch(() => full);
+      await cfHeartbeat(active + 1);
+      return { ok: true, task: cfTaskPayload(fresh || full), active: active + 1 };
+    }
+    return { ok: true, task: null, active };
+  }
+  async function cfChunk(taskId, offset, buf, meta = {}) {
+    return cfLock(taskId, async () => {
+      cfLastSeenAt = Date.now();
+      const t = await taskStore.get(taskId).catch(() => null);
+      if (!t) return { status: 404, body: { error: '任务不存在' } };
+      if (t.workerId !== CF_WORKER || t.status !== 'downloading')
+        return { status: 409, body: { error: '任务不在 cf-http 线下载中', taskStatus: t.status } };
+      if (!Buffer.isBuffer(buf) || !buf.length || buf.length > CHUNK_BYTES)
+        return { status: 400, body: { error: '分片大小不对' } };
+      const chunks = parseJsonSafe(t.chunksJson, []);
+      const uploaded = chunks.reduce((a, c) => a + (Number(c.size) || 0), 0);
+      const sha = crypto.createHash('sha256').update(buf).digest('hex');
+      // 重发已存分片（回传超时重试）：sha 对上就幂等确认，不重复存频道
+      if (Number(offset) < uploaded) {
+        let pos = 0;
+        for (const c of chunks) {
+          if (pos === Number(offset) && c.sha256 === sha && Number(c.size) === buf.length)
+            return { status: 200, body: { ok: true, duplicate: true, offset: uploaded, chunkCount: chunks.length } };
+          pos += Number(c.size) || 0;
+        }
+        return { status: 409, body: { error: '偏移对不上', expectedOffset: uploaded } };
+      }
+      if (Number(offset) !== uploaded)
+        return { status: 409, body: { error: '偏移对不上', expectedOffset: uploaded } };
+      const total = Number(meta.totalSize) > 0 ? Number(meta.totalSize) : (t.size || null);
+      if (total && uploaded + buf.length > total)
+        return { status: 400, body: { error: '分片超过文件总大小' } };
+      if (buf.length < CHUNK_BYTES && total && uploaded + buf.length < total)
+        return { status: 400, body: { error: '非尾片不足 4MB' } };
+      const name = meta.name ? cleanShareName(String(meta.name)) : t.name;
+      const rec = await uploadChunkRetry(buf, name);
+      rec.size = buf.length; rec.sha256 = sha;
+      chunks.push(rec);
+      const nowUploaded = uploaded + buf.length;
+      await taskStore.update(taskId, { mode: 'stream', name, size: total,
+        uploadedBytes: nowUploaded, chunkCount: chunks.length,
+        chunksJson: JSON.stringify(chunks),
+        progress: total ? Math.min(99, Math.round(nowUploaded / total * 100)) : t.progress,
+        speedKbs: Math.max(0, Math.round(Number(meta.speedKbs) || 0)),
+        error: `cf-http线边下边转存中：已转存 ${fmtMB(nowUploaded)}（${chunks.length} 片）${total ? ' / 共 ' + fmtMB(total) : ''}` });
+      const prisma = getPrisma();
+      if (prisma) await prisma.$executeRawUnsafe(
+        `UPDATE offline_tasks SET lease_until=NOW()+($1::int * INTERVAL '1 millisecond'), heartbeat_at=NOW()
+         WHERE id=$2 AND worker_id=$3`, LEASE_MS, taskId, CF_WORKER).catch(() => {});
+      // 流量计数：源站->Worker 记 rx、Worker->主控记 tx，进现有线路流量桶
+      try { deps.recordTraffic && deps.recordTraffic(
+        { kind: 'builtin', id: CF_WORKER, name: 'cf-http线' }, buf.length, buf.length); } catch {}
+      return { status: 200, body: { ok: true, offset: nowUploaded, chunkCount: chunks.length } };
+    });
+  }
+  async function cfFinish(taskId, meta = {}) {
+    return cfLock(taskId, async () => {
+      cfLastSeenAt = Date.now();
+      const t = await taskStore.get(taskId).catch(() => null);
+      if (!t) return { status: 404, body: { error: '任务不存在' } };
+      if (t.status === 'done' && t.shareCode)
+        return { status: 200, body: { ok: true, duplicate: true, shareCode: t.shareCode } };
+      if (t.workerId !== CF_WORKER || t.status !== 'downloading')
+        return { status: 409, body: { error: '任务不在 cf-http 线下载中', taskStatus: t.status } };
+      const chunks = parseJsonSafe(t.chunksJson, []);
+      const uploaded = chunks.reduce((a, c) => a + (Number(c.size) || 0), 0);
+      const total = Number(meta.totalSize) > 0 ? Number(meta.totalSize) : (t.size || uploaded);
+      if (!chunks.length || uploaded !== total)
+        return { status: 409, body: { error: '分片还没存满', expectedOffset: uploaded, totalSize: total } };
+      for (let i = 0; i < chunks.length - 1; i++)
+        if (Number(chunks[i].size) !== CHUNK_BYTES)
+          return { status: 409, body: { error: `第 ${i + 1} 片大小不对` } };
+      const name = meta.name ? cleanShareName(String(meta.name)) : t.name;
+      const uploader = { chunks, uploaded, finish: async () => chunks };
+      const row = await finishStreamFile(t, uploader, name, total, null, CF_WORKER);
+      await doneStreamTask(t, [row], null, persistedNotify(t)); // 现有完成通知链路（双私聊）
+      return { status: 200, body: { ok: true, shareCode: row.shortCode } };
+    });
+  }
+  async function cfFail(taskId, error) {
+    return cfLock(taskId, async () => {
+      cfLastSeenAt = Date.now();
+      const t = await taskStore.get(taskId).catch(() => null);
+      if (!t) return { status: 404, body: { error: '任务不存在' } };
+      if (['done', 'cancelled'].includes(t.status))
+        return { status: 200, body: { ok: true, ignored: t.status } };
+      // 失败回队列换 idx 线接管（已存分片保留、按偏移续传），不删任务
+      const to = await assignWorker(t.kind, t.link, { excludeCf: true }).catch(() => 'idx');
+      await taskStore.update(taskId, { status: 'queued', assignedWorker: to, workerId: '',
+        speedKbs: 0, error: `cf-http线失败已回队列换${WORKER_NAMES[to] || to}续传：${String(error || '取源失败').slice(0, 120)}` });
+      const prisma = getPrisma();
+      if (prisma) await prisma.$executeRawUnsafe(
+        'UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1', taskId).catch(() => {});
+      return { status: 200, body: { ok: true, requeuedTo: to } };
+    });
+  }
+
   // ---------- 完成通知：双私聊都确认才算 sent（幂等） ----------
   // 2026-12-20 05:19 实测又丢 5 条：旧版只确认第一个 target 就标 sent，
   // 第二机器人副本 fire-and-forget 吞错；target 若落到频道/群，主私聊甚至
@@ -3569,6 +3768,9 @@ module.exports = function createOffline(deps) {
         // 出错优先重试：分配线忙而本线闲时立刻可领，不等偷活宽限
         const stealable = t => {
           if (mine(t)) return false;
+          // cf-http 在线时它的排队 http 任务不许 idx 线偷走（cf 每分钟 cron 领）；
+          // cf 心跳停了（>150秒）才放行偷活/接管，不让任务干等。
+          if (t.assignedWorker === CF_WORKER && Date.now() - cfLastSeenAt < 150000) return false;
           const sp = sourceProbeOf(t);
           if (sp?.phase === 'rotate-queued')
             return !(sp.tried || []).includes(WORKER_ID)
@@ -3798,7 +4000,7 @@ module.exports = function createOffline(deps) {
       await setSourceProbe(cur, { phase: 'exhausted', tried, at: Date.now(), queuedAt: Date.now() }).catch(() => {});
       cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
       await setQueueDemotion(cur, '各条线都找过仍没找到源', 3 * 60 * 1000).catch(() => {});
-      const assignedWorker = await assignWorker(task.kind).catch(() => WORKER_ID);
+      const assignedWorker = await assignWorker(task.kind, task.link).catch(() => WORKER_ID);
       await taskStore.update(task.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
         error: '各条线都找过仍没找到源，已分配到排队最后面；前面正常任务先下（已转存/断点保留）' }).catch(() => {});
       const prisma = getPrisma();
@@ -3811,7 +4013,7 @@ module.exports = function createOffline(deps) {
     }
     cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000);
     await setQueueDemotion(task, reason || '找不到源/反复无进度', 3 * 60 * 1000).catch(() => {});
-    const assignedWorker = await assignWorker(task.kind).catch(() => WORKER_ID);
+    const assignedWorker = await assignWorker(task.kind, task.link).catch(() => WORKER_ID);
     await taskStore.update(task.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
       error: `强行重试仍无正常下载，已分配到排队最后面；前面正常任务先下（${reason || '找源慢'}）` }).catch(() => {});
     const prisma = getPrisma();
@@ -3881,7 +4083,7 @@ module.exports = function createOffline(deps) {
         : size ? Math.min(99, Math.round(dirDiskBytes(dir) / size * 100)) : 0;
       await taskStore.update(failed.id, { status: 'downloading', progress: pct,
         error: failed.mode === 'stream' ? '重试中：从已转存处续传…' : '重试中：续传已下部分…' });
-      failed.assignedWorker = await assignWorker(failed.kind);
+      failed.assignedWorker = await assignWorker(failed.kind, failed.link);
       await taskStore.update(failed.id, { assignedWorker: failed.assignedWorker }).catch(() => {});
       await enqueueTask(failed, req, chatId);
       return { task: failed, retried: true };
@@ -3892,7 +4094,7 @@ module.exports = function createOffline(deps) {
     }
     const task = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
       name: cleanShareName(parsed.name), size: parsed.size, hash: parsed.hash || '', status: 'downloading',
-      assignedWorker: await assignWorker(parsed.kind) };
+      assignedWorker: await assignWorker(parsed.kind, parsed.url) };
     await taskStore.create(task);
     console.log('离线任务已建', task.kind, task.hash || '', task.name);
     await enqueueTask(task, req, chatId);
@@ -4334,11 +4536,11 @@ module.exports = function createOffline(deps) {
           const prisma = getPrisma();
           if (prisma) {
             const expired = await prisma.$queryRawUnsafe(
-              `SELECT id, kind FROM offline_tasks
-               WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','idx','idx-tw','idx-fr','vps-us')
+              `SELECT id, kind, link FROM offline_tasks
+               WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http')
                  AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => []);
             for (const row of expired || []) {
-              const to = await assignWorker(row.kind).catch(() => 'idx');
+              const to = await assignWorker(row.kind, row.link, { excludeCf: true }).catch(() => 'idx');
               await prisma.$executeRawUnsafe(
                 `UPDATE offline_tasks SET status='queued', assigned_worker=$2, worker_id='',
                    lease_until=NULL, error='下载线掉线，已换线接管续传…', updated_at=NOW()
@@ -4434,7 +4636,7 @@ module.exports = function createOffline(deps) {
     }
     t.status = 'downloading';
     await setAutoRetry(t, { failures: 0, phase: 'manual-active' }).catch(() => {});
-    t.assignedWorker = await assignWorker(t.kind);
+    t.assignedWorker = await assignWorker(t.kind, t.link);
     const pct = t.mode === 'stream' && t.size
       ? Math.min(99, Math.round((t.uploadedBytes || 0) / t.size * 100))
       : t.size ? Math.min(99, Math.round(dirDiskBytes(dir) / t.size * 100)) : 0;
@@ -4576,7 +4778,7 @@ module.exports = function createOffline(deps) {
           lastChunkSize: cs.length ? Number(cs[cs.length - 1].size) || null : null };
       });
       return ts; },
-    cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init,
+    cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init, cfClaim, cfChunk, cfFinish, cfFail, cfHeartbeat,
     cleanupTrackerFragments, isTrackerFragment,
     taskCounts: () => taskStore.counts(),
     dedupeLog: limit => listDedupeLog(limit),
@@ -4586,7 +4788,7 @@ module.exports = function createOffline(deps) {
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, cap: MAX_CONCURRENT, maxConcurrent: MAX_CONCURRENT,
-      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0),
+      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0),
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: Math.round([...EvictStore.byTask.values()].reduce((a, x) => a + (x.bytes || 0), 0) / 1048576),
       streamStores: EvictStore.byTask.size, rssMB: Math.round(process.memoryUsage().rss / 1048576),
@@ -4610,6 +4812,6 @@ module.exports = function createOffline(deps) {
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
-      cleanupStale, assignWorker, onlineWorkers, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
+      cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       failTask, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };
