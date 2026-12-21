@@ -12,7 +12,9 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 
 const MAGIC = 'TGFSBK1';
-const TABLES = ['FileShare', 'offline_tasks', 'file_variants', 'tv_channels', 'tv_meta'];
+// dedupe_log/dedupe_counter 一并备份/同步（2026-12-21：切Aiven前补上，
+// 否则剔除计数切过去清零，违反所有数据不能随便清除）
+const TABLES = ['FileShare', 'offline_tasks', 'file_variants', 'tv_channels', 'tv_meta', 'dedupe_log', 'dedupe_counter'];
 const q = name => '"' + String(name).replace(/"/g, '""') + '"';
 
 // 行值序列化：BigInt/Date 显式打标，恢复时按列类型转回
@@ -137,6 +139,15 @@ async function importLedger(prisma, data) {
       await flush();
     }
     result[t] = { total: rows.length, inserted, failed, ...(errors.length ? { errors } : {}) };
+  }
+  // 剔除计数恢复只增不减：目标已有计数行时 ON CONFLICT DO NOTHING 会把
+  // 备份里更大的总数丢掉，单独按最大值合并（计数不能清零/倒退）
+  const counterRows = Array.isArray(data.tables.dedupe_counter) ? data.tables.dedupe_counter : [];
+  for (const r of counterRows) {
+    const n = Number(r && r.n && typeof r.n === 'object' && '$bigint' in r.n ? r.n.$bigint : r && r.n) || 0;
+    if (n > 0) await prisma.$executeRawUnsafe(
+      `INSERT INTO dedupe_counter(id,n) VALUES(1,$1)
+       ON CONFLICT(id) DO UPDATE SET n=GREATEST(dedupe_counter.n, EXCLUDED.n)`, BigInt(n)).catch(() => {});
   }
   return result;
 }

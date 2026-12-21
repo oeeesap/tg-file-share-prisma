@@ -16,12 +16,12 @@ const read = p => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
   assert(!sh.sameDatabaseUrl('', aiven));
 
   // 计数比对：一致为空，不一致逐表报数，缺计数也算不一致
-  const counts = { FileShare: 253, offline_tasks: 243, file_variants: 682, tv_channels: 111, tv_meta: 12 };
+  const counts = { FileShare: 253, offline_tasks: 243, file_variants: 682, tv_channels: 111, tv_meta: 12, dedupe_log: 40, dedupe_counter: 1 };
   assert.deepStrictEqual(sh.countsDiff(counts, { ...counts }), []);
   const diff = sh.countsDiff(counts, { ...counts, FileShare: 254, tv_meta: 13 });
   assert.deepStrictEqual(diff.map(d => d.table), ['FileShare', 'tv_meta']);
   assert.strictEqual(diff[0].shadow, 253); assert.strictEqual(diff[0].production, 254);
-  assert(sh.countsDiff(null, counts).length === 5);
+  assert(sh.countsDiff(null, counts).length === 7);
 
   // 旧生产串加密保留：密文不含明文，可解回
   const encPrev = sh.encryptUrl(prod, 'adminpw');

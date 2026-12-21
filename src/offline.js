@@ -31,6 +31,31 @@ const b64decode = s => {
   return Buffer.from(s, 'base64').toString('utf8');
 };
 
+// btih 两种写法同一磁力：40位hex 与 32位base32(RFC4648) 归一成 hex，
+// 否则同地址换种写法就绕过剔除（2026-12-21 用户报剔除失效之一）。
+const B32='abcdefghijklmnopqrstuvwxyz234567';
+function normalizeBtih(h){
+  const v=String(h||'').trim().toLowerCase();
+  if(/^[0-9a-f]{40}$/.test(v)) return v;
+  if(/^[a-z2-7]{32}$/.test(v)){
+    let bits=0,val=0; const bytes=[];
+    for(const c of v){ val=(val<<5)|B32.indexOf(c); bits+=5;
+      if(bits>=8){ bits-=8; bytes.push((val>>bits)&0xff); } }
+    if(bytes.length===20) return Buffer.from(bytes).toString('hex');
+  }
+  return v;
+}
+function btihBase32(hex){
+  const v=normalizeBtih(hex); if(!/^[0-9a-f]{40}$/.test(v)) return null;
+  const buf=Buffer.from(v,'hex'); let bits=0,val=0,out='';
+  for(const b of buf){ val=(val<<8)|b; bits+=8;
+    while(bits>=5){ bits-=5; out+=B32[(val>>bits)&31]; } }
+  if(bits>0) out+=B32[(val<<(5-bits))&31];
+  return out;
+}
+const hashVariants=h=>{ const n=normalizeBtih(h); const b=btihBase32(n);
+  return [...new Set([String(h||'').toLowerCase(),n,b].filter(Boolean))]; };
+
 /** 解析各种地址，返回 {kind:'ed2k'|'magnet-bt'|'http', url, name, size, hash} 或抛错 */
 function parseLink(raw, depth = 0) {
   let link = String(raw || '').trim();
@@ -80,7 +105,7 @@ function parseLink(raw, depth = 0) {
     if (ed2kHash && !xts.includes('urn:btih:'))
       return { kind: 'ed2k', url: link, name, size, hash: ed2kHash };
     if (xts.includes('urn:btih:'))
-      return { kind: 'magnet-bt', url: link, name, size, hash: (xts.match(/urn:btih:([a-z0-9]+)/) || [])[1] || null };
+      return { kind: 'magnet-bt', url: link, name, size, hash: normalizeBtih((xts.match(/urn:btih:([a-z0-9]+)/) || [])[1] || '') || null };
     throw new Error('磁力地址里没有 btih/ed2k hash，检查是否复制完整');
   }
   // http/https：视频网站播放页走 yt-dlp 解析（只公开无 DRM），直链文件走原下载
@@ -735,15 +760,43 @@ module.exports = function createOffline(deps) {
       if (prisma) {
         const rows = await prisma.$queryRawUnsafe(
           `SELECT ${TASK_LIST_COLS} FROM offline_tasks o
-           WHERE o.status IN ('done','queued','downloading','uploading','paused')
+           WHERE o.status IN ('done','queued','downloading','uploading','paused','failed','cancelled')
              AND EXISTS (SELECT 1 FROM offline_tasks d WHERE d.id<>o.id
-               AND d.status IN ('done','queued','downloading','uploading','paused')
+               AND d.status IN ('done','queued','downloading','uploading','paused','failed','cancelled')
                AND ((COALESCE(o.hash,'')<>'' AND lower(COALESCE(d.hash,''))=lower(o.hash))
                     OR (COALESCE(o.link,'')<>'' AND d.link=o.link)))
            ORDER BY o.created_at ASC LIMIT $1`, limit).catch(() => []);
         return rows.map(mapTaskRow);
       }
       return [...memTasks.values()];
+    },
+    // 提交时定向查同地址已有任务（2026-12-21 修剔除失效：旧版 list(200)
+    // 按创建时间取最近200，老任务掉出窗口后重发同地址就新建重复行）。
+    // 按 hash（含btih两种写法）/种子md5/直链原文定向查，不拉全表、不烧流量。
+    async findSameAddress(parsed) {
+      const prisma = getPrisma();
+      if (!prisma) return [...memTasks.values()]
+        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+      let rows = null;
+      if (parsed && parsed.hash) {
+        rows = await prisma.$queryRawUnsafe(
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks
+           WHERE lower(COALESCE(hash,'')) = ANY($1::text[])
+           ORDER BY created_at ASC, id ASC LIMIT 50`, hashVariants(parsed.hash)).catch(() => null);
+      } else if (parsed && String(parsed.link || '').startsWith('torrent-file:')) {
+        const md5 = crypto.createHash('md5').update(parsed.link).digest('hex');
+        rows = await prisma.$queryRawUnsafe(
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks
+           WHERE link LIKE 'torrent-file:%' AND md5(link)=$1
+           ORDER BY created_at ASC, id ASC LIMIT 50`, md5).catch(() => null);
+      } else if (parsed && parsed.url) {
+        const noFrag = String(parsed.url).split('#')[0];
+        rows = await prisma.$queryRawUnsafe(
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks
+           WHERE COALESCE(hash,'')='' AND (link=$1 OR link=$2 OR lower(link)=lower($1))
+           ORDER BY created_at ASC, id ASC LIMIT 50`, parsed.url, noFrag).catch(() => null);
+      }
+      return (rows || []).map(mapTaskRow);
     },
     // 完成通知巡检专用：直接按 done+最近更新查，不走 list(200) 创建时间窗口，
     // 否则排队任务一多，老完成任务会被挤出前 200，通知永远补不到。
@@ -927,7 +980,7 @@ module.exports = function createOffline(deps) {
   // 地址 parseLink 已解包到同一 hash）；没 hash 的直链按规范化 URL；种子文件按内容哈希。
   function taskKey(t) {
     if (!t) return null;
-    if (t.hash) return 'hash:' + String(t.hash).toLowerCase();
+    if (t.hash) return 'hash:' + (t.kind === 'ed2k' ? String(t.hash).toLowerCase() : normalizeBtih(t.hash));
     const link = String(t.link || t.url || '').trim();
     if (!link) return null;
     if (link.startsWith('torrent-file:md5:')) return 'torrent-md5:' + link.slice(17);
@@ -935,7 +988,7 @@ module.exports = function createOffline(deps) {
       return 'torrent-md5:' + crypto.createHash('md5').update(link).digest('hex');
     try {
       const p = parseLink(link);
-      if (p.hash) return 'hash:' + String(p.hash).toLowerCase();
+      if (p.hash) return 'hash:' + (p.kind === 'ed2k' ? String(p.hash).toLowerCase() : normalizeBtih(p.hash));
       const u = new URL(p.url);
       u.protocol = u.protocol.toLowerCase(); u.hostname = u.hostname.toLowerCase();
       if ((u.protocol === 'http:' && u.port === '80') || (u.protocol === 'https:' && u.port === '443')
@@ -965,8 +1018,8 @@ module.exports = function createOffline(deps) {
         ? await prisma.$queryRawUnsafe(
             `SELECT ${cols} FROM offline_tasks
              WHERE id<>$1 AND status IN ('done','queued','downloading','uploading','paused')
-               AND lower(COALESCE(hash,''))=lower($2)
-             ORDER BY created_at ASC, id ASC LIMIT 20`, task.id, task.hash).catch(() => null)
+               AND lower(COALESCE(hash,'')) = ANY($2::text[])
+             ORDER BY created_at ASC, id ASC LIMIT 20`, task.id, hashVariants(task.hash)).catch(() => null)
         : await prisma.$queryRawUnsafe(
             `SELECT ${cols} FROM offline_tasks
              WHERE id<>$1 AND status IN ('done','queued','downloading','uploading','paused')
@@ -1000,6 +1053,7 @@ module.exports = function createOffline(deps) {
     'submit-torrent-history': '提交种子时历史库/影视站已入库，不再下载',
     'batch': '同一条消息里地址重复，批内剔除',
     'scan': '后台跨线扫描：同地址已有保留任务，剔除重复行',
+    'scan-failed': '后台扫描：同地址已有保留任务，剔除失败/取消重复行',
     'queued-scan': '排队扫描：同地址重复排队行剔除',
     'claim': '领取时发现同地址已有更早任务，剔除后到行',
     'claim-guard': '领取守卫拦截：同地址已有保留任务',
@@ -1136,7 +1190,7 @@ module.exports = function createOffline(deps) {
       const tasks = await taskStore.listDuplicateCandidates(200).catch(() => []);
       const byKey = new Map();
       for (const t of tasks) {
-        if (!['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)) continue;
+        if (!['done', 'queued', 'downloading', 'uploading', 'paused', 'failed', 'cancelled'].includes(t.status)) continue;
         const k = taskKey(t); if (!k) continue;
         if (!byKey.has(k)) byKey.set(k, []);
         byKey.get(k).push(t);
@@ -1147,8 +1201,15 @@ module.exports = function createOffline(deps) {
         // 否则三线扫描各保留一条、互删对方保留的那条，最后一条不剩（压力测试实测）
         const byAgeThenId = (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
           || String(a.id).localeCompare(String(b.id));
+        // failed/cancelled 也参与剔除（2026-12-21：XXX失败行与同地址
+        // 排队/下载/已完成并存看着像剔除失效）：有done/active保留那条，
+        // 失败重复行删；只有失败行时保留已转存最多的一条供续传、其余删。
+        // 绝不删done行（分享/分片不动），删的只是重复任务行。
         const done = group.filter(t => t.status === 'done').sort(byAgeThenId)[0];
-        const keeper = done || group.slice().sort(byAgeThenId)[0];
+        const active = group.filter(t => ['queued', 'downloading', 'uploading', 'paused'].includes(t.status)).sort(byAgeThenId)[0];
+        const failedKeeper = group.filter(t => ['failed', 'cancelled'].includes(t.status))
+          .sort((a, b) => (Number(b.uploadedBytes) || 0) - (Number(a.uploadedBytes) || 0) || byAgeThenId(a, b))[0];
+        const keeper = done || active || failedKeeper;
         for (const t of group) {
           if (t.id === keeper.id || t.status === 'done') continue;
           if (mine(t) || activeTasks.has(t.id)) await stopTask(t).catch(() => {});
@@ -1157,7 +1218,7 @@ module.exports = function createOffline(deps) {
           await taskStore.remove(t.id);
           releaseTask(t.id);
           removed++;
-          noteDedupe(t, keeper, 'scan');
+          noteDedupe(t, keeper, ['failed', 'cancelled'].includes(t.status) ? 'scan-failed' : 'scan');
           console.log('跨线去重：已剔除重复任务', t.name, '保留:', keeper.name, keeper.shareCode || keeper.status);
         }
       }
@@ -3775,7 +3836,7 @@ module.exports = function createOffline(deps) {
     if (!r.ok) throw new Error(r.error);
     await cleanupStale();
     // 电驴大文件走边下边转存（连续前缀满 4MB 转存+打洞释放），不被卷大小拦
-    const tasks = await taskStore.list(200);
+    const tasks = await taskStore.findSameAddress(parsed);
     // 下载完成监测：这个地址已经下好过，不再排队重复下，直接回已完成任务（含分享码）；
     // 顺带把队列里同地址的旧重复任务一并取消剔除
     // 同地址已有重复行时认最早那条（keeper），别把通知挂到稍后会被剔除的重复行上
@@ -3794,7 +3855,8 @@ module.exports = function createOffline(deps) {
     if (existing) { noteDedupe(parsed, existing, 'submit-existing');
       await rememberNotify(existing, chatId); const c=pendingCtx.get(existing.id); if(c) c.chatId=chatId; return { task: existing, duplicate: true }; }
     // 同一磁力之前失败/取消过：复活原任务续传（流式按已转存偏移，aria2 续传已下部分），不新建
-    const failed = tasks.find(t => sameTaskKey(t, parsed) && ['failed', 'cancelled', 'paused'].includes(t.status));
+    const failed = tasks.filter(t => sameTaskKey(t, parsed) && ['failed', 'cancelled', 'paused'].includes(t.status))
+      .sort((a, b) => (Number(b.uploadedBytes) || 0) - (Number(a.uploadedBytes) || 0) || byAgeThenId(a, b))[0];
     if (failed) {
       const dir = path.join(INCOMING, failed.id);
       const size = failed.size || parsed.size;
@@ -4313,7 +4375,7 @@ module.exports = function createOffline(deps) {
       await auditHistoricalDuplicates().catch(() => {});
       return { task: { id: hist.taskId || ('history:' + hist.shareCode), name: hist.name,
         shareCode: hist.shareCode, status: 'done' }, duplicate: true, alreadyDone: true, history: hist }; }
-    const tasks = await taskStore.list(200);
+    const tasks = await taskStore.findSameAddress(pseudo);
     const doneDup = tasks.find(t => t.status === 'done' && sameTaskKey(t, pseudo));
     if (doneDup) { noteDedupe(pseudo, doneDup, 'submit-torrent-done');
       await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
@@ -4543,7 +4605,7 @@ module.exports = function createOffline(deps) {
       shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
+      taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       failTask, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
 };

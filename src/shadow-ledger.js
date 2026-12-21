@@ -9,7 +9,7 @@ const ledgerBackup = require('./backup');
 
 const POOL_LIMIT = 3;
 const TABLES = ledgerBackup.TABLES;
-const PK = { FileShare: 'id', offline_tasks: 'id', file_variants: 'id', tv_channels: 'id', tv_meta: 'key' };
+const PK = { FileShare: 'id', offline_tasks: 'id', file_variants: 'id', tv_channels: 'id', tv_meta: 'key', dedupe_log: 'id', dedupe_counter: 'id' };
 const q = n => '"' + String(n).replace(/"/g, '""') + '"';
 
 function normalizeUrl(raw) {
@@ -97,6 +97,9 @@ async function ensureShadowTables(db) {
     `CREATE TABLE IF NOT EXISTS file_variants (id TEXT PRIMARY KEY,share_code TEXT NOT NULL,quality INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'queued',progress DOUBLE PRECISION NOT NULL DEFAULT 0,size BIGINT,chunks_json TEXT DEFAULT '',error TEXT DEFAULT '',attempts INTEGER NOT NULL DEFAULT 0,created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,UNIQUE(share_code,quality))`,
     `CREATE TABLE IF NOT EXISTS tv_channels (id TEXT PRIMARY KEY,name TEXT NOT NULL,url TEXT NOT NULL,logo TEXT DEFAULT '',group_name TEXT DEFAULT '未分组',favorite BOOLEAN DEFAULT FALSE,sort INT DEFAULT 0,created_at TIMESTAMPTZ DEFAULT NOW())`,
     'CREATE TABLE IF NOT EXISTS tv_meta (key TEXT PRIMARY KEY,value TEXT)',
+    `CREATE TABLE IF NOT EXISTS dedupe_log (id TEXT PRIMARY KEY,name TEXT DEFAULT '',keeper_name TEXT DEFAULT '',keeper_status TEXT DEFAULT '',reason TEXT DEFAULT '',via TEXT DEFAULT '',worker_id TEXT DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
+    'CREATE INDEX IF NOT EXISTS dedupe_log_created_idx ON dedupe_log(created_at DESC)',
+    `CREATE TABLE IF NOT EXISTS dedupe_counter (id INTEGER PRIMARY KEY,n BIGINT NOT NULL DEFAULT 0)`,
     `CREATE TABLE IF NOT EXISTS shard_locks (lock_key TEXT PRIMARY KEY,owner_id TEXT NOT NULL,expires_at TIMESTAMP(3) NOT NULL,updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   ];
   for (const sql of ddl) await db.$executeRawUnsafe(sql);

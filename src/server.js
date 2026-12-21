@@ -3285,7 +3285,7 @@ const backupAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk
 async function productionCounts() {
   const counts = {};
   for (const t of ledgerBackup.TABLES) {
-    const rows = await prisma.$queryRawUnsafe('SELECT count(*)::int AS n FROM "' + t + '"');
+    const rows = await prisma.$queryRawUnsafe('SELECT count(*)::int AS n FROM "' + t + '"').catch(() => [{ n: 0 }]);
     counts[t] = Number(rows?.[0]?.n ?? 0);
   }
   return counts;

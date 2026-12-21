@@ -11,7 +11,7 @@ const offline = createOffline({
   cfg: {}, saveCfg: () => {}, getNotifyChatId: () => null,
   getPrisma: () => null, ready: () => ({ ok: true }),
 });
-const { taskStore, dedupeDoneDuplicates, sameTaskKey } = offline._test;
+const { taskStore, dedupeDoneDuplicates, sameTaskKey, activeTasks, activeTaskInfo, reconcileActiveTasks, running } = offline._test;
 const H = '0123456789abcdef0123456789abcdef01234567';
 const magnet = `magnet:?xt=urn:btih:${H}&dn=a.mp4`;
 const thunder = 'thunder://' + Buffer.from('AA' + magnet + 'ZZ').toString('base64');
@@ -30,11 +30,11 @@ const thunder = 'thunder://' + Buffer.from('AA' + magnet + 'ZZ').toString('base6
   await mk('d1', thunder, '', 'downloading'); // 包装地址同 hash
   await mk('p1', magnet, H, 'paused');
   await mk('other', 'magnet:?xt=urn:btih:' + 'e'.repeat(40), 'e'.repeat(40), 'paused'); // 不同地址保留（paused 避免测试里真启动下载）
-  await mk('failed1', magnet, H, 'failed'); // 已失败不在下载状态，保留记录
+  await mk('failed1', magnet, H, 'failed'); // 失败重复行也剔除（2026-12-21：XXX行与已完成并存像剔除失效）
   const removed = await dedupeDoneDuplicates();
-  assert.strictEqual(removed, 3, 'removed=' + removed);
+  assert.strictEqual(removed, 4, 'removed=' + removed);
   let ids = (await taskStore.list(50)).map(t => t.id).sort();
-  assert.deepStrictEqual(ids, ['done1', 'failed1', 'other'], ids.join(','));
+  assert.deepStrictEqual(ids, ['done1', 'other'], ids.join(','));
 
   // 再次提交已完成地址：不新建、不排队，回已完成任务
   const again = await offline.createTask(magnet, null, null);
@@ -42,7 +42,7 @@ const thunder = 'thunder://' + Buffer.from('AA' + magnet + 'ZZ').toString('base6
   assert.strictEqual(again.task.id, 'done1');
   assert.strictEqual(again.task.shareCode, 'CODE1');
   ids = (await taskStore.list(50)).map(t => t.id).sort();
-  assert.deepStrictEqual(ids, ['done1', 'failed1', 'other'], ids.join(','));
+  assert.deepStrictEqual(ids, ['done1', 'other'], ids.join(','));
 
   // 完成瞬间监测：任务刚变 done，同地址排队任务自动被剔除（update 钩子）
   const H2 = 'a'.repeat(40);
@@ -58,5 +58,15 @@ const thunder = 'thunder://' + Buffer.from('AA' + magnet + 'ZZ').toString('base6
   const rr = await offline.retryTask('retry1', null, null);
   assert.strictEqual(rr.ok, false); assert.strictEqual(rr.alreadyDone, true);
   assert.ok(!(await taskStore.list(50)).some(t => t.id === 'retry1'));
+  // 跨线剔除：另一条线完成同地址、把本机正在下的重复任务删行后，
+  // 本机对账要靠快照停掉引擎，不能成孤儿继续下（干重复活）
+  let killed = false;
+  activeTasks.add('orphan1');
+  activeTaskInfo.set('orphan1', { id: 'orphan1', kind: 'magnet-bt', hash: H, name: 'orphan1.mp4' });
+  running.set('orphan1', { kill: () => { killed = true; } });
+  await reconcileActiveTasks();
+  assert.strictEqual(killed, true, '删行后引擎没停');
+  assert.ok(!activeTasks.has('orphan1') && !activeTaskInfo.has('orphan1') && !running.has('orphan1'));
+
   console.log('DEDUPE_DONE_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });
