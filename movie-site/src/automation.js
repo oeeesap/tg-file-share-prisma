@@ -7,8 +7,8 @@ const path = require('path');
 const crypto = require('crypto');
 
 // ---------- 文件名识别 ----------
-const NOISE_RE = /\b(?:2160p|1080p|720p|480p|360p|4K|UHD|HDR10?\+?|DV|BluRay|BDRip|WEB-?DL|WEBRip|HDTV|DVDRip|REMUX|PROPER|REPACK|EXTENDED|UNRATED|x264|x265|H\.?264|H\.?265|HEVC|AV1|VP9|AAC|AC3|EAC3|DTS(?:-HD)?|TrueHD|Atmos|10bit|8bit|AMZN|NF|DSNP|HMAX|iTunes)\b/gi;
-const NOISE_CN = /中字|双字|国语|粤语|英语|日语|韩语|字幕|完整版|未删减|导演剪辑版|高清|超清|蓝光|原盘|国配|台配|简繁|繁简|内嵌|外挂/g;
+const NOISE_RE = /\b(?:2160p|1080p|720p|480p|360p|4K|UHD|HDR10?\+?|DV|BluRay|BDRip|WEB-?DL|WEBRip|HDTV|DVDRip|REMUX|PROPER|REPACK|EXTENDED|UNRATED|x264|x265|H\.?264|H\.?265|HEVC|AV1|VP9|AAC|AC3|EAC3|DTS(?:-HD)?|TrueHD|Atmos|10bit|8bit|AMZN|NF|DSNP|HMAX|iTunes|2Audio|BlackTV)\b/gi;
+const NOISE_CN = /中字|双字|国语|粤语|英语|日语|韩语|字幕|完整版|未删减|导演剪辑版|高清|超清|蓝光|原盘|国配|台配|简繁|繁简|内嵌|外挂|无水印/g;
 
 function qualityOf(s) {
 s = String(s || '');
@@ -52,7 +52,7 @@ t = t.replace(/[._]+/g, ' ');
 // 英文名常在年份/清晰度之后跟噪音：先砍噪音词，再砍残留年份
 t = t.replace(NOISE_RE, ' ').replace(NOISE_CN, ' ');
 t = t.replace(/\b(?:19|20)\d{2}\b/g, ' ');
-t = t.replace(/\s*[-–—:：]\s*$/, '').replace(/\s{2,}/g, ' ').trim();
+t = t.replace(/[\s&]+$/, '').replace(/\s*[-–—:：]\s*$/, '').replace(/\s{2,}/g, ' ').trim();
 // 标题里若混着中英文（如「沙丘2 Dune Part Two」），保留全称供 TMDB 搜索，展示优先中文段
 const title = t || raw.replace(/\.[a-z0-9]{2,5}$/i, '') || '未命名';
 const ext = (raw.toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || '';
@@ -200,6 +200,7 @@ normKey((parsed.title.match(/[A-Za-z][A-Za-z0-9' :.-]*/) || [])[0] || ''),
 ].filter(s => s.length >= 2);
 let score = 0;
 if (segs.some(s => normKey(name) === s || normKey(orig) === s)) score += 60;
+else if (segs.some(s => (normKey(name).length >= 6 && s.startsWith(normKey(name))) || (normKey(orig).length >= 6 && s.startsWith(normKey(orig))))) score += 50;
 else if (segs.some(s => normKey(name).includes(s) || s.includes(normKey(name)) && normKey(name).length >= 2)) score += 35;
 else if (orig && segs.some(s => normKey(orig).includes(s) || s.includes(normKey(orig)))) score += 30;
 if (parsed.year && rYear) score += parsed.year === rYear? 30: (Math.abs(+parsed.year - +rYear) <= 1? 10: -25);
@@ -263,22 +264,25 @@ return null;
 /** 搜索+详情+演员；无 key 返回 null（降级），低置信返回 {matched:false} */
 async function lookup(parsed) {
 if (!apiKey) return null;
-const type = parsed.cat === 'series'? 'tv': 'movie';
+const types = parsed.cat === 'series'? ['tv', 'movie']: ['movie', 'tv']; // 文件名没季集标记的剧集很多（Dexter/新闻女王），只搜电影永远没海报
 // 标题变体：全称 / 中文段 / 英文段，逐个搜（仍过置信阈值，不乱配）
 const variants = [...new Set([
 parsed.title,
 (parsed.title.match(/[\u4e00-\u9fff][\u4e00-\u9fff0-9·：: ]*/) || [])[0]?.trim(),
 (parsed.title.match(/[A-Za-z][A-Za-z0-9' :.-]*/) || [])[0]?.trim(),
 ].filter(Boolean))];
-let hit = null;
+let hit = null, type = types[0];
+for (const t of types) {
 for (const q of variants) {
 const params = { query: q, include_adult: 'false'};
-if (parsed.year) params[type === 'movie'? 'year': 'first_air_date_year'] = parsed.year;
-let data = await api('/search/' + type, params);
+if (parsed.year) params[t === 'movie'? 'year': 'first_air_date_year'] = parsed.year;
+let data = await api('/search/' + t, params);
 hit = chooseTmdbMatch(data && data.results, parsed);
 if (!hit && parsed.year) {
-data = await api('/search/' + type, { query: q, include_adult: 'false'});
+data = await api('/search/' + t, { query: q, include_adult: 'false'});
 hit = chooseTmdbMatch(data && data.results, parsed);
+}
+if (hit) { type = t; break; }
 }
 if (hit) break;
 }

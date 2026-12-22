@@ -28,3 +28,23 @@ assert(server.includes('movieRefresh: { ...movieRefreshState'), 'health 必须�
 assert(!/movieRefresh:[^}]*movieRefreshKey/.test(server), 'health 不得露密钥值');
 assert(server.includes('triggerMovieRefresh(); // 配置恢复后立刻补触发'), '配置恢复后补触发一次采集');
 console.log('MOVIE_REFRESH_CONFIG_TEST_PASS');
+
+// 海报匹配：没季集标记的剧集也要搜 TV（2026-12-23 用户截图 Dexter/新闻女王/龙之家族全占位）
+(async () => {
+  const automation = require('../movie-site/src/automation');
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(String(url));
+    const isTv = String(url).includes('/search/tv');
+    const body = String(url).includes('/tv/') && !String(url).includes('/search/')
+      ? { id: 1, name: '嗜血法医：杀魔复生', original_name: 'Dexter: Resurrection', first_air_date: '2025-07-11', poster_path: '/p.jpg', backdrop_path: '/b.jpg', credits: { cast: [] } }
+      : { results: isTv ? [{ id: 1, name: '嗜血法医：杀魔复生', original_name: 'Dexter: Resurrection', first_air_date: '2025-07-11', poster_path: '/p.jpg', popularity: 40 }] : [] };
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const tmdb = automation.createTmdbClient({ apiKey: 'test-key', fetchImpl, minIntervalMs: 0, sleep: async () => {} });
+  const meta = await tmdb.lookup(automation.parseFileName('嗜血法医 杀魔复生 Dexter Resurrection &.mkv'));
+  assert(meta && meta.matched && meta.posterPath === '/p.jpg' && meta.tmdbType === 'tv', '剧集文件名无季集标记也必须匹配到 TV 海报');
+  assert(seen.some(u => u.includes('/search/tv')), '必须搜过 TV');
+  assert.strictEqual(automation.parseFileName('The QUEEN of News 2Audio-BlackTV.mkv').title, 'The QUEEN of News');
+  console.log('POSTER_TV_LOOKUP_TEST_PASS');
+})().catch(e => { console.error(e); process.exit(1); });
