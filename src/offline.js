@@ -252,19 +252,37 @@ module.exports = function createOffline(deps) {
   // 其中 https 的 tamersunion 实测连不上；IDX 出口 UDP 是否通未实测，
   // 所以 UDP+HTTP(S) 都多备几个，任一通就能拿到 peer 列表（peer 本身走 TCP）。
   // 磁力自带的 tr= 由引擎合并，不会被这份列表覆盖。
+  // 2026-12-22 实测 announce：https opentrackr:443 / zhuqiy:443 / foreverpirates:443
+  // 和 http renfei:8080 都活；tamersunion:443 已死删掉。IDX 出口若只放行
+  // 80/443（UDP/高位端口被挡），443 tracker 是唯一能 announce 的通道，
+  // 排最前。UDP 列表保留给能出 UDP 的线（aria2 DHT 同理）。
   const BT_TRACKERS = [
+    'https://tracker.opentrackr.org:443/announce', 'https://tracker.zhuqiy.com:443/announce',
+    'https://tracker.foreverpirates.co:443/announce', 'http://tracker.renfei.net:8080/announce',
     'udp://tracker.opentrackr.org:1337/announce', 'http://tracker.opentrackr.org:1337/announce',
     'udp://open.stealth.si:80/announce', 'udp://tracker.torrent.eu.org:451/announce',
     'udp://exodus.desync.com:6969/announce', 'udp://tracker.dler.org:6969/announce',
     'http://tracker.dler.org:6969/announce', 'udp://tracker.moeking.me:6969/announce',
-    'udp://tracker.openbittorrent.com:6969/announce', 'https://tracker.tamersunion.org:443/announce',
+    'udp://tracker.openbittorrent.com:6969/announce',
     'udp://open.demonii.com:1337/announce', 'udp://tracker.internetwarriors.net:1337/announce',
     'http://tracker.internetwarriors.net:1337/announce', 'udp://tracker.leechers-paradise.org:6969/announce',
     'udp://coppersurfer.tk:6969/announce', 'udp://tracker.zer0day.to:1337/announce',
     'udp://opentracker.i2p.rocks:6969/announce', 'udp://tracker.bittor.pw:1337/announce',
     'udp://public.popcorn-tracker.org:6969/announce', 'udp://explodie.org:6969/announce',
-    'https://tracker.foreverpirates.co:443/announce',
   ];
+  // 共享 WebTorrent client（2026-12-22）：原来每任务新建 client，60 秒轮换
+  // 一换线 DHT 路由表/peer 发现全清零、永远冷启动找源。共享一个 client，
+  // 任务只 add/remove torrent，DHT 路由表跨任务跨轮换保留、越跑越热。
+  // peerId 用 qBittorrent 样式：部分 peer 会拒 webtorrent/aria2 默认 peerId。
+  let sharedBtClient = null;
+  function getBtClient(WebTorrent) {
+    if (sharedBtClient && !sharedBtClient.destroyed) return sharedBtClient;
+    const peerId = Buffer.concat([Buffer.from('-qB4550-'),
+      Buffer.from(Array.from({ length: 12 }, () => 48 + Math.floor(Math.random() * 10)).join(''))]);
+    sharedBtClient = new WebTorrent({ maxConns: 120, uploadLimit: 64 * 1024, lsd: false, peerId });
+    sharedBtClient.on('error', e => console.error('webtorrent client error:', e.message));
+    return sharedBtClient;
+  }
   const cfEligible = (kind, link) => kind === 'http' && /^https?:\/\//i.test(String(link || 'https://'));
   let cfLastSeenAt = 0; // cf 线最近心跳（claim 轮询/分片回传时更新），防 idx 线偷走它的排队任务
   // HTML 分享页探源解析（2026-12-22）：分享页地址被任何线抢走都会把
@@ -701,6 +719,16 @@ module.exports = function createOffline(deps) {
     return !!(d && sizeBytes > d.freeBytes - RESERVE_BYTES);
   }
   const streamable = kind => ['http', 'magnet-bt', 'torrent', 'ed2k', 'video'].includes(kind);
+  // WebTorrent 刚连不上 peer 切过来的任务：aria2 别立刻切回 stream
+  // （WT 连不上→aria2 拿元数据→切回 WT 连不上，死循环永远 0 速度）。
+  // 磁盘装得下（<可用一半，留并发余量）就让 aria2 下完再转存。
+  function aria2KeepDownloadOf(task, size, dir) {
+    if (!size || (task.kind !== 'magnet-bt' && task.kind !== 'torrent')) return false;
+    const st = parseJsonSafe(task.streamState, {});
+    if (!st.wtNoPeersAt || Date.now() - st.wtNoPeersAt > 30 * 60 * 1000) return false;
+    const d = diskInfo(dir || DATA_DIR);
+    return !!(d && size < (d.freeBytes - RESERVE_BYTES) / 2);
+  }
   const isEd2kStream = t => t.kind === 'ed2k' && (t.mode === 'stream' || shouldStream(t.size));
   // 文件比整个卷还大时永远下不下：清掉这条任务的残留部分文件，把空间还给其他下载
   // （只动本任务 incoming 目录，保留 .torrent 元数据；任务记录和文件名/大小在库里不丢）
@@ -2896,8 +2924,12 @@ module.exports = function createOffline(deps) {
 
   // 磁力/种子流式：WebTorrent 顺序下载 + 内存分片存储淘汰 + 限速，逐文件转存
   async function runBtStream(task, req, chatId) {
-    let client = null;
-    const destroyClient = () => { const c = client; client = null; handle.client = null; destroyBtClient(c); };
+    let client = null; let torrentRef = null;
+    // 共享 client 不能 destroy（会清 DHT 路由表），只 remove 本任务 torrent
+    const destroyClient = () => {
+      const t = torrentRef; torrentRef = null; handle.client = null;
+      if (t && !t.destroyed) { try { t.destroy(); } catch {} }
+    };
     const handle = { stream: true, cancelled: false,
       destroy() { this.cancelled = true; destroyClient(); } };
     running.set(task.id, handle);
@@ -2910,18 +2942,26 @@ module.exports = function createOffline(deps) {
       st.fileIndex = st.fileIndex || 0;
       st.doneCodes = st.doneCodes || [];
       const trackers = BT_TRACKERS;
-      // maxConns 原来只有 6/8（默认 55）：peer 大多 choke/没我们要的片，
-      // 6 个连接很容易全是死源、一直链接中（2026-12-22 idx/tw 三条 peers=0 实测）。
-      // 连接本身不吃多少内存，内存靠分片淘汰+RSS刹车，放到 40。
-      client = new WebTorrent({ maxConns: 40, uploadLimit: 64 * 1024, lsd: false });
+      client = getBtClient(WebTorrent); // 共享 client：DHT 路由表不随轮换清零
       handle.client = client;
-      client.on('error', e => console.error('webtorrent client error:', e.message));
       let input = task.link;
       if (task.kind === 'torrent')
         input = Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64');
       else if (st.torrentB64)
         input = Buffer.from(st.torrentB64, 'base64'); // aria2 已拿到的元数据，不用再找源拿
       const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore, storeOpts: { taskId: task.id }, storeCacheSlots: 0 });
+      torrentRef = torrent;
+      // 找源诊断进 health：announce 发没发、tracker 报什么错、DHT 节点数，
+      // 不再只能猜 peers=0 是 tracker 死、UDP 挡还是 peer 连不上。
+      handle.btDiag = { infoHash8: String(torrent.infoHash || '').slice(0, 8),
+        announces: 0, noPeers: 0, wires: 0, warnings: [] };
+      torrent.on('trackerAnnounce', () => { handle.btDiag.announces++; });
+      torrent.on('noPeers', src => { handle.btDiag.noPeers++; handle.btDiag.lastNoPeers = src; });
+      torrent.on('warning', e => {
+        const m = String(e && e.message || e).slice(0, 120);
+        if (!handle.btDiag.warnings.includes(m))
+          handle.btDiag.warnings = [...handle.btDiag.warnings.slice(-4), m];
+      });
       // 上一轮/上一条线找到的 peer 直接连，不等 tracker/DHT 重新发现
       // （60 秒轮换后引擎全新建，DHT 路由表和 peer 列表全丢、从头找源，
       // 冷门种子每轮都差一点就被换走，永远链接中——2026-12-22 实测）。
@@ -2938,7 +2978,7 @@ module.exports = function createOffline(deps) {
           }
         } catch {}
       };
-      torrent.on('wire', () => rememberPeers());
+      torrent.on('wire', () => { if (handle.btDiag) handle.btDiag.wires++; rememberPeers(); });
       const getStore = () => EvictStore.byTask.get(task.id) || null;
       await taskStore.update(task.id, { mode: 'stream',
         error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
@@ -3004,7 +3044,10 @@ module.exports = function createOffline(deps) {
               reject(requeueErr());
             }
             else if (!st.torrentB64 && task.kind === 'magnet-bt' && hasBin('aria2c')
-              && Date.now() - lastProgressAt > 30 * 1000 && !(torrent.numPeers > 0)) {
+              && Date.now() - lastProgressAt > 30 * 1000 && !(torrent.downloaded > 0)) {
+              // 有 wire 但拿不到元数据（peer choke/只连不给）也切 aria2，
+              // 原来只认 peers=0，这类任务干等 60 秒轮换永远循环。
+              st.wtNoPeersAt = Date.now(); saveStreamState(task, st).catch(() => {});
               // WebTorrent 30 秒一个源都连不上/拿不到元数据：切 aria2 拿元数据
               // （它有持久化 DHT 路由表+peer exchange），拿到后带着 .torrent
               // 切回边下边转存，不会循环。原来写 180 秒，但找源 60 秒轮换先触发，
@@ -3276,8 +3319,9 @@ module.exports = function createOffline(deps) {
   function runAria2(task, req, chatId, opts = {}) {
     const dir = path.join(INCOMING, task.id);
     fs.mkdirSync(dir, { recursive: true });
-    // 已知是大文件：直接边下边转存，不占卷
-    if (streamable(task.kind) && shouldStream(task.size)) return startStream(task, req, chatId);
+    // 已知是大文件：直接边下边转存，不占卷（WT 刚连不上 peer 的除外，防死循环）
+    if (streamable(task.kind) && shouldStream(task.size) && !aria2KeepDownloadOf(task, task.size, dir))
+      return startStream(task, req, chatId);
     // 已知大小（种子/重试/直链 xl）先预检，空间不够直接失败，不启动 aria2 白下
     if (task.size) {
       const preErr = spaceError(task.size, dirDiskBytes(dir));
@@ -3306,12 +3350,14 @@ module.exports = function createOffline(deps) {
       const trackers = BT_TRACKERS.join(',');
       fs.mkdirSync(DIR, { recursive: true });
       args.push('--bt-tracker=' + trackers,
-        '--enable-dht=true', '--enable-peer-exchange=true', '--bt-enable-lpd=true',
+        '--enable-dht=true', '--enable-dht6=true', '--enable-peer-exchange=true', '--bt-enable-lpd=true',
         '--dht-entry-point=router.bittorrent.com:6881',
         '--dht-entry-point=dht.transmissionbt.com:6881',
         '--dht-entry-point=router.utorrent.com:6881',
         '--dht-file-path=' + path.join(DIR, 'dht.dat'),
         '--bt-max-peers=80', '--bt-request-peer-speed-limit=0',
+        '--bt-require-crypto=false', '--bt-min-crypto-level=plain',
+        '--peer-id-prefix=-qB4550-', '--peer-agent=qBittorrent/4.5.5',
         '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10');
       taskStore.update(task.id, { progress: 0,
         error: '找源/获取文件信息中：还没开始下文件，拿到文件大小先查空间够不够' }).catch(() => {});
@@ -3337,6 +3383,7 @@ module.exports = function createOffline(deps) {
       probe: !opts.forceStartedAt }); // 全协议找源60秒（直链链接中也算）
     let switchingToStream = false;
     let tail = '';
+    const aria2KeepDownload = size => aria2KeepDownloadOf(task, size, dir);
     const checkSpace = () => {
       if (spaceFailMsg || stallFailMsg || switchingToStream) return true;
       // 找源满60秒没字节立即换任务；已下文件后无进度45秒强重试、满2分钟换任务
@@ -3353,7 +3400,7 @@ module.exports = function createOffline(deps) {
       if (forceRestarting) return true;
       const meta = readMetadata(task, dir);
       const size = (meta && meta.size) || task.size;
-      if (size && streamable(task.kind) && shouldStream(size)) {
+      if (size && streamable(task.kind) && shouldStream(size) && !aria2KeepDownload(size)) {
         // 拿到元数据发现是大文件：停 aria2，改边下边转存（已下部分丢弃，流式从头顺序下）
         switchingToStream = true;
         task.size = size;
@@ -3397,7 +3444,7 @@ module.exports = function createOffline(deps) {
         taskStore.update(task.id, { progress: Math.min(99, sum.pct) }).catch(() => {});
       // 直链总量从汇总行得知时也查空间（提交时不知道大小）；大文件切边下边转存
       if (!task.size && sum.totalBytes && isFilePhase(task, sum)) {
-        if (streamable(task.kind) && shouldStream(sum.totalBytes)) {
+        if (streamable(task.kind) && shouldStream(sum.totalBytes) && !aria2KeepDownload(sum.totalBytes)) {
           if (!switchingToStream) {
             switchingToStream = true;
             task.size = sum.totalBytes;
@@ -5040,6 +5087,8 @@ module.exports = function createOffline(deps) {
           engine: h ? (h.stream ? 'stream' : 'aria2/fetch') : (t.kind === 'ed2k' ? 'ed2k' : 'probing'),
           claimedAgoS: t.claimedAt ? Math.round((Date.now() - t.claimedAt) / 1000) : null,
           probeElapsedS: t.probeElapsedS ?? null, speedKbs: t.speedKbs || 0,
+          btDiag: (h && h.btDiag) || null, btTrackers: BT_TRACKERS.length,
+          dhtNodes: (() => { try { return sharedBtClient && sharedBtClient.dht ? sharedBtClient.dht.nodes.length : null; } catch { return null; } })(),
           ageMin: t.createdAt ? Math.round((Date.now() - new Date(t.createdAt)) / 60000) : null }; }),
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
