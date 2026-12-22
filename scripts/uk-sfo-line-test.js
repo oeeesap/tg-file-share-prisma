@@ -18,7 +18,8 @@ function makeOffline(opts = {}) {
     tgSend: async () => {}, downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
     cfg: opts.cfg || {}, saveCfg: () => {}, getNotifyChatId: () => null,
     getPrisma: () => null, ready: () => ({ ok: true }), workerId: opts.workerId || 'was',
-    workerIds: opts.workerIds,
+    workerIds: opts.workerIds, ukSfoCapped: opts.ukSfoCapped,
+    getTrafficTodayTotal: opts.getTrafficTodayTotal,
   });
 }
 (async () => {
@@ -61,5 +62,19 @@ function makeOffline(opts = {}) {
   assert.ok(srv.includes("'uk-test'"), '路由校验认 uk-test');
   assert.ok(offSrc.includes("'cf-http','vps-film','uk-test'"), '掉线接管含 uk-test');
   assert.ok(offSrc.includes('WORKER_ID === UK_SFO && !p2pEligible'), '旧金山只领 P2P');
+
+  // 日流量 5GB 硬封顶（2026-12-22 用户定，防大流量连累同账号主控实例）
+  const cappedSelf = makeOffline({ workerId: 'uk-test', getTrafficTodayTotal: () => 5e9 });
+  assert.strictEqual(cappedSelf._test.UK_SFO_DAILY_CAP_BYTES, 5e9, '旧金山日上限5GB');
+  assert.strictEqual(cappedSelf._test.ukSfoTrafficState().capped, true, '到5GB封顶');
+  assert.strictEqual(cappedSelf.health().ukSfoTrafficCapped, true, 'health 暴露封顶');
+  const underSelf = makeOffline({ workerId: 'uk-test', getTrafficTodayTotal: () => 4.9e9 });
+  assert.strictEqual(underSelf._test.ukSfoTrafficState().capped, false, '未到5GB不封');
+  const cappedPanel = makeOffline({ ukSfoCapped: true,
+    workerIds: ['idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film', 'uk-test'] });
+  const pickCapped = await cappedPanel._test.assignWorker('magnet-bt');
+  assert.notStrictEqual(pickCapped, 'uk-test', '封顶后自动分流不分旧金山: ' + pickCapped);
+  assert.ok(offSrc.includes('traffic-capped'), '心跳模式标封顶');
+  assert.ok(srv.includes("'uk-test': 5e9") && srv.includes('getTrafficTodayTotal'), '主控/旧金山流量上限接线');
   console.log('uk-sfo-line-test PASS');
 })().catch(e => { console.error(e); process.exit(1); });

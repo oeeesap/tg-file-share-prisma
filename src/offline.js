@@ -260,6 +260,26 @@ module.exports = function createOffline(deps) {
   const p2pEligible = kind => ['magnet-bt', 'ed2k', 'torrent'].includes(kind);
   let vpsFilmLastSeenAt = 0; // 防 IDX 线偷走 vps-film 排队的磁力任务
   let ukSfoLastSeenAt = 0; // 防其他线偷走旧金山排队的 P2P 任务
+  // 旧金山日流量硬封顶 5GB（2026-12-22 用户定：不压怕同账号主控实例被删）：
+  // 按本机网卡今日总流量（下+上）算，到了就不再领新任务，心跳模式标
+  // traffic-capped，主控自动分流/再平衡跳过它、排队任务让给影视VPS/IDX，
+  // 次日流量桶翻天自动恢复。手动锁旧金山仍尊重，但要等次日才领。
+  const UK_SFO_DAILY_CAP_BYTES = Number(deps.ukSfoDailyCapBytes) > 0
+    ? Number(deps.ukSfoDailyCapBytes)
+    : (Number(process.env.UK_SFO_DAILY_GB) > 0 ? Number(process.env.UK_SFO_DAILY_GB) * 1e9 : 5e9);
+  let ukSfoCappedKnown = !!deps.ukSfoCapped; // 其他线从心跳模式得知旧金山已封顶
+  let ukSfoTodayCache = { at: 0, total: null };
+  function ukSfoTrafficState() {
+    if (WORKER_ID !== UK_SFO) return { capped: ukSfoCappedKnown, todayBytes: null, capBytes: UK_SFO_DAILY_CAP_BYTES };
+    if (Date.now() - ukSfoTodayCache.at > 20000) {
+      let total = null;
+      try { total = Number(deps.getTrafficTodayTotal && deps.getTrafficTodayTotal()); } catch {}
+      ukSfoTodayCache = { at: Date.now(), total: Number.isFinite(total) ? total : null };
+    }
+    const todayBytes = ukSfoTodayCache.total;
+    return { capped: todayBytes != null && todayBytes >= UK_SFO_DAILY_CAP_BYTES,
+      todayBytes, capBytes: UK_SFO_DAILY_CAP_BYTES };
+  }
   // 公共 tracker（WebTorrent/aria2 共用，2026-12-22 扩充）：原来只有 9 个，
   // 其中 https 的 tamersunion 实测连不上；IDX 出口 UDP 是否通未实测，
   // 所以 UDP+HTTP(S) 都多备几个，任一通就能拿到 peer 列表（peer 本身走 TCP）。
@@ -516,7 +536,9 @@ module.exports = function createOffline(deps) {
     await prisma.$executeRawUnsafe(
       `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at) VALUES($1,$2,$3,NOW())
        ON CONFLICT(worker_id) DO UPDATE SET mode=$2,active=$3,heartbeat_at=NOW()`,
-      WORKER_ID, WORKER_MODE ? 'download-worker' : 'primary', activeTasks.size).catch(()=>{});
+      WORKER_ID, (WORKER_ID === UK_SFO && ukSfoTrafficState().capped)
+        ? 'download-worker-traffic-capped'
+        : WORKER_MODE ? 'download-worker' : 'primary', activeTasks.size).catch(()=>{});
     if (activeTasks.size)
       await prisma.$executeRawUnsafe(
         `UPDATE offline_tasks SET lease_until=NOW()+($1::int * INTERVAL '1 millisecond'), heartbeat_at=NOW()
@@ -525,8 +547,8 @@ module.exports = function createOffline(deps) {
   async function workerFresh(id) {
     const prisma = getPrisma(); if (!prisma) return false;
     const rows = await prisma.$queryRawUnsafe(
-      `SELECT active FROM app_workers WHERE worker_id=$1 AND heartbeat_at > NOW() - INTERVAL '2 minutes'`, id).catch(()=>[]);
-    return rows && rows.length ? { active: Number(rows[0].active||0) } : null;
+      `SELECT active, mode FROM app_workers WHERE worker_id=$1 AND heartbeat_at > NOW() - INTERVAL '2 minutes'`, id).catch(()=>[]);
+    return rows && rows.length ? { active: Number(rows[0].active||0), mode: String(rows[0].mode || '') } : null;
   }
   // 批量分配预留：assign 后任务落库前先占位，后续分配立刻看得到前一个，
   // 一次扔 10 个不会全堆一条线（用户 2026-12-20 重要分配规则）。
@@ -570,13 +592,17 @@ module.exports = function createOffline(deps) {
     const pool = p2pEligible(kind) ? [UK_SFO, VPS_FILM, ...AUTO_WORKERS]
       : cfEligible(kind, link) ? [...AUTO_WORKERS, CF_WORKER] : AUTO_WORKERS;
     if (Array.isArray(deps.workerIds)) {
-      const on = deps.workerIds.filter(id => pool.includes(id));
+      let on = deps.workerIds.filter(id => pool.includes(id));
+      if (ukSfoCappedKnown) on = on.filter(id => id !== UK_SFO); // 旧金山今日5GB封顶，自动分流跳过
       if (on.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
       if (on.includes(UK_SFO)) ukSfoLastSeenAt = Date.now();
       return on;
     }
     const fresh = await Promise.all(pool.map(id => workerFresh(id)));
-    const online = pool.filter((id, i) => fresh[i]);
+    const ukIdx = pool.indexOf(UK_SFO);
+    if (ukIdx >= 0 && fresh[ukIdx])
+      ukSfoCappedKnown = String(fresh[ukIdx].mode || '').includes('traffic-capped');
+    const online = pool.filter((id, i) => fresh[i] && !(id === UK_SFO && ukSfoCappedKnown));
     if (online.includes(CF_WORKER)) cfLastSeenAt = Date.now();
     if (online.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
     if (online.includes(UK_SFO)) ukSfoLastSeenAt = Date.now();
@@ -636,8 +662,10 @@ module.exports = function createOffline(deps) {
     const vpsFresh = !!(await workerFresh(VPS_FILM).catch(() => null))
       || (Array.isArray(deps.workerIds) && deps.workerIds.includes(VPS_FILM));
     if (vpsFresh) vpsFilmLastSeenAt = Date.now();
-    const ukFresh = !!(await workerFresh(UK_SFO).catch(() => null))
-      || (Array.isArray(deps.workerIds) && deps.workerIds.includes(UK_SFO));
+    const ukFreshRow = await workerFresh(UK_SFO).catch(() => null);
+    if (ukFreshRow) ukSfoCappedKnown = String(ukFreshRow.mode || '').includes('traffic-capped');
+    const ukFresh = !ukSfoCappedKnown && (!!ukFreshRow
+      || (Array.isArray(deps.workerIds) && deps.workerIds.includes(UK_SFO)));
     if (ukFresh) ukSfoLastSeenAt = Date.now();
     const loads = {};
     for (const id of online) loads[id] = 0;
@@ -4351,8 +4379,10 @@ module.exports = function createOffline(deps) {
       // 刷新旧金山心跳认知（偷活保护用），30 秒节流
       if (WORKER_ID !== UK_SFO && Date.now() - ukSfoLastSeenAt > 30000
         && snapshot.some(t => t.status === 'queued' && t.assignedWorker === UK_SFO)) {
-        if (await workerFresh(UK_SFO).catch(() => null)) ukSfoLastSeenAt = Date.now();
-        else if (Array.isArray(deps.workerIds) && deps.workerIds.includes(UK_SFO)) ukSfoLastSeenAt = Date.now();
+        const ukRow = await workerFresh(UK_SFO).catch(() => null);
+        if (ukRow) { ukSfoCappedKnown = String(ukRow.mode || '').includes('traffic-capped');
+          if (!ukSfoCappedKnown) ukSfoLastSeenAt = Date.now(); }
+        else if (Array.isArray(deps.workerIds) && deps.workerIds.includes(UK_SFO) && !ukSfoCappedKnown) ukSfoLastSeenAt = Date.now();
       }
       // 刷新 vps-film 心跳认知（偷活保护用），30 秒节流
       if (WORKER_ID !== VPS_FILM && Date.now() - vpsFilmLastSeenAt > 30000
@@ -4361,7 +4391,9 @@ module.exports = function createOffline(deps) {
         else if (Array.isArray(deps.workerIds) && deps.workerIds.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
       }
       const attemptedClaim = new Set(); // 本轮领不到的行不再重试，防租约/账本异常时死循环
-      while (activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
+      const trafficCappedHere = WORKER_ID === UK_SFO && ukSfoTrafficState().capped;
+      if (trafficCappedHere) console.log('旧金山线今日流量已达5GB封顶，不再领新任务，排队让给其他线');
+      while (!trafficCappedHere && activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = snapshot;
         // 空闲线尽快捡活（用户强调）：给分配线 10 秒先领，闲线随后立刻领，
         // 不等 90 秒；有空下载名额 20 秒、满载 45 秒。三线不闲置、排队不干等。
@@ -4371,7 +4403,7 @@ module.exports = function createOffline(deps) {
           if (mine(t)) return false;
           // vps-film 在线时它的磁力排队不许 IDX 偷走（IDX 挡 UDP 下不动）；
           // 心跳停 >150 秒才放行接管。
-          if (t.assignedWorker === UK_SFO && p2pEligible(t.kind)
+          if (t.assignedWorker === UK_SFO && p2pEligible(t.kind) && !ukSfoCappedKnown
             && Date.now() - ukSfoLastSeenAt < 150000
             && tasks.filter(x => x.assignedWorker === UK_SFO
               && ['downloading', 'uploading'].includes(x.status)).length < (WORKER_CAPS[UK_SFO] || 1)) return false;
@@ -4572,7 +4604,9 @@ module.exports = function createOffline(deps) {
         const probeNote = sourceProbeOf(queued[i]);
         const pausedPrefix = restartPriorityOf(queued[i])?.phase === 'restart-queued'
           ? '重启优先恢复：' : pausedAutoQueueOf(queued[i]) ? '暂停自动入队：' : '';
-        const note = pausedPrefix + (probeNote?.phase === 'rotate-queued'
+        const note = (WORKER_ID === UK_SFO && ukSfoTrafficState().capped)
+          ? '排队中：旧金山线今日流量已达5GB封顶，任务自动让给其他线（手动锁旧金山则明天恢复）'
+          : pausedPrefix + (probeNote?.phase === 'rotate-queued'
             ? `换线找源：已找过 ${(probeNote.tried || []).length} 条线没找到，换到本线继续找（第 ${i + 1} 位）`
             : /找源1分钟/.test(requeueReason.get(queued[i].id) || '') && cool > 0
             ? `找源1分钟没找到源，已换下一个排队任务；这个排队第 ${i + 1} 位等待再找（已转存/断点保留）`
@@ -5485,7 +5519,7 @@ module.exports = function createOffline(deps) {
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, cap: MAX_CONCURRENT, maxConcurrent: MAX_CONCURRENT,
-      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, vpsFilmWorker: VPS_FILM, vpsFilmCap: WORKER_CAPS[VPS_FILM], vpsFilmLastSeenAgoS: vpsFilmLastSeenAt ? Math.round((Date.now() - vpsFilmLastSeenAt) / 1000) : null, ukSfoWorker: UK_SFO, ukSfoCap: WORKER_CAPS[UK_SFO], ukSfoLastSeenAgoS: ukSfoLastSeenAt ? Math.round((Date.now() - ukSfoLastSeenAt) / 1000) : null, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0) + WORKER_CAPS[UK_SFO] + WORKER_CAPS[VPS_FILM] + WORKER_CAPS[CF_WORKER],
+      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, vpsFilmWorker: VPS_FILM, vpsFilmCap: WORKER_CAPS[VPS_FILM], vpsFilmLastSeenAgoS: vpsFilmLastSeenAt ? Math.round((Date.now() - vpsFilmLastSeenAt) / 1000) : null, ukSfoWorker: UK_SFO, ukSfoCap: WORKER_CAPS[UK_SFO], ukSfoLastSeenAgoS: ukSfoLastSeenAt ? Math.round((Date.now() - ukSfoLastSeenAt) / 1000) : null, ukSfoDailyCapBytes: UK_SFO_DAILY_CAP_BYTES, ukSfoTrafficCapped: ukSfoTrafficState().capped, ukSfoTodayBytes: ukSfoTrafficState().todayBytes, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0) + WORKER_CAPS[UK_SFO] + WORKER_CAPS[VPS_FILM] + WORKER_CAPS[CF_WORKER],
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: Math.round([...EvictStore.byTask.values()].reduce((a, x) => a + (x.bytes || 0), 0) / 1048576),
       streamStores: EvictStore.byTask.size, rssMB: Math.round(process.memoryUsage().rss / 1048576),
@@ -5511,6 +5545,6 @@ module.exports = function createOffline(deps) {
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
-      cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
+      cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, UK_SFO_DAILY_CAP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };

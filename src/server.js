@@ -45,8 +45,10 @@ function scheduleSetupRestart() {
   if (process.env.RESTART_ON_SETUP === '1') setTimeout(() => process.exit(42), 800);
 }
 const traffic = createTraffic({ dataDir: DATA_DIR, caps: {
-  dailyBytes: Number(process.env.TRAFFIC_LINE_DAILY_GB || 20) * 1e9,
+  // 旧金山线本机日上限 5GB（2026-12-22 用户定，不压怕同账号主控实例被删）
+  dailyBytes: Number(process.env.TRAFFIC_LINE_DAILY_GB || (process.env.WORKER_ID === 'uk-test' ? 5 : 20)) * 1e9,
   monthlyBytes: Number(process.env.TRAFFIC_LINE_MONTHLY_GB || 300) * 1e9,
+  lineDailyBytes: { 'uk-test': 5e9 },
 } });
 traffic.sample();
 setInterval(() => traffic.sample(), 120000).unref?.(); // 主控低频：流量采样2分钟（record落盘节流不变，计数不丢）
@@ -993,6 +995,7 @@ const offline = require('./offline')({
   getLineProxy, workerId: WORKER_ID, workerMode: WORKER_MODE, standby: STANDBY,
   getDownloadWorkerRoute: () => cfg.downloadWorkerRoute || 'auto',
   recordTraffic: (route, rx, tx) => traffic.record(route, rx, tx),
+  getTrafficTodayTotal: () => traffic.sample().today.total,
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -1691,7 +1694,7 @@ async function panelHome(req, res) {
     <select id="dlLine"><optgroup label="自带线路"><option value="local"${downloadLine() ? '' : ' selected'}>华盛顿（本机直连 · 美国）</option>${BUILTIN_LINES.filter(l => l.host).map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}）</option>`).join('')}</optgroup>${customLines().length ? `<optgroup label="外部线路">${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</optgroup>` : ''}</select>
     <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链从这条线路出口取源、视频解析先走这条' : '华盛顿本机直连'}。切换只影响之后新开始/重试的任务，正在下的不断。</small></p>
     <label><small>下载机器（自动分流：磁力/ed2k/torrent 优先旧金山线1条+🎬影视VPS线3条（离线回IDX），http走IDX三线共9条 + cf-http线2条（只接http直链）；新加坡/华盛顿测试线仍只测速。idx路线-fr 法国旗只是标记区分，出口地区未实测。全套协议边下边转存，通知仍主控统一发）</small></label>
-    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（磁力优先旧金山+影视VPS+IDX三线+美国VPS+cf-http）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option><option value="idx-tw"${cfg.downloadWorkerRoute==='idx-tw'?' selected':''}>idx路线-tw</option><option value="idx-fr"${cfg.downloadWorkerRoute==='idx-fr'?' selected':''}>idx路线-fr</option><option value="cf-http"${cfg.downloadWorkerRoute==='cf-http'?' selected':''}>cf-http线（只http直链）</option><option value="vps-film"${cfg.downloadWorkerRoute==='vps-film'?' selected':''}>🎬 影视VPS线（只磁力/ed2k/torrent）</option><option value="uk-test"${cfg.downloadWorkerRoute==='uk-test'?' selected':''}>旧金山线（只磁力/ed2k/torrent）</option></select>
+    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（磁力优先旧金山+影视VPS+IDX三线+美国VPS+cf-http）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option><option value="idx-tw"${cfg.downloadWorkerRoute==='idx-tw'?' selected':''}>idx路线-tw</option><option value="idx-fr"${cfg.downloadWorkerRoute==='idx-fr'?' selected':''}>idx路线-fr</option><option value="cf-http"${cfg.downloadWorkerRoute==='cf-http'?' selected':''}>cf-http线（只http直链）</option><option value="vps-film"${cfg.downloadWorkerRoute==='vps-film'?' selected':''}>🎬 影视VPS线（只磁力/ed2k/torrent）</option><option value="uk-test"${cfg.downloadWorkerRoute==='uk-test'?' selected':''}>旧金山线（只磁力/ed2k/torrent，日流量5GB封顶）</option></select>
     <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡已删，自动分流三线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='idx-tw'?'idx路线-tw':cfg.downloadWorkerRoute==='idx-fr'?'idx路线-fr':cfg.downloadWorkerRoute==='cf-http'?'cf-http线':cfg.downloadWorkerRoute==='vps-film'?'🎬 影视VPS线':cfg.downloadWorkerRoute==='uk-test'?'旧金山线':cfg.downloadWorkerRoute==='idx'?'IDX试用线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="4" placeholder="把地址粘贴到这里，可一次粘多个（无数量上限，换行或空格分隔，全部入队）：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>

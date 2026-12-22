@@ -72,6 +72,10 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
   const CAPS = {
     dailyBytes: Number(caps?.dailyBytes) > 0 ? Number(caps.dailyBytes) : 20e9,
     monthlyBytes: Number(caps?.monthlyBytes) > 0 ? Number(caps.monthlyBytes) : 300e9,
+    // 单线日上限覆盖（如旧金山线 5GB，2026-12-22 用户定，防大流量连累主控实例）
+    lineDailyBytes: (caps && caps.lineDailyBytes && typeof caps.lineDailyBytes === 'object')
+      ? Object.fromEntries(Object.entries(caps.lineDailyBytes)
+          .filter(([, v]) => Number(v) > 0).map(([k, v]) => [k, Number(v)])) : {},
   };
   const file = path.join(dataDir || '/data', 'traffic.json');
   const read = readNetDev || (() => parseNetDev(fs.readFileSync('/proc/net/dev', 'utf8')));
@@ -195,11 +199,12 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
       x.monthRx = l.rx; x.monthTx = l.tx; x.monthTotal = l.total; byId.set(l.id, x);
     }
     const lineStatus = [...byId.values()].map(x => {
-      const dailyPct = Math.round(x.todayTotal / CAPS.dailyBytes * 1000) / 10;
+      const dailyCapBytes = CAPS.lineDailyBytes[x.id] || CAPS.dailyBytes;
+      const dailyPct = Math.round(x.todayTotal / dailyCapBytes * 1000) / 10;
       const monthlyPct = Math.round(x.monthTotal / CAPS.monthlyBytes * 1000) / 10;
       const level = (dailyPct >= 100 || monthlyPct >= 100) ? 'over'
         : (dailyPct >= 80 || monthlyPct >= 80) ? 'warn' : 'ok';
-      return { ...x, dailyPct, monthlyPct, level };
+      return { ...x, dailyCapBytes, dailyPct, monthlyPct, level };
     }).sort((a, b) => Math.max(b.dailyPct, b.monthlyPct) - Math.max(a.dailyPct, a.monthlyPct));
     return {
       since: state.since, persistedAt, persistError,
