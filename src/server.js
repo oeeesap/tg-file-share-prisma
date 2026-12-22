@@ -1693,25 +1693,39 @@ async function panelHome(req, res) {
       try{const r=await fetch('/api/download-line',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:dlLine.value})});
       const j=await r.json().catch(()=>({}));o.textContent=j.ok?('✅ 下载线路已切换：'+j.name+'（直链/视频解析生效，磁力/电驴仍本机直连）'):('❌ '+(j.error||'保存失败'));}
       catch(e){o.textContent='❌ '+e.message}};
-    f.onsubmit=async e=>{e.preventDefault();const file=f.file.files[0];if(!file)return;
+    f.onsubmit=async e=>{e.preventDefault();const file=f.querySelector('input[type=file]').files[0];
+    const btn=f.querySelector('button');
+    if(!file){out.textContent='❌ 先选文件再点上传';return;}
+    if(btn.disabled)return;
+    btn.disabled=true;const btnTxt=btn.textContent;btn.textContent='上传中…别关页面';
+    out.textContent='⏳ 开始上传 '+file.name+'（'+(file.size/1048576).toFixed(1)+'MB），第一片发送中…';
+    out.scrollIntoView({block:'center',behavior:'smooth'});
     const chunks=[];let done=0;
-    const up=async(start,end,idx,total)=>{ // 遇 413 自动对半切小再传，网关上限再低也能过
-      const fd=new FormData();fd.append('chunk',file.slice(start,end),file.name); // 原文件名，不在 mp4 后面加 .part
-      fd.append('partIndex',idx);fd.append('partTotal',total);
-      let lastErr='';for(let a=0;a<3;a++){try{const r=await fetch('/api/upload-chunk',{method:'POST',body:fd});
-        if(r.status===413&&end-start>262144){const mid=start+Math.floor((end-start)/2);await up(start,mid,idx,total);await up(mid,end,idx,total);return;}
-        const j=await r.json().catch(()=>null);if(j&&j.ok){chunks.push(j.chunk);done+=end-start;out.textContent='上传中… '+Math.round(done/file.size*100)+'%（'+chunks.length+' 片）';return;}
-        lastErr=(j&&j.error)||('服务器返回 '+r.status);}catch(e){lastErr=e.message}
-        out.textContent='重试 '+(a+1)+'/3…';await new Promise(r=>setTimeout(r,1500));}
+    const postChunk=fd=>new Promise((resolve,reject)=>{const x=new XMLHttpRequest();
+      x.open('POST','/api/upload-chunk');x.timeout=180000;
+      x.upload.onprogress=ev=>{if(ev.lengthComputable)out.textContent='⏳ 上传中… '+Math.min(99,Math.round((done+ev.loaded)/file.size*100))+'%（'+chunks.length+' 片已转存电报）';};
+      x.onload=()=>{let j=null;try{j=JSON.parse(x.responseText)}catch{}resolve({status:x.status,j});};
+      x.onerror=()=>reject(new Error('网络中断'));x.ontimeout=()=>reject(new Error('等太久没回应'));x.send(fd);});
+    const up=async(start,end,idx,total)=>{
+      let lastErr='';for(let a=0;a<3;a++){try{
+        const fd=new FormData();fd.append('chunk',file.slice(start,end),file.name);
+        fd.append('partIndex',idx);fd.append('partTotal',total);
+        const {status,j}=await postChunk(fd);
+        if(status===413&&end-start>262144){const mid=start+Math.floor((end-start)/2);await up(start,mid,idx,total);await up(mid,end,idx,total);return;}
+        if(j&&j.ok){chunks.push(j.chunk);done+=end-start;out.textContent='⏳ 上传中… '+Math.round(done/file.size*100)+'%（'+chunks.length+' 片已转存电报）';return;}
+        lastErr=(j&&j.error)||('服务器返回 '+status);}catch(e){lastErr=e.message}
+        out.textContent='⚠️ 第 '+(idx+1)+' 片没成（'+lastErr+'），重试 '+(a+1)+'/3…';await new Promise(r=>setTimeout(r,1500));}
       throw new Error('分片上传失败：'+lastErr+'（检查网络后重试）');};
     try{const total=Math.max(1,Math.ceil(file.size/CHUNK));
       for(let i=0;i<total;i++)await up(i*CHUNK,Math.min(file.size,(i+1)*CHUNK),i,total);
-      out.textContent='合并记录中…';
+      out.textContent='⏳ 分片全到，合并记录中…';
       const r=await fetch('/api/upload-complete',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({fileName:file.name,mimeType:file.type||null,sizeBytes:file.size,chunks})});
       const j=await r.json().catch(()=>({}));if(!j.url)throw new Error(j.error||'生成链接失败');
       out.innerHTML='✅ 下载地址：<a href="'+j.downloadUrl+'">'+j.downloadUrl+'</a><br>🔗 分享页：<a href="'+j.url+'">'+j.url+'</a>';
-    }catch(err){out.textContent='❌ '+err.message}};
+      loadRecent();
+    }catch(err){out.textContent='❌ '+err.message}
+    finally{btn.disabled=false;btn.textContent=btnTxt;}};
     // 折叠区：默认收起只显示条数不占地方，点标题展开/收起，状态记 localStorage
     const initFold=(key,headId,bodyId)=>{const head=$(headId),body=$(bodyId);if(!head||!body)return;
       const apply=open=>{head.classList.toggle('open',open);body.classList.toggle('open',open);};
