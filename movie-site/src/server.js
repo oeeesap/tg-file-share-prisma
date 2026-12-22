@@ -1,8 +1,8 @@
 'use strict';
 /* 个人影视站（独立部署版）
- * 分工：本服务只做门面——读 Prisma 账本出海报墙、Video.js 播放页、自己密码锁。
+ * 分工：本服务只做门面——读账本（Aiven Postgres）出海报墙、Video.js 播放页、自己密码锁。
  * 文件本体在电报频道分片，拼装播放仍由华盛顿源站 /p/ 完成（或配置的外部线路域名 /p/）。
- * 华盛顿源站被噶时：本服务海报墙/片库仍在（账本在 Prisma），但点播会失败，
+ * 华盛顿源站被噶时：本服务海报墙/片库仍在（账本在 Aiven），但点播会失败，
  * 直到把拼装程序在另一台拉起来——完整接管是第二步，见 README。
  * 环境变量见 README / .env.example，真实值绝不写进代码或仓库。 */
 const http = require('http');
@@ -28,7 +28,7 @@ const SITE_PASSWORD = cfg('SITE_PASSWORD');
 const SESSION_SECRET = cfg('SESSION_SECRET') || SITE_PASSWORD;
 // 连接串容错：去引号/空白，只截取 postgres:// 开头到空白或中文标点为止（防粘贴带尾巴）
 const DATABASE_URL = (() => { const raw = cfg('DATABASE_URL').trim().replace(/^["']|["']$/g, ''); const m = raw.match(/postgres(?:ql)?:\/\/[^\s"'，。；、）】]+/); return m ? m[0] : raw.replace(/\s+/g, ''); })();
-const DB_HOST_KIND = /@db\.prisma\.io[:/]/.test(DATABASE_URL) ? 'prisma-direct' : (DATABASE_URL ? 'other-host' : 'empty');
+const DB_HOST_KIND = /aivencloud\.com[:/]/.test(DATABASE_URL) ? 'aiven' : /supabase\.(co|com)[:/]/.test(DATABASE_URL) ? 'supabase' : /@db\.prisma\.io[:/]/.test(DATABASE_URL) ? 'prisma-direct' : (DATABASE_URL ? 'other-host' : 'empty');
 const SOURCE_BASE = (cfg('SOURCE_BASE')).replace(/\/+$/, '');
 const DATA_DIR = DATA_DIR0;
 const DEMO_DATA = process.env.DEMO_DATA === '1'; // 仅本地验证用假数据，线上绝不开
@@ -147,13 +147,31 @@ function fmtSize(n) {
   return Math.ceil(n / 1024) + ' KB';
 }
 
-// ---------- 数据：Prisma 账本（Postgres 直连，只读） ----------
+// ---------- 数据：账本（Postgres 直连，只读；现 Aiven） ----------
+// db-ssl-helper:start
+function dbPoolConfig(url) {
+  // Aiven 证书链自签：必须 ssl + rejectUnauthorized:false。
+  // 连接串里的 sslmode 会被 pg 解析并覆盖 ssl 选项（require 按验全链处理），
+  // 所以剥掉 sslmode/sslcert/sslkey/sslrootcert，统一由这里决定。
+  let needSsl = /aivencloud\.com|db\.prisma\.io|supabase\.(co|com)/i.test(url);
+  let connectionString = url;
+  try {
+    const u = new URL(url);
+    const mode = (u.searchParams.get('sslmode') || '').toLowerCase();
+    if (mode && mode !== 'disable') needSsl = true;
+    if (mode === 'disable' && !/aivencloud\.com/i.test(u.hostname)) needSsl = false;
+    for (const k of ['sslmode', 'sslcert', 'sslkey', 'sslrootcert']) u.searchParams.delete(k);
+    connectionString = u.toString();
+  } catch { if (/sslmode=(?!disable)/i.test(url)) needSsl = true; }
+  return { connectionString, ssl: needSsl ? { rejectUnauthorized: false } : undefined };
+}
+// db-ssl-helper:end
 let pool = null;
 function getPool() {
   if (!DATABASE_URL) return null;
   if (!pool) {
     const { Pool } = require('pg');
-    pool = new Pool({ connectionString: DATABASE_URL, max: 3, ssl: /sslmode=require|db\.prisma\.io/.test(DATABASE_URL) ? { rejectUnauthorized: false } : undefined, connectionTimeoutMillis: 15000 });
+    pool = new Pool({ ...dbPoolConfig(DATABASE_URL), max: 3, connectionTimeoutMillis: 15000 });
     pool.on('error', () => {});
   }
   return pool;
@@ -170,7 +188,7 @@ function dbErrKind(e) {
   if (/prisma\+postgres|Accelerate/i.test(DATABASE_URL)) return 'accelerate-string';
   if (/password authentication|authentication failed/i.test(m)) return 'auth-failed';
   if (/does not exist|relation .*FileShare/i.test(m)) return 'table-missing';
-  if (/SSL|ssl/i.test(m)) return 'ssl';
+  if (/SSL|ssl|certificate|self-signed/i.test(m)) return 'ssl';
   if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(m)) return 'dns';
   if (/timeout|ETIMEDOUT/i.test(m)) return 'timeout';
   if (/ECONNREFUSED/i.test(m)) return 'refused';
@@ -179,7 +197,7 @@ function dbErrKind(e) {
 }
 async function listRows() {
   if (DEMO_DATA) return { rows: DEMO_ITEMS, err: '演示数据（DEMO_DATA=1，仅本地验证）' };
-  if (!DATABASE_URL) return { rows: [], err: '还没配置 DATABASE_URL，片库读不到账本。部署时在环境变量里填 Prisma 直连串。' };
+  if (!DATABASE_URL) return { rows: [], err: '还没配置 DATABASE_URL，片库读不到账本。在 /setup 里填账本连接串（Aiven 的 postgres://…aivencloud.com…）。' };
   if (cache.rows && Date.now() - cache.at < 300000) return cache; // 5分钟缓存，即时触发会失效；防页面刷新反复拉500行
   try {
     const { rows } = await getPool().query(
@@ -189,7 +207,7 @@ async function listRows() {
   } catch (e) {
     dbDiag = { rows: null, errKind: dbErrKind(e), at: Date.now() };
     console.log('ledger query failed kind=' + dbDiag.errKind);
-    cache = { at: Date.now(), rows: cache.rows || [], err: '账本连接失败（' + dbDiag.errKind + '）：请核对 /setup 的 DATABASE_URL 是 Prisma 直连串 postgres://…@db.prisma.io:5432/…?sslmode=require，不要 prisma+postgres:// 开头那条。' };
+    cache = { at: Date.now(), rows: cache.rows || [], err: '账本连接失败（' + dbDiag.errKind + '）：请核对 /setup 的 DATABASE_URL 是账本直连串（现 Aiven：postgres://…aivencloud.com…），不要 prisma+postgres:// 开头那条。' };
   }
   return cache;
 }
@@ -307,7 +325,7 @@ if(r.ok&&j.ok)location.href=j.next||'/';else out.textContent=j.error||'密码不
 // ---------- 海报分片：TMDB 海报/背景转存电报频道（像文件分片一样持久备份） ----------
 // 本地 tmdb-images 是热缓存（首屏快）；分片是持久备份防卷丢失。影视站不存机器人 token：
 // 经源站 /api/poster-store 代转存（x-refresh-key 校验），源站发主频道+镜像备份频道；
-// file_id 等位置记 Prisma 账本新表 MoviePosterShard（卷丢了映射还在），
+// file_id 等位置记账本表 MoviePosterShard（卷丢了映射还在），
 // 本地缓存 miss 时经源站 /api/poster-file 取回并回填热缓存。异步队列单并发+间隔，
 // 失败不影响显示（本地缓存/TMDB 直下照常），不拖首屏。
 const posterShards = new Map(); // key(size+tmdbPath) -> {fileId,chatId,messageId,backup,size}
@@ -1393,7 +1411,7 @@ label{display:block;margin:14px 0 6px;font-size:14px;color:#bcd4ff}input,textare
 button{margin-top:20px;width:100%;padding:13px;border:0;border-radius:10px;background:#2f7bff;color:#fff;font-size:16px}.err{color:#ffb3b3;min-height:20px}</style></head>
 <body><div class="card"><h2>🎬 影视站设置</h2><p>填一次存持久卷，保存后自动重启生效。</p>
 <label>站点密码 ${has('SITE_PASSWORD')}</label><input id="SITE_PASSWORD" type="password" autocomplete="new-password">
-<label>Prisma DATABASE_URL 直连串 ${has('DATABASE_URL')}</label><textarea id="DATABASE_URL" rows="3"></textarea>
+<label>账本 DATABASE_URL 直连串（Aiven） ${has('DATABASE_URL')}</label><textarea id="DATABASE_URL" rows="3"></textarea>
 <label>源站地址 SOURCE_BASE ${has('SOURCE_BASE')}</label><input id="SOURCE_BASE" placeholder="https://你的源站域名">
 <label>TMDB API Key (v3 auth) ${has('TMDB_API_KEY')}</label><input id="TMDB_API_KEY" type="password">
 <label>即时触发密钥 REFRESH_KEY（与源站 /setup 里的一致） ${has('REFRESH_KEY')}</label><input id="REFRESH_KEY" type="password">
