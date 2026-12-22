@@ -375,26 +375,28 @@ const CHUNK_BYTES = CHUNK_MB * 1024 * 1024;
 // 注意：Prisma Console 默认展示的 prisma+postgres://accelerate… 是 Accelerate 连接串，
 // 普通 PrismaClient 用不了（初始化直接抛错），且不能建表。本项目必须用直连串：
 // postgres://用户:密码@db.prisma.io:5432/postgres?sslmode=require
+// Aiven Free max_connections=20，而主控/三线/影视磁力线/影视站/新面板会同时连同一账本。
+// 每实例硬上限 2（显式填 1 的保留 1，填 3+ 的压回 2）；面板主控 pool_timeout 更长，
+// 连接紧张时优先等到连接而不是先失败。直连 Aiven 也必须限，Prisma 默认池会把 20 个槽吃满。
+const DB_POOL_LIMIT = Math.max(1, Math.min(2, Number(process.env.DB_POOL_LIMIT) || 2));
 function normalizeDatabaseUrl(raw) {
   let u = String(raw || '').trim();
   u = u.replace(/^(DATABASE_URL|DIRECT_URL)\s*=\s*/i, '').trim();
   if ((u.startsWith('"') && u.endsWith('"')) || (u.startsWith("'") && u.endsWith("'"))) u = u.slice(1, -1).trim();
   // Supabase 连接池：6543 transaction 池必须 pgbouncer=true 禁预处理语句，
-  // 否则 Prisma 报 42P05 prepared statement "s0" already exists（2026-12-21 新主控实测）；
-  // pooler 主机（5432 session 池）限连接数，防多线占满 pool_size 报 EMAXCONNSESSION。
-  // 已显式填的参数不覆盖。
+  // 否则 Prisma 报 42P05 prepared statement "s0" already exists（2026-12-21 新主控实测）。
   try {
     const url = new URL(u);
+    if (!/^postgres(ql)?:$/i.test(url.protocol)) return u;
     const host = url.hostname.toLowerCase();
     const isPooler = host.includes('pooler.supabase.com') || host.includes('.pooler.') || url.port === '6543';
-    if (isPooler) {
-      if (url.port === '6543') {
-        if (!url.searchParams.has('pgbouncer')) url.searchParams.set('pgbouncer', 'true');
-        if (!url.searchParams.has('pool_timeout')) url.searchParams.set('pool_timeout', '20');
-      }
-      if (!url.searchParams.has('connection_limit')) url.searchParams.set('connection_limit', '3');
-      u = url.toString();
-    }
+    if (isPooler && url.port === '6543' && !url.searchParams.has('pgbouncer'))
+      url.searchParams.set('pgbouncer', 'true');
+    const asked = Number(url.searchParams.get('connection_limit'));
+    url.searchParams.set('connection_limit', String(asked > 0 ? Math.min(DB_POOL_LIMIT, asked) : DB_POOL_LIMIT));
+    if (!url.searchParams.has('pool_timeout'))
+      url.searchParams.set('pool_timeout', WORKER_ID === 'panel' || !WORKER_MODE ? '30' : '15');
+    u = url.toString();
   } catch {}
   return u;
 }
@@ -2904,7 +2906,7 @@ app.get('/health', async (req, res) => {
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     traffic: traffic.sample(),
-    dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''),
+    dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''), dbPoolLimit: DB_POOL_LIMIT, configSync: configSyncState,
     ledgerPromote: { available: true, allowAivenProduction: aivenProductionAllowed(), hasRollback: !!cfg.prevDatabaseUrlEnc },
     shadowLedger: shadowLedger.health(),
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
@@ -3370,8 +3372,8 @@ async function productionCounts() {
 }
 function aivenProductionUrl(raw) {
   const u = new URL(normalizeDatabaseUrl(raw));
-  if (!u.searchParams.has('connection_limit')) u.searchParams.set('connection_limit', '3');
-  if (!u.searchParams.has('pool_timeout')) u.searchParams.set('pool_timeout', '20');
+  u.searchParams.set('connection_limit', String(DB_POOL_LIMIT));
+  if (!u.searchParams.has('pool_timeout')) u.searchParams.set('pool_timeout', '30');
   if (!u.searchParams.has('sslmode')) u.searchParams.set('sslmode', 'require');
   return u.toString();
 }
@@ -3882,21 +3884,37 @@ async function ensureTables() {
   }
 }
 
-// 配置备份进 Prisma：实例没挂卷、config.json 丢了时，重填 DATABASE_URL 即可恢复机器人配置
+// 配置备份进 Prisma：实例没挂卷、config.json 丢了时，重填 DATABASE_URL 即可恢复机器人配置。
+// 新面板先填了机器人、频道还没恢复时，绝不能把账本里已有的频道配置覆盖成空；
+// 当前为空的频道/会话字段一律保留账本旧值（用户明确改频道时当前非空，正常覆盖）。
+function mergeSavedConfigForBackup(current, saved) {
+  const out = { ...(current || {}) };
+  for (const k of ['storageChatId','storageChatTitle','storageChatType','backupChatId','backupChatTitle','backupChatType',
+    'addressChatId','addressChatTitle','addressChatType','ownerChatId','botToken2','bot2Username','bot2OwnerChatId','webhookSecret2'])
+    if (!out[k] && saved?.[k]) out[k] = saved[k];
+  if ((!Array.isArray(out.customLines) || !out.customLines.length) && Array.isArray(saved?.customLines))
+    out.customLines = saved.customLines;
+  return out;
+}
 async function backupConfigToDb() {
   if (PASSIVE || !prisma || !BOT_TOKEN) return; // 第二线/待命不写配置备份，防覆盖华盛顿
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
-  const backup = JSON.stringify({ botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
+  const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'").catch(() => []);
+  let saved = null; try { saved = rows?.[0]?.value ? JSON.parse(rows[0].value) : null; } catch {}
+  const current = { botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
     backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
     addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
     webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
     botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
-    deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '' });
+    deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '' };
+  const backup = JSON.stringify(mergeSavedConfigForBackup(current, saved));
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
 }
+let configSyncState = { ok: false, attempts: 0, lastError: null, restoredChannels: false };
 async function syncConfigWithDb() {
   if (!prisma) return;
+  configSyncState.attempts++;
   try {
     await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
     if (BOT_TOKEN) {
@@ -3980,7 +3998,19 @@ async function syncConfigWithDb() {
         console.log('已从 Prisma 恢复机器人配置');
       }
     }
-  } catch (e) { console.error('配置同步 Prisma 失败:', e.message); }
+    configSyncState.ok = true; configSyncState.lastError = null;
+    configSyncState.restoredChannels = !!(STORAGE_CHAT_ID && BACKUP_CHAT_ID);
+  } catch (e) {
+    configSyncState.ok = false;
+    configSyncState.lastError = sanitizeDbError(e.message, process.env.DATABASE_URL);
+    console.error('配置同步 Prisma 失败:', e.message);
+    // 连接满/账本短暂不可用时启动恢复会失败；频道没恢复就低频重试，
+    // 等各实例连接池降下来后自动补齐，不用用户手填频道 ID。
+    if (!STORAGE_CHAT_ID || !BACKUP_CHAT_ID) {
+      const t = setTimeout(() => syncConfigWithDb().catch(() => {}), 60000);
+      if (t.unref) t.unref();
+    }
+  }
 }
 
 if (require.main === module) {
@@ -4015,4 +4045,4 @@ if (require.main === module) {
       if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
     });
 }
-module.exports = { app, webhookTargetHost, webhookHostAllowed, maybeHealWebhooks, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
+module.exports = { app, normalizeDatabaseUrl, DB_POOL_LIMIT, mergeSavedConfigForBackup, webhookTargetHost, webhookHostAllowed, maybeHealWebhooks, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };

@@ -171,7 +171,7 @@ function getPool() {
   if (!DATABASE_URL) return null;
   if (!pool) {
     const { Pool } = require('pg');
-    pool = new Pool({ ...dbPoolConfig(DATABASE_URL), max: 3, connectionTimeoutMillis: 15000 });
+    pool = new Pool({ ...dbPoolConfig(DATABASE_URL), max: 2, connectionTimeoutMillis: 15000 });
     pool.on('error', () => {});
   }
   return pool;

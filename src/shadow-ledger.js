@@ -1,13 +1,13 @@
 'use strict';
 /** Aiven 影子账本：只导入/只读回放，不切生产、不写生产。
  * 连接串由管理员在 /setup 填，AES-256-GCM(scrypt(管理密码)) 加密存持久卷 cfg，
- * 不回显、不进日志/GitHub。连接池固定 3；未来三线+影视总预算 <=12。 */
+ * 不回显、不进日志/GitHub。连接池固定 2；Aiven max_connections=20，多实例共用。 */
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const ledgerBackup = require('./backup');
 
-const POOL_LIMIT = 3;
+const POOL_LIMIT = 2;
 const TABLES = ledgerBackup.TABLES;
 const PK = { FileShare: 'id', offline_tasks: 'id', file_variants: 'id', tv_channels: 'id', tv_meta: 'key', dedupe_log: 'id', dedupe_counter: 'id' };
 const q = n => '"' + String(n).replace(/"/g, '""') + '"';
@@ -45,7 +45,7 @@ function countsDiff(shadowCounts, productionCounts) {
 }
 function withPoolLimit(raw, limit = POOL_LIMIT) {
   const u = new URL(normalizeUrl(raw));
-  u.searchParams.set('connection_limit', String(Math.max(1, Math.min(3, Number(limit) || POOL_LIMIT))));
+  u.searchParams.set('connection_limit', String(Math.max(1, Math.min(2, Number(limit) || POOL_LIMIT))));
   u.searchParams.set('pool_timeout', '10');
   if (!u.searchParams.get('sslmode')) u.searchParams.set('sslmode', 'require');
   return u.toString();
@@ -341,7 +341,7 @@ function createShadowLedger(deps) {
   }
   function health() {
     return { configured: state.configured, sameAsProduction: state.sameAsProduction, state: state.state, poolLimit: state.poolLimit,
-      poolBudget: 'was3+sin3+vps3+movie2<=12', startedAt: state.startedAt,
+      poolBudget: 'each<=2,aiven-max20', startedAt: state.startedAt,
       lastSyncAt: state.lastSyncAt, lastCheckAt: state.lastCheckAt, lastOkAt: state.lastOkAt,
       checks: state.checks, failures: state.failures, lastLatencyMs: state.lastLatencyMs,
       p95LatencyMs: state.p95LatencyMs, counts: state.counts,
