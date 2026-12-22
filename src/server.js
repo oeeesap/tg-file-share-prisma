@@ -4006,7 +4006,7 @@ async function syncConfigWithDb() {
     console.error('配置同步 Prisma 失败:', e.message);
     // 连接满/账本短暂不可用时启动恢复会失败；频道没恢复就低频重试，
     // 等各实例连接池降下来后自动补齐，不用用户手填频道 ID。
-    if (!STORAGE_CHAT_ID || !BACKUP_CHAT_ID) {
+    if (configSyncState.attempts < 30) {
       const t = setTimeout(() => syncConfigWithDb().catch(() => {}), 60000);
       if (t.unref) t.unref();
     }
