@@ -95,7 +95,7 @@ function makeOffline(opts = {}) {
   assert.ok(srv.includes("'vps-film'"), '路由校验认 vps-film');
   assert.ok(offSrc.includes("'vps-film'") && offSrc.includes('影视VPS线'), 'offline 认 vps-film');
   assert.ok(offSrc.includes("'cf-http','vps-film'"), '掉线接管含 vps-film');
-  assert.ok(offSrc.includes("id: VPS_FILM, name: '影视VPS线'"), '流量桶 vps-film');
+  assert.ok(offSrc.includes('id: WORKER_ID, name: WORKER_NAMES[WORKER_ID]'), '流量桶 vps-film/uk-test');
   assert.ok(sh.includes('WORKER_ID=vps-film') && sh.includes('8083')
     && sh.includes('ALLOW_AIVEN_PRODUCTION=1') && sh.includes('systemctl'), '部署脚本 8083/systemd/Aiven');
   console.log('vps-film-line-test PASS');

@@ -29,7 +29,7 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
   const fr = makeOffline({ workerId: 'idx-fr' });
   assert.strictEqual(fr._test.MAX_CONCURRENT, 3, 'idx-fr cap3');
   assert.deepStrictEqual(fr.health().autoWorkers, ['idx', 'idx-tw', 'idx-fr', 'vps-us']);
-  assert.strictEqual(fr.health().totalCap, 11, '自动线 cap 共11（含vps-us2）');
+  assert.strictEqual(fr.health().totalCap, 17, '自动线 cap 共17（旧金山1+影视3+IDX9+美国2+cf2）');
   assert.strictEqual(fr.health().workerCaps['idx-fr'], 3);
 
   // 自动分流：12 个分到三线含 idx-fr，绝不分 sin/was/vps-us（注入里混入也过滤）
@@ -81,8 +81,8 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
   assert.ok(offSrc.includes("'idx-fr': 3"), 'idx-fr cap3 接线');
   assert.ok(offSrc.includes("AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr', 'vps-us']"), '自动候选含 idx-fr+vps-us、不含已删 sin');
   assert.ok(srv.includes('workerbadge sin') && srv.includes('新加坡线下'), 'sin 历史徽章保留');
-  assert.ok(!srv.includes('value="sin"'), '手动下拉不再选 sin');
-  assert.ok(offSrc.includes("IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http','vps-film')"), 'idx-fr 掉线换线接管');
+  assert.ok(!srv.slice(srv.indexOf('id="dlWorker"'), srv.indexOf('id="dlWorkerOut"')).includes('value="sin"'), '下载机器下拉不再选 sin（测试路线 sin 除外）');
+  assert.ok(offSrc.includes("IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http','vps-film','uk-test')"), 'idx-fr 掉线换线接管');
   assert.ok(srv.includes('value="idx-fr"') && srv.includes('idx路线-fr'), 'selector idx路线-fr');
   assert.ok(srv.includes('flagcdn.com/w40/fr.png') && srv.includes('workerbadge idxfr'), '法国旗图片徽章');
   assert.ok(srv.includes("'idx-fr'"), '任务接口/路由认 idx-fr');

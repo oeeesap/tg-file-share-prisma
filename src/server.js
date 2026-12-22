@@ -1690,9 +1690,9 @@ async function panelHome(req, res) {
     <label><small>下载线路（五条自带 + 外部线路都可切换；只对 http/https 直链和视频网站解析生效，磁力/种子/电驴是 P2P 直连本机找源，选线路也不生效）</small></label>
     <select id="dlLine"><optgroup label="自带线路"><option value="local"${downloadLine() ? '' : ' selected'}>华盛顿（本机直连 · 美国）</option>${BUILTIN_LINES.filter(l => l.host).map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}）</option>`).join('')}</optgroup>${customLines().length ? `<optgroup label="外部线路">${customLines().map(l => `<option value="${esc(l.id)}"${downloadLine() && downloadLine().id === l.id ? ' selected' : ''}>${esc(l.name)}（${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}）</option>`).join('')}</optgroup>` : ''}</select>
     <p><small id="dlLineOut">当前下载线路：${downloadLine() ? esc(downloadLine().name) + '，直链从这条线路出口取源、视频解析先走这条' : '华盛顿本机直连'}。切换只影响之后新开始/重试的任务，正在下的不断。</small></p>
-    <label><small>下载机器（自动分流：磁力/ed2k/torrent 优先🎬影视VPS线3条（离线回IDX），http走IDX三线共9条 + cf-http线2条（只接http直链）；新加坡实例已删、华盛顿原线已删、美国VPS停用，只保留历史徽章。idx路线-fr 法国旗只是标记区分，出口地区未实测。全套协议边下边转存，通知仍主控统一发）</small></label>
-    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（磁力优先影视VPS+IDX三线+美国VPS+cf-http）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option><option value="idx-tw"${cfg.downloadWorkerRoute==='idx-tw'?' selected':''}>idx路线-tw</option><option value="idx-fr"${cfg.downloadWorkerRoute==='idx-fr'?' selected':''}>idx路线-fr</option><option value="cf-http"${cfg.downloadWorkerRoute==='cf-http'?' selected':''}>cf-http线（只http直链）</option><option value="vps-film"${cfg.downloadWorkerRoute==='vps-film'?' selected':''}>🎬 影视VPS线（只磁力/ed2k/torrent）</option></select>
-    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡已删，自动分流三线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='idx-tw'?'idx路线-tw':cfg.downloadWorkerRoute==='idx-fr'?'idx路线-fr':cfg.downloadWorkerRoute==='cf-http'?'cf-http线':cfg.downloadWorkerRoute==='vps-film'?'🎬 影视VPS线':cfg.downloadWorkerRoute==='idx'?'IDX试用线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
+    <label><small>下载机器（自动分流：磁力/ed2k/torrent 优先旧金山线1条+🎬影视VPS线3条（离线回IDX），http走IDX三线共9条 + cf-http线2条（只接http直链）；新加坡/华盛顿测试线仍只测速。idx路线-fr 法国旗只是标记区分，出口地区未实测。全套协议边下边转存，通知仍主控统一发）</small></label>
+    <select id="dlWorker"><option value="auto"${(cfg.downloadWorkerRoute||'auto')==='auto'?' selected':''}>自动分流（磁力优先旧金山+影视VPS+IDX三线+美国VPS+cf-http）</option><option value="was"${cfg.downloadWorkerRoute==='was'?' selected':''}>华盛顿（原线）</option><option value="vps-us"${cfg.downloadWorkerRoute==='vps-us'?' selected':''}>美国VPS（第三线）</option><option value="idx"${cfg.downloadWorkerRoute==='idx'?' selected':''}>IDX（试用线）</option><option value="idx-tw"${cfg.downloadWorkerRoute==='idx-tw'?' selected':''}>idx路线-tw</option><option value="idx-fr"${cfg.downloadWorkerRoute==='idx-fr'?' selected':''}>idx路线-fr</option><option value="cf-http"${cfg.downloadWorkerRoute==='cf-http'?' selected':''}>cf-http线（只http直链）</option><option value="vps-film"${cfg.downloadWorkerRoute==='vps-film'?' selected':''}>🎬 影视VPS线（只磁力/ed2k/torrent）</option><option value="uk-test"${cfg.downloadWorkerRoute==='uk-test'?' selected':''}>旧金山线（只磁力/ed2k/torrent）</option></select>
+    <p><small id="dlWorkerOut">当前：${cfg.downloadWorkerRoute==='sin'?'新加坡已删，自动分流三线':cfg.downloadWorkerRoute==='vps-us'?'美国VPS第三线':cfg.downloadWorkerRoute==='idx-tw'?'idx路线-tw':cfg.downloadWorkerRoute==='idx-fr'?'idx路线-fr':cfg.downloadWorkerRoute==='cf-http'?'cf-http线':cfg.downloadWorkerRoute==='vps-film'?'🎬 影视VPS线':cfg.downloadWorkerRoute==='uk-test'?'旧金山线':cfg.downloadWorkerRoute==='idx'?'IDX试用线':cfg.downloadWorkerRoute==='was'?'华盛顿原线':'自动分流'}。切换只影响之后新任务。</small></p>
     <form id="of" onsubmit="return false"><textarea id="linkInput" name="link" rows="4" placeholder="把地址粘贴到这里，可一次粘多个（无数量上限，换行或空格分隔，全部入队）：ed2k 电驴 / magnet 磁力 / http 直链 / 视频网站播放页（YouTube/TikTok/Instagram/X/B站等全球站点，只公开无DRM）/ thunder 迅雷" required></textarea>
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
@@ -1703,7 +1703,7 @@ async function panelHome(req, res) {
     <button id="resumeAllBtn" type="button">▶️ 一键全部下载</button>
     <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停后自动入队</button>
     <span class="totalspeed" id="totalSpeed" title="全部下载中任务实时速度合计">⚡ 总速度 0 KB/s</span>
-    <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。自动分流三线同时下9个（IDX3/idx路线-tw3/idx路线-fr3），其余紫色排队。</small></div>
+    <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。自动分流同时下多条（旧金山1/影视VPS3/IDX三线9/美国VPS2/cf-http2），其余紫色排队。</small></div>
     <div class="dedupelog" id="odedupe">⏭️ 已剔除 … 条</div>
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
@@ -1765,7 +1765,7 @@ async function panelHome(req, res) {
     const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'XXX 出错',cancelled:'🚫 已取消',paused:'⏸️ 已暂停'};
     let recentRows=[],recentShowAll=false;
     function renderRecent(){const rows=recentRows;
-      const dwb=w=>w==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':w==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':w==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':w==='idx-fr'?'<span class="workerbadge idxfr"><img src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':w==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线下</span>':w==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线下</span>':w==='idx'?'<span class="workerbadge idx">IDX线下</span>':w==='was'?'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
+      const dwb=w=>w==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':w==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':w==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':w==='idx-fr'?'<span class="workerbadge idxfr"><img src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':w==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线下</span>':w==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线下</span>':w==='uk-test'?'<span class="workerbadge uksfo"><img src="https://flagcdn.com/w40/us.png" alt="">旧金山线下</span>':w==='idx'?'<span class="workerbadge idx">IDX线下</span>':w==='was'?'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
       const shown=recentShowAll?rows:rows.slice(0,30);
       $('recentList').innerHTML=(shown.map(x=>'<div class="row"><div>'+dwb(x.downloadWorker)+'<a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
         +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads
@@ -1807,7 +1807,7 @@ async function panelHome(req, res) {
       // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
-      const taskLineRank={was:0,sin:1,'vps-us':2,idx:3,'idx-tw':4,'idx-fr':5,'cf-http':6,'vps-film':7};
+      const taskLineRank={was:0,sin:1,'vps-us':2,idx:3,'idx-tw':4,'idx-fr':5,'cf-http':6,'vps-film':7,'uk-test':8};
       const qRank=t=>t.restartPhase==='restart-queued'?0:t.sourceProbePhase==='rotate-queued'?1:t.retryPhase==='priority-queued'?2:(t.queueDemoted||t.retryPhase==='normal-queued')?4:3;
       const qTime=t=>qRank(t)===4?(Number(t.demotedQueuedAt)||Number(t.retryQueuedAt)||Date.now()):Number(t.restartQueuedAt)||Number(t.sourceProbeQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
       const sortedTasks=[...j.tasks].sort((a,b)=>
@@ -1822,7 +1822,7 @@ async function panelHome(req, res) {
           .sort((a,b)=>qRank(a)-qRank(b)||qTime(a)-qTime(b)||String(a.id).localeCompare(String(b.id)))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
       // 总速度只由 1 秒轮询更新，任务列表刷新不覆盖，防两个快照打架跳数
-      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx-fr'?'idx路线-fr':w==='cf-http'?'cf-http线':w==='vps-film'?'影视VPS线':w==='idx'?'IDX线':'华盛顿线';
+      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx-fr'?'idx路线-fr':w==='cf-http'?'cf-http线':w==='vps-film'?'影视VPS线':w==='uk-test'?'旧金山线':w==='idx'?'IDX线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
       const stCls=['downloading','uploading','queued','paused','failed','cancelled','done'].includes(t.status)?t.status:'queued';
@@ -1865,7 +1865,7 @@ async function panelHome(req, res) {
         +(restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
           :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
       const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
-      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
+      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
       return '<div class="row task-'+stCls+'"><div style="flex:1;min-width:0">'+stBadge+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
       +(restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
         :restartActive?'⬇️ 重启优先恢复 · 断点续传中'
@@ -2114,8 +2114,8 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     error: t.error, shareCode: t.shareCode, mode: t.mode,
     worker: (() => { const w = ['downloading','uploading'].includes(t.status)
         ? (t.workerId || t.assignedWorker) : (t.assignedWorker || t.workerId);
-      return ['was','sin','vps-us','idx','idx-tw','idx-fr','cf-http','vps-film'].includes(w) ? w : 'was'; })(),
-    assignedWorker: ['was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
+      return ['was','sin','vps-us','idx','idx-tw','idx-fr','cf-http','vps-film','uk-test'].includes(w) ? w : 'was'; })(),
+    assignedWorker: ['was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film', 'uk-test'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
     createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
@@ -2975,11 +2975,11 @@ app.post('/api/cf-http/fail', async (req, res) => {
 app.post('/api/download-worker', (req, res) => {
   if (!isAuthed(req) || !isUnlockedReq(req)) return res.status(401).json({ error: '先登录' });
   const route = String(req.body?.route || 'auto');
-  if (!['auto', 'was', 'vps-us', 'idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
+  if (!['auto', 'was', 'vps-us', 'idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film', 'uk-test'].includes(route)) return res.status(400).json({ error: '下载机器不对' });
   cfg.downloadWorkerRoute = route;
   try { saveCfg(); } catch {}
   backupConfigToDb().catch(() => {});
-  res.json({ ok: true, route, name: route === 'vps-us' ? '美国VPS第三线' : route === 'idx-tw' ? 'idx路线-tw' : route === 'idx-fr' ? 'idx路线-fr' : route === 'cf-http' ? 'cf-http线' : route === 'vps-film' ? '🎬 影视VPS线' : route === 'idx' ? 'IDX试用线' : route === 'was' ? '华盛顿原线' : '自动分流' });
+  res.json({ ok: true, route, name: route === 'vps-us' ? '美国VPS第三线' : route === 'idx-tw' ? 'idx路线-tw' : route === 'idx-fr' ? 'idx路线-fr' : route === 'cf-http' ? 'cf-http线' : route === 'vps-film' ? '🎬 影视VPS线' : route === 'uk-test' ? '旧金山线' : route === 'idx' ? 'IDX试用线' : route === 'was' ? '华盛顿原线' : '自动分流' });
 });
 app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
@@ -3665,7 +3665,7 @@ app.post('/webhook2', async (req, res) => {
       const tasks = await offline.listTasks().catch(() => []);
       const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消', paused: '⏸️ 已暂停' };
       return void send2(tasks.length ? tasks.slice(0, 10).map(t =>
-        `${(t.workerId||t.assignedWorker)==='sin'?'新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'美国VPS第三线':(t.workerId||t.assignedWorker)==='idx-tw'?'idx路线-tw':(t.workerId||t.assignedWorker)==='idx-fr'?'idx路线-fr':(t.workerId||t.assignedWorker)==='cf-http'?'cf-http线':(t.workerId||t.assignedWorker)==='vps-film'?'🎬 影视VPS线':(t.workerId||t.assignedWorker)==='idx'?'IDX试用线':'华盛顿原线'} · ${t.name}\n${st[t.status] || t.status}${t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}`).join('\n\n')
+        `${(t.workerId||t.assignedWorker)==='sin'?'新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'美国VPS第三线':(t.workerId||t.assignedWorker)==='idx-tw'?'idx路线-tw':(t.workerId||t.assignedWorker)==='idx-fr'?'idx路线-fr':(t.workerId||t.assignedWorker)==='cf-http'?'cf-http线':(t.workerId||t.assignedWorker)==='vps-film'?'🎬 影视VPS线':(t.workerId||t.assignedWorker)==='uk-test'?'旧金山线':(t.workerId||t.assignedWorker)==='idx'?'IDX试用线':'华盛顿原线'} · ${t.name}\n${st[t.status] || t.status}${t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
     if (action === 'link') {
@@ -3879,7 +3879,7 @@ app.post('/webhook', async (req, res) => {
       const tasks = await offline.listTasks().catch(() => []);
       const st = { downloading: '⬇️ 下载中', queued: '⏳ 排队中（前面完成自动开始）', uploading: '📤 转存中', done: '✅ 完成', failed: '❌ 失败', cancelled: '🚫 已取消', paused: '⏸️ 已暂停' };
       return void tgSend(chatId, tasks.length ? tasks.slice(0, 10).map(t =>
-        `${(t.workerId||t.assignedWorker)==='sin'?'新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'美国VPS第三线':(t.workerId||t.assignedWorker)==='idx-tw'?'idx路线-tw':(t.workerId||t.assignedWorker)==='idx-fr'?'idx路线-fr':(t.workerId||t.assignedWorker)==='cf-http'?'cf-http线':(t.workerId||t.assignedWorker)==='vps-film'?'🎬 影视VPS线':(t.workerId||t.assignedWorker)==='idx'?'IDX试用线':'华盛顿原线'} · ${t.kind === 'video' ? videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label + ' · ' : ''}${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
+        `${(t.workerId||t.assignedWorker)==='sin'?'新加坡第二线':(t.workerId||t.assignedWorker)==='vps-us'?'美国VPS第三线':(t.workerId||t.assignedWorker)==='idx-tw'?'idx路线-tw':(t.workerId||t.assignedWorker)==='idx-fr'?'idx路线-fr':(t.workerId||t.assignedWorker)==='cf-http'?'cf-http线':(t.workerId||t.assignedWorker)==='vps-film'?'🎬 影视VPS线':(t.workerId||t.assignedWorker)==='uk-test'?'旧金山线':(t.workerId||t.assignedWorker)==='idx'?'IDX试用线':'华盛顿原线'} · ${t.kind === 'video' ? videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label + ' · ' : ''}${t.name}\n${t.status === 'downloading' && !(t.progress > 0) ? '🔎 找源/获取文件信息中（还没开始下文件）' : (st[t.status] || t.status) + (t.progress > 0 ? ` · 已下 ${Math.round(t.progress)}%` : '')}${t.mode === 'stream' ? ' · 边下边转存' : ''}${t.uploadedBytes > 0 ? ` · 已转存 ${fmtSize(t.uploadedBytes)}（${t.chunkCount || 0} 片）` : ''}${t.shareCode ? '\n▶️ 播放地址：' + playUrl(t.shareCode, req) + '\n⬇️ 下载地址：' + downloadUrl(t.shareCode, req) + '\n🔗 分享页：' + shareUrl(t.shareCode, req) : ''}${t.error ? '\n' + t.error : ''}`).join('\n\n')
         : '还没有离线任务，把 ed2k/磁力/迅雷/http 地址发给我即可。', msg.message_id);
     }
     if (extractDownloadLinksDetailed(text, { ownHosts: ownHosts() }).links.length

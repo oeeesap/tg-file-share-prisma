@@ -1,0 +1,65 @@
+'use strict';
+/** 旧金山正常下载线 uk-test（2026-12-22 用户拍板由 sfo 测试实例转正）：
+ * cap1、P2P 优先旧金山→影视VPS→IDX，http/视频不分旧金山；
+ * 存量 P2P 排队先搬旧金山 cap1，超额溢出；面板徽章/下拉/路由齐。 */
+const assert = require('assert');
+const fs = require('fs');
+const createOffline = require('../src/offline');
+const offSrc = fs.readFileSync(__dirname + '/../src/offline.js', 'utf8');
+const srv = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');
+let seq = 0;
+function makeOffline(opts = {}) {
+  const dir = '/tmp/tgfs-uksfo-test-' + (seq++);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return createOffline({
+    DATA_DIR: dir, MAX_MB: 0, CHUNK_BYTES: 4 * 1024 * 1024,
+    fmtSize: n => n + 'B', cleanShareName: n => n, saveShare: async () => ({}),
+    sendChunkToTelegram: async () => ({}), notifyStorageAddress: async () => {},
+    tgSend: async () => {}, downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
+    cfg: opts.cfg || {}, saveCfg: () => {}, getNotifyChatId: () => null,
+    getPrisma: () => null, ready: () => ({ ok: true }), workerId: opts.workerId || 'was',
+    workerIds: opts.workerIds,
+  });
+}
+(async () => {
+  const uk = makeOffline({ workerId: 'uk-test', workerIds: ['uk-test'] });
+  assert.strictEqual(uk._test.MAX_CONCURRENT, 1, '旧金山 cap1');
+  assert.strictEqual(uk.health().workerCaps['uk-test'], 1);
+  assert.strictEqual(uk.health().ukSfoCap, 1);
+  assert.strictEqual(uk._test.WORKER_NAMES['uk-test'], '旧金山线');
+
+  const on = makeOffline({ workerIds: ['idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film', 'uk-test'] });
+  const picks = [];
+  for (let i = 0; i < 6; i++) picks.push(await on._test.assignWorker('magnet-bt'));
+  assert.strictEqual(picks[0], 'uk-test', 'P2P 先旧金山 cap1: ' + picks);
+  assert.deepStrictEqual(picks.slice(1, 4), ['vps-film', 'vps-film', 'vps-film'], '满后影视VPS: ' + picks);
+  assert.ok(picks.slice(4).every(w => ['idx', 'idx-tw', 'idx-fr'].includes(w)), '超额溢 IDX: ' + picks);
+  for (let i = 0; i < 6; i++) {
+    const w = await on._test.assignWorker('http', 'https://example.com/f' + i + '.mp4');
+    assert.ok(['idx', 'idx-tw', 'idx-fr', 'cf-http'].includes(w), 'http 不走旧金山: ' + w);
+  }
+
+  const manual = makeOffline({ cfg: { downloadWorkerRoute: 'uk-test' },
+    workerIds: ['idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film', 'uk-test'] });
+  assert.strictEqual(await manual._test.assignWorker('ed2k'), 'uk-test', '手动旧金山接 ed2k');
+  assert.ok(['idx', 'idx-tw', 'idx-fr', 'cf-http'].includes(
+    await manual._test.assignWorker('http', 'https://example.com/a.mp4')), '手动旧金山时 http 落自动');
+
+  const rb = makeOffline({ workerId: 'panel', workerIds: ['idx', 'idx-tw', 'idx-fr', 'vps-film', 'uk-test'] });
+  const mk = async (id, kind, w, at) => rb._test.taskStore.create({ id, link: 'x' + id, kind,
+    name: id, size: 100, hash: '', status: 'queued', assignedWorker: w,
+    createdAt: new Date(Date.now() + at * 1000).toISOString() });
+  await mk('q1', 'magnet-bt', 'idx', 1); await mk('q2', 'ed2k', 'idx-tw', 2);
+  await mk('q3', 'http', 'idx', 3); await mk('q4', 'magnet-bt', 'uk-test', 4);
+  await rb._test.rebalanceQueuedAssignments(await rb._test.taskStore.list(50), true);
+  const byId = Object.fromEntries((await rb._test.taskStore.list(50)).map(t => [t.id, t.assignedWorker]));
+  assert.strictEqual([byId.q1, byId.q2, byId.q4].filter(w => w === 'uk-test').length, 1,
+    '存量 P2P 旧金山只留 cap1: ' + JSON.stringify(byId));
+  assert.notStrictEqual(byId.q3, 'uk-test', 'http 不搬旧金山');
+
+  assert.ok(srv.includes('旧金山线') && srv.includes('value="uk-test"'), '面板徽章+下拉');
+  assert.ok(srv.includes("'uk-test'"), '路由校验认 uk-test');
+  assert.ok(offSrc.includes("'cf-http','vps-film','uk-test'"), '掉线接管含 uk-test');
+  assert.ok(offSrc.includes('WORKER_ID === UK_SFO && !p2pEligible'), '旧金山只领 P2P');
+  console.log('uk-sfo-line-test PASS');
+})().catch(e => { console.error(e); process.exit(1); });

@@ -10,7 +10,7 @@ assert(offlineSrc.includes('WORKER_MODE) return false'), '第二线不发完成�
 assert(offlineSrc.includes('app_workers'), '心跳表');
 assert(serverSrc.includes('PASSIVE ? null : bindWebhook'), '第二线不绑 webhook');
 assert(serverSrc.includes('山茶手记'), '第二线根路径伪装个人小站');
-assert(!serverSrc.includes('value="sin"'), '新加坡已删，手动下拉不再选 sin');
+assert(!serverSrc.slice(serverSrc.indexOf('id="dlWorker"'), serverSrc.indexOf('id="dlWorkerOut"')).includes('value="sin"'), '新加坡已删，下载机器下拉不再选 sin（测试路线 sin 除外）');
 assert(serverSrc.includes('新加坡线下'), 'sin 历史徽章保留');
 assert(serverSrc.includes('/api/download-worker'), '下载机器保存接口');
 console.log('DOWNLOAD_WORKER_TEST_PASS');
@@ -27,7 +27,7 @@ assert(serverSrc.includes('Promise.resolve().then(() => onShareSaved(row))'), '�
 assert(!serverSrc.includes('onShareSaved(row).catch'), '禁止对可能undefined的钩子返回值直接.catch');
 console.log('WORKER_FINISH_HOOK_TEST_PASS');
 assert(offlineSrc.includes("AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr', 'vps-us']"), '自动候选含 vps-us，sin/was 不自动分配');
-assert(offlineSrc.includes("IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http','vps-film')"), '外部线掉线换线接管');
+assert(offlineSrc.includes("IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http','vps-film','uk-test')"), '外部线掉线换线接管');
 assert(serverSrc.includes('workerbadge vps') && serverSrc.includes('美国VPS第三线'), '第三线徽章区分');
 assert(serverSrc.includes("'vps-us'"), '下载机器可选第三线');
 console.log('THIRD_LINE_TEST_PASS');
