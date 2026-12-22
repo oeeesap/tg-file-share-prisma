@@ -684,7 +684,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3, panel: 0, 'uk-test': 0 }; // 自动线 cap 共11（IDX3+idx-tw3+idx-fr3+vps-us2）；sin/was 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3, panel: 0, 'uk-test': 0, 'uk-test-sin': 0, 'uk-test-was': 0 }; // 自动线 cap 共11（IDX3+idx-tw3+idx-fr3+vps-us2）；sin/was 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] ?? 1; // 必须用 ??：panel 的 0 不能被 || 回退成 1
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;

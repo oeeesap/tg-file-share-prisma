@@ -1,8 +1,11 @@
 'use strict';
 /* 测试线（用户 2026-12-22 定）：面板只放一个地址，Unikraft 测试线专测
  * 磁力/电驴/种子/直链找源与速度。平时不下载、不入正常队列、不转存；
- * 限量测速：下满 200MB 或累计跑满 5 分钟自动停并删残留。
- * 状态单槽存账本 app_config(test_line)，面板写指令、uk-test 轮询执行；
+ * 限量测速：下满 50MB 或累计跑满 5 分钟自动停并删残留（用户：50够了）。
+ * 三条可切换路线：旧金山 sfo / 新加坡 sin / 华盛顿 was，面板选哪条
+ * 哪条领取、没选的不领；切换保留地址、计数清零在新路线重测。
+ * 状态单槽存账本 app_config(test_line)，选择存 test_line_route，
+ * 面板写指令、对应路线执行端轮询执行；
  * 测好点「转入正常队列」才走正常离线队列。 */
 const crypto = require('crypto');
 const fs = require('fs');
@@ -10,9 +13,16 @@ const path = require('path');
 const { spawn, execFile } = require('child_process');
 const videoSite = require('./video-site');
 
-const LIMIT_BYTES = 200 * 1024 * 1024;
+const LIMIT_BYTES = 50 * 1024 * 1024;
 const LIMIT_MS = 5 * 60 * 1000;
 const KEY = 'test_line';
+const ROUTE_KEY = 'test_line_route';
+const ROUTES = [
+  { id: 'sfo', label: '旧金山', executor: 'uk-test' },
+  { id: 'sin', label: '新加坡', executor: 'uk-test-sin' },
+  { id: 'was', label: '华盛顿', executor: 'uk-test-was' },
+];
+const routeOf = id => ROUTES.find(r => r.id === id) || ROUTES[0];
 const TRACKERS = [
   'https://tracker.opentrackr.org:443/announce', 'https://tracker.zhuqiy.com:443/announce',
   'https://tracker.foreverpirates.co:443/announce', 'http://tracker.renfei.net:8080/announce',
@@ -56,9 +66,11 @@ function createTestLine(deps) {
   const { DATA_DIR, workerId, parseLink } = deps;
   const getPrisma = deps.getPrisma;
   const EXECUTOR = process.env.TEST_LINE_EXECUTOR || 'uk-test';
-  const isExecutor = workerId === EXECUTOR;
+  const myRoute = ROUTES.find(r => r.executor === workerId) || null;
+  const isExecutor = !!myRoute || workerId === EXECUTOR;
   const DIR = path.join(DATA_DIR, 'test-line');
   let mem = null; // 无账本时内存兜底（本地演示）
+  let memRoute = 'sfo', routeCache = 'sfo', routeCacheAt = 0;
   let child = null, childId = null, startedAt = 0, tickTimer = null, njProc = null;
   let lastWriteAt = 0;
   let cache = null, cacheAt = 0; // health 用：最近一次已知状态（脱敏后暴露）
@@ -82,18 +94,44 @@ function createTestLine(deps) {
       'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2',
       KEY, JSON.stringify(st)).catch(() => {});
   }
-  const pub = st => st ? { ...st, limitMB: 200, limitMin: 5, executor: EXECUTOR,
+  async function readRoute() {
+    if (Date.now() - routeCacheAt < 3000) return routeCache;
+    const prisma = getPrisma && getPrisma();
+    if (!prisma) { routeCache = memRoute; routeCacheAt = Date.now(); return routeCache; }
+    const rows = await prisma.$queryRawUnsafe('SELECT value FROM app_config WHERE key=$1', ROUTE_KEY).catch(() => null);
+    routeCache = routeOf(rows && rows.length ? rows[0].value : memRoute).id;
+    routeCacheAt = Date.now();
+    return routeCache;
+  }
+  async function writeRoute(id) {
+    memRoute = routeOf(id).id; routeCache = memRoute; routeCacheAt = Date.now();
+    const prisma = getPrisma && getPrisma();
+    if (!prisma) return memRoute;
+    await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)').catch(() => {});
+    await prisma.$executeRawUnsafe(
+      'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2',
+      ROUTE_KEY, memRoute).catch(() => {});
+    return memRoute;
+  }
+  const pub = st => st ? { ...st, limitMB: 50, limitMin: 5,
+    route: routeOf(st.route).id, routeLabel: routeOf(st.route).label,
+    executor: routeOf(st.route).executor, routes: ROUTES,
     elapsedS: Math.round(((st.elapsedMs || 0) + (st.status === 'running' && st.runStartedAt ? Date.now() - st.runStartedAt : 0)) / 1000),
-    verdict: verdictOf(st) } : null;
+    verdict: verdictOf(st) }
+    : { status: 'idle', route: routeCache, routeLabel: routeOf(routeCache).label,
+        executor: routeOf(routeCache).executor, routes: ROUTES, limitMB: 50, limitMin: 5 };
 
-  async function start(rawLink) {
+  async function start(rawLink, routeId) {
     const link = String(rawLink || '').trim();
     if (!link) throw new Error('先把要测的地址粘贴到测试线框里');
     const parsed = parseLink(link); // 磁力/电驴/直链/迅雷/视频播放页解析都测（用户 2026-12-22：解析也加入测试）
     const cur = await read();
     if (cur && ['running', 'queued'].includes(cur.status))
       throw new Error('测试线正忙（一次只测一个地址），先暂停或删除当前测试');
+    const route = routeOf(routeId || await readRoute());
+    await writeRoute(route.id);
     const st = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
+      route: route.id, executor: route.executor,
       name: parsed.name || '测试地址', size: parsed.size || null, hash: parsed.hash || '',
       status: 'queued', desired: 'running', downloaded: 0, total: parsed.size || 0,
       peers: 0, speedKBs: 0, peakKBs: 0, elapsedMs: 0, runStartedAt: null,
@@ -104,10 +142,26 @@ function createTestLine(deps) {
     await write(st);
     return pub(st);
   }
-  async function act(action) {
+  async function act(action, arg) {
+    if (action === 'route') {
+      const route = routeOf(arg);
+      await writeRoute(route.id);
+      const cur = await read();
+      if (!cur) return pub(null);
+      if (routeOf(cur.route).id === route.id) return pub(cur);
+      // 切换路线：地址保留，计数清零，新路线重新测；旧路线见 desired 变更即停
+      Object.assign(cur, { route: route.id, executor: route.executor,
+        status: 'queued', desired: 'running', downloaded: 0, peers: 0,
+        speedKBs: 0, peakKBs: 0, elapsedMs: 0, runStartedAt: null,
+        executorSeenAt: null, updatedAt: Date.now(),
+        error: '已切换到' + route.label + '路线，重新测（地址保留、计数清零）' });
+      if (cur.parse) cur.parse = { ok: false, site: cur.parse.site, icon: cur.parse.icon };
+      await write(cur);
+      return pub(cur);
+    }
     const st = await read();
     if (!st) throw new Error('测试线现在没有地址');
-    if (action === 'delete') { await write(null); return null; }
+    if (action === 'delete') { await write(null); return pub(null); }
     if (action === 'pause') {
       if (!['running', 'queued'].includes(st.status)) throw new Error('现在不在测试中');
       st.desired = 'paused'; st.status = 'paused'; st.speedKBs = 0;
@@ -115,7 +169,7 @@ function createTestLine(deps) {
     } else if (action === 'resume') {
       if (!['paused', 'failed', 'done-limit', 'done'].includes(st.status)) throw new Error('现在不能继续');
       if (st.downloaded >= LIMIT_BYTES || st.elapsedMs >= LIMIT_MS)
-        throw new Error('已达限量（200MB/5分钟），删掉重测或转入正常队列');
+        throw new Error('已达限量（50MB/5分钟），删掉重测、换路线重测或转入正常队列');
       st.desired = 'running'; st.status = 'queued'; st.error = '';
     } else throw new Error('不认识的操作');
     st.updatedAt = Date.now();
@@ -124,7 +178,7 @@ function createTestLine(deps) {
   }
   async function clear() { await write(null); }
 
-  // ---------- 执行端（只 uk-test，Unikraft 专用测试实例） ----------
+  // ---------- 执行端（三条 Unikraft 测试路线，只领选中自己那条） ----------
   const njBin = () => [path.join(DATA_DIR, 'njmule', 'njmule'), '/usr/bin/njmule', '/usr/local/bin/njmule']
     .find(f => fs.existsSync(f)) || null;
   // Unikraft bootstrap 的 PATH 可能不含 /usr/bin：spawn 裸名会 ENOENT，
@@ -152,7 +206,7 @@ function createTestLine(deps) {
   async function finish(st, status, error) {
     stopChild();
     const cur = await read();
-    if (!cur || cur.id !== st.id) return; // 已被删/换地址
+    if (!cur || cur.id !== st.id || routeOf(cur.route).executor !== workerId) return; // 已被删/换地址/切路线
     cur.status = status; cur.desired = status === 'paused' ? 'paused' : 'stopped';
     cur.speedKBs = 0; cur.error = error || '';
     // 执行端本地进度/解析结果合并回账本（防写回竞态丢 parse/峰值）
@@ -234,7 +288,7 @@ function createTestLine(deps) {
   }
   async function persistLive(st) {
     const cur = await read().catch(() => null);
-    if (!cur || cur.id !== st.id || cur.desired !== 'running') return false;
+    if (!cur || cur.id !== st.id || cur.desired !== 'running' || routeOf(cur.route).executor !== workerId) return false;
     Object.assign(cur, { status: 'running', name: st.name, total: st.total,
       downloaded: st.downloaded, peers: st.peers, speedKBs: st.speedKBs,
       peakKBs: st.peakKBs, parse: st.parse, executorSeenAt: Date.now(), updatedAt: Date.now() });
@@ -341,6 +395,11 @@ function createTestLine(deps) {
   async function tick() {
     const st = await read().catch(() => null);
     if (!st) { if (childId) stopChild(); return; }
+    // 只领自己路线的测试：面板没选这条就不领；切走立刻停并删本机残留
+    if (routeOf(st.route).executor !== workerId) {
+      if (childId) { stopChild(); fs.rmSync(path.join(DIR, st.id), { recursive: true, force: true }); }
+      return;
+    }
     if (st.desired !== 'running') {
       if (childId === st.id) {
         const keep = st.status === 'paused';
@@ -388,13 +447,13 @@ function createTestLine(deps) {
           }
         }
         if (elapsed >= LIMIT_MS || (st.downloaded || 0) >= LIMIT_BYTES) {
-          const why = (st.downloaded || 0) >= LIMIT_BYTES ? '已下满 200MB 限量自动停，残留已删'
+          const why = (st.downloaded || 0) >= LIMIT_BYTES ? '已下满 50MB 限量自动停，残留已删'
             : '已跑满 5 分钟限量自动停，残留已删';
           const keep = { ...st }; delete keep._njCmd;
           stopChild();
           fs.rmSync(path.join(DIR, st.id), { recursive: true, force: true });
           const cur = await read().catch(() => null);
-          if (cur && cur.id === st.id && cur.desired === 'running') {
+          if (cur && cur.id === st.id && cur.desired === 'running' && routeOf(cur.route).executor === workerId) {
             Object.assign(cur, { status: 'done-limit', desired: 'stopped', speedKBs: 0,
               downloaded: keep.downloaded, peers: keep.peers, peakKBs: keep.peakKBs,
               total: keep.total, name: keep.name, parse: keep.parse,
@@ -407,7 +466,7 @@ function createTestLine(deps) {
         if (Date.now() - lastWriteAt >= 3000) {
           lastWriteAt = Date.now();
           const cur = await read().catch(() => null);
-          if (cur && cur.id === st.id && cur.desired === 'running') {
+          if (cur && cur.id === st.id && cur.desired === 'running' && routeOf(cur.route).executor === workerId) {
             Object.assign(cur, { status: 'running', downloaded: st.downloaded, total: st.total,
               peers: st.peers, speedKBs: st.speedKBs, peakKBs: st.peakKBs,
               name: st.name, parse: st.parse,
@@ -428,6 +487,7 @@ function createTestLine(deps) {
   // 方便远程判断测试线到底领没领、卡在哪一步（用户 2026-12-22 报不通时无从查）
   const healthState = st => !st ? null : {
     status: st.status, kind: st.kind, desired: st.desired,
+    route: routeOf(st.route).id, routeLabel: routeOf(st.route).label,
     peers: st.peers || 0, speedKBs: st.speedKBs || 0, peakKBs: st.peakKBs || 0,
     downloadedMB: Math.round((st.downloaded || 0) / 104857.6) / 10,
     totalMB: st.total ? Math.round(st.total / 104857.6) / 10 : null,
@@ -442,14 +502,18 @@ function createTestLine(deps) {
       ext: st.parse.ext || null, durationS: st.parse.durationS || null,
       estMB: st.parse.estBytes ? Math.round(st.parse.estBytes / 104857.6) / 10 : null } : null,
   };
-  const health = () => ({ executor: EXECUTOR, here: isExecutor, running: !!childId,
-    limitMB: 200, limitMin: 5, state: healthState(cache) });
+  const health = () => ({ executor: myRoute ? myRoute.executor : routeOf(cache && cache.route || routeCache).executor,
+    here: isExecutor, myRoute: myRoute ? myRoute.id : null, running: !!childId,
+    route: cache ? routeOf(cache.route).id : routeCache,
+    routes: ROUTES.map(r => r.id), limitMB: 50, limitMin: 5, state: healthState(cache) });
   async function healthAsync() {
     // 主控不在执行端：缓存超 10 秒就读一趟账本单槽（health 低频，防主控负载）
-    if (Date.now() - cacheAt > 10000) await read().catch(() => null);
+    if (Date.now() - cacheAt > 10000) { await read().catch(() => null); await readRoute().catch(() => null); }
     return health();
   }
-  return { start, act, clear, read: async () => pub(await read()), init, health, healthAsync,
+  return { start, act, clear,
+    read: async () => { const st = await read(); if (!st) await readRoute().catch(() => null); return pub(st); },
+    init, health, healthAsync,
     _test: { parseAria2Line, parseSpeedKBs, verdictOf, healthState, LIMIT_BYTES, LIMIT_MS } };
 }
-module.exports = { createTestLine, parseAria2Line, parseSpeedKBs, verdictOf, LIMIT_BYTES, LIMIT_MS };
+module.exports = { createTestLine, parseAria2Line, parseSpeedKBs, verdictOf, LIMIT_BYTES, LIMIT_MS, ROUTES };

@@ -996,7 +996,7 @@ const offline = require('./offline')({
     : { ok: true },
 });
 
-// 测试线（用户 2026-12-22）：面板一个地址、美国 VPS 线限量测速执行，
+// 测试线（用户 2026-12-22）：面板一个地址、三条 Unikraft 路线（旧金山/新加坡/华盛顿）限量50MB测速执行，
 // 不入正常队列不转存；测好点转入正常队列才走 offline.createTask。
 const testLine = createTestLine({ DATA_DIR, workerId: WORKER_ID,
   parseLink: offline.parseLink, getPrisma: () => prisma });
@@ -1666,6 +1666,18 @@ async function panelHome(req, res) {
     ${lineCard}
     ${needSetup ? '<div class="card notice">⚙️ 还没配置完（Prisma / 机器人）：<a href="/setup">打开配置页</a>填一次即可。</div>' : ''}
     ${needStart ? `<div class="card notice">👉 还差一步才能网页上传：先给机器人发一次 <b>/start</b>，它会自动记下存档会话。${botLink}<br><small>发完回来刷新本页即可上传；也可以直接把文件发给机器人，它会回分享链接。</small></div>` : ''}
+    <div class="card"><div class="sec"><span class="chip">🧪</span>测试线<small>三条路线可切换：旧金山 / 新加坡 / 华盛顿 · 只放一个地址 · 限量50MB/5分钟自动停</small></div>
+    <p><small>平时不下载、不入正常队列、不转存。专攻磁力/电驴/种子/直链找源和速度，视频播放页测解析（只公开、无 DRM、无需登录）；测好点「转入正常队列」才正式下载。选哪条路线哪条测，没选的不领；切换路线地址保留、计数清零在新路线重测。</small></p>
+    <label><small>测试路线（三条可切换）</small></label>
+    <select id="testRoute"><option value="sfo">旧金山路线（美国）</option><option value="sin">新加坡路线</option><option value="was">华盛顿路线（美国）</option></select>
+    <textarea id="testLink" rows="2" placeholder="把要测的一个地址粘贴到这里：magnet 磁力 / ed2k 电驴 / 种子直链 / http 直链 / 视频网站播放页（测解析）"></textarea>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
+    <button id="testStart" type="button">▶️ 开始测试</button>
+    <button id="testPause" type="button">⏸️ 暂停</button>
+    <button id="testResume" type="button">▶️ 继续</button>
+    <button id="testPromote" type="button">⬆️ 转入正常队列</button>
+    <button id="testDelete" type="button">🗑️ 删除</button></div>
+    <p id="testOut" style="min-height:26px;font-weight:600;margin:6px 0 0"></p></div>
     ${STORAGE_CHAT_ID ? `<div class="card"><div class="storage"><span class="dot"></span><div>分片存档位置：<b>${esc(storageLabel())}</b>${storageKind() === 'private' ? '<br><small>不想分片刷私聊：电报里建一个频道，把机器人加为管理员（给发消息权限），分片会自动改存频道，私聊只留完整版播放/下载链接。</small>' : dualChannel() ? `<br><small>🪞 双频道备份已接通：${esc(backupLabel())}。每片两边都存，任一频道出事另一个自动顶上${mirrorState.running ? `（旧分片镜像回填中 ${mirrorState.done}/${mirrorState.total} 片）` : ''}。两个频道都别删、别清消息、自动删除保持关闭。</small>` : '<br><small>分片只进频道，你的私聊只收到完整版播放/下载链接。想防频道被封：再建一个私密频道、把机器人加为管理员（给发消息权限），会自动接为第二备份频道，旧分片后台自动镜像过去。</small>'}${addressChannel() ? `<br><small>🔗 地址频道：${esc(addressLabel())}，完成地址同步发那里（只地址不分片）。</small>` : '<br><small>🔗 想另收一份完成地址：建私密频道起名带「地址」（如 ℡xlkkcccc机器人-地址）把机器人' + (BOT_USERNAME ? ' @' + esc(BOT_USERNAME) : '') + '（认准这个用户名，别加同名的其他机器人）加为管理员，自动接为地址频道，只收地址不存分片、不抢主/备份。</small>'}</div></div></div>` : ''}
     <div class="card"><div class="sec"><span class="chip">⬆️</span>上传文件<small>${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '无上限 · 分片转存'}</small></div>
     <form id="f"><input type="file" name="file" required><button>上传并生成分享链接</button> <small>分片上传（每片 ${CHUNK_MB}MB），突破电报 20MB 下载限制；文件存电报，记录存 Prisma</small></form>
@@ -1692,16 +1704,6 @@ async function panelHome(req, res) {
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
-    <div class="card"><div class="sec"><span class="chip">🧪</span>测试线<small>Unikraft测试线专测 · 只放一个地址 · 限量200MB/5分钟自动停</small></div>
-    <p><small>平时不下载、不入正常队列、不转存。专攻磁力/电驴/种子/直链找源和速度，视频播放页测解析（只公开、无 DRM、无需登录）；测好点「转入正常队列」才正式下载。</small></p>
-    <textarea id="testLink" rows="2" placeholder="把要测的一个地址粘贴到这里：magnet 磁力 / ed2k 电驴 / 种子直链 / http 直链 / 视频网站播放页（测解析）"></textarea>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
-    <button id="testStart" type="button">▶️ 开始测试</button>
-    <button id="testPause" type="button">⏸️ 暂停</button>
-    <button id="testResume" type="button">▶️ 继续</button>
-    <button id="testPromote" type="button">⬆️ 转入正常队列</button>
-    <button id="testDelete" type="button">🗑️ 删除</button></div>
-    <p id="testOut" style="min-height:26px;font-weight:600;margin:6px 0 0"></p></div>
     <div class="card" id="odoneWrap" style="display:none"><div class="sec fold-head" id="odoneHead"><span class="chip">✅</span>已下载完成<span class="cnt" id="odoneCnt">0</span><span class="arrow">▾</span></div><div id="odone" class="fold-body"></div></div>
     <div class="card"><div class="sec fold-head" id="recentHead"><span class="chip">🕘</span>最近分享<span class="cnt" id="recentCnt">…</span><span class="arrow">▾</span></div><div id="recentList" class="fold-body">${list}</div></div>
     <script>const CHUNK=${CHUNK_BYTES};
@@ -1949,16 +1951,17 @@ async function panelHome(req, res) {
       catch(err){oout.textContent='❌ 提交失败：'+err.message}
       loadTasks();};
     const testOut=$('testOut');
-    const fmtTest=t=>{if(!t)return '测试线空闲：放一个地址点开始测试。';
+    const fmtTest=t=>{if(!t||t.status==='idle')return '测试线空闲（当前路线：'+((t&&t.routeLabel)||'旧金山')+'）：放一个地址点开始测试，限量50MB/5分钟。';
       const st={queued:'⏳ 等测试线领取',running:'🧪 测试中',paused:'⏸️ 已暂停','done-limit':'⏹️ 已达限量自动停',done:'✅ 限量内下完',failed:'XXX 出错'}[t.status]||t.status;
       const parseInfo=t.parse?(t.parse.ok?' · 解析✅ '+escH((t.parse.icon||'')+' '+(t.parse.site||''))+(t.parse.height?' '+t.parse.height+'p':'')+(t.parse.estBytes?' 约'+(t.parse.estBytes/1048576).toFixed(1)+'MB':'')+(t.parse.durationS?' '+Math.round(t.parse.durationS/60)+'分钟':''):' · 解析中 '+escH((t.parse.icon||'')+' '+(t.parse.site||''))):'';
-      return st+' · '+escH(t.name)+parseInfo+' · 源 '+t.peers+' · 速度 '+Math.round(t.speedKBs||0).toLocaleString()+' KB/s'
+      return st+' · 路线 '+escH(t.routeLabel||'旧金山')+' · '+escH(t.name)+parseInfo+' · 源 '+t.peers+' · 速度 '+Math.round(t.speedKBs||0).toLocaleString()+' KB/s'
         +(t.speedKBs>=1024?' ('+(t.speedKBs/1024).toFixed(1)+' MB/s)':'')
-        +' · 峰值 '+Math.round(t.peakKBs||0).toLocaleString()+' KB/s · 已下 '+(t.downloaded/1048576).toFixed(1)+'MB/200MB'
+        +' · 峰值 '+Math.round(t.peakKBs||0).toLocaleString()+' KB/s · 已下 '+(t.downloaded/1048576).toFixed(1)+'MB/50MB'
         +' · 已跑 '+Math.floor(t.elapsedS/60)+'分'+(t.elapsedS%60)+'秒/5分钟'
         +(t.verdict?' · '+escH(t.verdict):'')+(t.error?' · '+escH(t.error):'');};
     async function loadTest(){try{const r=await fetch('/api/test-line');const j=await r.json().catch(()=>null);
       if(j&&j.ok){testOut.textContent=fmtTest(j.test);
+        if(j.test&&j.test.route&&document.activeElement!==$('testRoute'))$('testRoute').value=j.test.route;
         if(j.test&&document.activeElement!==$('testLink')&&!$('testLink').value)$('testLink').value=j.test.link||'';}}catch{}}
     const testAct=async(act,body)=>{testOut.textContent='⏳ 处理中…';
       try{const r=await fetch('/api/test-line/'+act,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
@@ -1967,7 +1970,8 @@ async function panelHome(req, res) {
       if(j.ok&&act==='delete')$('testLink').value='';
       if(j.ok&&act==='promote'){loadTasks();}}catch(e){testOut.textContent='❌ '+e.message}
       loadTest();};
-    if($('testStart'))$('testStart').onclick=()=>testAct('start',{link:$('testLink').value.trim()});
+    if($('testStart'))$('testStart').onclick=()=>testAct('start',{link:$('testLink').value.trim(),route:$('testRoute').value});
+    if($('testRoute'))$('testRoute').onchange=()=>testAct('route',{route:$('testRoute').value});
     if($('testPause'))$('testPause').onclick=()=>testAct('pause');
     if($('testResume'))$('testResume').onclick=()=>testAct('resume');
     if($('testDelete'))$('testDelete').onclick=()=>{if(confirm('确定删除测试线这个地址吗？'))testAct('delete');};
@@ -2171,24 +2175,24 @@ app.post('/api/offline/:id/retry', requireAuthApi, async (req, res) => {
   res.status(r.ok ? 200 : 400).json(r.ok ? { ok: true, task: { id: r.task.id, name: r.task.name } } : { ok: false, error: r.error });
 });
 
-// 测试线接口：面板指令写账本单槽，美国线执行；转正常队列才建正式任务
+// 测试线接口：面板指令写账本单槽，选中路线执行（旧金山/新加坡/华盛顿）；转正常队列才建正式任务
 app.get('/api/test-line', requireAuthApi, async (req, res) => {
   res.json({ ok: true, test: await testLine.read().catch(() => null) });
 });
 app.post('/api/test-line/start', requireAuthApi, async (req, res) => {
-  try { res.json({ ok: true, test: await testLine.start(req.body?.link) }); }
+  try { res.json({ ok: true, test: await testLine.start(req.body?.link, req.body?.route) }); }
   catch (e) { res.status(400).json({ error: e.message }); }
 });
-for (const act of ['pause', 'resume', 'delete']) {
+for (const act of ['pause', 'resume', 'delete', 'route']) {
   app.post('/api/test-line/' + act, requireAuthApi, async (req, res) => {
-    try { res.json({ ok: true, test: await testLine.act(act) }); }
+    try { res.json({ ok: true, test: await testLine.act(act, req.body?.route) }); }
     catch (e) { res.status(400).json({ error: e.message }); }
   });
 }
 app.post('/api/test-line/promote', requireAuthApi, async (req, res) => {
   try {
     const t = await testLine.read();
-    if (!t) return res.status(400).json({ error: '测试线现在没有地址' });
+    if (!t || !t.link) return res.status(400).json({ error: '测试线现在没有地址' });
     const r = await offline.createTask(t.link, req, notifyChatId());
     await testLine.clear();
     res.json({ ok: true, duplicate: !!r.duplicate, alreadyDone: !!r.alreadyDone,
