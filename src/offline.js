@@ -3289,7 +3289,7 @@ module.exports = function createOffline(deps) {
         if (!handle.discoveryHooked && torrent.discovery) {
           handle.discoveryHooked = true;
           try { torrent.discovery.on('peer', p => {
-            if (typeof p !== 'string' || !/:\d+$/.test(p)) return;
+            if (!st || typeof p !== 'string' || !/:\d+$/.test(p)) return; // st 未初始化时 peer 先到，别空指针打断找源
             const cur = Array.isArray(st.peers) ? st.peers : [];
             if (!cur.includes(p)) { st.peers = [...cur, p].slice(-50);
               saveStreamState(task, st).catch(() => {}); }
