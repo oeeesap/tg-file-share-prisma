@@ -3998,7 +3998,7 @@ async function syncConfigWithDb() {
         console.log('已从 Prisma 恢复机器人配置');
       }
     }
-    configSyncState.ok = true; configSyncState.lastError = null;
+    configSyncState.ok = true; configSyncState.lastError = null; prismaError = ''; // 同步成功证明账本已通，清掉启动时连接满的旧错误
     configSyncState.restoredChannels = !!(STORAGE_CHAT_ID && BACKUP_CHAT_ID);
   } catch (e) {
     configSyncState.ok = false;
