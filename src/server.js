@@ -386,11 +386,14 @@ const CHUNK_BYTES = CHUNK_MB * 1024 * 1024;
 // 注意：Prisma Console 默认展示的 prisma+postgres://accelerate… 是 Accelerate 连接串，
 // 普通 PrismaClient 用不了（初始化直接抛错），且不能建表。本项目必须用直连串：
 // postgres://用户:密码@db.prisma.io:5432/postgres?sslmode=require
-// Aiven Free max_connections=20，而主控/三线/影视磁力线/影视站/新面板会同时连同一账本。
-// 每实例硬上限 2（显式填 1 的保留 1，填 3+ 的压回 2）；面板主控 pool_timeout 更长，
-// 连接紧张时优先等到连接而不是先失败。直连 Aiven 也必须限，Prisma 默认池会把 20 个槽吃满。
-const DB_POOL_LIMIT = Math.max(1, Math.min(2, Number(process.env.DB_POOL_LIMIT) || 2));
-function normalizeDatabaseUrl(raw) {
+// Aiven Free max_connections=20（还有 superuser 预留槽），而主控/IDX三线/影视磁力线/
+// 影视站/三条测试线/待命主控会同时连同一账本：每实例都占 2 必然爆满
+// （2026-12-22 华盛顿测试线保存时实测 Too many database connections）。
+// 主控保留 2，下载/测试线默认只占 1（查询都是短查询，排队等 pool_timeout 即可）；
+// DB_POOL_LIMIT 环境变量可覆盖，硬上限仍 2。直连 Aiven 也必须限，Prisma 默认池会把槽吃满。
+const DB_POOL_LIMIT = Math.max(1, Math.min(2, Number(process.env.DB_POOL_LIMIT) || (WORKER_MODE ? 1 : 2)));
+function normalizeDatabaseUrl(raw, limitOverride) {
+  const limit = Math.max(1, Math.min(DB_POOL_LIMIT, Number(limitOverride) || DB_POOL_LIMIT));
   let u = String(raw || '').trim();
   u = u.replace(/^(DATABASE_URL|DIRECT_URL)\s*=\s*/i, '').trim();
   if ((u.startsWith('"') && u.endsWith('"')) || (u.startsWith("'") && u.endsWith("'"))) u = u.slice(1, -1).trim();
@@ -404,7 +407,7 @@ function normalizeDatabaseUrl(raw) {
     if (isPooler && url.port === '6543' && !url.searchParams.has('pgbouncer'))
       url.searchParams.set('pgbouncer', 'true');
     const asked = Number(url.searchParams.get('connection_limit'));
-    url.searchParams.set('connection_limit', String(asked > 0 ? Math.min(DB_POOL_LIMIT, asked) : DB_POOL_LIMIT));
+    url.searchParams.set('connection_limit', String(asked > 0 ? Math.min(limit, asked) : limit));
     if (!url.searchParams.has('pool_timeout'))
       url.searchParams.set('pool_timeout', WORKER_ID === 'panel' || !WORKER_MODE ? '30' : '15');
     u = url.toString();
@@ -3320,15 +3323,22 @@ app.post('/setup', async (req, res) => {
       try {
         const { PrismaClient } = require('@prisma/client');
         let lastErr = null;
-        for (let attempt = 0; attempt < 2; attempt++) { // 华盛顿等远区首连 DNS/TLS 慢，15秒会误杀：放宽45秒并重试一次
-          const test = new PrismaClient({ datasources: { db: { url: u } } });
+        // 测试连接只占 1 个槽（别和正式池叠加把 Aiven 20 槽顶满）；华盛顿等远区首连
+        // DNS/TLS 慢放宽 45 秒；连接满是瞬时状态，等几秒让旧连接释放后多重试几次。
+        const testUrl = normalizeDatabaseUrl(b.databaseUrl, 1);
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (attempt) await new Promise(r => setTimeout(r, /too many database connections|remaining connection slots/i.test(String(lastErr?.message || '')) ? 8000 : 1000));
+          const test = new PrismaClient({ datasources: { db: { url: testUrl } } });
           try {
             await Promise.race([
               test.$queryRawUnsafe('SELECT 1'),
               new Promise((_, rej) => setTimeout(() => rej(new Error('连接超时（45秒）')), 45000)),
             ]);
             lastErr = null; break;
-          } catch (e) { lastErr = e; } finally { await test.$disconnect().catch(() => {}); }
+          } catch (e) {
+            lastErr = e;
+            if (!/too many database connections|remaining connection slots|连接超时/i.test(String(e.message || ''))) break;
+          } finally { await test.$disconnect().catch(() => {}); }
         }
         if (lastErr) throw lastErr;
       } catch (e) {
