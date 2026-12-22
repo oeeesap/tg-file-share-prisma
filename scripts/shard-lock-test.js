@@ -201,3 +201,21 @@ async function testRepairGapFailureTakeover() {
   console.log('SHARD_LOCK_TEST_PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
+
+// 影子账本 owner_id 列切生产自愈：claim 前必须先补 owner 列（2026-12-22）
+async function testOwnerColumnSelfHeal() {
+  const sqls = [];
+  const fakePrisma = {
+    $executeRawUnsafe: async sql => { sqls.push(sql); return 0; },
+    $queryRawUnsafe: async (sql, key, owner) => { sqls.push(sql); return [{ owner }]; },
+  };
+  const lock = createShardLock({ getPrisma: () => fakePrisma, ownerId: 'idx' });
+  assert.strictEqual(await lock.claim('paused-auto-queue', 120000), true);
+  const joined = sqls.join('\n');
+  assert.ok(/ADD COLUMN IF NOT EXISTS owner/.test(joined), '补 owner 列');
+  assert.ok(/owner_id DROP NOT NULL/.test(joined), 'owner_id 去 NOT NULL');
+  assert.ok(joined.indexOf('ADD COLUMN') < joined.indexOf('INSERT INTO shard_locks'),
+    '先补列再抢锁');
+  console.log('owner 列自愈通过');
+}
+testOwnerColumnSelfHeal().catch(e => { console.error(e); process.exit(1); });

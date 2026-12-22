@@ -22,16 +22,23 @@ function createShardLock({ getPrisma, ownerId } = {}) {
 
   async function ensureTable(prisma) {
     if (tableReady) return;
-    try {
-      await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS shard_locks (
-        lock_key TEXT PRIMARY KEY, owner TEXT NOT NULL,
-        expires_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-      tableReady = true;
-    } catch (e) {
-      // 多线同时建表竞态：表已存在类错误忽略，下一句抢占会验证
-      if (/already exists|duplicate/i.test(e.message || '')) tableReady = true;
-      else throw e;
-    }
+    // Aiven 先做影子账本时 ensureShadowTables 建的 shard_locks 是 owner_id 列，
+    // 切生产后本模块要 owner 列（2026-12-22 实测 column "owner" does not exist，
+    // 暂停自动入队扫描被锁报错拖死）。启动自愈：补 owner 列、owner_id 回填、
+    // owner_id 去 NOT NULL（否则只写 owner 的 INSERT 也会失败）。
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS shard_locks (
+      lock_key TEXT PRIMARY KEY, owner TEXT,
+      expires_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await prisma.$executeRawUnsafe(
+      'ALTER TABLE shard_locks ADD COLUMN IF NOT EXISTS owner TEXT');
+    await prisma.$executeRawUnsafe(`DO $$ BEGIN
+      IF EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_name='shard_locks' AND column_name='owner_id') THEN
+        UPDATE shard_locks SET owner = COALESCE(owner, owner_id);
+        ALTER TABLE shard_locks ALTER COLUMN owner_id DROP NOT NULL;
+      END IF;
+    END $$`);
+    tableReady = true;
   }
 
   /** 抢锁。true=本线是 owner 可以补；false=已有人在补（同进程另一执行也算），
