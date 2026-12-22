@@ -105,5 +105,16 @@ assert.ok(/evictBefore\(piece - Math\.max/.test(src), 'WT 保留 8MB 上传缓�
 assert.ok(/btDiag\.choked/.test(src) && /btDiag\.unchoked/.test(src), 'choke 诊断进 health');
 assert.ok(/w\.peerChoking && !w\.downloaded/.test(src), '强重试断 choke 零下载 wire');
 console.log('8 aria2 优先供数通过');
+// 测试线调配到正常下载（2026-12-22）：aria2 独立口不撞 WT、不用共享 dht.dat、
+// 已连上源不被 60 秒轮换清 peers、装得下阈值放宽
+const { BT_PORT, ARIA2_PORT } = off._test;
+assert.strictEqual(BT_PORT, 6881, 'WT 口 6881');
+assert.strictEqual(ARIA2_PORT, 6883, 'aria2 独立口 6883 同测试线');
+assert.ok(/'--listen-port=' \+ ARIA2_PORT/.test(src) && !/'--listen-port=' \+ BT_PORT/.test(src), 'aria2 不再与 WT 撞口');
+assert.ok(!/dht-file-path/.test(src), '不用共享 dht.dat（并发 aria2 互锁）');
+assert.ok(/ariaTracker\.tick\(lastDlBytes, lastPeers > 0\)/.test(src), '已连上源不算没找到源');
+assert.ok(/\* 0\.8\)/.test(src), 'aria2 装得下阈值 80%');
+assert.ok(/--summary-interval=2/.test(src), 'summary 2 秒同测试线');
+console.log('9 测试线调配正常下载通过');
 console.log('MAGNET_SOURCE_TEST_PASS');
 process.exit(0);

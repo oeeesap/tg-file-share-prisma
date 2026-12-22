@@ -375,6 +375,12 @@ module.exports = function createOffline(deps) {
   // announce 同样带这个 port。BT_LISTEN_PORT 可覆盖（同机多实例时错开）。
   const BT_PORT = (() => { const p = parseInt(process.env.BT_LISTEN_PORT, 10);
     return p > 0 && p < 65535 ? p : 6881; })();
+  // aria2 独立监听口（2026-12-22 测试线调配到正常下载）：测试线 aria2
+  // 独占 6883/6884 实测峰值 922KB/s；正常线原来 aria2 与共享 WebTorrent
+  // 同用 6881/6882，同机必撞口（WT 先监听，aria2 入站/DHT 口被占，
+  // announce 带的 port 连不进来）。WT 6881/6882、aria2 6883/6884 分开。
+  const ARIA2_PORT = (() => { const p = parseInt(process.env.BT_ARIA2_PORT, 10);
+    return p > 0 && p < 65535 ? p : 6883; })();
   function getBtClient(WebTorrent, port = BT_PORT) {
     if (sharedBtClient && !sharedBtClient.destroyed) return sharedBtClient;
     // peerId 必须恰好 20 字节：原来把 ASCII 码数字直接 join（48~57 每项
@@ -934,7 +940,7 @@ module.exports = function createOffline(deps) {
     if (!size || (task.kind !== 'magnet-bt' && task.kind !== 'torrent')) return false;
     if (Number(task.uploadedBytes || 0) > 0) return false;
     const d = diskInfo(dir || DATA_DIR);
-    return !!(d && size < (d.freeBytes - RESERVE_BYTES) / 2);
+    return !!(d && size < (d.freeBytes - RESERVE_BYTES) * 0.8); // 2026-12-22 测试线调配：原 /2 太保守，装得下的也切 WT 被 choke；留 20% 给并发/残留
   }
   const isEd2kStream = t => t.kind === 'ed2k' && (t.mode === 'stream' || shouldStream(t.size));
   // 文件比整个卷还大时永远下不下：清掉这条任务的残留部分文件，把空间还给其他下载
@@ -3598,7 +3604,7 @@ module.exports = function createOffline(deps) {
       '--auto-file-renaming=false', '--follow-torrent=true',
       // 不预分配：aria2 默认 prealloc 会先把整个文件占满 1GB 持久卷，文件稍大就退出码 9 磁盘不足
       '--file-allocation=none', '--disk-cache=8M', '--bt-save-metadata=true',
-      '--summary-interval=5', '--console-log-level=notice', '--bt-stop-timeout=0'];
+      '--summary-interval=2', '--console-log-level=notice', '--bt-stop-timeout=0', '--max-download-limit=0']; // summary 2 秒同测试线：速度/源数刷新快，找源判定不滞后
     if (task.kind === 'magnet-bt' || task.kind === 'torrent') {
       // 裸磁力（只有 xt、没 tr/dn）只能靠 DHT 找源，无入站端口时很慢：
       // 补公共 tracker + DHT 入口 + 持久化 DHT 路由表，提高找到源的概率
@@ -3606,15 +3612,15 @@ module.exports = function createOffline(deps) {
       fs.mkdirSync(DIR, { recursive: true });
       args.push('--bt-tracker=' + trackers,
         '--bt-exclude-tracker=' + aria2ExcludeTrackersFor(WORKER_ID),
-        // 与 WebTorrent 同步固定监听端口：announce 带有效 port、入站可直连
-        '--listen-port=' + BT_PORT, '--dht-listen-port=' + (BT_PORT + 1),
-        '--enable-dht=true', '--enable-dht6=true', '--enable-peer-exchange=true', '--bt-enable-lpd=true',
+        // aria2 独立口 6883/6884（同测试线），不与 WT 6881/6882 撞口
+        '--listen-port=' + ARIA2_PORT, '--dht-listen-port=' + (ARIA2_PORT + 1),
+        '--enable-dht=true', '--enable-dht6=true', '--enable-peer-exchange=true',
         '--dht-entry-point=router.bittorrent.com:6881',
         '--dht-entry-point=dht.transmissionbt.com:6881',
         '--dht-entry-point=router.utorrent.com:6881',
         '--dht-entry-point=dht.aelitis.com:6881',
         '--dht-entry-point=router.bitcomet.com:6881',
-        '--dht-file-path=' + path.join(DIR, 'dht.dat'),
+        // 不用共享 dht.dat：同线 3 个 aria2 并发写同一文件互锁/写坏（测试线单任务无此文件照样找源）
         // bt-request-peer-speed-limit：整体速度低于 100K 时 aria2 主动扩 peer
         // 数找源（原来 0=关，慢速涓流就守着几个 peer 不扩，2026-12-22）
         // bt-tracker-interval：tracker 回 interval 动辄几千秒，120 秒刷新 peer 表
@@ -3640,7 +3646,7 @@ module.exports = function createOffline(deps) {
     let stallFailMsg = '';
     let forceRestarting = false;
     const ariaStartedAt = Date.now();
-    let lastAdvanceAt = Date.now(); let lastDlBytes = 0;
+    let lastAdvanceAt = Date.now(); let lastDlBytes = 0; let lastPeers = 0;
     const ariaTracker = makeStallTracker(task, () => {
       // 强行重试：杀掉 aria2 重启引擎重连源/换 peer（续传已下部分）
       forceRestarting = true;
@@ -3654,7 +3660,7 @@ module.exports = function createOffline(deps) {
     const checkSpace = () => {
       if (spaceFailMsg || stallFailMsg || switchingToStream) return true;
       // 找源满60秒没字节立即换任务；已下文件后无进度45秒强重试、满2分钟换任务
-      { const ariaTick = ariaTracker.tick(lastDlBytes, false); // 续传已有字节不算找到源,要有新字节
+      { const ariaTick = ariaTracker.tick(lastDlBytes, lastPeers > 0); // 已连上源=找到源（同看门狗3分钟宽限口径），别满60秒轮换清 peers；续传旧字节不算
         if (ariaTick === 'rotate') stallFailMsg = '__ROTATE_PROBE__';
         else if (ariaTick === 'requeue') stallFailMsg = '__REQUEUE_STALLED__';
         if (stallFailMsg) { clearInterval(metaTimer); try { child.kill('SIGTERM'); } catch {} return true; } }
@@ -3702,6 +3708,7 @@ module.exports = function createOffline(deps) {
       tail = (tail + d).slice(-4000);
       if (Date.now() - lastCheck > 1000) { lastCheck = Date.now(); if (checkSpace()) return; }
       const sum = parseAria2Summary(tail);
+      if (sum.peers != null) lastPeers = sum.peers;
       const filePhase = isFilePhase(task, sum);
       if (filePhase && sum.downloadedBytes != null && sum.downloadedBytes > lastDlBytes) {
         lastDlBytes = sum.downloadedBytes; lastAdvanceAt = Date.now();
@@ -5396,10 +5403,10 @@ module.exports = function createOffline(deps) {
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { btTrackersFor, sanitizeMagnetForWorker, sanitizeTorrentBuffer, aria2ExcludeTrackersFor, isDeadTracker, DEAD_TRACKER_HOSTS, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
-      shouldStream, aria2KeepDownloadOf, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
+      shouldStream, aria2KeepDownloadOf, BT_PORT, ARIA2_PORT, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, BT_TRACKERS, BT_PORT, btAnnounceOpts, ensureBtClient, getBtClient } };
+      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };
