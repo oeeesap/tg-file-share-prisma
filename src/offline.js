@@ -274,6 +274,11 @@ module.exports = function createOffline(deps) {
     'udp://tracker.bittor.pw:1337/announce',
     'udp://public.popcorn-tracker.org:6969/announce', 'udp://explodie.org:6969/announce',
   ];
+  // IDX 出口 UDP 实测全超时（2026-12-22 三线 btDiag warnings 全是 udp timeout），
+  // IDX 线只 announce HTTP(S) tracker，省掉每轮十几个 UDP 超时占连接/刷 noPeers；
+  // vps-film/was 能出 UDP 保留全列表。DHT 仍开（路由表有节点，靠 TCP peer）。
+  const btTrackersFor = wid => /^idx/.test(String(wid || ''))
+    ? BT_TRACKERS.filter(t => /^https?:/.test(t)) : BT_TRACKERS;
   // 共享 WebTorrent client（2026-12-22）：原来每任务新建 client，60 秒轮换
   // 一换线 DHT 路由表/peer 发现全清零、永远冷启动找源。共享一个 client，
   // 任务只 add/remove torrent，DHT 路由表跨任务跨轮换保留、越跑越热。
@@ -611,6 +616,7 @@ module.exports = function createOffline(deps) {
     let forcedAt = opts.forceStartedAt || 0;
     const probeStartedAt = opts.probeStartedAt || Date.now();
     let initialBytes = null, sourceFound = false;
+    let rateWinAt = 0, rateWinBytes = 0; // 慢速涓流窗口（BT 用）
     return {
       tick(bytes, found = false) {
         bytes = Number(bytes) || 0;
@@ -623,7 +629,24 @@ module.exports = function createOffline(deps) {
           return null; // 找源阶段不做45秒强重启，满60秒直接换任务
         }
         if (lastBytes < 0) { lastBytes = bytes; lastAt = now; return null; }
-        if (bytes > lastBytes) { lastBytes = bytes; lastAt = now; forcedAt = 0; return null; }
+        if (bytes > lastBytes) {
+          // 慢速涓流也算卡住（2026-12-22 实测：peers 7 速度 8KB/s 占名额 57 分钟，
+          // 每 5 秒有几 KB 就重置无进度计时，永远不轮换、队列饿死）。
+          // opts.minRateKBs：90 秒窗口平均低于它 -> 强重试，再 2 分钟仍慢 -> 换任务。
+          if (opts.minRateKBs && sourceFound) {
+            if (!rateWinAt) { rateWinAt = now; rateWinBytes = bytes; }
+            else if (now - rateWinAt >= 90 * 1000) {
+              const rateKBs = (bytes - rateWinBytes) / 1024 / ((now - rateWinAt) / 1000);
+              rateWinAt = now; rateWinBytes = bytes;
+              if (rateKBs < opts.minRateKBs) {
+                if (forcedAt && now - forcedAt >= FORCE_RETRY_MS) return 'requeue';
+                if (!forcedAt) { forcedAt = now;
+                  taskStore.update(task.id, { error: '速度太慢（约 ' + Math.round(rateKBs) + 'KB/s），强行重试换源中，2 分钟仍慢就换下一个任务…' }).catch(() => {});
+                  try { onForce && onForce(); } catch {} return 'force'; }
+              } else forcedAt = 0;
+            }
+          }
+          lastBytes = bytes; lastAt = now; if (!opts.minRateKBs) forcedAt = 0; return null; }
         if (!forcedAt && now - lastAt >= STALL_DETECT_MS) {
           forcedAt = now;
           taskStore.update(task.id, { error: '无正常下载进度，强行重试中（重连源/换源），2 分钟内仍无进度就换下一个任务…' }).catch(() => {});
@@ -671,8 +694,11 @@ module.exports = function createOffline(deps) {
           probeWatch.delete(id); continue;
         }
         const bytes = probeBytesOf(cur);
-        if (bytes > w.lastBytes) { w.lastBytes = bytes; w.lastAdvanceAt = now; }
-        if (Number(cur.speedKbs || 0) > 0) w.lastAdvanceAt = now;
+        // 涓流不算进展：60秒窗口内至少推进1MB才重置（约17KB/s），防8KB/s占名额57分钟
+        if (w.advanceBytes == null) w.advanceBytes = bytes;
+        if (bytes - w.advanceBytes >= 1024 * 1024 || (!['magnet-bt','torrent'].includes(cur.kind) && bytes > w.advanceBytes)) { w.advanceBytes = bytes; w.lastAdvanceAt = now; }
+        if (bytes > w.lastBytes) w.lastBytes = bytes;
+        if (Number(cur.speedKbs || 0) >= 16 || (!['magnet-bt','torrent'].includes(cur.kind) && Number(cur.speedKbs || 0) > 0)) w.lastAdvanceAt = now; // BT涓流<16KB/s不重置
         // 已连上源（备注已连接N>0）不算没找到源：给到3分钟拿片，防60秒轮换清peers（2026-12-22）
         const peerM = /已连接\s*(\d+)\s*个源/.exec(cur.error || '');
         if (peerM && Number(peerM[1]) > 0 && now - w.startedAt < 180 * 1000) w.lastAdvanceAt = now;
@@ -3024,7 +3050,7 @@ module.exports = function createOffline(deps) {
       const st = resume.state || {};
       st.fileIndex = st.fileIndex || 0;
       st.doneCodes = st.doneCodes || [];
-      const trackers = BT_TRACKERS;
+      const trackers = btTrackersFor(WORKER_ID);
       client = await ensureBtClient(WebTorrent); // 共享 client+已 listening：DHT 不清零、announce port 有效
       handle.client = client;
       let input = task.link;
@@ -3075,8 +3101,8 @@ module.exports = function createOffline(deps) {
         // 强行重试：暂停/恢复重连 peer、重置选择与限速，换一批源
         try { torrent.pause(); } catch {}
         setTimeout(() => { try { torrent.resume(); } catch {} handle.selReset = true;
-          try { client.throttleDownload(-1); } catch {} }, 1000);
-      }, { probe: true });
+          try { if (Math.round(process.memoryUsage().rss / 1048576) < 650) client.throttleDownload(-1); } catch {} }, 1000);
+      }, { probe: true, minRateKBs: 16 });
       const noteTimer = setInterval(() => {
         if (handle.cancelled) return;
         const dl = torrent.downloaded || 0;
@@ -3105,9 +3131,9 @@ module.exports = function createOffline(deps) {
           }
           if (Array.isArray(torrent._selections)) torrent._selections = [];
           handle.selReset = true;
-          try { client.throttleDownload(256 * 1024); } catch {}
+          /* 不用 client 全局限速：共享 client 一条线满全线被限 256KB/s（2026-12-22） */
         } else if (st && st.bytes < STREAM_STORE_LOW && rssMB < 650) {
-          try { client.throttleDownload(-1); } catch {}
+          try { if (Math.round(process.memoryUsage().rss / 1048576) < 650) client.throttleDownload(-1); } catch {}
         }
         ++noteTick; // 备注/速度 5 秒写一次（总速度实时对账），刹车同频
         const peers = torrent.numPeers || 0;
@@ -3164,8 +3190,8 @@ module.exports = function createOffline(deps) {
       let pausedForStore = false;
       if (store) store.onBytes = bytes => {
         // torrent.pause() 只挡新连接、已有 peer 照下（实测 store 仍涨到 59MB），必须用限速刹车
-        if (bytes > STREAM_STORE_CAP && !pausedForStore) { pausedForStore = true; try { client.throttleDownload(256 * 1024); } catch {} }
-        else if (bytes < STREAM_STORE_LOW && pausedForStore) { pausedForStore = false; try { client.throttleDownload(-1); } catch {} }
+        if (bytes > STREAM_STORE_CAP && !pausedForStore) { pausedForStore = true; /* 不用 client 全局限速：共享 client 一条线满全线被限 256KB/s（2026-12-22） */ }
+        else if (bytes < STREAM_STORE_LOW && pausedForStore) { pausedForStore = false; try { if (Math.round(process.memoryUsage().rss / 1048576) < 650) client.throttleDownload(-1); } catch {} }
       };
       // 取消整种选择：默认全选会把读指针后面的片也下下来囤内存；下面按窗口逐段选
       try { torrent.deselect(0, torrent.pieces.length - 1, false); } catch {}
@@ -3292,11 +3318,11 @@ module.exports = function createOffline(deps) {
             }
             if (selFrom >= 0) { try { torrent.deselect(selFrom, selTo, true); } catch {} selFrom = -1; selTo = -1; }
             if (Array.isArray(torrent._selections)) torrent._selections = [];
-            try { client.throttleDownload(256 * 1024); } catch {}
+            /* 不用 client 全局限速：共享 client 一条线满全线被限 256KB/s（2026-12-22） */
             await new Promise(r => setTimeout(r, 2000));
             continue;
           }
-          if (store && store.bytes < STREAM_STORE_LOW) { try { client.throttleDownload(-1); } catch {} }
+          if (store && store.bytes < STREAM_STORE_LOW) { try { if (Math.round(process.memoryUsage().rss / 1048576) < 650) client.throttleDownload(-1); } catch {} }
           selectWindow(piece);
           if (!torrent.bitfield || !torrent.bitfield.get(piece)) {
             if (handle.btRequeue) throw requeueErr();
@@ -3433,7 +3459,7 @@ module.exports = function createOffline(deps) {
     if (task.kind === 'magnet-bt' || task.kind === 'torrent') {
       // 裸磁力（只有 xt、没 tr/dn）只能靠 DHT 找源，无入站端口时很慢：
       // 补公共 tracker + DHT 入口 + 持久化 DHT 路由表，提高找到源的概率
-      const trackers = BT_TRACKERS.join(',');
+      const trackers = btTrackersFor(WORKER_ID).join(',');
       fs.mkdirSync(DIR, { recursive: true });
       args.push('--bt-tracker=' + trackers,
         // 与 WebTorrent 同步固定监听端口：announce 带有效 port、入站可直连
@@ -5201,7 +5227,7 @@ module.exports = function createOffline(deps) {
           ageMin: t.createdAt ? Math.round((Date.now() - new Date(t.createdAt)) / 60000) : null }; }),
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
-    _test: { spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
+    _test: { btTrackersFor, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,

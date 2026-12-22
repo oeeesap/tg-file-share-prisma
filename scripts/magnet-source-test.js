@@ -27,19 +27,29 @@ assert.ok(BT_TRACKERS.some(t => t === 'https://tracker.opentrackr.org:443/announ
 assert.ok(!BT_TRACKERS.some(t => /tamersunion/.test(t)), '死 tracker tamersunion 已删');
 assert.ok(/sharedBtClient/.test(src) && /ensureBtClient\(WebTorrent\)/.test(src),
   '共享 WebTorrent client，DHT 路由表不随轮换清零');
-assert.ok(/maxConns: 120/.test(src), '共享 client maxConns=120（不再 6/8）');
+assert.ok(/maxConns: 200/.test(src), '共享 client maxConns=200（不再 6/8）');
 assert.ok(!/maxConns: MAX_STREAM_CONCURRENT > 1 \? 6 : 8/.test(src), '旧 maxConns 6/8 已去掉');
 console.log('2 共享 client+443 tracker 通过');
 assert.ok(/30 \* 1000 && !\(torrent\.downloaded > 0\)/.test(src), 'WT 30 秒无进度切 aria2（有 wire 无元数据也切）');
 assert.ok(/wtNoPeersAt/.test(src) && /aria2KeepDownloadOf/.test(src),
   'aria2 防切回 WT 死循环');
-assert.ok(!/180 \* 1000/.test(src), '180 秒死代码兜底已去掉');
+assert.ok(!/Date.now\(\) - lastProgressAt > 180/.test(src), '180 秒死代码兜底已去掉');
 console.log('3 提前切 aria2 通过');
 assert.ok(/st\.torrentB64 = Buffer\.from\(torrent\.torrentFile\)/.test(src), 'WT 元数据落库');
 assert.ok(/torrent\.addPeer\(p\)/.test(src) && /st\.peers = peers/.test(src), 'peers 落库+恢复直连');
 console.log('4 元数据/peers 落库通过');
-assert.ok(/--bt-tracker=' \+ trackers/.test(src) && /const trackers = BT_TRACKERS\.join/.test(src),
+assert.ok(/--bt-tracker=' \+ trackers/.test(src) && /btTrackersFor\(WORKER_ID\)\.join/.test(src),
   'aria2 用同一份 BT_TRACKERS');
-assert.ok(/--bt-max-peers=80/.test(src), 'aria2 bt-max-peers=80');
+assert.ok(/--bt-max-peers=120/.test(src), 'aria2 bt-max-peers=80');
+assert.ok(/uploadLimit: 1024 \* 1024/.test(src),'uploadLimit 1MB防choke');
+assert.ok(!/throttleDownload\(1024\)/.test(src),'刹车不再1KB/s');
+assert.ok(/STREAM_WINDOW_BYTES = 32/.test(src),'窗口32MB');
+const { btTrackersFor } = off._test;
+assert.ok(btTrackersFor('idx').every(t => /^https?:/.test(t)) && btTrackersFor('idx').length >= 4, 'IDX 只用 HTTP(S) tracker');
+assert.ok(btTrackersFor('idx-fr').every(t => /^https?:/.test(t)), 'fr 只用 HTTP(S)');
+assert.ok(btTrackersFor('vps-film').some(t => t.startsWith('udp://')), 'vps-film 保留 UDP');
+assert.ok(/minRateKBs: 16/.test(src), '慢速涓流轮换');
+assert.ok(!/store\.onBytes[\s\S]{0,200}throttleDownload\(256/.test(src), 'store 刹车不再全局限速');
+console.log('5 IDX tracker/慢速轮换通过');
 console.log('MAGNET_SOURCE_TEST_PASS');
 process.exit(0);
