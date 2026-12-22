@@ -281,13 +281,52 @@ module.exports = function createOffline(deps) {
   // 任务只 add/remove torrent，DHT 路由表跨任务跨轮换保留、越跑越热。
   // peerId 用 qBittorrent 样式：部分 peer 会拒 webtorrent/aria2 默认 peerId。
   let sharedBtClient = null;
-  function getBtClient(WebTorrent) {
+  // 固定监听端口（2026-12-22 vps-film 诊断）：原来 torrentPort 默认 0 靠
+  // 随机端口，tracker 拿到的是随机高位端口、入站连不进来；vps-film 可入站，
+  // 固定 6881（DHT 6882）announce 带有效 port，peer 能直连。IDX 出站
+  // announce 同样带这个 port。BT_LISTEN_PORT 可覆盖（同机多实例时错开）。
+  const BT_PORT = (() => { const p = parseInt(process.env.BT_LISTEN_PORT, 10);
+    return p > 0 && p < 65535 ? p : 6881; })();
+  function getBtClient(WebTorrent, port = BT_PORT) {
     if (sharedBtClient && !sharedBtClient.destroyed) return sharedBtClient;
-    const peerId = Buffer.concat([Buffer.from('-qB4550-'),
-      Buffer.from(Array.from({ length: 12 }, () => 48 + Math.floor(Math.random() * 10)).join(''))]);
-    sharedBtClient = new WebTorrent({ maxConns: 120, uploadLimit: 64 * 1024, lsd: false, peerId });
+    // peerId 必须恰好 20 字节：原来把 ASCII 码数字直接 join（48~57 每项
+    // 两字符），拼出 32 字节 peerId，HTTP tracker 全回 400（2026-12-22 实锤）。
+    const peerId = Buffer.from('-qB4550-' +
+      Array.from({ length: 12 }, () => Math.floor(Math.random() * 10)).join(''));
+    sharedBtClient = new WebTorrent({ maxConns: 120, uploadLimit: 64 * 1024, lsd: false, peerId,
+      torrentPort: port, dhtPort: port ? port + 1 : 0 });
     sharedBtClient.on('error', e => console.error('webtorrent client error:', e.message));
     return sharedBtClient;
+  }
+  // announce 前确保 client 已 listening（torrentPort 已定）：没监听就 add，
+  // Discovery 拿到的 port 可能是 0，tracker 直接 400「port can't be 0」。
+  // 固定端口被占（aria2 同机先占了）就退随机端口，announce 仍带有效 port。
+  async function ensureBtClient(WebTorrent) {
+    for (const port of [BT_PORT, 0]) {
+      const client = getBtClient(WebTorrent, port);
+      if (client.listening && client.torrentPort > 0) return client;
+      const ok = await new Promise(resolve => {
+        const to = setTimeout(() => resolve(client.listening && client.torrentPort > 0), 5000);
+        client.once('listening', () => { clearTimeout(to); resolve(client.torrentPort > 0); });
+        client.once('error', () => { clearTimeout(to); resolve(false); });
+      });
+      if (ok && !client.destroyed) return client;
+      if (sharedBtClient === client) sharedBtClient = null;
+      try { client.destroy(); } catch {}
+    }
+    return getBtClient(WebTorrent, 0);
+  }
+  // announce 的 left 必须有限（2026-12-22 实锤根因）：磁力没拿到元数据时
+  // webtorrent 1.9.7 的 torrent.length 是 undefined，默认 getAnnounceOpts
+  // 算出 left=NaN，querystring 序列化成 left=（空），HTTP tracker 全回
+  // 400 Invalid Request——vps-film/IDX 三线 peers 全 0 的真凶之一。
+  // 没元数据时用账本已知大小，没有就报 1GB 占位（拿到元数据后自动变真值）。
+  function btAnnounceOpts(task, torrentRef) {
+    const t = torrentRef && torrentRef();
+    const total = (t && t.length) || task.size || 1024 * 1024 * 1024;
+    const downloaded = (t && t.downloaded) || 0;
+    const left = Math.max(total - downloaded, 0);
+    return { left: Number.isFinite(left) ? left : 1024 * 1024 * 1024 };
   }
   const cfEligible = (kind, link) => kind === 'http' && /^https?:\/\//i.test(String(link || 'https://'));
   let cfLastSeenAt = 0; // cf 线最近心跳（claim 轮询/分片回传时更新），防 idx 线偷走它的排队任务
@@ -2976,18 +3015,20 @@ module.exports = function createOffline(deps) {
       st.fileIndex = st.fileIndex || 0;
       st.doneCodes = st.doneCodes || [];
       const trackers = BT_TRACKERS;
-      client = getBtClient(WebTorrent); // 共享 client：DHT 路由表不随轮换清零
+      client = await ensureBtClient(WebTorrent); // 共享 client+已 listening：DHT 不清零、announce port 有效
       handle.client = client;
       let input = task.link;
       if (task.kind === 'torrent')
         input = Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64');
       else if (st.torrentB64)
         input = Buffer.from(st.torrentB64, 'base64'); // aria2 已拿到的元数据，不用再找源拿
-      const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore, storeOpts: { taskId: task.id }, storeCacheSlots: 0 });
+      const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore, storeOpts: { taskId: task.id }, storeCacheSlots: 0,
+        getAnnounceOpts: () => btAnnounceOpts(task, () => torrentRef) });
       torrentRef = torrent;
       // 找源诊断进 health：announce 发没发、tracker 报什么错、DHT 节点数，
       // 不再只能猜 peers=0 是 tracker 死、UDP 挡还是 peer 连不上。
       handle.btDiag = { infoHash8: String(torrent.infoHash || '').slice(0, 8),
+        port: client.torrentPort || 0,
         announces: 0, noPeers: 0, wires: 0, warnings: [] };
       torrent.on('trackerAnnounce', () => { handle.btDiag.announces++; });
       torrent.on('noPeers', src => { handle.btDiag.noPeers++; handle.btDiag.lastNoPeers = src; });
@@ -3384,6 +3425,8 @@ module.exports = function createOffline(deps) {
       const trackers = BT_TRACKERS.join(',');
       fs.mkdirSync(DIR, { recursive: true });
       args.push('--bt-tracker=' + trackers,
+        // 与 WebTorrent 同步固定监听端口：announce 带有效 port、入站可直连
+        '--listen-port=' + BT_PORT, '--dht-listen-port=' + (BT_PORT + 1),
         '--enable-dht=true', '--enable-dht6=true', '--enable-peer-exchange=true', '--bt-enable-lpd=true',
         '--dht-entry-point=router.bittorrent.com:6881',
         '--dht-entry-point=dht.transmissionbt.com:6881',
@@ -5142,5 +5185,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, BT_TRACKERS } };
+      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, BT_TRACKERS, BT_PORT, btAnnounceOpts, ensureBtClient, getBtClient } };
 };

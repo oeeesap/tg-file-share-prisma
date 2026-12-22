@@ -25,7 +25,7 @@ console.log('1 tracker 扩充通过', BT_TRACKERS.length, '个');
 assert.ok(BT_TRACKERS.some(t => t === 'https://tracker.opentrackr.org:443/announce'),
   '有 443 https tracker（IDX 只放行 80/443 时唯一 announce 通道）');
 assert.ok(!BT_TRACKERS.some(t => /tamersunion/.test(t)), '死 tracker tamersunion 已删');
-assert.ok(/sharedBtClient/.test(src) && /getBtClient\(WebTorrent\)/.test(src),
+assert.ok(/sharedBtClient/.test(src) && /ensureBtClient\(WebTorrent\)/.test(src),
   '共享 WebTorrent client，DHT 路由表不随轮换清零');
 assert.ok(/maxConns: 120/.test(src), '共享 client maxConns=120（不再 6/8）');
 assert.ok(!/maxConns: MAX_STREAM_CONCURRENT > 1 \? 6 : 8/.test(src), '旧 maxConns 6/8 已去掉');
