@@ -29,7 +29,27 @@ export RESTART_ON_SETUP=1
 mkdir -p "$DATA_DIR"
 echo "IDX 下载线启动: WORKER_ID=$WORKER_ID cap=3 转码=${TRANSCODE_WORKER:-不启用} PORT=$PORT DATA_DIR=$DATA_DIR"
 echo "首次请打开预览地址 /setup 填生产连接串+管理密码（一起填）"
+# 自动拉新代码（2026-12-22：idx/tw 跑了 10 小时旧代码，磁力修复推了
+# GitHub 线上没生效）：每轮启动前 pull，后台每 30 分钟查远端，
+# 有新提交就杀 node，循环拉取后重启（任务在账本，断点续传）。
+pull_code() {
+  if [ -d .git ]; then git pull --ff-only >/dev/null 2>&1 || echo "git pull 失败，继续用现有代码"; fi
+}
+(
+  while true; do
+    sleep 1800
+    if [ -d .git ] && git fetch -q origin main 2>/dev/null; then
+      local_head=$(git rev-parse HEAD 2>/dev/null)
+      remote_head=$(git rev-parse origin/main 2>/dev/null)
+      if [ -n "$remote_head" ] && [ "$local_head" != "$remote_head" ]; then
+        echo "发现新代码 $remote_head，重启下载线拉取更新"
+        pkill -f "node --max-old-space-size=1024 src/server.js" || true
+      fi
+    fi
+  done
+) &
 while true; do
+  pull_code
   node --max-old-space-size=1024 src/server.js
   code=$?
   if [ "$code" = "42" ]; then echo "配置已更新，重启生效"; continue; fi
