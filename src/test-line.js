@@ -127,6 +127,11 @@ function createTestLine(deps) {
   // ---------- 执行端（只 uk-test，Unikraft 专用测试实例） ----------
   const njBin = () => [path.join(DATA_DIR, 'njmule', 'njmule'), '/usr/bin/njmule', '/usr/local/bin/njmule']
     .find(f => fs.existsSync(f)) || null;
+  // Unikraft bootstrap 的 PATH 可能不含 /usr/bin：spawn 裸名会 ENOENT，
+  // 明明 health 查到引擎已装。统一解析绝对路径再 spawn。
+  const binPath = name => ['/usr/bin/', '/usr/local/bin/', '/bin/',
+    ...(process.env.PATH || '').split(':').filter(Boolean).map(x => x.replace(/\/?$/, '/'))]
+    .map(d => d + name).find(f => fs.existsSync(f)) || null;
   function stopChild() {
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
     if (child) {
@@ -177,7 +182,7 @@ function createTestLine(deps) {
       '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10',
       '--max-download-limit=0', st.link];
     let tail = '';
-    child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(binPath('aria2c') || 'aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     childId = st.id; startedAt = Date.now();
     const on = d => {
       const s = String(d); tail = (tail + s).slice(-2000);
@@ -200,13 +205,13 @@ function createTestLine(deps) {
   // 视频解析：yt-dlp 先解析元数据把关（公开无 DRM，拒绝口径同正常队列），
   // 解析结果（站点/标题/清晰度/估算大小）写回状态，再限量下载测速；
   // 暂停保留 .part 断点，继续时重新解析后 --continue 续下。
-  const hasBin = b => { try { require('child_process').execFileSync('which', [b], { stdio: 'ignore' }); return true; } catch { return false; } };
+  const hasBin = b => !!binPath(b);
   function ytdlpCmd() {
     const bin = path.join(DATA_DIR, 'yt-dlp_linux');
     if (fs.existsSync(bin)) return { bin, prefix: [], impersonate: true };
-    if (hasBin('yt-dlp')) return { bin: 'yt-dlp', prefix: [], impersonate: false };
+    if (binPath('yt-dlp')) return { bin: binPath('yt-dlp'), prefix: [], impersonate: false };
     const zip = path.join(DATA_DIR, 'yt-dlp');
-    if (fs.existsSync(zip) && hasBin('python3')) return { bin: 'python3', prefix: [zip], impersonate: false };
+    if (fs.existsSync(zip) && binPath('python3')) return { bin: binPath('python3'), prefix: [zip], impersonate: false };
     return null;
   }
   function spawnYt(cmd, args, onLine) {
@@ -347,6 +352,18 @@ function createTestLine(deps) {
     if (childId && childId !== st.id) stopChild();
     if (!childId) {
       if (st.downloaded >= LIMIT_BYTES || st.elapsedMs >= LIMIT_MS) return finish(st, 'done-limit', '已达限量自动停');
+      // 实例重启后引擎要重装（aria2 在 rootfs）：没装好先等，别领取后秒失败
+      const engineReady = st.kind === 'ed2k' ? !!njBin()
+        : st.kind === 'video' ? !!ytdlpCmd() : !!binPath('aria2c');
+      if (!engineReady) {
+        const msg = '测试引擎安装中，装好自动开始';
+        if (st.error !== msg || Date.now() - (st.updatedAt || 0) > 15000) {
+          st.status = 'queued'; st.error = msg;
+          st.executorSeenAt = Date.now(); st.updatedAt = Date.now();
+          await write(st);
+        } else setCache(st);
+        return;
+      }
       st.status = 'running'; st.runStartedAt = Date.now(); st.executorSeenAt = Date.now();
       st.updatedAt = Date.now(); await write(st);
       if (st.kind === 'ed2k') runEd2k(st);

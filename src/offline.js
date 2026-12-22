@@ -822,9 +822,10 @@ module.exports = function createOffline(deps) {
   let amuleProc = null;
   let amuleStarting = null;
 
-  const hasBin = name => ['/usr/bin/', '/usr/local/bin/', '/bin/',
+  const binPath = name => ['/usr/bin/', '/usr/local/bin/', '/bin/',
     ...(process.env.PATH || '').split(':').filter(Boolean).map(p => p.replace(/\/?$/, '/'))]
-    .some(p => fs.existsSync(p + name));
+    .map(p => p + name).find(f => fs.existsSync(f)) || null;
+  const hasBin = name => !!binPath(name);
 
   // ---------- 磁盘空间：下载目录在 1GB 持久卷上，Node/引擎/残留都会挤占 ----------
   const RESERVE_BYTES = 16 * 1024 * 1024; // 留给配置/日志/控制文件的余量
@@ -3117,7 +3118,7 @@ module.exports = function createOffline(deps) {
       const args = ['-L', '--fail', '--silent', '--show-error', '--connect-timeout', '30'];
       if (uploader.uploaded > 0) args.push('-r', `${uploader.uploaded}-`);
       args.push(task.link);
-      const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(binPath('curl') || 'curl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
       handle.child = child;
       let errTail = '';
       let chain = Promise.resolve();
@@ -3631,7 +3632,7 @@ module.exports = function createOffline(deps) {
     if (task.kind === 'http' && /^https?:/i.test(input)) input = fetchUrl(input); // 直链经所选下载线路取源
     args.push(input);
     if (task.kind === 'http') args.splice(args.length - 1, 0, '--out=' + task.name.replace(/[\\/]/g, '_'));
-    const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(binPath('aria2c') || 'aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     running.set(task.id, child);
     // 拿到种子信息就回写真实文件名/大小；文件比可用空间大立刻停，别下满磁盘才失败。
     // 检查要密（1 秒 + 每批输出）：aria2 拿到元数据后几秒内就能把盘写满/退出
@@ -3881,9 +3882,9 @@ module.exports = function createOffline(deps) {
   function ytdlpCmd() {
     if (fs.existsSync(YTDLP_BIN) && ytdlpBinOk !== false)
       return { bin: YTDLP_BIN, prefix: [], impersonate: true };
-    if (hasBin('yt-dlp')) return { bin: 'yt-dlp', prefix: [], impersonate: false };
+    if (hasBin('yt-dlp')) return { bin: binPath('yt-dlp'), prefix: [], impersonate: false };
     if (fs.existsSync(YTDLP_PATH) && hasBin('python3'))
-      return { bin: 'python3', prefix: [YTDLP_PATH], impersonate: false };
+      return { bin: binPath('python3'), prefix: [YTDLP_PATH], impersonate: false };
     return null;
   }
   const runCheck = (bin, args) => new Promise(resolve => {
@@ -3916,7 +3917,7 @@ module.exports = function createOffline(deps) {
       // 退路：zipapp + python3
       if (!hasBin('python3')) {
         console.log('安装 python3（yt-dlp 运行需要）…');
-        await new Promise(r => execFile('bash', ['-c',
+        await new Promise(r => execFile(binPath('bash') || 'bash', ['-c',
           'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 && apt-get clean && rm -rf /var/lib/apt/lists/*'],
           { timeout: 600000 }, () => r()));
       }
@@ -4839,7 +4840,7 @@ module.exports = function createOffline(deps) {
   const ed2kUploaders = new Map(); // taskId -> ChunkUploader（跨 poll 保持）
   function punchHole(file, offset, length) {
     if (!length || offset % 4096 || !hasBin('fallocate')) return Promise.resolve(false);
-    return new Promise(r => execFile('fallocate',
+    return new Promise(r => execFile(binPath('fallocate') || 'fallocate',
       ['--punch-hole', '--keep-size', '-o', String(offset), '-l', String(length), file],
       { timeout: 30000 }, e => r(!e)));
   }
@@ -5009,7 +5010,7 @@ module.exports = function createOffline(deps) {
     try {
       if (!hasBin('aria2c')) {
         console.log('安装 aria2…');
-        await new Promise(r => execFile('bash', ['-c',
+        await new Promise(r => execFile(binPath('bash') || 'bash', ['-c',
           'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2 xz-utils python3 && apt-get clean && rm -rf /var/lib/apt/lists/*'],
           { timeout: 600000 }, (e, so, se) => { if (e) console.error('aria2 安装失败:', String(se || e.message).slice(-300)); r(); }));
       }
@@ -5020,7 +5021,7 @@ module.exports = function createOffline(deps) {
         const tarPath = path.join(DIR, 'njmule.tar.xz');
         fs.mkdirSync(DIR, { recursive: true });
         if (await fetchToFile('https://github.com/njMule/njMule/releases/download/v0.9.0/njmule-0.9.0-linux-x64-static.tar.xz', tarPath)) {
-          await new Promise(r => execFile('tar', ['-xJf', tarPath, '-C', dir],
+          await new Promise(r => execFile(binPath('tar') || 'tar', ['-xJf', tarPath, '-C', dir],
             { timeout: 120000 }, (e, so, se) => { if (e) console.error('njMule 解压失败:', String(se || e.message).slice(-300)); r(); }));
           const inner = path.join(dir, 'njmule-0.9.0-linux-x64-static', 'njmule');
           if (fs.existsSync(inner)) { fs.copyFileSync(inner, path.join(dir, 'njmule')); fs.chmodSync(path.join(dir, 'njmule'), 0o755); }
