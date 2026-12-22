@@ -2121,9 +2121,9 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     size: t.size != null ? String(t.size) : null,
     link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',
     speedKBs: (() => { if (!['downloading','uploading'].includes(t.status)) return 0;
+      if (Number(t.speedKbs) > 0) return Math.round(Number(t.speedKbs)); // 校正速度按字节推进算，updatedAt 旧也不清零
       const fresh = t.updatedAt && Date.now() - new Date(t.updatedAt).getTime() < 30000;
       if (!fresh) return 0;
-      if (Number(t.speedKbs) > 0) return Math.round(Number(t.speedKbs));
       if (t.speedCalibrated) return 0; // 已校正为0，别再从备注解析陈旧假速度
       const m = String(t.error || '').match(/速度\s*([\d.]+)\s*([KMG]i?B)\/s/i) || String(t.error || '').match(/·\s*([\d.]+)\s*([KMG]i?B)\/s/i);
       if (!m) return 0;

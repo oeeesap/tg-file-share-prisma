@@ -1092,11 +1092,13 @@ module.exports = function createOffline(deps) {
     speedKbs: Number(r.speed_kbs || 0) });
   // KB/s 校正（2026-12-22 用户实测：频道分片一直在涨，面板却多条 0、
   // 一条假 22528KB/s）：引擎瞬时速度会陈旧/归零，不能直接当显示速度。
-  // 以真实字节推进为准：已转存分片字节与进度折算字节取大者，60 秒窗口
-  // 平均（4MB 分片粒度下不跳数）；引擎报速只作窗口内的突发参考并封顶。
-  // 字节 20 秒不推进却报 >4MB/s = 陈旧假速度（真 4MB/s 必有分片/进度
-  // 推进），归零；慢速电驴分片间隔可达几十秒，低速报速照常信任。
-  const speedSamples = new Map(); // id -> {points:[{at,bytes}],lastBytes,lastAdvanceAt}
+  // 以真实字节推进为准：已转存分片字节与进度折算字节取大者，180 秒窗口
+  // 平均 + 相邻两次字节跳变的间隔速率（4MB 分片慢速时一片要 80 秒以上，
+  // 60 秒窗口常无跳变会误报 0，2026-12-22 用户实测分片在涨速度不显示）；
+  // 引擎报速只作窗口内的突发参考并封顶。字节 20 秒不推进却报 >4MB/s =
+  // 陈旧假速度（真 4MB/s 必有分片/进度推进），归零；慢速电驴分片间隔
+  // 可达几十秒，低速报速照常信任，间隔速率保留到 240 秒无推进才归零。
+  const speedSamples = new Map(); // id -> {points,lastBytes,lastAdvanceAt,prevAdvanceAt,lastRate}
   function reportedSpeedKbs(t) {
     if (Number(t.speedKbs) > 0) return Math.round(Number(t.speedKbs));
     const m = String(t.error || '').match(/速度\s*([\d.]+)\s*([KMG]i?B)\/s/i)
@@ -1118,25 +1120,34 @@ module.exports = function createOffline(deps) {
     if (!bytesKnown) return Math.min(reported, 102400);
     let sm = speedSamples.get(t.id);
     if (!sm || bytes < sm.lastBytes) { // 新任务/重启重置：重新起采样
-      sm = { points: [{ at: now, bytes }], lastBytes: bytes, lastAdvanceAt: now };
+      sm = { points: [{ at: now, bytes }], lastBytes: bytes, lastAdvanceAt: now,
+        prevAdvanceAt: null, lastRate: 0 };
       speedSamples.set(t.id, sm);
       return Math.min(reported, 102400);
     }
-    if (bytes > sm.lastBytes) { sm.lastBytes = bytes; sm.lastAdvanceAt = now; }
+    if (bytes > sm.lastBytes) {
+      const delta = bytes - sm.lastBytes;
+      if (sm.prevAdvanceAt && sm.lastAdvanceAt > sm.prevAdvanceAt)
+        sm.lastRate = delta / (sm.lastAdvanceAt - sm.prevAdvanceAt) * 1000 / 1024;
+      sm.prevAdvanceAt = sm.lastAdvanceAt;
+      sm.lastBytes = bytes; sm.lastAdvanceAt = now;
+    }
     const lastPoint = sm.points[sm.points.length - 1];
     if (bytes !== lastPoint.bytes || now - lastPoint.at >= 5000)
       sm.points.push({ at: now, bytes });
-    while (sm.points.length > 2 && sm.points[1].at < now - 75000) sm.points.shift();
+    while (sm.points.length > 2 && sm.points[1].at < now - 240000) sm.points.shift();
     if (speedSamples.size > 500) { // 防采样表无限涨：清掉 5 分钟没推进的
       for (const [id, v] of speedSamples)
         if (now - v.lastAdvanceAt > 300000) speedSamples.delete(id);
     }
     const noAdvanceMs = now - sm.lastAdvanceAt;
-    if (noAdvanceMs > 20000 && reported > 4096) return 0; // 陈旧假高速
-    const base = sm.points.find(pt => pt.at >= now - 60000) || sm.points[0];
+    if (noAdvanceMs > 20000 && reported > 4096 && !(sm.lastRate > 4096)) return 0; // 陈旧假高速
+    const base = sm.points.find(pt => pt.at >= now - 180000) || sm.points[0];
     const spanMs = now - base.at;
-    if (spanMs < 8000) return Math.min(reported, 102400);
-    const rate = Math.max(0, (bytes - base.bytes) / spanMs * 1000 / 1024);
+    if (spanMs < 8000) return Math.round(Math.min(Math.max(reported, sm.lastRate || 0), 102400));
+    const windowRate = Math.max(0, (bytes - base.bytes) / spanMs * 1000 / 1024);
+    if (windowRate > 0 && !sm.lastRate) sm.lastRate = windowRate;
+    const rate = Math.max(windowRate, noAdvanceMs <= 240000 ? (sm.lastRate || 0) : 0);
     if (rate > 0) return Math.round(Math.max(rate, Math.min(reported, rate * 3 + 256)));
     return reported > 4096 ? 0 : reported; // 窗口内没推进：只信低速报速
   }
@@ -1272,7 +1283,7 @@ module.exports = function createOffline(deps) {
           `SELECT id, worker_id, assigned_worker, speed_kbs, error, status,
                   uploaded_bytes, progress, size, updated_at
            FROM offline_tasks WHERE status IN ('downloading','uploading')
-             AND updated_at > NOW() - INTERVAL '30 seconds'`).catch(() => null);
+             AND updated_at > NOW() - INTERVAL '180 seconds'`).catch(() => null);
         if (!rows) return null;
         let total = 0; const byWorker = {};
         for (const r of rows) {

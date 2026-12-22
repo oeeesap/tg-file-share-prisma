@@ -42,6 +42,17 @@ assert.ok(v4 > 15000, '真高速保留 ' + v4);
 assert.strictEqual(calibratedSpeedKbs({ ...base, id: 'cal5', status: 'queued', speedKbs: 999 }, t0), 0);
 assert.strictEqual(calibratedSpeedKbs({ ...base, id: 'cal6', progress: 0, uploadedBytes: 0, speedKbs: 647 }, t0), 647);
 
+// 5b) 慢速分片：4MB 一片约 80 秒，跳变后 70 秒无新片也不能显示 0
+t = { ...base, id: 'cal7', uploadedBytes: 100 * MB, speedKbs: 0 };
+calibratedSpeedKbs(t, t0);
+t = { ...t, uploadedBytes: 104 * MB };
+calibratedSpeedKbs(t, t0 + 80000);
+const v7 = calibratedSpeedKbs(t, t0 + 150000);
+assert.ok(v7 >= 20 && v7 <= 80, '慢速分片间隔速率保留 ' + v7);
+t = { ...t, uploadedBytes: 108 * MB };
+const v7b = calibratedSpeedKbs(t, t0 + 160000);
+assert.ok(v7b >= 20, '下一片后速度仍显示 ' + v7b);
+
 // 6) 源码接线：总速度与单任务共用校正，面板不再解析陈旧备注速度
 const off = fs.readFileSync(__dirname + '/../src/offline.js', 'utf8');
 const srv = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');
