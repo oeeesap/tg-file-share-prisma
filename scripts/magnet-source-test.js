@@ -40,8 +40,8 @@ assert.ok(/torrent\.addPeer\(p\)/.test(src) && /st\.peers = peers/.test(src), 'p
 console.log('4 元数据/peers 落库通过');
 assert.ok(/--bt-tracker=' \+ trackers/.test(src) && /btTrackersFor\(WORKER_ID\)\.join/.test(src),
   'aria2 用同一份 BT_TRACKERS');
-assert.ok(/--bt-max-peers=120/.test(src), 'aria2 bt-max-peers=80');
-assert.ok(/uploadLimit: 1024 \* 1024/.test(src),'uploadLimit 1MB防choke');
+assert.ok(/--bt-max-peers=200/.test(src), 'aria2 bt-max-peers=200');
+assert.ok(/uploadLimit: 2 \* 1024 \* 1024/.test(src),'uploadLimit 2MB防choke');
 assert.ok(!/throttleDownload\(1024\)/.test(src),'刹车不再1KB/s');
 assert.ok(/STREAM_WINDOW_BYTES = 32/.test(src),'窗口32MB');
 const { btTrackersFor } = off._test;
@@ -87,8 +87,23 @@ assert.ok(/sanitizeTorrentBuffer\(Buffer\.from\(st\.torrentB64/.test(src), 'torr
 assert.ok(/dht: \{ bootstrap:/.test(src) && /dht\.aelitis\.com/.test(src), 'DHT bootstrap 扩充');
 assert.ok(/tracker\.update\(\{ numwant: 200/.test(src) && /_dhtAnnounce\(\)/.test(src),
   '找源期 20 秒 re-announce tracker+DHT');
-assert.ok(/bt-request-peer-speed-limit=100K/.test(src) && /bt-tracker-interval=120/.test(src),
+assert.ok(/bt-request-peer-speed-limit=500K/.test(src) && /bt-tracker-interval=120/.test(src),
   'aria2 慢速扩 peer + tracker 120 秒刷新');
 console.log('7 .torrent 内嵌 tracker 清洗+re-announce 通过');
+// 引擎供数（2026-12-22 peer 连上不下）：磁盘装得下 aria2 下完，
+// WT 窗口选片+淘汰读片=没片上传被 choke，只兜底装不下的大文件
+fs.mkdirSync(dir, { recursive: true });
+const { aria2KeepDownloadOf } = off._test;
+assert.ok(aria2KeepDownloadOf({ kind: 'magnet-bt', uploadedBytes: 0 }, 1024), '装得下 aria2 下完');
+assert.ok(!aria2KeepDownloadOf({ kind: 'magnet-bt', uploadedBytes: 4096 }, 1024), '已转存分片不切 aria2');
+assert.ok(!aria2KeepDownloadOf({ kind: 'http', uploadedBytes: 0 }, 1024), 'http 不走 aria2 判定');
+assert.ok(!aria2KeepDownloadOf({ kind: 'magnet-bt', uploadedBytes: 0 }, 10 ** 15), '装不下才 WT 流式');
+assert.ok(/aria2KeepDownloadOf\(task, task\.size\)/.test(src), '存量 stream 任务切回 aria2');
+assert.ok(/--bt-load-saved-metadata=true/.test(src), 'aria2 复用已存元数据');
+assert.ok(/--max-overall-upload-limit=2M/.test(src), 'aria2 上传 2M 换 unchoke');
+assert.ok(/evictBefore\(piece - Math\.max/.test(src), 'WT 保留 8MB 上传缓存');
+assert.ok(/btDiag\.choked/.test(src) && /btDiag\.unchoked/.test(src), 'choke 诊断进 health');
+assert.ok(/w\.peerChoking && !w\.downloaded/.test(src), '强重试断 choke 零下载 wire');
+console.log('8 aria2 优先供数通过');
 console.log('MAGNET_SOURCE_TEST_PASS');
 process.exit(0);

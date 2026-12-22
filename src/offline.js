@@ -384,7 +384,7 @@ module.exports = function createOffline(deps) {
     // DHT bootstrap 扩充（2026-12-22 找源）：默认只有 bittorrent/utorrent/
     // transmission 三个入口，任一被挡路由表就冷；多备 aelitis/bitcomet/
     // libtorrent 入口。PEX（ut_pex）WebTorrent 默认开，不用另加。
-    sharedBtClient = new WebTorrent({ maxConns: 200, uploadLimit: 1024 * 1024, lsd: false, peerId,
+    sharedBtClient = new WebTorrent({ maxConns: 200, uploadLimit: 2 * 1024 * 1024, lsd: false, peerId,
       torrentPort: port, dhtPort: port ? port + 1 : 0,
       dht: { bootstrap: ['router.bittorrent.com:6881', 'dht.transmissionbt.com:6881',
         'router.utorrent.com:6881', 'dht.aelitis.com:6881',
@@ -921,13 +921,17 @@ module.exports = function createOffline(deps) {
     return !!(d && sizeBytes > d.freeBytes - RESERVE_BYTES);
   }
   const streamable = kind => ['http', 'magnet-bt', 'torrent', 'ed2k', 'video'].includes(kind);
-  // WebTorrent 刚连不上 peer 切过来的任务：aria2 别立刻切回 stream
-  // （WT 连不上→aria2 拿元数据→切回 WT 连不上，死循环永远 0 速度）。
-  // 磁盘装得下（<可用一半，留并发余量）就让 aria2 下完再转存。
+  // 磁力/种子优先 aria2 下完再转存（2026-12-22 引擎供数根因）：
+  // WebTorrent 边下边转存只选读指针前方 32MB 窗口、读过的片立刻淘汰，
+  // 手里没有片可上传，peer 按 tit-for-tat 把我们 choke 住——连上源
+  // 也不供数（五线实测 peers>0 速度 0）；aria2 稀有块优先下全文件、
+  // 能上传换 unchoke，是成熟引擎。原来 >700MB 一律强制 WT 流式，
+  // aria2 只拿个元数据就被杀切 WT，等于自废主力。改为：磁盘装得下
+  // （<可用一半，留并发余量）就 aria2 下完；装不下才 WT 边下边转存。
+  // 已转存过分片的任务不切（切 aria2 会整文件重下、已转存分片作废）。
   function aria2KeepDownloadOf(task, size, dir) {
     if (!size || (task.kind !== 'magnet-bt' && task.kind !== 'torrent')) return false;
-    const st = parseJsonSafe(task.streamState, {});
-    if (!st.wtNoPeersAt || Date.now() - st.wtNoPeersAt > 30 * 60 * 1000) return false;
+    if (Number(task.uploadedBytes || 0) > 0) return false;
     const d = diskInfo(dir || DATA_DIR);
     return !!(d && size < (d.freeBytes - RESERVE_BYTES) / 2);
   }
@@ -3196,10 +3200,17 @@ module.exports = function createOffline(deps) {
       let lastProgressAt = Date.now(); let lastDownloaded = 0; let noteTick = 0;
       handle.btRequeue = false;
       const btTracker = makeStallTracker(task, () => {
-        // 强行重试：暂停/恢复重连 peer、重置选择与限速，换一批源
-        try { torrent.pause(); } catch {}
-        setTimeout(() => { try { torrent.resume(); } catch {} handle.selReset = true;
-          try { if (Math.round(process.memoryUsage().rss / 1048576) < 650) client.throttleDownload(-1); } catch {} }, 1000);
+        // 强行重试：断开 choke 住我们且零下载的 wire（pause/resume 不断
+        // 连接、换不了源，纯摆设），重新 announce 拉新 peer，重置选择
+        try { for (const w of [...(torrent.wires || [])])
+          if (w.peerChoking && !w.downloaded) { try { w.destroy(); } catch {} } } catch {}
+        try { torrent.discovery && torrent.discovery.tracker
+          && torrent.discovery.tracker.update({ numwant: 200,
+            left: btAnnounceOpts(task, () => torrentRef).left }); } catch {}
+        try { torrent.discovery && torrent.discovery._dhtAnnounce
+          && torrent.discovery._dhtAnnounce(); } catch {}
+        handle.selReset = true;
+        try { if (Math.round(process.memoryUsage().rss / 1048576) < 650) client.throttleDownload(-1); } catch {}
       }, { probe: true, minRateKBs: 16 });
       const noteTimer = setInterval(() => {
         if (handle.cancelled) return;
@@ -3260,7 +3271,13 @@ module.exports = function createOffline(deps) {
         const peers = torrent.numPeers || 0;
         state.streamPeers = (client.torrents || []).reduce((a,t)=>a+(t.numPeers||0),0); state.streamDownloadedMB = Math.round(dl / 1048576);
         state.streamSpeedKBs = Math.round((client.torrents || []).reduce((a,t)=>a+(t.downloadSpeed||0),0) / 1024);
-        if (handle.btDiag) { handle.btDiag.peers = peers; handle.btDiag.dhtNodes = client.dht && client.dht.nodes ? client.dht.nodes.count() : null; }
+        if (handle.btDiag) { handle.btDiag.peers = peers; handle.btDiag.dhtNodes = client.dht && client.dht.nodes ? client.dht.nodes.count() : null;
+          // choke 诊断：连上不供数到底是被 choke 还是没请求，一眼看清
+          const ws = torrent.wires || [];
+          handle.btDiag.choked = ws.filter(w => w.peerChoking).length;
+          handle.btDiag.unchoked = ws.filter(w => !w.peerChoking).length;
+          handle.btDiag.reqs = ws.reduce((a, w) => a + (w.requests ? w.requests.length : 0), 0);
+          handle.btDiag.upKBs = Math.round((torrent.uploadSpeed || 0) / 1024); }
         const speed = fmtMB(torrent.downloadSpeed || 0) + '/s';
         const note = btTracker.probing
           ? `找源中 ${btTracker.probeElapsedS()}/60秒：已连接 ${peers} 个源，还没开始下文件；满1分钟没找到就换下一个排队任务`
@@ -3325,8 +3342,9 @@ module.exports = function createOffline(deps) {
       task.size = total;
       if (task.name === 'magnet-download' && torrent.name) task.name = cleanShareName(torrent.name);
       await taskStore.update(task.id, { size: total, name: task.name });
-      if (!shouldStream(total) && st.fileIndex === 0 && !resume.uploaded && hasBin('aria2c')) {
-        // 探明是小文件：切回原 aria2 路径，不回归
+      if (st.fileIndex === 0 && !resume.uploaded && hasBin('aria2c')
+        && (!shouldStream(total) || aria2KeepDownloadOf(task, total))) {
+        // 探明大小且磁盘装得下：切 aria2 下完（WT 窗口选片被 choke 不供数）
         task.mode = '';
         await taskStore.update(task.id, { mode: '', error: '' });
         destroyClient();
@@ -3459,7 +3477,9 @@ module.exports = function createOffline(deps) {
             await uploader.write(buf.subarray(from, to));
             pos += to - from;
           } else pos = pieceStartInFile + buf.length;
-          if (store) store.evictBefore(piece); // 读过的片立刻淘汰，不囤内存
+          // 读过的片保留约 8MB 上传缓存再淘汰：全淘汰=没片上传，
+          // peer tit-for-tat choke 我们，连上也不供数（2026-12-22 根因）
+          if (store) store.evictBefore(piece - Math.max(1, Math.ceil(8 * 1024 * 1024 / pieceLen)));
         }
         if (selFrom >= 0) { try { torrent.deselect(selFrom, selTo, true); } catch {} }
         if (handle.cancelled) return;
@@ -3597,8 +3617,11 @@ module.exports = function createOffline(deps) {
         // bt-request-peer-speed-limit：整体速度低于 100K 时 aria2 主动扩 peer
         // 数找源（原来 0=关，慢速涓流就守着几个 peer 不扩，2026-12-22）
         // bt-tracker-interval：tracker 回 interval 动辄几千秒，120 秒刷新 peer 表
-        '--bt-max-peers=120', '--bt-request-peer-speed-limit=100K', '--bt-tracker-interval=120',
-        '--max-overall-upload-limit=1M',
+        '--bt-max-peers=200', '--bt-request-peer-speed-limit=500K', '--bt-tracker-interval=120',
+        // 复用上轮存的 .torrent 元数据，轮换/重启不再重新找源拿元数据
+        '--bt-load-saved-metadata=true',
+        // 上传给足换 unchoke（tit-for-tat）：限太低 peer 不供数
+        '--max-overall-upload-limit=2M',
         '--bt-require-crypto=false', '--bt-min-crypto-level=plain',
         '--peer-id-prefix=-qB4550-', '--peer-agent=qBittorrent/4.5.5',
         '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10');
@@ -4711,6 +4734,13 @@ module.exports = function createOffline(deps) {
         error: stream
           ? '电驴找源中 0/60秒：边下边转存，连续前缀满 4MB 就转存电报；满1分钟没找到就换线'
           : '电驴找源中 0/60秒：已交给电驴引擎，正在连接服务器/Kad 找源；满1分钟没找到就换线' });
+    } else if ((task.kind === 'magnet-bt' || task.kind === 'torrent') && hasBin('aria2c')
+      && task.size && aria2KeepDownloadOf(task, task.size)) {
+      // 磁力磁盘装得下：aria2 下完（存量 mode=stream 任务也切回来，
+      // 不再困在 WebTorrent 窗口选片被 choke；已转存分片的上面已排除）
+      if (task.mode === 'stream') { task.mode = ''; await taskStore.update(task.id, { mode: '' }).catch(() => {}); }
+      state.aria2 = true;
+      runAria2(task, req, chatId);
     } else if (task.kind !== 'ed2k' && streamable(task.kind) && (task.mode === 'stream' || shouldStream(task.size)
       || (task.kind === 'http' && /^https?:/i.test(task.link) && !task.size)
       || ((task.kind === 'magnet-bt' || task.kind === 'torrent') && !hasBin('aria2c')))) {
@@ -5365,7 +5395,7 @@ module.exports = function createOffline(deps) {
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { btTrackersFor, sanitizeMagnetForWorker, sanitizeTorrentBuffer, aria2ExcludeTrackersFor, isDeadTracker, DEAD_TRACKER_HOSTS, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
-      shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
+      shouldStream, aria2KeepDownloadOf, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
