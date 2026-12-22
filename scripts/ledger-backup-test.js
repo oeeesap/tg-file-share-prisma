@@ -28,6 +28,7 @@ const bk = require('../src/backup');
   } };
   const data = await bk.exportLedger(srcPrisma, { config: { botToken: 'secret-token' }, traffic: { since: 123, days: { '2026-12-20': { rx: 1, tx: 2 } } } });
   assert.strictEqual(data.counts.FileShare, 1);
+  assert.ok(bk.TABLES.includes('app_config'), '备份含 app_config（test_line/config 整套）');
   assert.strictEqual(data.tables.FileShare[0].sizeBytes.$bigint, '12345678901');
   const round = JSON.parse(bk.decryptBackup(
     bk.encryptBackup(Buffer.from(JSON.stringify(data)), 'pw1234'), 'pw1234').toString());

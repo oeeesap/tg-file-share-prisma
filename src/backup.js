@@ -14,7 +14,9 @@ const zlib = require('zlib');
 const MAGIC = 'TGFSBK1';
 // dedupe_log/dedupe_counter 一并备份/同步（2026-12-21：切Aiven前补上，
 // 否则剔除计数切过去清零，违反所有数据不能随便清除）
-const TABLES = ['FileShare', 'offline_tasks', 'file_variants', 'tv_channels', 'tv_meta', 'dedupe_log', 'dedupe_counter'];
+// app_config 一并备份/同步（2026-12-22 用户：备份整套数据全部整合到齐，
+// 含 test_line/test_line_route/config，实例被删恢复后测试线与配置不丢）
+const TABLES = ['FileShare', 'offline_tasks', 'file_variants', 'tv_channels', 'tv_meta', 'dedupe_log', 'dedupe_counter', 'app_config'];
 const q = name => '"' + String(name).replace(/"/g, '""') + '"';
 
 // 行值序列化：BigInt/Date 显式打标，恢复时按列类型转回

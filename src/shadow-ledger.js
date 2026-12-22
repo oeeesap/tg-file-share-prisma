@@ -9,7 +9,7 @@ const ledgerBackup = require('./backup');
 
 const POOL_LIMIT = 2;
 const TABLES = ledgerBackup.TABLES;
-const PK = { FileShare: 'id', offline_tasks: 'id', file_variants: 'id', tv_channels: 'id', tv_meta: 'key', dedupe_log: 'id', dedupe_counter: 'id' };
+const PK = { FileShare: 'id', offline_tasks: 'id', file_variants: 'id', tv_channels: 'id', tv_meta: 'key', dedupe_log: 'id', dedupe_counter: 'id', app_config: 'key' };
 const q = n => '"' + String(n).replace(/"/g, '""') + '"';
 
 function normalizeUrl(raw) {
@@ -99,6 +99,7 @@ async function ensureShadowTables(db) {
     'CREATE TABLE IF NOT EXISTS tv_meta (key TEXT PRIMARY KEY,value TEXT)',
     `CREATE TABLE IF NOT EXISTS dedupe_log (id TEXT PRIMARY KEY,name TEXT DEFAULT '',keeper_name TEXT DEFAULT '',keeper_status TEXT DEFAULT '',reason TEXT DEFAULT '',via TEXT DEFAULT '',worker_id TEXT DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
     'CREATE INDEX IF NOT EXISTS dedupe_log_created_idx ON dedupe_log(created_at DESC)',
+    'CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY,value TEXT)',
     `CREATE TABLE IF NOT EXISTS dedupe_counter (id INTEGER PRIMARY KEY,n BIGINT NOT NULL DEFAULT 0)`,
     // 列名必须与 src/shard-lock.js 一致（owner，不是 owner_id）：影子切生产后
     // 锁表直接沿用，列名不一致会 column "owner" does not exist（2026-12-22）

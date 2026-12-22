@@ -1068,7 +1068,8 @@ const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const BACKUP_INTERVAL_MS = Math.max(1, Number(process.env.LEDGER_BACKUP_HOURS || 12)) * 3600000;
 const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null,
   lastFile: cfg.ledgerBackupLastFile || null, lastCounts: cfg.ledgerBackupCounts || null,
-  lastError: '', channelOk: null, channels: null };
+  // 双频道发送实证落 cfg 持久化，重启不清零（2026-12-22 补：以前重启后 health 证明不了发没发）
+  lastError: '', channelOk: cfg.ledgerBackupChannelOk ?? null, channels: cfg.ledgerBackupChannels || null };
 // Aiven 影子账本（不切生产）：/setup 填连接串加密存卷，导入快照+只读回放，health 看状态
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
@@ -1142,7 +1143,8 @@ async function runLedgerBackup(reason = 'manual') {
     backupState.lastCounts = data.counts; backupState.lastError = ''; backupState.channelOk = channelOk;
     backupState.channels = channels;
     cfg.ledgerBackupLastOkAt = backupState.lastOkAt; cfg.ledgerBackupLastFile = name;
-    cfg.ledgerBackupCounts = data.counts; try { saveCfg(); } catch {}
+    cfg.ledgerBackupCounts = data.counts; cfg.ledgerBackupChannelOk = channelOk;
+    cfg.ledgerBackupChannels = channels; try { saveCfg(); } catch {}
     console.log(`账本备份(${reason}) ${name} ${countsText} primary=${channels?.primary} backup=${channels?.backup}`);
     if (reason !== 'manual' && notifyChatId())
       tgSend(notifyChatId(), `🗄️ 账本备份完成：${name}\n${countsText}\n已存持久卷，主频道${channels?.primary ? '✅' : '❌'} 备份频道${channels?.backup ? '✅' : '❌'}。账本出事时在 /setup 上传备份文件恢复。`).catch(() => {});
