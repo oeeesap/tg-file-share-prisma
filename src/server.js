@@ -1693,8 +1693,8 @@ async function panelHome(req, res) {
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
     <div class="card"><div class="sec"><span class="chip">🧪</span>测试线<small>美国VPS线专测 · 只放一个地址 · 限量200MB/5分钟自动停</small></div>
-    <p><small>平时不下载、不入正常队列、不转存。专攻磁力/电驴/种子/直链找源和速度；测好点「转入正常队列」才正式下载。</small></p>
-    <textarea id="testLink" rows="2" placeholder="把要测的一个地址粘贴到这里：magnet 磁力 / ed2k 电驴 / 种子直链 / http 直链"></textarea>
+    <p><small>平时不下载、不入正常队列、不转存。专攻磁力/电驴/种子/直链找源和速度，视频播放页测解析（只公开、无 DRM、无需登录）；测好点「转入正常队列」才正式下载。</small></p>
+    <textarea id="testLink" rows="2" placeholder="把要测的一个地址粘贴到这里：magnet 磁力 / ed2k 电驴 / 种子直链 / http 直链 / 视频网站播放页（测解析）"></textarea>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
     <button id="testStart" type="button">▶️ 开始测试</button>
     <button id="testPause" type="button">⏸️ 暂停</button>
@@ -1951,7 +1951,8 @@ async function panelHome(req, res) {
     const testOut=$('testOut');
     const fmtTest=t=>{if(!t)return '测试线空闲：放一个地址点开始测试。';
       const st={queued:'⏳ 等美国线领取',running:'🧪 测试中',paused:'⏸️ 已暂停','done-limit':'⏹️ 已达限量自动停',done:'✅ 限量内下完',failed:'XXX 出错'}[t.status]||t.status;
-      return st+' · '+escH(t.name)+' · 源 '+t.peers+' · 速度 '+Math.round(t.speedKBs||0).toLocaleString()+' KB/s'
+      const parseInfo=t.parse?(t.parse.ok?' · 解析✅ '+escH((t.parse.icon||'')+' '+(t.parse.site||''))+(t.parse.height?' '+t.parse.height+'p':'')+(t.parse.estBytes?' 约'+(t.parse.estBytes/1048576).toFixed(1)+'MB':'')+(t.parse.durationS?' '+Math.round(t.parse.durationS/60)+'分钟':''):' · 解析中 '+escH((t.parse.icon||'')+' '+(t.parse.site||''))):'';
+      return st+' · '+escH(t.name)+parseInfo+' · 源 '+t.peers+' · 速度 '+Math.round(t.speedKBs||0).toLocaleString()+' KB/s'
         +(t.speedKBs>=1024?' ('+(t.speedKBs/1024).toFixed(1)+' MB/s)':'')
         +' · 峰值 '+Math.round(t.peakKBs||0).toLocaleString()+' KB/s · 已下 '+(t.downloaded/1048576).toFixed(1)+'MB/200MB'
         +' · 已跑 '+Math.floor(t.elapsedS/60)+'分'+(t.elapsedS%60)+'秒/5分钟'
@@ -2995,7 +2996,8 @@ app.get('/health', async (req, res) => {
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
-    testLine: testLine.health(),
+    testLine: await Promise.race([testLine.healthAsync(),
+      new Promise(r => setTimeout(() => r(testLine.health()), 3000))]),
     traffic: traffic.sample(),
     dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''), dbPoolLimit: DB_POOL_LIMIT, configSync: configSyncState,
     ledgerPromote: { available: true, allowAivenProduction: aivenProductionAllowed(), hasRollback: !!cfg.prevDatabaseUrlEnc },

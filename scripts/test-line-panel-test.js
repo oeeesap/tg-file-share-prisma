@@ -2,7 +2,7 @@
 /* 测试线面板版：限量常量、aria2 解析、单槽状态机（内存账本） */
 const assert = require('assert');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { createTestLine, parseAria2Line, LIMIT_BYTES, LIMIT_MS } = require('../src/test-line');
+const { createTestLine, parseAria2Line, parseSpeedKBs, LIMIT_BYTES, LIMIT_MS } = require('../src/test-line');
 
 assert.strictEqual(LIMIT_BYTES, 200 * 1024 * 1024);
 assert.strictEqual(LIMIT_MS, 5 * 60 * 1000);
@@ -13,9 +13,12 @@ assert.strictEqual(p.peers, 12);
 assert.strictEqual(p.speedKBs, Math.round(2.3 * 1048576 / 1024));
 
 (async () => {
+  assert.strictEqual(parseSpeedKBs('1.23MiB/s'), Math.round(1.23 * 1048576 / 1024));
+  assert.strictEqual(parseSpeedKBs('512KiB/s'), 512);
   const parseLink = link => {
     if (link.startsWith('magnet:?')) return { kind: 'magnet-bt', url: link, name: 'm', size: null, hash: 'x' };
     if (link.startsWith('ed2k://')) return { kind: 'ed2k', url: link, name: 'e', size: 123, hash: 'a'.repeat(32) };
+    if (link.includes('youtube.com/watch')) return { kind: 'video', url: link, name: '🔴 YouTube 视频（解析中）', size: null, hash: 'video:x' };
     throw new Error('不认识');
   };
   const tl = createTestLine({ DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'tl-')),
@@ -36,10 +39,24 @@ assert.strictEqual(p.speedKBs, Math.round(2.3 * 1048576 / 1024));
   assert.strictEqual(e.kind, 'ed2k');
   await tl.clear();
   assert.strictEqual(await tl.read(), null);
+  // 视频解析也进测试线（用户 2026-12-22），health 暴露脱敏状态不带地址/标题
+  const v = await tl.start('https://www.youtube.com/watch?v=aqz-KE-bpKQ');
+  assert.strictEqual(v.kind, 'video');
+  assert.strictEqual(v.parse.ok, false);
+  assert.strictEqual(v.parse.site, 'YouTube');
+  const h = await tl.healthAsync();
+  assert.strictEqual(h.executor, 'vps-us');
+  assert.strictEqual(h.state.status, 'queued');
+  assert.strictEqual(h.state.kind, 'video');
+  assert.strictEqual(h.state.parse.site, 'YouTube');
+  assert.ok(!JSON.stringify(h).includes('youtube.com/watch'), 'health 不能暴露地址');
+  assert.ok(!('link' in h.state) && !('name' in h.state));
+  await tl.clear();
+  assert.strictEqual((await tl.healthAsync()).state, null);
   // 面板卡与接口存在
   const server = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
   for (const s of ['测试线', 'testStart', 'testPause', 'testResume', 'testPromote', 'testDelete',
-    '/api/test-line/start', '/api/test-line/promote', '限量200MB/5分钟'])
+    '/api/test-line/start', '/api/test-line/promote', '限量200MB/5分钟', '测解析', 'healthAsync'])
     assert.ok(server.includes(s), 'server 缺 ' + s);
   console.log('test-line-panel-test PASS');
 })().catch(e => { console.error(e); process.exit(1); });

@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
+const videoSite = require('./video-site');
 
 const LIMIT_BYTES = 200 * 1024 * 1024;
 const LIMIT_MS = 5 * 60 * 1000;
@@ -36,12 +37,20 @@ function parseAria2Line(s) {
   return out;
 }
 const verdictOf = st => !st ? ''
+  : st.status === 'failed' && st.kind === 'video' && !(st.parse && st.parse.ok) ? '❌ 解析没通（看错误原因）'
   : st.status === 'done-limit' ? (st.downloaded > 0 ? '✅ 能下：已达限量自动停，可转正常队列' : '⚠️ 没下到数据')
   : st.status === 'done' ? '✅ 能下完（限量内完成），可转正常队列'
   : st.peakKBs >= 1024 ? '✅ 速度好，可转正常队列'
   : st.peakKBs > 0 ? '🟡 能下但慢'
+  : st.kind === 'video' && st.parse && st.parse.ok ? '✅ 解析通了，下载测速中'
+  : st.kind === 'video' ? '🔎 解析中（只公开、无 DRM、无需登录）'
   : st.peers > 0 ? '🟡 连上源但还没供数'
   : '🔎 还没找到源';
+// yt-dlp 进度速度串 "1.23MiB/s" -> KB/s
+function parseSpeedKBs(s) {
+  const m = String(s || '').match(/([\d.]+)\s*([KMG]i?B)\/s/i);
+  return m ? Math.round(unitBytes(m[1], m[2]) / 1024) : 0;
+}
 
 function createTestLine(deps) {
   const { DATA_DIR, workerId, parseLink } = deps;
@@ -52,17 +61,19 @@ function createTestLine(deps) {
   let mem = null; // 无账本时内存兜底（本地演示）
   let child = null, childId = null, startedAt = 0, tickTimer = null, njProc = null;
   let lastWriteAt = 0;
+  let cache = null, cacheAt = 0; // health 用：最近一次已知状态（脱敏后暴露）
+  const setCache = st => { cache = st ? { ...st } : null; delete cache?._njCmd; cacheAt = Date.now(); };
 
   async function read() {
     const prisma = getPrisma && getPrisma();
-    if (!prisma) return mem;
+    if (!prisma) { setCache(mem); return mem; }
     const rows = await prisma.$queryRawUnsafe('SELECT value FROM app_config WHERE key=$1', KEY).catch(() => null);
     if (!rows) return mem;
-    if (!rows.length) return null;
-    try { return JSON.parse(rows[0].value); } catch { return null; }
+    if (!rows.length) { setCache(null); return null; }
+    try { const st = JSON.parse(rows[0].value); setCache(st); return st; } catch { return null; }
   }
   async function write(st) {
-    mem = st;
+    mem = st; setCache(st);
     const prisma = getPrisma && getPrisma();
     if (!prisma) return;
     await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)').catch(() => {});
@@ -78,8 +89,7 @@ function createTestLine(deps) {
   async function start(rawLink) {
     const link = String(rawLink || '').trim();
     if (!link) throw new Error('先把要测的地址粘贴到测试线框里');
-    const parsed = parseLink(link); // 磁力/电驴/直链/迅雷等，视频页也认（测解析找源走 aria2 直链会失败如实报）
-    if (parsed.kind === 'video') throw new Error('测试线专测磁力/电驴/种子/直链，视频网站播放页请直接扔正常队列解析');
+    const parsed = parseLink(link); // 磁力/电驴/直链/迅雷/视频播放页解析都测（用户 2026-12-22：解析也加入测试）
     const cur = await read();
     if (cur && ['running', 'queued'].includes(cur.status))
       throw new Error('测试线正忙（一次只测一个地址），先暂停或删除当前测试');
@@ -87,6 +97,9 @@ function createTestLine(deps) {
       name: parsed.name || '测试地址', size: parsed.size || null, hash: parsed.hash || '',
       status: 'queued', desired: 'running', downloaded: 0, total: parsed.size || 0,
       peers: 0, speedKBs: 0, peakKBs: 0, elapsedMs: 0, runStartedAt: null,
+      parse: parsed.kind === 'video'
+        ? { ok: false, site: videoSite.sourceOf(parsed.url).label, icon: videoSite.sourceOf(parsed.url).icon }
+        : null,
       error: '', createdAt: Date.now(), updatedAt: Date.now(), executorSeenAt: null };
     await write(st);
     return pub(st);
@@ -116,7 +129,11 @@ function createTestLine(deps) {
     .find(f => fs.existsSync(f)) || null;
   function stopChild() {
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
-    if (child) { try { child.kill('SIGTERM'); } catch {} child = null; }
+    if (child) {
+      // yt-dlp 可能带 ffmpeg 子进程：整组杀；aria2 单进程直接杀
+      try { if (child._group) process.kill(-child.pid, 'SIGTERM'); else child.kill('SIGTERM'); } catch {}
+      child = null;
+    }
     if (njProc) { try { njProc.kill('SIGTERM'); } catch {} njProc = null; }
     childId = null;
   }
@@ -133,6 +150,9 @@ function createTestLine(deps) {
     if (!cur || cur.id !== st.id) return; // 已被删/换地址
     cur.status = status; cur.desired = status === 'paused' ? 'paused' : 'stopped';
     cur.speedKBs = 0; cur.error = error || '';
+    // 执行端本地进度/解析结果合并回账本（防写回竞态丢 parse/峰值）
+    for (const k of ['name', 'total', 'downloaded', 'peers', 'peakKBs', 'parse'])
+      if (st[k] != null && st[k] !== 0) cur[k] = st[k];
     if (cur.runStartedAt) { cur.elapsedMs += Date.now() - cur.runStartedAt; cur.runStartedAt = null; }
     cur.updatedAt = Date.now();
     // 限量/完成/失败都删残留（暂停保留残留供继续，仍受限量约束）
@@ -175,6 +195,106 @@ function createTestLine(deps) {
       else if (!tickTimer) return; // 已被限量/暂停停掉
       else finish(st, 'failed', '引擎退出码 ' + code + (tail ? '：' + tail.trim().slice(-160) : '')).catch(() => {});
     });
+  }
+
+  // 视频解析：yt-dlp 先解析元数据把关（公开无 DRM，拒绝口径同正常队列），
+  // 解析结果（站点/标题/清晰度/估算大小）写回状态，再限量下载测速；
+  // 暂停保留 .part 断点，继续时重新解析后 --continue 续下。
+  const hasBin = b => { try { require('child_process').execFileSync('which', [b], { stdio: 'ignore' }); return true; } catch { return false; } };
+  function ytdlpCmd() {
+    const bin = path.join(DATA_DIR, 'yt-dlp_linux');
+    if (fs.existsSync(bin)) return { bin, prefix: [], impersonate: true };
+    if (hasBin('yt-dlp')) return { bin: 'yt-dlp', prefix: [], impersonate: false };
+    const zip = path.join(DATA_DIR, 'yt-dlp');
+    if (fs.existsSync(zip) && hasBin('python3')) return { bin: 'python3', prefix: [zip], impersonate: false };
+    return null;
+  }
+  function spawnYt(cmd, args, onLine) {
+    return new Promise(resolve => {
+      const c = spawn(cmd.bin, [...cmd.prefix, ...args],
+        { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      c._group = true; child = c;
+      let out = '', err = '', buf = '';
+      c.stdout.on('data', d => { if (out.length < 16 * 1024 * 1024) out += d; });
+      c.stderr.on('data', d => {
+        err = (err + d).slice(-100000);
+        if (onLine) {
+          buf += d; const lines = buf.split(/\r?\n/); buf = lines.pop();
+          for (const l of lines) if (l.trim()) onLine(l.trim());
+        }
+      });
+      c.on('error', e => resolve({ code: -1, out, err: String(e.message || e) }));
+      c.on('close', code => resolve({ code, out, err }));
+    });
+  }
+  async function persistLive(st) {
+    const cur = await read().catch(() => null);
+    if (!cur || cur.id !== st.id || cur.desired !== 'running') return false;
+    Object.assign(cur, { status: 'running', name: st.name, total: st.total,
+      downloaded: st.downloaded, peers: st.peers, speedKBs: st.speedKBs,
+      peakKBs: st.peakKBs, parse: st.parse, executorSeenAt: Date.now(), updatedAt: Date.now() });
+    await write(cur);
+    return true;
+  }
+  async function runVideo(st) {
+    const cmd = ytdlpCmd();
+    if (!cmd) return finish(st, 'failed', '美国线解析引擎 yt-dlp 还没装好，等正常解析任务装完再测');
+    const dir = path.join(DIR, st.id);
+    fs.mkdirSync(dir, { recursive: true });
+    childId = st.id; startedAt = Date.now();
+    const src = videoSite.sourceOf(st.link);
+    // 1) 解析：换公开策略重试（口径同 offline.runVideo，不带账号/cookies）
+    const attempts = videoSite.probeAttempts(st.link, { impersonate: !!cmd.impersonate });
+    let meta = null, win = null, lastErr = '';
+    for (const att of attempts) {
+      if (childId !== st.id) return;
+      st.error = '解析中（' + att.label + '，只公开、无 DRM、无需登录）…';
+      setCache(st); persistLive(st).catch(() => {});
+      const probe = await spawnYt(cmd,
+        ['-J', '--skip-download', '-f', videoSite.formatSelector({ hasFfmpeg: hasBin('ffmpeg') }),
+          ...videoSite.baseArgs(att.url, { nodePath: process.execPath, extra: att.extra })]);
+      if (childId !== st.id) return;
+      if (probe.code === 0) {
+        try { meta = JSON.parse(probe.out); } catch { meta = null; }
+        if (meta) { win = { url: att.url, extra: att.extra, label: att.label }; break; }
+        lastErr = '视频网站解析结果读不懂，换单个视频地址再试';
+        continue;
+      }
+      lastErr = videoSite.mapYtDlpError(probe.err);
+      if (!videoSite.isRetryableProbeError(probe.err)) break;
+    }
+    if (!meta || !win) return finish(st, 'failed', lastErr || '视频解析失败，稍后重试');
+    if (meta._type === 'playlist' && Array.isArray(meta.entries) && meta.entries[0]) meta = meta.entries[0];
+    try { videoSite.assertPublicMeta(meta); }
+    catch (e) { return finish(st, 'failed', e.message); }
+    const est = videoSite.estimateSize(meta);
+    const heights = (meta.requested_formats || []).map(f => Number(f && f.height) || 0);
+    st.name = videoSite.videoFileName(meta);
+    if (est) st.total = est;
+    st.parse = { ok: true, site: src.label, icon: src.icon, attempt: win.label,
+      title: String(meta.title || '').slice(0, 120),
+      durationS: Math.round(Number(meta.duration) || 0) || null,
+      height: Math.max(0, ...heights, Number(meta.height) || 0) || null,
+      ext: String(meta.ext || 'mp4'), estBytes: est || null, at: Date.now() };
+    st.error = '';
+    setCache(st); await persistLive(st).catch(() => {});
+    if (childId !== st.id) return;
+    // 2) 限量下载测速：单文件格式（免合并），断点 .part 保留供暂停续下
+    const args = ['-f', videoSite.formatSelector({ single: true }), '--continue', '--newline',
+      '--progress-template', 'download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
+      '-o', path.join(dir, '%(title).80B.%(ext)s'),
+      ...videoSite.baseArgs(win.url, { nodePath: process.execPath, extra: win.extra })];
+    const dl = await spawnYt(cmd, args, l => {
+      const pr = videoSite.parseProgressLine(l);
+      if (!pr) return;
+      st.speedKBs = parseSpeedKBs(pr.speed);
+      st.peakKBs = Math.max(st.peakKBs || 0, st.speedKBs);
+      st.peers = 1; // 解析线无源数概念，1=已连上站点供数
+    });
+    if (childId !== st.id) return;
+    if (dl.code === 0) return finish(st, 'done', '');
+    if (!tickTimer) return; // 已被限量/暂停停掉
+    return finish(st, 'failed', videoSite.mapYtDlpError(dl.err));
   }
 
   // 电驴：独立 njMule profile（不碰正常队列的 profile/任务），
@@ -229,10 +349,15 @@ function createTestLine(deps) {
       if (st.downloaded >= LIMIT_BYTES || st.elapsedMs >= LIMIT_MS) return finish(st, 'done-limit', '已达限量自动停');
       st.status = 'running'; st.runStartedAt = Date.now(); st.executorSeenAt = Date.now();
       st.updatedAt = Date.now(); await write(st);
-      if (st.kind === 'ed2k') runEd2k(st); else runAria2(st);
+      if (st.kind === 'ed2k') runEd2k(st);
+      else if (st.kind === 'video') runVideo(st).catch(e => finish(st, 'failed', '解析测试失败：' + e.message).catch(() => {}));
+      else runAria2(st);
       // 限量看门狗：每秒查累计时间/已下量，任一到顶立刻停删残留
       tickTimer = setInterval(async () => {
         const elapsed = (st.elapsedMs || 0) + (Date.now() - startedAt);
+        if (st.kind === 'video')
+          st.downloaded = Math.max(st.downloaded || 0, dirBytes(path.join(DIR, st.id)));
+        setCache(st); // health 实时状态（执行端本机）
         if (st.kind === 'ed2k') {
           st.downloaded = Math.max(st.downloaded || 0, dirBytes(path.join(DIR, st.id)));
           if (st._njCmd) {
@@ -255,7 +380,8 @@ function createTestLine(deps) {
           if (cur && cur.id === st.id && cur.desired === 'running') {
             Object.assign(cur, { status: 'done-limit', desired: 'stopped', speedKBs: 0,
               downloaded: keep.downloaded, peers: keep.peers, peakKBs: keep.peakKBs,
-              total: keep.total, elapsedMs: elapsed, runStartedAt: null,
+              total: keep.total, name: keep.name, parse: keep.parse,
+              elapsedMs: elapsed, runStartedAt: null,
               error: why, updatedAt: Date.now() });
             await write(cur);
           }
@@ -267,6 +393,7 @@ function createTestLine(deps) {
           if (cur && cur.id === st.id && cur.desired === 'running') {
             Object.assign(cur, { status: 'running', downloaded: st.downloaded, total: st.total,
               peers: st.peers, speedKBs: st.speedKBs, peakKBs: st.peakKBs,
+              name: st.name, parse: st.parse,
               executorSeenAt: Date.now(), updatedAt: Date.now() });
             await write(cur);
           }
@@ -280,8 +407,32 @@ function createTestLine(deps) {
     setInterval(() => tick().catch(e => console.error('test-line tick:', e.message)), 5000).unref?.();
     setTimeout(() => tick().catch(() => {}), 3000).unref?.();
   }
-  return { start, act, clear, read: async () => pub(await read()), init,
-    health: () => ({ executor: EXECUTOR, here: isExecutor, running: !!childId }),
-    _test: { parseAria2Line, verdictOf, LIMIT_BYTES, LIMIT_MS } };
+  // health 脱敏状态：不暴露地址/标题，只报状态/速度/源数/解析摘要，
+  // 方便远程判断测试线到底领没领、卡在哪一步（用户 2026-12-22 报不通时无从查）
+  const healthState = st => !st ? null : {
+    status: st.status, kind: st.kind, desired: st.desired,
+    peers: st.peers || 0, speedKBs: st.speedKBs || 0, peakKBs: st.peakKBs || 0,
+    downloadedMB: Math.round((st.downloaded || 0) / 104857.6) / 10,
+    totalMB: st.total ? Math.round(st.total / 104857.6) / 10 : null,
+    elapsedS: Math.round(((st.elapsedMs || 0) +
+      (st.status === 'running' && st.runStartedAt ? Date.now() - st.runStartedAt : 0)) / 1000),
+    verdict: verdictOf(st),
+    error: st.error ? String(st.error).slice(0, 160) : '',
+    executorSeenAgoS: st.executorSeenAt ? Math.round((Date.now() - st.executorSeenAt) / 1000) : null,
+    updatedAgoS: st.updatedAt ? Math.round((Date.now() - st.updatedAt) / 1000) : null,
+    parse: st.parse ? { ok: !!st.parse.ok, site: st.parse.site || null,
+      attempt: st.parse.attempt || null, height: st.parse.height || null,
+      ext: st.parse.ext || null, durationS: st.parse.durationS || null,
+      estMB: st.parse.estBytes ? Math.round(st.parse.estBytes / 104857.6) / 10 : null } : null,
+  };
+  const health = () => ({ executor: EXECUTOR, here: isExecutor, running: !!childId,
+    limitMB: 200, limitMin: 5, state: healthState(cache) });
+  async function healthAsync() {
+    // 主控不在执行端：缓存超 10 秒就读一趟账本单槽（health 低频，防主控负载）
+    if (Date.now() - cacheAt > 10000) await read().catch(() => null);
+    return health();
+  }
+  return { start, act, clear, read: async () => pub(await read()), init, health, healthAsync,
+    _test: { parseAria2Line, parseSpeedKBs, verdictOf, healthState, LIMIT_BYTES, LIMIT_MS } };
 }
-module.exports = { createTestLine, parseAria2Line, verdictOf, LIMIT_BYTES, LIMIT_MS };
+module.exports = { createTestLine, parseAria2Line, parseSpeedKBs, verdictOf, LIMIT_BYTES, LIMIT_MS };
