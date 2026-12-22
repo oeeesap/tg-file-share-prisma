@@ -73,7 +73,7 @@ async function testAssignPure10() {
 }
 
 async function testOfflineAndManual() {
-  // 只有 idx/idx-fr 在线：只分这两条，was/vps-us 不自动分配
+  // was 不自动分配；vps-us 已接回自动分流，在线参与分配
   const off = makeOffline({ workerIds: ['was', 'vps-us', 'idx', 'idx-fr'] });
   const picks = [];
   for (let i = 0; i < 10; i++) {
@@ -82,11 +82,10 @@ async function testOfflineAndManual() {
     await off._test.taskStore.create({ id: 'o' + i, link: mag(i + 1), kind: 'magnet-bt',
       name: 'o' + i + '.mp4', size: 100, hash: '', status: 'queued', assignedWorker: w });
   }
-  assert.ok(!picks.includes('sin') && !picks.includes('was') && !picks.includes('vps-us'), '离线/退役线不分配');
-  assert.deepStrictEqual(dist(picks.map(w => ({ assignedWorker: w }))), { idx: 5, 'idx-fr': 5 });
+  assert.ok(!picks.includes('sin') && !picks.includes('was') && picks.includes('vps-us'), '退役线不分配、vps-us 参与: ' + picks.join(','));
   // 手动选线尊重：选 was 全给 was；sin 已删，旧配置选 sin 落自动三线
   const mSin = makeOffline({ cfg: { downloadWorkerRoute: 'sin' } });
-  assert.ok(['idx', 'idx-tw', 'idx-fr'].includes(await mSin._test.assignWorker('magnet-bt')), '手动 sin 落自动');
+  assert.ok(['idx', 'idx-tw', 'idx-fr', 'vps-us'].includes(await mSin._test.assignWorker('magnet-bt')), '手动 sin 落自动');
   for (const route of ['was', 'vps-us', 'idx-fr']) {
     const m = makeOffline({ cfg: { downloadWorkerRoute: route } });
     for (let i = 0; i < 3; i++)
@@ -108,7 +107,7 @@ async function testRebalancePiled() {
   const moved = await rebalanceQueuedAssignments(await taskStore.list(100), true);
   assert.strictEqual(moved, 9, '退役线 was 排队全搬到自动候选线');
   const d = dist(await taskStore.list(100));
-  assert.ok(!d.was && !d['vps-us'] && !d.sin && d.idx && d['idx-tw'] && d['idx-fr'],
+  assert.ok(!d.was && !d.sin && d.idx && d['idx-tw'] && d['idx-fr'],
     '再平衡后三线均衡: ' + JSON.stringify(d));
   // 已均衡再跑不搬
   assert.strictEqual(await rebalanceQueuedAssignments(await taskStore.list(100), true), 0);

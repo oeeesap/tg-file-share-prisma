@@ -239,10 +239,11 @@ module.exports = function createOffline(deps) {
   const WORKER_ID = String(deps.workerId || process.env.WORKER_ID || 'was');
   const WORKER_MODE = !!(deps.workerMode || process.env.WORKER_MODE === 'download-worker');
   // 下载线名单（2026-12-21 晚：新加坡 sin 实例已被删、用户决定不碰 Unikraft，
-  // 下载线整 9 条 = idx3+idx-tw3+idx-fr3；idx-fr 法国旗只是标记，出口未实测）：
-  // 自动分流只分 idx/idx-tw/idx-fr；sin/was/vps-us 不再分配新任务，
-  // 只保留历史任务徽章/名称（sin 掉线接管名单保留，回收旧任务）。
-  const AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr'];
+  // 下载线整 9 条 = idx3+idx-tw3+idx-fr3；idx-fr 法国旗只是标记，出口未实测）。
+  // 2026-12-22 用户拍板把美国 VPS 第三线 vps-us 接回新主控自动分流（cap2，
+  // UDP/TCP 全通）；它在 Aiven 账本没心跳时 onlineWorkers 自动跳过，不会误分。
+  // sin/was 不再分配新任务，只保留历史任务徽章/名称。
+  const AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr', 'vps-us'];
   // Cloudflare Workers http 线（2026-12-22 用户定）：只接 http/https 直链，
   // 磁力/ed2k/torrent/ftp/视频解析一律不接。Worker 边下边切 4MB 分片回传
   // 主控内部接口，主控存频道+记账本；机器人/账本密钥不进 Worker，
@@ -553,8 +554,8 @@ module.exports = function createOffline(deps) {
   }
   async function onlineWorkers(kind, link) {
     // 测试可注入 workerIds 模拟各线在线；生产按心跳判活，离线线不分配。
-    // 自动候选 AUTO_WORKERS 三线；cf-http 只在 http/https 直链时加入候选，
-    // was/vps-us 即使有心跳也不自动分配。
+    // 自动候选 AUTO_WORKERS（IDX 三线+vps-us）；cf-http 只在 http/https 直链时加入候选，
+    // was 即使有心跳也不自动分配。
     const pool = p2pEligible(kind) ? [VPS_FILM, ...AUTO_WORKERS]
       : cfEligible(kind, link) ? [...AUTO_WORKERS, CF_WORKER] : AUTO_WORKERS;
     if (Array.isArray(deps.workerIds)) {
@@ -568,7 +569,7 @@ module.exports = function createOffline(deps) {
     if (online.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
     return online;
   }
-  const assignBias = id => ({ idx: 0, 'idx-tw': 0.02, 'idx-fr': 0.04, 'cf-http': 0, 'vps-film': 0 })[id] ?? 0.2;
+  const assignBias = id => ({ idx: 0, 'idx-tw': 0.02, 'idx-fr': 0.04, 'vps-us': 0.01, 'cf-http': 0, 'vps-film': 0 })[id] ?? 0.2;
   async function assignWorker(kind, link, opts = {}) {
     const route = routeOf();
     // 手动选线绝对尊重（含 was/vps-us 历史线和 idx-fr）：线暂时离线也先排到该线，
@@ -580,8 +581,8 @@ module.exports = function createOffline(deps) {
       && !(route === VPS_FILM && !p2pEligible(kind))
       && !(opts.excludeCf && route === CF_WORKER)) { reserveAssign(route); return route; }
     // 自动均衡（用户重要分配规则）：按各线 queued+downloading+uploading
-    // 总负载选最闲的，一次扔多个大致均分到在线的自动候选线（idx/idx-tw/idx-fr）。
-    // 离线线不参与；全离线时先排到候选线等它回来，也不分给已删的 sin/was / 停用的 vps-us。
+    // 总负载选最闲的，一次扔多个大致均分到在线的自动候选线（IDX 三线+vps-us）。
+    // 离线线不参与；全离线时先排到候选线等它回来，也不分给已删的 sin/was。
     const [online, loads] = await Promise.all([onlineWorkers(kind, link), workerLoads()]);
     // 磁力/ed2k/torrent：vps-film 在线就优先排它（cap3 并发，排队也先排它，
     // IDX 挡 UDP 下磁力 peers=0 白跑）；离线才回 IDX 三线均衡。
@@ -648,7 +649,7 @@ module.exports = function createOffline(deps) {
       // 不再 62 条全堵 vps、IDX 全闲。http 误分 vps 也搬回。
       if (from === VPS_FILM && vpsFresh && p2pEligible(t.kind)
         && (loads[VPS_FILM] || 0) <= (WORKER_CAPS[VPS_FILM] || 3)) continue;
-      const retired = !(from in loads); // was/vps-us/cf-http(掉线) 旧排队：搬到候选线，不留在死线
+      const retired = !(from in loads); // was/cf-http(掉线) 旧排队：搬到候选线，不留在死线（vps-us 在线时在 loads 里，不搬）
       const vpsExcess = from === VPS_FILM && ((loads[VPS_FILM] || 0) > (WORKER_CAPS[VPS_FILM] || 3) || !p2pEligible(t.kind));
       if (!retired && !vpsExcess && loads[from] <= cap) continue;
       const to = online.filter(id => id !== from && (retired || vpsExcess || loads[id] < cap))
@@ -683,7 +684,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3, panel: 0 }; // 自动三线 cap 共9（IDX3+idx-tw3+idx-fr3）；sin/was/vps-us 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3, panel: 0 }; // 自动线 cap 共11（IDX3+idx-tw3+idx-fr3+vps-us2）；sin/was 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] ?? 1; // 必须用 ??：panel 的 0 不能被 || 回退成 1
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;

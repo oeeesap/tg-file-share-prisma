@@ -51,7 +51,7 @@ async function testCaps() {
     const h = off.health();
     assert.strictEqual(h.cap, cap, 'health cap ' + worker);
     assert.deepStrictEqual(h.workerCaps, { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3, panel: 0 }, 'health workerCaps 含 cf-http/vps-film');
-    assert.strictEqual(h.totalCap, 9, '自动三线总cap=9');
+    assert.strictEqual(h.totalCap, 11, '自动线总cap=11（含vps-us2）');
     // 批量10个分到本线4个排队：只领满 cap，其余排队
     for (let i = 0; i < 4; i++) await mkQueued(off, worker + i, worker, (4 - i) * 60000);
     await off._test.scheduleQueue();

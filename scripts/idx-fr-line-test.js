@@ -19,7 +19,7 @@ function makeOffline(opts = {}) {
     tgSend: async () => {}, downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
     cfg: opts.cfg || {}, saveCfg: () => {}, getNotifyChatId: () => null,
     getPrisma: () => null, ready: () => ({ ok: true }), workerId: opts.workerId || 'was',
-    workerIds: opts.workerIds || ['idx', 'idx-tw', 'idx-fr'],
+    workerIds: opts.workerIds || ['idx', 'idx-tw', 'idx-fr', 'vps-us'],
   });
 }
 const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
@@ -28,8 +28,8 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
   // cap / health
   const fr = makeOffline({ workerId: 'idx-fr' });
   assert.strictEqual(fr._test.MAX_CONCURRENT, 3, 'idx-fr cap3');
-  assert.deepStrictEqual(fr.health().autoWorkers, ['idx', 'idx-tw', 'idx-fr']);
-  assert.strictEqual(fr.health().totalCap, 9, '自动三线 cap 共9');
+  assert.deepStrictEqual(fr.health().autoWorkers, ['idx', 'idx-tw', 'idx-fr', 'vps-us']);
+  assert.strictEqual(fr.health().totalCap, 11, '自动线 cap 共11（含vps-us2）');
   assert.strictEqual(fr.health().workerCaps['idx-fr'], 3);
 
   // 自动分流：12 个分到三线含 idx-fr，绝不分 sin/was/vps-us（注入里混入也过滤）
@@ -44,14 +44,14 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
     }
     const d = dist(picks);
     assert.ok(d['idx-fr'] >= 2, kind + ' 自动分流应分到 idx-fr: ' + JSON.stringify(d));
-    assert.ok(!d.was && !d['vps-us'] && !d.sin, kind + ' 自动分流不分 sin/was/vps-us: ' + JSON.stringify(d));
+    assert.ok(!d.was && !d.sin && d['vps-us'] >= 1, kind + ' 自动分流不分 sin/was、含 vps-us: ' + JSON.stringify(d));
     assert.ok(d.idx && d['idx-tw'], kind + ' 三线都分到: ' + JSON.stringify(d));
   }
 
   // 全离线也不回 was/vps-us
   const offNone = makeOffline({ workerIds: [] });
   const pickNone = await offNone._test.assignWorker('magnet-bt');
-  assert.ok(['idx', 'idx-tw', 'idx-fr'].includes(pickNone), '全离线排候选线: ' + pickNone);
+  assert.ok(['idx', 'idx-tw', 'idx-fr', 'vps-us'].includes(pickNone), '全离线排候选线: ' + pickNone);
 
   // 手动选 idx-fr / 历史线仍尊重
   for (const route of ['idx-fr', 'was', 'vps-us']) {
@@ -61,9 +61,9 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
 
   // 旧配置手动选 sin（实例已删）：不再分配新任务，落自动三线
   const mSin = makeOffline({ cfg: { downloadWorkerRoute: 'sin' } });
-  assert.ok(['idx', 'idx-tw', 'idx-fr'].includes(await mSin._test.assignWorker('magnet-bt')), '手动 sin 落自动三线');
+  assert.ok(['idx', 'idx-tw', 'idx-fr', 'vps-us'].includes(await mSin._test.assignWorker('magnet-bt')), '手动 sin 落自动三线');
 
-  // 再平衡：堆在 was/vps-us 的排队搬到自动候选线（含 idx-fr）
+  // 再平衡：堆在 was 的排队搬走；vps-us 已接回自动分流，在线时其排队保留/均衡
   const off = makeOffline();
   const { taskStore, rebalanceQueuedAssignments } = off._test;
   for (let i = 0; i < 8; i++) {
@@ -73,13 +73,13 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
     t.createdAt = new Date(Date.now() - (8 - i) * 60000);
   }
   const moved = await rebalanceQueuedAssignments(await taskStore.list(100), true);
-  assert.strictEqual(moved, 8, '退役线排队全搬走');
+  assert.ok(moved >= 4, '退役线 was 排队搬走（vps-us 在线保留部分）: moved=' + moved);
   const d2 = dist((await taskStore.list(100)).map(t => t.assignedWorker));
-  assert.ok(!d2.was && !d2['vps-us'] && d2['idx-fr'] >= 1, '再平衡后含 idx-fr: ' + JSON.stringify(d2));
+  assert.ok(!d2.was && d2['idx-fr'] >= 1, '再平衡后含 idx-fr: ' + JSON.stringify(d2));
 
   // 接线断言
   assert.ok(offSrc.includes("'idx-fr': 3"), 'idx-fr cap3 接线');
-  assert.ok(offSrc.includes("AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr']"), '自动候选三线含 idx-fr、不含已删 sin');
+  assert.ok(offSrc.includes("AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr', 'vps-us']"), '自动候选含 idx-fr+vps-us、不含已删 sin');
   assert.ok(srv.includes('workerbadge sin') && srv.includes('新加坡线下'), 'sin 历史徽章保留');
   assert.ok(!srv.includes('value="sin"'), '手动下拉不再选 sin');
   assert.ok(offSrc.includes("IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http','vps-film')"), 'idx-fr 掉线换线接管');
