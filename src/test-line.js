@@ -1,8 +1,8 @@
 'use strict';
-/* 测试线（用户 2026-12-22 定）：面板只放一个地址，美国 VPS 线专测
+/* 测试线（用户 2026-12-22 定）：面板只放一个地址，Unikraft 测试线专测
  * 磁力/电驴/种子/直链找源与速度。平时不下载、不入正常队列、不转存；
  * 限量测速：下满 200MB 或累计跑满 5 分钟自动停并删残留。
- * 状态单槽存账本 app_config(test_line)，面板写指令、vps-us 轮询执行；
+ * 状态单槽存账本 app_config(test_line)，面板写指令、uk-test 轮询执行；
  * 测好点「转入正常队列」才走正常离线队列。 */
 const crypto = require('crypto');
 const fs = require('fs');
@@ -55,7 +55,7 @@ function parseSpeedKBs(s) {
 function createTestLine(deps) {
   const { DATA_DIR, workerId, parseLink } = deps;
   const getPrisma = deps.getPrisma;
-  const EXECUTOR = 'vps-us';
+  const EXECUTOR = process.env.TEST_LINE_EXECUTOR || 'uk-test';
   const isExecutor = workerId === EXECUTOR;
   const DIR = path.join(DATA_DIR, 'test-line');
   let mem = null; // 无账本时内存兜底（本地演示）
@@ -124,7 +124,7 @@ function createTestLine(deps) {
   }
   async function clear() { await write(null); }
 
-  // ---------- 执行端（只 vps-us） ----------
+  // ---------- 执行端（只 uk-test，Unikraft 专用测试实例） ----------
   const njBin = () => [path.join(DATA_DIR, 'njmule', 'njmule'), '/usr/bin/njmule', '/usr/local/bin/njmule']
     .find(f => fs.existsSync(f)) || null;
   function stopChild() {
@@ -238,7 +238,7 @@ function createTestLine(deps) {
   }
   async function runVideo(st) {
     const cmd = ytdlpCmd();
-    if (!cmd) return finish(st, 'failed', '美国线解析引擎 yt-dlp 还没装好，等正常解析任务装完再测');
+    if (!cmd) return finish(st, 'failed', '测试线解析引擎 yt-dlp 还没装好，等正常解析任务装完再测');
     const dir = path.join(DIR, st.id);
     fs.mkdirSync(dir, { recursive: true });
     childId = st.id; startedAt = Date.now();
@@ -301,7 +301,7 @@ function createTestLine(deps) {
   // remote add 后轮询 downloads 输出解析速度/源数，残留按实际占用块计。
   function runEd2k(st) {
     const bin = njBin();
-    if (!bin) { finish(st, 'failed', '美国线电驴引擎还没装好，等正常电驴任务装完再测').catch(() => {}); return; }
+    if (!bin) { finish(st, 'failed', '测试线电驴引擎还没装好，等正常电驴任务装完再测').catch(() => {}); return; }
     const dir = path.join(DIR, st.id);
     const profile = path.join(dir, 'profile');
     fs.mkdirSync(path.join(profile, 'incoming'), { recursive: true });
