@@ -268,12 +268,10 @@ module.exports = function createOffline(deps) {
     'udp://tracker.opentrackr.org:1337/announce', 'http://tracker.opentrackr.org:1337/announce',
     'udp://open.stealth.si:80/announce', 'udp://tracker.torrent.eu.org:451/announce',
     'udp://exodus.desync.com:6969/announce', 'udp://tracker.dler.org:6969/announce',
-    'http://tracker.dler.org:6969/announce', 'udp://tracker.moeking.me:6969/announce',
-    'udp://tracker.openbittorrent.com:6969/announce',
-    'udp://open.demonii.com:1337/announce', 'udp://tracker.internetwarriors.net:1337/announce',
+    'http://tracker.dler.org:6969/announce', 'udp://open.demonii.com:1337/announce', 'udp://tracker.internetwarriors.net:1337/announce',
     'http://tracker.internetwarriors.net:1337/announce', 'udp://tracker.leechers-paradise.org:6969/announce',
     'udp://coppersurfer.tk:6969/announce', 'udp://tracker.zer0day.to:1337/announce',
-    'udp://opentracker.i2p.rocks:6969/announce', 'udp://tracker.bittor.pw:1337/announce',
+    'udp://tracker.bittor.pw:1337/announce',
     'udp://public.popcorn-tracker.org:6969/announce', 'udp://explodie.org:6969/announce',
   ];
   // 共享 WebTorrent client（2026-12-22）：原来每任务新建 client，60 秒轮换
@@ -293,7 +291,7 @@ module.exports = function createOffline(deps) {
     // 两字符），拼出 32 字节 peerId，HTTP tracker 全回 400（2026-12-22 实锤）。
     const peerId = Buffer.from('-qB4550-' +
       Array.from({ length: 12 }, () => Math.floor(Math.random() * 10)).join(''));
-    sharedBtClient = new WebTorrent({ maxConns: 120, uploadLimit: 64 * 1024, lsd: false, peerId,
+    sharedBtClient = new WebTorrent({ maxConns: 200, uploadLimit: 1024 * 1024, lsd: false, peerId,
       torrentPort: port, dhtPort: port ? port + 1 : 0 });
     sharedBtClient.on('error', e => console.error('webtorrent client error:', e.message));
     return sharedBtClient;
@@ -675,6 +673,9 @@ module.exports = function createOffline(deps) {
         const bytes = probeBytesOf(cur);
         if (bytes > w.lastBytes) { w.lastBytes = bytes; w.lastAdvanceAt = now; }
         if (Number(cur.speedKbs || 0) > 0) w.lastAdvanceAt = now;
+        // 已连上源（备注已连接N>0）不算没找到源：给到3分钟拿片，防60秒轮换清peers（2026-12-22）
+        const peerM = /已连接\s*(\d+)\s*个源/.exec(cur.error || '');
+        if (peerM && Number(peerM[1]) > 0 && now - w.startedAt < 180 * 1000) w.lastAdvanceAt = now;
         const info = activeTaskInfo.get(id);
         if (info) Object.assign(info, { status: cur.status, progress: cur.progress,
           uploadedBytes: cur.uploadedBytes, speedKbs: cur.speedKbs, probeElapsedS: Math.round((now - w.startedAt) / 1000) });
@@ -706,9 +707,9 @@ module.exports = function createOffline(deps) {
   const RESERVE_BYTES = 16 * 1024 * 1024; // 留给配置/日志/控制文件的余量
   // 边下边转存阈值：文件大于它（或大于当时可用空间）就走流式，不再被卷大小卡死
   const STREAM_THRESHOLD = Number(process.env.STREAM_THRESHOLD_MB || 700) * 1024 * 1024;
-  const STREAM_STORE_CAP = 16 * 1024 * 1024; // 内存分片存储上限，超过就暂停下载等转存排空
-  const STREAM_STORE_LOW = 6 * 1024 * 1024; // 降到这里以下恢复下载
-  const STREAM_WINDOW_BYTES = 12 * 1024 * 1024; // 只选读指针前方这么多 piece，防冷门种子后面的片先下完囤在内存里把实例撑爆
+  const STREAM_STORE_CAP = 48 * 1024 * 1024; // 内存分片上限（2026-12-22 提速：16MB+12MB窗口让peer没片可下、速度个位数KB）
+  const STREAM_STORE_LOW = 16 * 1024 * 1024; // 降到这里以下恢复下载
+  const STREAM_WINDOW_BYTES = 32 * 1024 * 1024; // 只选读指针前方这么多 piece，防冷门种子后面的片先下完囤在内存里把实例撑爆
   const fmtMB = n => (Math.max(0, Number(n) || 0) / 1048576).toFixed(1) + 'MB';
   const MAX_BYTES = MAX_MB > 0 ? MAX_MB * 1024 * 1024 : Infinity; // MAX_MB=0 无限制
   const MAX_LABEL = MAX_MB > 0 ? (MAX_MB >= 1024 ? (MAX_MB / 1024) + 'GB' : MAX_MB + 'MB') : '无上限';
@@ -3080,13 +3081,13 @@ module.exports = function createOffline(deps) {
         if (handle.cancelled) return;
         const dl = torrent.downloaded || 0;
         if (dl > lastDownloaded) { lastDownloaded = dl; lastProgressAt = Date.now(); }
-        { const btTick = btTracker.tick(dl, dl > 0); if (btTick === 'requeue' || btTick === 'rotate') handle.btRequeue = btTick; }
+        { const btTick = btTracker.tick(dl, dl > 0 || (!!torrent.metadata && (torrent.numPeers || 0) > 0)); if (btTick === 'requeue' || btTick === 'rotate') handle.btRequeue = btTick; }
         // 独立内存刹车（每 5 秒）：读片可能堵在分片转存电报上，刹车不能只靠读片循环。
         // store 超上限就淘汰读指针窗口外的片并清 bitfield（以后重下），撤选+限速停新请求。
         const st = getStore();
         const rssMB = Math.round(process.memoryUsage().rss / 1048576);
         state.rssMB = rssMB;
-        if (rssMB > 800) { try { client.throttleDownload(1024); } catch {} } // 真实RSS刹车，不空名额
+        if (rssMB > 800) { try { client.throttleDownload(256 * 1024); } catch {} } // 真实RSS刹车，不空名额
         if (st && st.bytes > STREAM_STORE_CAP && torrent.metadata) {
           const rp = handle.readPiece ?? 0;
           const evicted = st.evictOutside(rp,
@@ -3104,14 +3105,15 @@ module.exports = function createOffline(deps) {
           }
           if (Array.isArray(torrent._selections)) torrent._selections = [];
           handle.selReset = true;
-          try { client.throttleDownload(1024); } catch {}
+          try { client.throttleDownload(256 * 1024); } catch {}
         } else if (st && st.bytes < STREAM_STORE_LOW && rssMB < 650) {
           try { client.throttleDownload(-1); } catch {}
         }
         ++noteTick; // 备注/速度 5 秒写一次（总速度实时对账），刹车同频
         const peers = torrent.numPeers || 0;
-        state.streamPeers = peers; state.streamDownloadedMB = Math.round(dl / 1048576);
-        state.streamSpeedKBs = Math.round((torrent.downloadSpeed || 0) / 1024);
+        state.streamPeers = (client.torrents || []).reduce((a,t)=>a+(t.numPeers||0),0); state.streamDownloadedMB = Math.round(dl / 1048576);
+        state.streamSpeedKBs = Math.round((client.torrents || []).reduce((a,t)=>a+(t.downloadSpeed||0),0) / 1024);
+        if (handle.btDiag) { handle.btDiag.peers = peers; handle.btDiag.dhtNodes = client.dht && client.dht.nodes ? client.dht.nodes.count() : null; }
         const speed = fmtMB(torrent.downloadSpeed || 0) + '/s';
         const note = btTracker.probing
           ? `找源中 ${btTracker.probeElapsedS()}/60秒：已连接 ${peers} 个源，还没开始下文件；满1分钟没找到就换下一个排队任务`
@@ -3162,7 +3164,7 @@ module.exports = function createOffline(deps) {
       let pausedForStore = false;
       if (store) store.onBytes = bytes => {
         // torrent.pause() 只挡新连接、已有 peer 照下（实测 store 仍涨到 59MB），必须用限速刹车
-        if (bytes > STREAM_STORE_CAP && !pausedForStore) { pausedForStore = true; try { client.throttleDownload(1024); } catch {} }
+        if (bytes > STREAM_STORE_CAP && !pausedForStore) { pausedForStore = true; try { client.throttleDownload(256 * 1024); } catch {} }
         else if (bytes < STREAM_STORE_LOW && pausedForStore) { pausedForStore = false; try { client.throttleDownload(-1); } catch {} }
       };
       // 取消整种选择：默认全选会把读指针后面的片也下下来囤内存；下面按窗口逐段选
@@ -3290,7 +3292,7 @@ module.exports = function createOffline(deps) {
             }
             if (selFrom >= 0) { try { torrent.deselect(selFrom, selTo, true); } catch {} selFrom = -1; selTo = -1; }
             if (Array.isArray(torrent._selections)) torrent._selections = [];
-            try { client.throttleDownload(1024); } catch {}
+            try { client.throttleDownload(256 * 1024); } catch {}
             await new Promise(r => setTimeout(r, 2000));
             continue;
           }
@@ -3441,7 +3443,7 @@ module.exports = function createOffline(deps) {
         '--dht-entry-point=dht.transmissionbt.com:6881',
         '--dht-entry-point=router.utorrent.com:6881',
         '--dht-file-path=' + path.join(DIR, 'dht.dat'),
-        '--bt-max-peers=80', '--bt-request-peer-speed-limit=0',
+        '--bt-max-peers=120', '--bt-request-peer-speed-limit=0', '--max-overall-upload-limit=1M',
         '--bt-require-crypto=false', '--bt-min-crypto-level=plain',
         '--peer-id-prefix=-qB4550-', '--peer-agent=qBittorrent/4.5.5',
         '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10');
