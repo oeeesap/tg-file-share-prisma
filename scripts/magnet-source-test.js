@@ -70,5 +70,25 @@ console.log('6 磁力自带 tracker 清洗通过');
 assert.ok(/ed2kCap = WORKER_ID === VPS_FILM \? 2 : 1/.test(src), 'ed2k 每线限并发1（vps-film 2）');
 assert.ok(/tick\(sig, patch\.speedKbs > 0\)/.test(src), 'ed2k 历史进度不算找到源');
 assert.ok(/个正在发送/.test(src) && /hasLivePeer/.test(src), 'ed2k 0发送不算有源');
+// .torrent 内嵌 announce 清洗（WT 把内嵌列表与 opts.announce concat，
+// 只清洗磁力 tr= 覆盖不到 torrentB64 路径，2026-12-22 tw 实锤）
+const { sanitizeTorrentBuffer } = off._test;
+const benc = s => Buffer.byteLength(s) + ':' + s;
+const info = 'd6:lengthi12345e4:name4:test12:piece lengthi262144e6:pieces20:01234567890123456789e';
+const tor = Buffer.from('d8:announce' + benc('udp://tracker.moeking.me:6969/announce')
+  + '13:announce-listll' + benc('udp://tracker.openbittorrent.com:6969/announce') + 'ee'
+  + '4:info' + info + 'e');
+const cleaned = sanitizeTorrentBuffer(tor, 'idx').toString();
+assert.ok(!cleaned.includes('moeking') && !cleaned.includes('openbittorrent') && !cleaned.includes('udp://'),
+  '.torrent 内嵌死/UDP tracker 全换掉');
+assert.ok(cleaned.includes('https://tracker.opentrackr.org:443/announce'), '.torrent 换上本线 https tracker');
+assert.ok(cleaned.includes(info), 'info dict 原样不动（infohash 不变）');
+assert.ok(/sanitizeTorrentBuffer\(Buffer\.from\(st\.torrentB64/.test(src), 'torrentB64 入口清洗');
+assert.ok(/dht: \{ bootstrap:/.test(src) && /dht\.aelitis\.com/.test(src), 'DHT bootstrap 扩充');
+assert.ok(/tracker\.update\(\{ numwant: 200/.test(src) && /_dhtAnnounce\(\)/.test(src),
+  '找源期 20 秒 re-announce tracker+DHT');
+assert.ok(/bt-request-peer-speed-limit=100K/.test(src) && /bt-tracker-interval=120/.test(src),
+  'aria2 慢速扩 peer + tracker 120 秒刷新');
+console.log('7 .torrent 内嵌 tracker 清洗+re-announce 通过');
 console.log('MAGNET_SOURCE_TEST_PASS');
 process.exit(0);

@@ -265,6 +265,7 @@ module.exports = function createOffline(deps) {
   const BT_TRACKERS = [
     'https://tracker.opentrackr.org:443/announce', 'https://tracker.zhuqiy.com:443/announce',
     'https://tracker.foreverpirates.co:443/announce', 'http://tracker.renfei.net:8080/announce',
+    'https://tracker.7471.top:443/announce', // 2026-12-22 实测 announce 200（其余候选 https tracker 多数超时/403/关连接）
     'udp://tracker.opentrackr.org:1337/announce', 'http://tracker.opentrackr.org:1337/announce',
     'udp://open.stealth.si:80/announce', 'udp://tracker.torrent.eu.org:451/announce',
     'udp://exodus.desync.com:6969/announce', 'udp://tracker.dler.org:6969/announce',
@@ -316,6 +317,49 @@ module.exports = function createOffline(deps) {
   }
   // aria2 兜底排除（.torrent 文件内 announce 清洗不了磁力那套）：
   // IDX 线排除一切 udp tracker + 死 tracker，vps-film 只排除死的。
+  // .torrent 元数据内嵌 announce/announce-list 同样是真凶（2026-12-22 tw 拉了
+  // 38d319a 后 warnings 仍有 tamersunion/moeking/openbittorrent ENOTFOUND）：
+  // WebTorrent 把 opts.announce 与种子内嵌列表 concat（lib/torrent.js:269），
+  // 只清洗磁力 tr= 覆盖不到 torrentB64/.torrent 文件路径。进引擎前把顶层
+  // announce/announce-list 整体换成本线过滤后的 tracker；只 splice 顶层两个
+  // 键的值字节，info dict 原样不动，infohash 不变。
+  function bencodeEnd(buf, pos) {
+    const c = String.fromCharCode(buf[pos]);
+    if (c === 'i') return buf.indexOf(0x65, pos) + 1; // i<数字>e
+    if (c === 'l' || c === 'd') {
+      pos++;
+      while (buf[pos] !== 0x65) { pos = bencodeEnd(buf, pos); if (c === 'd') pos = bencodeEnd(buf, pos); }
+      return pos + 1;
+    }
+    const colon = buf.indexOf(0x3a, pos);
+    const len = parseInt(buf.toString('ascii', pos, colon), 10);
+    return colon + 1 + len;
+  }
+  const bencStr = s => Buffer.from(Buffer.byteLength(s) + ':' + s);
+  function sanitizeTorrentBuffer(buf, wid = WORKER_ID) {
+    try {
+      if (!Buffer.isBuffer(buf) || buf[0] !== 0x64) return buf; // 不是 dict 原样
+      const trackers = btTrackersFor(wid);
+      const annVal = bencStr(trackers[0]);
+      const listVal = Buffer.concat([Buffer.from('l'),
+        ...trackers.map(t => Buffer.concat([Buffer.from('l'), bencStr(t), Buffer.from('e')])),
+        Buffer.from('e')]);
+      const parts = []; let pos = 1; let seenAnn = false; let seenList = false;
+      while (buf[pos] !== 0x65) {
+        const keyEnd = bencodeEnd(buf, pos);
+        const key = buf.toString('utf8', buf.indexOf(0x3a, pos) + 1, keyEnd);
+        const valEnd = bencodeEnd(buf, keyEnd);
+        if (key === 'announce') { parts.push(buf.subarray(pos, keyEnd), annVal); seenAnn = true; }
+        else if (key === 'announce-list') { parts.push(buf.subarray(pos, keyEnd), listVal); seenList = true; }
+        else parts.push(buf.subarray(pos, valEnd));
+        pos = valEnd;
+      }
+      const head = [Buffer.from('d')];
+      if (!seenAnn) head.push(bencStr('announce'), annVal);
+      if (!seenList) head.push(bencStr('announce-list'), listVal);
+      return Buffer.concat([...head, ...parts, Buffer.from('e')]);
+    } catch { return buf; }
+  }
   const aria2ExcludeTrackersFor = wid => isIdxWorker(wid)
     ? '*udp*,' + DEAD_TRACKER_HOSTS.map(h => '*' + h + '*').join(',')
     : DEAD_TRACKER_HOSTS.map(h => '*' + h + '*').join(',');
@@ -336,8 +380,14 @@ module.exports = function createOffline(deps) {
     // 两字符），拼出 32 字节 peerId，HTTP tracker 全回 400（2026-12-22 实锤）。
     const peerId = Buffer.from('-qB4550-' +
       Array.from({ length: 12 }, () => Math.floor(Math.random() * 10)).join(''));
+    // DHT bootstrap 扩充（2026-12-22 找源）：默认只有 bittorrent/utorrent/
+    // transmission 三个入口，任一被挡路由表就冷；多备 aelitis/bitcomet/
+    // libtorrent 入口。PEX（ut_pex）WebTorrent 默认开，不用另加。
     sharedBtClient = new WebTorrent({ maxConns: 200, uploadLimit: 1024 * 1024, lsd: false, peerId,
-      torrentPort: port, dhtPort: port ? port + 1 : 0 });
+      torrentPort: port, dhtPort: port ? port + 1 : 0,
+      dht: { bootstrap: ['router.bittorrent.com:6881', 'dht.transmissionbt.com:6881',
+        'router.utorrent.com:6881', 'dht.aelitis.com:6881',
+        'router.bitcomet.com:6881', 'dht.libtorrent.org:25401'] } });
     sharedBtClient.on('error', e => console.error('webtorrent client error:', e.message));
     return sharedBtClient;
   }
@@ -3101,9 +3151,10 @@ module.exports = function createOffline(deps) {
       handle.client = client;
       let input = sanitizeMagnetForWorker(task.link, WORKER_ID);
       if (task.kind === 'torrent')
-        input = Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64');
+        input = sanitizeTorrentBuffer(Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64'), WORKER_ID);
       else if (st.torrentB64)
-        input = Buffer.from(st.torrentB64, 'base64'); // aria2 已拿到的元数据，不用再找源拿
+        // aria2 已拿到的元数据，不用再找源拿；内嵌 announce 先清洗（死/UDP tracker）
+        input = sanitizeTorrentBuffer(Buffer.from(st.torrentB64, 'base64'), WORKER_ID);
       const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore, storeOpts: { taskId: task.id }, storeCacheSlots: 0,
         getAnnounceOpts: () => btAnnounceOpts(task, () => torrentRef) });
       torrentRef = torrent;
@@ -3182,6 +3233,29 @@ module.exports = function createOffline(deps) {
           try { if (Math.round(process.memoryUsage().rss / 1048576) < 650) client.throttleDownload(-1); } catch {}
         }
         ++noteTick; // 备注/速度 5 秒写一次（总速度实时对账），刹车同频
+        // 找源期主动 re-announce（2026-12-22）：torrent-discovery 默认 15 分钟
+        // 才 announce 一次，tracker 回的 interval 更长（opentrackr 实测
+        // interval 3516 秒）；peers 少/没速度时每 20 秒手动 update 一次
+        // （numwant 200 多要 peer）+ DHT 再 announce，不干等下一轮。
+        // 发现的 peer（不止已连 wire）也落库，换线直接 addPeer 不从头找。
+        if (!handle.discoveryHooked && torrent.discovery) {
+          handle.discoveryHooked = true;
+          try { torrent.discovery.on('peer', p => {
+            if (typeof p !== 'string' || !/:\d+$/.test(p)) return;
+            const cur = Array.isArray(st.peers) ? st.peers : [];
+            if (!cur.includes(p)) { st.peers = [...cur, p].slice(-50);
+              saveStreamState(task, st).catch(() => {}); }
+          }); } catch {}
+        }
+        if (noteTick % 4 === 0 && (torrent.numPeers || 0) < 10
+            && (torrent.downloadSpeed || 0) < 16 * 1024) {
+          try { torrent.discovery && torrent.discovery.tracker
+            && torrent.discovery.tracker.update({ numwant: 200,
+              left: btAnnounceOpts(task, () => torrentRef).left }); } catch {}
+          try { torrent.discovery && torrent.discovery._dhtAnnounce
+            && torrent.discovery._dhtAnnounce(); } catch {}
+          if (handle.btDiag) handle.btDiag.reannounces = (handle.btDiag.reannounces || 0) + 1;
+        }
         const peers = torrent.numPeers || 0;
         state.streamPeers = (client.torrents || []).reduce((a,t)=>a+(t.numPeers||0),0); state.streamDownloadedMB = Math.round(dl / 1048576);
         state.streamSpeedKBs = Math.round((client.torrents || []).reduce((a,t)=>a+(t.downloadSpeed||0),0) / 1024);
@@ -3492,7 +3566,8 @@ module.exports = function createOffline(deps) {
     let input = sanitizeMagnetForWorker(task.link, WORKER_ID);
     if (task.kind === 'torrent') { // 种子文件存 base64 在 link 里，重启也能恢复
       input = path.join(dir, 'task.torrent');
-      fs.writeFileSync(input, Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64'));
+      fs.writeFileSync(input, sanitizeTorrentBuffer(
+        Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64'), WORKER_ID));
     }
     const args = ['--dir=' + dir, '--seed-time=0', '--max-connection-per-server=8', '--split=8',
       // allow-overwrite+continue：残留文件无 .aria2 控制文件时续传/校验，
@@ -3515,8 +3590,14 @@ module.exports = function createOffline(deps) {
         '--dht-entry-point=router.bittorrent.com:6881',
         '--dht-entry-point=dht.transmissionbt.com:6881',
         '--dht-entry-point=router.utorrent.com:6881',
+        '--dht-entry-point=dht.aelitis.com:6881',
+        '--dht-entry-point=router.bitcomet.com:6881',
         '--dht-file-path=' + path.join(DIR, 'dht.dat'),
-        '--bt-max-peers=120', '--bt-request-peer-speed-limit=0', '--max-overall-upload-limit=1M',
+        // bt-request-peer-speed-limit：整体速度低于 100K 时 aria2 主动扩 peer
+        // 数找源（原来 0=关，慢速涓流就守着几个 peer 不扩，2026-12-22）
+        // bt-tracker-interval：tracker 回 interval 动辄几千秒，120 秒刷新 peer 表
+        '--bt-max-peers=120', '--bt-request-peer-speed-limit=100K', '--bt-tracker-interval=120',
+        '--max-overall-upload-limit=1M',
         '--bt-require-crypto=false', '--bt-min-crypto-level=plain',
         '--peer-id-prefix=-qB4550-', '--peer-agent=qBittorrent/4.5.5',
         '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10');
@@ -5282,7 +5363,7 @@ module.exports = function createOffline(deps) {
           ageMin: t.createdAt ? Math.round((Date.now() - new Date(t.createdAt)) / 60000) : null }; }),
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
-    _test: { btTrackersFor, sanitizeMagnetForWorker, aria2ExcludeTrackersFor, isDeadTracker, DEAD_TRACKER_HOSTS, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
+    _test: { btTrackersFor, sanitizeMagnetForWorker, sanitizeTorrentBuffer, aria2ExcludeTrackersFor, isDeadTracker, DEAD_TRACKER_HOSTS, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
