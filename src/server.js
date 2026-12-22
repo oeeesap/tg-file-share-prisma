@@ -437,16 +437,28 @@ if (process.env.DATABASE_URL) {
 // 影视站即时匹配：文件一入库立刻触发独立影视站采集识别（不等定时扫描）。
 // 地址/密钥在 /setup 填（cfg.movieSiteUrl / cfg.movieRefreshKey），失败不影响下载/通知，影视站 1 分钟扫描兜底。
 let movieRefreshTimer = null;
-function triggerMovieRefresh() {
+const movieRefreshState = { configured: false, urlConfigured: false, keyConfigured: false, lastAt: null, lastStatus: null, lastError: null };
+function movieRefreshConfig() {
   const base = String(process.env.MOVIE_SITE_URL || cfg.movieSiteUrl || '').replace(/\/+$/, '');
   const key = process.env.MOVIE_REFRESH_KEY || cfg.movieRefreshKey || '';
-  if (!base || !key) return;
+  movieRefreshState.urlConfigured = !!base;
+  movieRefreshState.keyConfigured = !!key;
+  movieRefreshState.configured = !!(base && key);
+  return { base, key };
+}
+function triggerMovieRefresh() {
+  const { base, key } = movieRefreshConfig();
+  if (!base || !key) { movieRefreshState.lastError = !base ? '影视站地址未填' : '影视站密钥未填'; return; }
   if (movieRefreshTimer) return; // 合并短时间多次入库
   movieRefreshTimer = setTimeout(() => {
     movieRefreshTimer = null;
     fetch(base + '/api/refresh', { method: 'POST', headers: { 'x-refresh-key': key }, signal: AbortSignal.timeout(30000) })
-      .then(r => console.log('影视站即时匹配触发', r.status))
-      .catch(e => console.error('影视站即时匹配触发失败（扫描兜底）', e.message));
+      .then(r => { movieRefreshState.lastAt = new Date().toISOString(); movieRefreshState.lastStatus = r.status;
+        movieRefreshState.lastError = r.ok ? null : '影视站返回 HTTP ' + r.status;
+        console.log('影视站即时匹配触发', r.status); })
+      .catch(e => { movieRefreshState.lastAt = new Date().toISOString(); movieRefreshState.lastStatus = null;
+        movieRefreshState.lastError = String(e.message || e).slice(0, 120);
+        console.error('影视站即时匹配触发失败（扫描兜底）', e.message); });
   }, 1500);
   if (movieRefreshTimer.unref) movieRefreshTimer.unref();
 }
@@ -3023,6 +3035,7 @@ app.get('/health', async (req, res) => {
     webhookHost: webhookBoundHost || cfg.publicHost || null, linkHost: LINK_HOST,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
+    movieRefresh: { ...movieRefreshState, ...(() => { const c = movieRefreshConfig(); return { configured: !!(c.base && c.key), urlConfigured: !!c.base, keyConfigured: !!c.key }; })() },
     downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(), workerId: WORKER_ID, workerMode: WORKER_MODE, standby: STANDBY, downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
@@ -3172,9 +3185,9 @@ app.get('/setup', async (req, res) => {
       <input type="password" name="panelPassword" placeholder="留空不改 / clear 清除" autocomplete="new-password">
       <label><small>🌐 对外域名（当前 ${esc(LINK_HOST)}；分享/播放/下载地址都按它现拼，账本只存短码。万一原域名被封，把新域名填这里保存，全站显示自动替换，不用改账本。留空=不改）</small></label>
       <input name="linkHost" placeholder="如 new.example.com（不用写 https://）" autocomplete="off">
-      <label><small>🎬 独立影视站地址（入库完成立刻触发它自动匹配海报；如 https://movie-site-xxxx.was.unikraft.app，留空=不改）</small></label>
+      <label><small>🎬 独立影视站地址（当前 ${cfg.movieSiteUrl ? esc(cfg.movieSiteUrl) : '未填'}；入库完成立刻触发它自动匹配海报，留空=不改）</small></label>
       <input name="movieSiteUrl" placeholder="https://影视站域名" autocomplete="off">
-      <label><small>🎬 影视站即时触发密钥（与影视站 /setup 的 REFRESH_KEY 填同一个；留空=不改）</small></label>
+      <label><small>🎬 影视站即时触发密钥（当前 ${cfg.movieRefreshKey ? '已填' : '未填'}；与影视站 /setup 的 REFRESH_KEY 填同一个，留空=不改）</small></label>
       <input type="password" name="movieRefreshKey" placeholder="留空不改" autocomplete="off">
       <label><small>☁️ cf-http 下载线密钥（Cloudflare Worker 内部接口密钥，与 Worker 的 CF_HTTP_KEY secret 填同一个；机器人/账本密钥不进 Worker。留空=不改）</small></label>
       <input type="password" name="cfHttpKey" placeholder="留空不改" autocomplete="off">
@@ -4025,7 +4038,8 @@ async function ensureTables() {
 function mergeSavedConfigForBackup(current, saved) {
   const out = { ...(current || {}) };
   for (const k of ['storageChatId','storageChatTitle','storageChatType','backupChatId','backupChatTitle','backupChatType',
-    'addressChatId','addressChatTitle','addressChatType','ownerChatId','botToken2','bot2Username','bot2OwnerChatId','webhookSecret2'])
+    'addressChatId','addressChatTitle','addressChatType','ownerChatId','botToken2','bot2Username','bot2OwnerChatId','webhookSecret2',
+    'movieSiteUrl','movieRefreshKey','cfHttpKey'])
     if (!out[k] && saved?.[k]) out[k] = saved[k];
   if ((!Array.isArray(out.customLines) || !out.customLines.length) && Array.isArray(saved?.customLines))
     out.customLines = saved.customLines;
@@ -4041,7 +4055,8 @@ async function backupConfigToDb() {
     addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
     webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
     botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
-    deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '' };
+    deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '',
+    movieSiteUrl: cfg.movieSiteUrl || '', movieRefreshKey: cfg.movieRefreshKey || '', cfHttpKey: cfg.cfHttpKey || '' };
   const backup = JSON.stringify(mergeSavedConfigForBackup(current, saved));
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
@@ -4067,6 +4082,9 @@ async function syncConfigWithDb() {
         cfg.customLines = [...cur, ...saved.customLines.filter(l => !isRetiredLine(l) && !hosts.has(String(l.host).toLowerCase()) && !deletedHosts.has(String(l.host).toLowerCase()))].slice(0, 10);
         try { saveCfg(); } catch {}
       }
+      // 影视站即时触发/cf-http 密钥也从账本恢复（2026-12-23：以前没进配置备份，实例重建就丢，海报只剩定时扫描）
+      for (const k of ['movieSiteUrl', 'movieRefreshKey', 'cfHttpKey'])
+        if (!cfg[k] && saved?.[k]) { cfg[k] = saved[k]; try { saveCfg(); } catch {} }
       if (!cfg.downloadLineId && saved?.downloadLineId) cfg.downloadLineId = saved.downloadLineId;
       if (!cfg.downloadWorkerRoute && saved?.downloadWorkerRoute) cfg.downloadWorkerRoute = saved.downloadWorkerRoute;
       if (!PANEL_PASSWORD_HASH && panelLock.isPanelHash(saved?.panelPasswordHash)) {
@@ -4134,6 +4152,7 @@ async function syncConfigWithDb() {
       }
     }
     configSyncState.ok = true; configSyncState.lastError = null; prismaError = ''; // 同步成功证明账本已通，清掉启动时连接满的旧错误
+    if (!PASSIVE) triggerMovieRefresh(); // 配置恢复后立刻补触发一次影视站采集，海报不用等定时扫描
     configSyncState.restoredChannels = !!(STORAGE_CHAT_ID && BACKUP_CHAT_ID);
   } catch (e) {
     configSyncState.ok = false;
