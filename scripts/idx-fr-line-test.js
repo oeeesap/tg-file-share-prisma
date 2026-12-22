@@ -82,7 +82,7 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
   assert.ok(offSrc.includes("AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr']"), '自动候选三线含 idx-fr、不含已删 sin');
   assert.ok(srv.includes('workerbadge sin') && srv.includes('新加坡线下'), 'sin 历史徽章保留');
   assert.ok(!srv.includes('value="sin"'), '手动下拉不再选 sin');
-  assert.ok(offSrc.includes("IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http')"), 'idx-fr 掉线换线接管');
+  assert.ok(offSrc.includes("IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http','vps-film')"), 'idx-fr 掉线换线接管');
   assert.ok(srv.includes('value="idx-fr"') && srv.includes('idx路线-fr'), 'selector idx路线-fr');
   assert.ok(srv.includes('flagcdn.com/w40/fr.png') && srv.includes('workerbadge idxfr'), '法国旗图片徽章');
   assert.ok(srv.includes("'idx-fr'"), '任务接口/路由认 idx-fr');

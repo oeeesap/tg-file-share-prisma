@@ -248,6 +248,12 @@ module.exports = function createOffline(deps) {
   // 主控内部接口，主控存频道+记账本；机器人/账本密钥不进 Worker，
   // Worker 只持一把与主控共享的内部接口密钥（CF_HTTP_KEY，secret 注入）。
   const CF_WORKER = 'cf-http';
+  // 影视 VPS 磁力线（2026-12-22 用户拍板）：IDX 出口挡 UDP，磁力 peers 全 0；
+  // 影视 VPS UDP/TCP 全通，磁力/ed2k/torrent 优先分 vps-film（cap3，排队也
+  // 先排它），它离线（心跳>2分钟）时磁力回 IDX 三线。http 仍三线+cf。
+  const VPS_FILM = 'vps-film';
+  const p2pEligible = kind => ['magnet-bt', 'ed2k', 'torrent'].includes(kind);
+  let vpsFilmLastSeenAt = 0; // 防 IDX 线偷走 vps-film 排队的磁力任务
   // 公共 tracker（WebTorrent/aria2 共用，2026-12-22 扩充）：原来只有 9 个，
   // 其中 https 的 tamersunion 实测连不上；IDX 出口 UDP 是否通未实测，
   // 所以 UDP+HTTP(S) 都多备几个，任一通就能拿到 peer 列表（peer 本身走 TCP）。
@@ -348,7 +354,7 @@ module.exports = function createOffline(deps) {
     console.log('分享页已解析改写直链', task.name, hadShards ? '(旧HTML分片计数清零)' : '');
     return r;
   }
-  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'cf-http': 'cf-http线' };
+  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'cf-http': 'cf-http线', 'vps-film': '影视VPS线' };
   const LEASE_MS = 3 * 60 * 1000;
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
   const shardLock = createShardLock({ getPrisma, ownerId: WORKER_ID });
@@ -395,7 +401,7 @@ module.exports = function createOffline(deps) {
   // 各线总负载 = 已分配 queued + downloading + uploading（不只看 active）。
   // 批量创建时 active 不变、queued 逐个增长，必须把排队算进去才分得开。
   async function workerLoads() {
-    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0, 'idx-tw': 0, 'idx-fr': 0, 'cf-http': 0 };
+    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0, 'idx-tw': 0, 'idx-fr': 0, 'cf-http': 0, 'vps-film': 0 };
     const prisma = getPrisma();
     if (prisma) {
       const rows = await prisma.$queryRawUnsafe(
@@ -417,14 +423,20 @@ module.exports = function createOffline(deps) {
     // 测试可注入 workerIds 模拟各线在线；生产按心跳判活，离线线不分配。
     // 自动候选 AUTO_WORKERS 三线；cf-http 只在 http/https 直链时加入候选，
     // was/vps-us 即使有心跳也不自动分配。
-    const pool = cfEligible(kind, link) ? [...AUTO_WORKERS, CF_WORKER] : AUTO_WORKERS;
-    if (Array.isArray(deps.workerIds)) return deps.workerIds.filter(id => pool.includes(id));
+    const pool = p2pEligible(kind) ? [VPS_FILM, ...AUTO_WORKERS]
+      : cfEligible(kind, link) ? [...AUTO_WORKERS, CF_WORKER] : AUTO_WORKERS;
+    if (Array.isArray(deps.workerIds)) {
+      const on = deps.workerIds.filter(id => pool.includes(id));
+      if (on.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
+      return on;
+    }
     const fresh = await Promise.all(pool.map(id => workerFresh(id)));
     const online = pool.filter((id, i) => fresh[i]);
     if (online.includes(CF_WORKER)) cfLastSeenAt = Date.now();
+    if (online.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
     return online;
   }
-  const assignBias = id => ({ idx: 0, 'idx-tw': 0.02, 'idx-fr': 0.04, 'cf-http': 0 })[id] ?? 0.2;
+  const assignBias = id => ({ idx: 0, 'idx-tw': 0.02, 'idx-fr': 0.04, 'cf-http': 0, 'vps-film': 0 })[id] ?? 0.2;
   async function assignWorker(kind, link, opts = {}) {
     const route = routeOf();
     // 手动选线绝对尊重（含 was/vps-us 历史线和 idx-fr）：线暂时离线也先排到该线，
@@ -433,12 +445,19 @@ module.exports = function createOffline(deps) {
     // 其他协议落自动分流，绝不把磁力/ed2k 塞给 cf 线。
     if (route !== 'auto' && route !== 'sin' && WORKER_NAMES[route]
       && !(route === CF_WORKER && !cfEligible(kind, link))
+      && !(route === VPS_FILM && !p2pEligible(kind))
       && !(opts.excludeCf && route === CF_WORKER)) { reserveAssign(route); return route; }
     // 自动均衡（用户重要分配规则）：按各线 queued+downloading+uploading
     // 总负载选最闲的，一次扔多个大致均分到在线的自动候选线（idx/idx-tw/idx-fr）。
     // 离线线不参与；全离线时先排到候选线等它回来，也不分给已删的 sin/was / 停用的 vps-us。
     const [online, loads] = await Promise.all([onlineWorkers(kind, link), workerLoads()]);
-    const candidates = (online.length ? online : AUTO_WORKERS)
+    // 磁力/ed2k/torrent：vps-film 在线就优先排它（cap3 并发，排队也先排它，
+    // IDX 挡 UDP 下磁力 peers=0 白跑）；离线才回 IDX 三线均衡。
+    if (p2pEligible(kind) && online.includes(VPS_FILM) && !opts.excludeVpsFilm) {
+      reserveAssign(VPS_FILM); return VPS_FILM;
+    }
+    const candidates = (online.filter(id => id !== VPS_FILM).length
+      ? online.filter(id => id !== VPS_FILM) : AUTO_WORKERS)
       .filter(id => !(opts.excludeCf && id === CF_WORKER));
     // 按 cap 归一化负载：cf-http cap2、idx 三线各 cap3，http 任务大致 2:9 分给 cf
     const pick = candidates
@@ -459,6 +478,9 @@ module.exports = function createOffline(deps) {
     const cfFresh = Date.now() - cfLastSeenAt < 150000
       || !!(await workerFresh(CF_WORKER).catch(() => null));
     if (cfFresh) cfLastSeenAt = Date.now();
+    const vpsFresh = !!(await workerFresh(VPS_FILM).catch(() => null))
+      || (Array.isArray(deps.workerIds) && deps.workerIds.includes(VPS_FILM));
+    if (vpsFresh) vpsFilmLastSeenAt = Date.now();
     const loads = {};
     for (const id of online) loads[id] = 0;
     let total = 0;
@@ -478,6 +500,14 @@ module.exports = function createOffline(deps) {
       const from = t.assignedWorker || 'was';
       // cf-http 的 http 排队任务不搬走（它自己 cron 领）；cf 掉线或误分了非 http 才搬回 idx 三线
       if (from === CF_WORKER && cfFresh && cfEligible(t.kind, t.link)) continue;
+      // 磁力存量排队搬去影视VPS线（它在线时）；已在 vps-film 的磁力不搬走
+      if (vpsFresh && p2pEligible(t.kind) && from !== VPS_FILM) {
+        await taskStore.update(t.id, { assignedWorker: VPS_FILM,
+          error: '排队中：已分配到影视VPS线（磁力优先），前面完成自动开始' }).catch(() => {});
+        t.assignedWorker = VPS_FILM; if (from in loads) loads[from]--; moved++;
+        console.log('磁力排队搬影视VPS线:', t.name, from); continue;
+      }
+      if (from === VPS_FILM && vpsFresh && p2pEligible(t.kind)) continue;
       const retired = !(from in loads); // was/vps-us/cf-http(掉线) 旧排队：搬到候选线，不留在死线
       if (!retired && loads[from] <= cap) continue;
       const to = online.filter(id => id !== from && (retired || loads[id] < cap))
@@ -512,7 +542,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2 }; // 自动三线 cap 共9（IDX3+idx-tw3+idx-fr3）；sin/was/vps-us 只保留历史徽章
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3 }; // 自动三线 cap 共9（IDX3+idx-tw3+idx-fr3）；sin/was/vps-us 只保留历史徽章
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] || 1;
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;
@@ -2020,7 +2050,11 @@ module.exports = function createOffline(deps) {
   async function uploadChunkRetry(buf, name) {
     let lastErr;
     for (let a = 0; a < 6; a++) {
-      try { return await sendChunkToTelegram(buf, cleanShareName(name), 'application/octet-stream'); }
+      try { const rec = await sendChunkToTelegram(buf, cleanShareName(name), 'application/octet-stream');
+        // 影视VPS线流量桶：分片转存成功字节记 rx/tx（本机 traffic.json 持久化）
+        if (WORKER_ID === VPS_FILM) { try { deps.recordTraffic && deps.recordTraffic(
+          { kind: 'builtin', id: VPS_FILM, name: '影视VPS线' }, buf.length, buf.length); } catch {} }
+        return rec; }
       catch (e) {
         lastErr = e;
         const m = String(e.message || '').match(/retry after (\d+)/i);
@@ -3975,6 +4009,12 @@ module.exports = function createOffline(deps) {
       }
       // 已堆一条线的排队任务尽快再平衡到闲线（华盛顿协调，30 秒节流）
       await rebalanceQueuedAssignments(snapshot).catch(() => {});
+      // 刷新 vps-film 心跳认知（偷活保护用），30 秒节流
+      if (WORKER_ID !== VPS_FILM && Date.now() - vpsFilmLastSeenAt > 30000
+        && snapshot.some(t => t.status === 'queued' && t.assignedWorker === VPS_FILM)) {
+        if (await workerFresh(VPS_FILM).catch(() => null)) vpsFilmLastSeenAt = Date.now();
+        else if (Array.isArray(deps.workerIds) && deps.workerIds.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
+      }
       const attemptedClaim = new Set(); // 本轮领不到的行不再重试，防租约/账本异常时死循环
       while (activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = snapshot;
@@ -3984,6 +4024,10 @@ module.exports = function createOffline(deps) {
         // 出错优先重试：分配线忙而本线闲时立刻可领，不等偷活宽限
         const stealable = t => {
           if (mine(t)) return false;
+          // vps-film 在线时它的磁力排队不许 IDX 偷走（IDX 挡 UDP 下不动）；
+          // 心跳停 >150 秒才放行接管。
+          if (t.assignedWorker === VPS_FILM && p2pEligible(t.kind)
+            && Date.now() - vpsFilmLastSeenAt < 150000) return false;
           // cf-http 在线时它的排队 http 任务不许 idx 线偷走（cf 每分钟 cron 领）；
           // cf 心跳停了（>150秒）才放行偷活/接管，不让任务干等。
           if (t.assignedWorker === CF_WORKER && Date.now() - cfLastSeenAt < 150000) return false;
@@ -4219,7 +4263,7 @@ module.exports = function createOffline(deps) {
       const cur = await taskStore.get(task.id).catch(() => null) || task;
       const prev = sourceProbeOf(cur) || {};
       const tried = [...new Set([...(prev.tried || []), WORKER_ID])];
-      const online = await onlineWorkers().catch(() => [...AUTO_WORKERS]);
+      const online = await onlineWorkers(task.kind, task.link).catch(() => [...AUTO_WORKERS]);
       const loads = await workerLoads().catch(() => ({}));
       const nextLine = online.filter(id => !tried.includes(id))
         .sort((a, b) => (loads[a] || 0) - (loads[b] || 0))[0];
@@ -4820,7 +4864,7 @@ module.exports = function createOffline(deps) {
           if (prisma) {
             const expired = await prisma.$queryRawUnsafe(
               `SELECT id, kind, link FROM offline_tasks
-               WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http')
+               WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http','vps-film')
                  AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => []);
             for (const row of expired || []) {
               const to = await assignWorker(row.kind, row.link, { excludeCf: true }).catch(() => 'idx');
@@ -5071,7 +5115,7 @@ module.exports = function createOffline(deps) {
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, cap: MAX_CONCURRENT, maxConcurrent: MAX_CONCURRENT,
-      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0),
+      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, vpsFilmWorker: VPS_FILM, vpsFilmCap: WORKER_CAPS[VPS_FILM], vpsFilmLastSeenAgoS: vpsFilmLastSeenAt ? Math.round((Date.now() - vpsFilmLastSeenAt) / 1000) : null, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0),
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: Math.round([...EvictStore.byTask.values()].reduce((a, x) => a + (x.bytes || 0), 0) / 1048576),
       streamStores: EvictStore.byTask.size, rssMB: Math.round(process.memoryUsage().rss / 1048576),
@@ -5097,6 +5141,6 @@ module.exports = function createOffline(deps) {
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
-      cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
+      cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, BT_TRACKERS } };
 };
