@@ -22,6 +22,7 @@ const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflic
 const ledgerBackup = require('./backup');
 const { createShadowLedger, encryptUrl: encryptLedgerUrl, decryptUrl: decryptLedgerUrl, countsDiff } = require('./shadow-ledger');
 const panelLock = require('./panel-lock');
+const { disguisePage } = require('./disguise');
 const videoSite = require('./video-site');
 const lineProxyMod = require('./line-proxy');
 const movieSite = require('./movie-site');
@@ -146,6 +147,9 @@ const WORKER_MODE = process.env.WORKER_MODE === 'download-worker';
 const STANDBY = process.env.STANDBY === '1';
 const PASSIVE = WORKER_MODE || STANDBY;
 const WORKER_ID = String(process.env.WORKER_ID || (WORKER_MODE ? 'sin' : 'was'));
+// 轻主控伪装（用户 2026-12-22）：根路径绿色小站，面板第二页 /panel；其余实例首页不变。
+const DISGUISE_HOME = WORKER_ID === 'panel' || process.env.DISGUISE_HOME === '1';
+const HOME_PATH = DISGUISE_HOME ? '/panel' : '/';
 // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补/镜像/转码，
 // 另一线跳过或等失败后顺序接管，已补好的识别跳过不重复补。
 const shardLock = createShardLock({ getPrisma: () => prisma, ownerId: WORKER_ID });
@@ -1260,7 +1264,7 @@ function setAuthCookie(req, res) {
   res.setHeader('Set-Cookie',
     `${AUTH_COOKIE}=${encodeURIComponent(authToken(exp))}; Path=/; Max-Age=${AUTH_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
 }
-const safeNext = n => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/login') && !n.startsWith('/unlock')) ? n : '/';
+const safeNext = n => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/login') && !n.startsWith('/unlock') && !(DISGUISE_HOME && n === '/')) ? n : HOME_PATH;
 // 第二层锁：设了面板密码后，光登录不够，还要解锁才能看首页/电视台/下载等面板功能；
 // 分享链接 /s /d /p 不走这里、不受影响。x-admin-password 头是管理凭据本身，直接放行。
 const panelSet = () => panelLock.isPanelHash(PANEL_PASSWORD_HASH);
@@ -1571,7 +1575,7 @@ app.get('/login', (req, res) => {
     const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({password:f.password.value,next})});
     const j=await r.json().catch(()=>({}));
-    if(j.ok)location.href=j.next||'/';else out.textContent='❌ '+(j.error||'登录失败');};</script>`));
+    if(j.ok)location.href=j.next||'/panel';else out.textContent='❌ '+(j.error||'登录失败');};</script>`));
 });
 app.post('/login', (req, res) => {
   if (!ADMIN_PASSWORD) return res.status(400).json({ error: '还没设管理密码，先打开 /setup 设置' });
@@ -1607,7 +1611,7 @@ app.get('/unlock', (req, res) => {
     const r=await fetch('/unlock',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({password:f.password.value,next})});
     const j=await r.json().catch(()=>({}));
-    if(j.ok)location.href=j.next||'/';else out.textContent='❌ '+(j.error||'解锁失败');};</script>`));
+    if(j.ok)location.href=j.next||'/panel';else out.textContent='❌ '+(j.error||'解锁失败');};</script>`));
 });
 app.post('/unlock', (req, res) => {
   if (!isAuthed(req)) return res.status(401).json({ error: '先登录管理密码，再解锁' });
@@ -1634,7 +1638,9 @@ app.get('/logout', (req, res) => {
   res.redirect('/login');
 });
 
-app.get('/', requireAuthPage, async (req, res) => {
+app.get('/', (req, res, next) => DISGUISE_HOME ? res.send(disguisePage()) : next(), requireAuthPage, panelHome);
+app.get('/panel', requireAuthPage, panelHome);
+async function panelHome(req, res) {
   noteHost(req); // 已登录访问首页也确认 webhook 绑在本域名
   const rows = await store.list(30).catch(() => []);
   const list = rows.map(r => `<div class="row"><div><a href="/s/${r.shortCode}">${esc(r.fileName)}</a><br><small>${fmtSize(r.sizeBytes)} · 下载 ${r.downloads} · ${new Date(r.createdAt).toLocaleString('zh-CN')}</small></div><a class="btn" href="/d/${r.shortCode}">下载</a></div>`).join('') || '<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
@@ -1913,7 +1919,7 @@ app.get('/', requireAuthPage, async (req, res) => {
     const qLink=new URLSearchParams(location.search).get('link');
     if(qLink){history.replaceState(null,'',location.pathname);
       linkInput.value=qLink;submitOffline(qLink.trim());}</script>`));
-});
+}
 
 function requireUploadReady(res) {
   if (!prisma) { res.status(500).json({ error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再上传' }); return false; }

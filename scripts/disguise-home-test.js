@@ -1,0 +1,10 @@
+const assert=require('assert');const fs=require('fs');
+const {disguisePage}=require('../src/disguise');
+const h=disguisePage();
+assert(h.includes('Aqua Verde')&&h.includes('Schützen')&&h.includes('Protégeons'));
+assert.strictEqual((h.match(/href="\/panel"/g)||[]).length,1,'only discreet panel link');
+assert(!/极速影音|离线下载|magnet/i.test(h));
+const s=fs.readFileSync('src/server.js','utf8');
+assert(s.includes("app.get('/panel', requireAuthPage, panelHome)"));
+assert(s.includes('DISGUISE_HOME ? res.send(disguisePage())'));
+console.log('disguise-home-test PASS');
