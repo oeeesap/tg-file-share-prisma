@@ -428,7 +428,7 @@ function queuePosterShard(size, tmdbPath) {
 function queueAllPosterShards() {
   for (const e of Object.values(autoState.entries)) {
     if (!e || !e.matched || !e.meta) continue;
-    if (e.meta.posterPath) queuePosterShard('w780', e.meta.posterPath);
+    if (e.meta.posterPath) { queuePosterShard('w500', e.meta.posterPath); queuePosterShard('w780', e.meta.posterPath); } // 卡片实际显示 w500，海报一律进频道分片（主+备份），本地只是热缓存
     if (e.meta.backdropPath) queuePosterShard('w1280', e.meta.backdropPath);
   }
 }
@@ -1466,6 +1466,7 @@ const server = http.createServer(async (req, res) => {
         tmdb: tmdb.enabled, tmdbErr: tmdb.lastError || autoState.tmdbErr || null, scanned: Object.keys(autoState.entries).length,
         matched: Object.values(autoState.entries).filter(e => e && e.matched).length, lastScanAt: autoState.lastScanAt || 0,
         tvTokenOk: tvDiag.tokenOk, tvErr: tvDiag.err || null, posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
+        posterShardWanted: (() => { const want = new Set(); for (const e of Object.values(autoState.entries)) { if (!e || !e.matched || !e.meta) continue; if (e.meta.posterPath) { want.add('w500' + e.meta.posterPath); want.add('w780' + e.meta.posterPath); } if (e.meta.backdropPath) want.add('w1280' + e.meta.backdropPath); } return want.size; })(),
       }), { 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
     }
     if (p === '/api/refresh' && req.method === 'POST') {
