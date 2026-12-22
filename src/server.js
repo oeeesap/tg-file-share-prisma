@@ -26,6 +26,7 @@ const { disguisePage } = require('./disguise');
 const videoSite = require('./video-site');
 const lineProxyMod = require('./line-proxy');
 const movieSite = require('./movie-site');
+const { createTestLine } = require('./test-line');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -995,6 +996,11 @@ const offline = require('./offline')({
     : { ok: true },
 });
 
+// 测试线（用户 2026-12-22）：面板一个地址、美国 VPS 线限量测速执行，
+// 不入正常队列不转存；测好点转入正常队列才走 offline.createTask。
+const testLine = createTestLine({ DATA_DIR, workerId: WORKER_ID,
+  parseLink: offline.parseLink, getPrisma: () => prisma });
+
 // 一条消息多地址全部入队（无数量上限）：四入口共用，单地址保持原回复，
 // 多地址回汇总（展示可截断，入队不截断）。自家 /p//s//d/ 只跳过该条。
 const ownHosts = () => [LINK_HOST, NEW_HOST, cfg.publicHost].filter(Boolean);
@@ -1686,6 +1692,16 @@ async function panelHome(req, res) {
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
+    <div class="card"><div class="sec"><span class="chip">🧪</span>测试线<small>美国VPS线专测 · 只放一个地址 · 限量200MB/5分钟自动停</small></div>
+    <p><small>平时不下载、不入正常队列、不转存。专攻磁力/电驴/种子/直链找源和速度；测好点「转入正常队列」才正式下载。</small></p>
+    <textarea id="testLink" rows="2" placeholder="把要测的一个地址粘贴到这里：magnet 磁力 / ed2k 电驴 / 种子直链 / http 直链"></textarea>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
+    <button id="testStart" type="button">▶️ 开始测试</button>
+    <button id="testPause" type="button">⏸️ 暂停</button>
+    <button id="testResume" type="button">▶️ 继续</button>
+    <button id="testPromote" type="button">⬆️ 转入正常队列</button>
+    <button id="testDelete" type="button">🗑️ 删除</button></div>
+    <p id="testOut" style="min-height:26px;font-weight:600;margin:6px 0 0"></p></div>
     <div class="card" id="odoneWrap" style="display:none"><div class="sec fold-head" id="odoneHead"><span class="chip">✅</span>已下载完成<span class="cnt" id="odoneCnt">0</span><span class="arrow">▾</span></div><div id="odone" class="fold-body"></div></div>
     <div class="card"><div class="sec fold-head" id="recentHead"><span class="chip">🕘</span>最近分享<span class="cnt" id="recentCnt">…</span><span class="arrow">▾</span></div><div id="recentList" class="fold-body">${list}</div></div>
     <script>const CHUNK=${CHUNK_BYTES};
@@ -1932,6 +1948,30 @@ async function panelHome(req, res) {
       oout.textContent=j.ok?(j.alreadyDone?('✅ 这个种子已经下载完成了，不重复下载：'+j.task.name):j.duplicate?('ℹ️ 这个种子已经在下载了：'+j.task.name):('✅ 已开始离线下载种子：'+j.task.name+'，看下面任务列表进度')):('❌ '+(j.error||'提交失败，服务器返回 '+r.status));}
       catch(err){oout.textContent='❌ 提交失败：'+err.message}
       loadTasks();};
+    const testOut=$('testOut');
+    const fmtTest=t=>{if(!t)return '测试线空闲：放一个地址点开始测试。';
+      const st={queued:'⏳ 等美国线领取',running:'🧪 测试中',paused:'⏸️ 已暂停','done-limit':'⏹️ 已达限量自动停',done:'✅ 限量内下完',failed:'XXX 出错'}[t.status]||t.status;
+      return st+' · '+escH(t.name)+' · 源 '+t.peers+' · 速度 '+Math.round(t.speedKBs||0).toLocaleString()+' KB/s'
+        +(t.speedKBs>=1024?' ('+(t.speedKBs/1024).toFixed(1)+' MB/s)':'')
+        +' · 峰值 '+Math.round(t.peakKBs||0).toLocaleString()+' KB/s · 已下 '+(t.downloaded/1048576).toFixed(1)+'MB/200MB'
+        +' · 已跑 '+Math.floor(t.elapsedS/60)+'分'+(t.elapsedS%60)+'秒/5分钟'
+        +(t.verdict?' · '+escH(t.verdict):'')+(t.error?' · '+escH(t.error):'');};
+    async function loadTest(){try{const r=await fetch('/api/test-line');const j=await r.json().catch(()=>null);
+      if(j&&j.ok){testOut.textContent=fmtTest(j.test);
+        if(j.test&&document.activeElement!==$('testLink')&&!$('testLink').value)$('testLink').value=j.test.link||'';}}catch{}}
+    const testAct=async(act,body)=>{testOut.textContent='⏳ 处理中…';
+      try{const r=await fetch('/api/test-line/'+act,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+      const j=await r.json().catch(()=>({}));
+      testOut.textContent=j.ok?(act==='promote'?'✅ 已转入正常队列，看上面任务列表':fmtTest(j.test)):('❌ '+(j.error||'失败，服务器返回 '+r.status));
+      if(j.ok&&act==='delete')$('testLink').value='';
+      if(j.ok&&act==='promote'){loadTasks();}}catch(e){testOut.textContent='❌ '+e.message}
+      loadTest();};
+    if($('testStart'))$('testStart').onclick=()=>testAct('start',{link:$('testLink').value.trim()});
+    if($('testPause'))$('testPause').onclick=()=>testAct('pause');
+    if($('testResume'))$('testResume').onclick=()=>testAct('resume');
+    if($('testDelete'))$('testDelete').onclick=()=>{if(confirm('确定删除测试线这个地址吗？'))testAct('delete');};
+    if($('testPromote'))$('testPromote').onclick=()=>testAct('promote');
+    loadTest();setInterval(()=>{if(!document.hidden)loadTest();},5000);
     loadTasks();loadTotalSpeed();setInterval(loadTotalSpeed,1000);setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 主控低频：面板30秒刷新，后台标签不刷
     loadRecent();setInterval(()=>{if(!document.hidden)loadRecent();},60000); // 最近分享60秒刷新
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
@@ -2128,6 +2168,31 @@ app.post('/api/offline/:id/resume', requireAuthApi, async (req, res) => {
 app.post('/api/offline/:id/retry', requireAuthApi, async (req, res) => {
   const r = await offline.retryTask(req.params.id, req, notifyChatId());
   res.status(r.ok ? 200 : 400).json(r.ok ? { ok: true, task: { id: r.task.id, name: r.task.name } } : { ok: false, error: r.error });
+});
+
+// 测试线接口：面板指令写账本单槽，美国线执行；转正常队列才建正式任务
+app.get('/api/test-line', requireAuthApi, async (req, res) => {
+  res.json({ ok: true, test: await testLine.read().catch(() => null) });
+});
+app.post('/api/test-line/start', requireAuthApi, async (req, res) => {
+  try { res.json({ ok: true, test: await testLine.start(req.body?.link) }); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+});
+for (const act of ['pause', 'resume', 'delete']) {
+  app.post('/api/test-line/' + act, requireAuthApi, async (req, res) => {
+    try { res.json({ ok: true, test: await testLine.act(act) }); }
+    catch (e) { res.status(400).json({ error: e.message }); }
+  });
+}
+app.post('/api/test-line/promote', requireAuthApi, async (req, res) => {
+  try {
+    const t = await testLine.read();
+    if (!t) return res.status(400).json({ error: '测试线现在没有地址' });
+    const r = await offline.createTask(t.link, req, notifyChatId());
+    await testLine.clear();
+    res.json({ ok: true, duplicate: !!r.duplicate, alreadyDone: !!r.alreadyDone,
+      task: r.task ? { id: r.task.id, name: r.task.name, status: r.task.status } : null });
+  } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
 app.get('/s/:code', async (req, res) => {
@@ -2930,6 +2995,7 @@ app.get('/health', async (req, res) => {
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
+    testLine: testLine.health(),
     traffic: traffic.sample(),
     dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''), dbPoolLimit: DB_POOL_LIMIT, configSync: configSyncState,
     ledgerPromote: { available: true, allowAivenProduction: aivenProductionAllowed(), hasRollback: !!cfg.prevDatabaseUrlEnc },
@@ -4070,6 +4136,7 @@ if (require.main === module) {
       ? console.log('redirect-only/未配置：跳过离线引擎启动')
       : Promise.all([
           STANDBY ? Promise.resolve() : offline.init().catch(e => console.error('offline init:', e.message)),
+          Promise.resolve().then(() => testLine.init()).catch(e => console.error('test-line init:', e.message)),
           TRANSCODE_HERE ? transcode.init().catch(e => console.error('transcode init:', e.message)) : Promise.resolve(),
           // 双频道回填：开机 90 秒后扫一轮，之后每 30 分钟补一轮缺的镜像
           PASSIVE ? Promise.resolve() : Promise.resolve().then(() => {

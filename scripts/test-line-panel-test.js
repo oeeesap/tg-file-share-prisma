@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+/* 测试线面板版：限量常量、aria2 解析、单槽状态机（内存账本） */
+const assert = require('assert');
+const fs = require('fs'), os = require('os'), path = require('path');
+const { createTestLine, parseAria2Line, LIMIT_BYTES, LIMIT_MS } = require('../src/test-line');
+
+assert.strictEqual(LIMIT_BYTES, 200 * 1024 * 1024);
+assert.strictEqual(LIMIT_MS, 5 * 60 * 1000);
+const p = parseAria2Line('[#abc 10MiB/129MiB(7%) CN:12 DL:2.3MiB UL:10KiB]');
+assert.strictEqual(p.downloaded, 10 * 1048576);
+assert.strictEqual(p.total, 129 * 1048576);
+assert.strictEqual(p.peers, 12);
+assert.strictEqual(p.speedKBs, Math.round(2.3 * 1048576 / 1024));
+
+(async () => {
+  const parseLink = link => {
+    if (link.startsWith('magnet:?')) return { kind: 'magnet-bt', url: link, name: 'm', size: null, hash: 'x' };
+    if (link.startsWith('ed2k://')) return { kind: 'ed2k', url: link, name: 'e', size: 123, hash: 'a'.repeat(32) };
+    throw new Error('不认识');
+  };
+  const tl = createTestLine({ DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'tl-')),
+    workerId: 'panel', parseLink, getPrisma: () => null });
+  assert.strictEqual(await tl.read(), null);
+  const st = await tl.start('magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10');
+  assert.strictEqual(st.status, 'queued');
+  assert.strictEqual(st.limitMB, 200); assert.strictEqual(st.limitMin, 5);
+  assert.strictEqual(st.executor, 'vps-us');
+  await assert.rejects(() => tl.start('magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10'), /正忙/);
+  const paused = await tl.act('pause');
+  assert.strictEqual(paused.status, 'paused');
+  const resumed = await tl.act('resume');
+  assert.strictEqual(resumed.status, 'queued');
+  assert.strictEqual(await tl.act('delete'), null);
+  assert.strictEqual(await tl.read(), null);
+  const e = await tl.start('ed2k://|file|a.mkv|123|' + 'a'.repeat(32) + '|/');
+  assert.strictEqual(e.kind, 'ed2k');
+  await tl.clear();
+  assert.strictEqual(await tl.read(), null);
+  // 面板卡与接口存在
+  const server = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+  for (const s of ['测试线', 'testStart', 'testPause', 'testResume', 'testPromote', 'testDelete',
+    '/api/test-line/start', '/api/test-line/promote', '限量200MB/5分钟'])
+    assert.ok(server.includes(s), 'server 缺 ' + s);
+  console.log('test-line-panel-test PASS');
+})().catch(e => { console.error(e); process.exit(1); });
