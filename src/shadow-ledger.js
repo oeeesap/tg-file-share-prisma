@@ -182,186 +182,275 @@ async function readTables(db) {
   return tables;
 }
 
+
+// 多影子槽（2026-12-22 用户思路：多建 Aiven 账号，主控定时轮换分摊）
+// 槽1=旧单影子（现已转生产则自动跳过），槽2/3=新 Aiven 影子。
+const SLOT_DEFS = [
+  { id: 'slot1', label: '影子1（旧）' },
+  { id: 'slot2', label: '影子2' },
+  { id: 'slot3', label: '影子3' },
+];
+function pickNextSlot(slots, lastId) {
+  const usable = (slots || []).filter(x => x && x.configured && !x.sameAsProduction);
+  if (!usable.length) return null;
+  const i = usable.findIndex(x => x.id === lastId);
+  return usable[(i + 1) % usable.length];
+}
+// Aiven API 自动填入：服务端用一次性 token 取 service_uri，token 不落盘。
+function extractAivenUri(json) {
+  const svc = json?.service || json || {};
+  const uri = svc.service_uri || svc.connection_info?.pg?.[0] || svc.connection_info?.postgres?.[0] || '';
+  return typeof uri === 'string' ? uri : '';
+}
+async function fetchAivenUri({ project, service, token }, fetchImpl = fetch) {
+  if (!/^[a-z0-9][a-z0-9-]{1,60}$/i.test(String(project||'')) || !/^[a-z0-9][a-z0-9-]{1,60}$/i.test(String(service||'')))
+    throw new Error('Aiven 项目名/服务名格式不对');
+  if (!token) throw new Error('填 Aiven API token（只用一次，不保存）');
+  const r = await fetchImpl('https://api.aiven.io/v1/project/' + encodeURIComponent(project) + '/service/' + encodeURIComponent(service),
+    { headers: { Authorization: 'aivenv1 ' + token }, signal: AbortSignal.timeout(20000) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('Aiven API 返回 HTTP ' + r.status + '，检查 token/项目/服务名');
+  const uri = extractAivenUri(j);
+  if (!uri) throw new Error('Aiven API 没返回连接串');
+  return uri;
+}
+
 function createShadowLedger(deps) {
   const { getProductionPrisma, getProductionUrl, getAdminPassword, cfg, saveCfg, backupDir, passive, getTrafficSnapshot } = deps;
-  const state = { configured: false, sameAsProduction: false, state: 'unconfigured', poolLimit: POOL_LIMIT, startedAt: null,
-    lastSyncAt: cfg.shadowLastSyncAt || null, lastCheckAt: null, lastOkAt: null, checks: 0, failures: 0,
-    lastLatencyMs: null, p95LatencyMs: null, counts: cfg.shadowCounts || null, verify: cfg.shadowVerify || null,
-    source: cfg.shadowSource || null, lastError: cfg.shadowLastError || '', progress: null, importStartedAt: null, importElapsedS: null,
-    trafficInShadow: !!cfg.shadowTrafficAt, trafficAt: cfg.shadowTrafficAt || null };
-  let db = null, url = '', timer = null, syncTimer = null, busy = false;
-  const latencies = [];
+  // cfg.shadowSlots: [{id,label,accountHint,enc,lastSyncAt,counts,verifyOk,source,lastError,trafficAt}]
+  // 旧 cfg.shadowDatabaseUrlEnc 自动迁为 slot1；连接串只加密存，不回显。
+  if (!Array.isArray(cfg.shadowSlots)) cfg.shadowSlots = [];
+  if (cfg.shadowDatabaseUrlEnc && !cfg.shadowSlots.some(x => x.id === 'slot1'))
+    cfg.shadowSlots.unshift({ id: 'slot1', label: '影子1（旧）', enc: cfg.shadowDatabaseUrlEnc,
+      lastSyncAt: cfg.shadowLastSyncAt || null, counts: cfg.shadowCounts || null,
+      verifyOk: cfg.shadowVerify ? !!cfg.shadowVerify.ok : null, source: cfg.shadowSource || null,
+      lastError: cfg.shadowLastError || '', trafficAt: cfg.shadowTrafficAt || null });
+  const slots = SLOT_DEFS.map(def => {
+    const saved = cfg.shadowSlots.find(x => x.id === def.id) || {};
+    return { ...def, label: saved.label || def.label, accountHint: saved.accountHint || '',
+      enc: saved.enc || '', db: null, url: '', configured: !!saved.enc, sameAsProduction: false,
+      state: saved.enc ? 'configured' : 'unconfigured', startedAt: null,
+      lastSyncAt: saved.lastSyncAt || null, lastCheckAt: null, lastOkAt: null, checks: 0, failures: 0,
+      lastLatencyMs: null, p95LatencyMs: null, counts: saved.counts || null,
+      verify: saved.verifyOk == null ? null : { ok: !!saved.verifyOk }, source: saved.source || null,
+      lastError: saved.lastError || '', progress: null, importStartedAt: null, importElapsedS: null,
+      trafficInShadow: !!saved.trafficAt, trafficAt: saved.trafficAt || null, latencies: [] };
+  });
+  const rotation = { lastSlotId: cfg.shadowRotateLast || null, lastRotateAt: cfg.shadowRotateAt || null,
+    intervalHours: Math.max(1, Number(process.env.SHADOW_ROTATE_HOURS || 6)), nextSlotId: null };
+  let timer = null, rotateTimer = null, busySlotId = null;
+  const byId = id => slots.find(x => x.id === (id || 'slot1')) || slots[0];
   function persist() {
-    cfg.shadowLastSyncAt = state.lastSyncAt; cfg.shadowCounts = state.counts;
-    cfg.shadowVerify = state.verify; cfg.shadowSource = state.source; cfg.shadowLastError = state.lastError;
-    cfg.shadowTrafficAt = state.trafficAt;
+    cfg.shadowSlots = slots.filter(x => x.enc || x.accountHint).map(x => ({ id: x.id, label: x.label,
+      accountHint: x.accountHint, enc: x.enc, lastSyncAt: x.lastSyncAt, counts: x.counts,
+      verifyOk: x.verify ? !!x.verify.ok : null, source: x.source, lastError: x.lastError, trafficAt: x.trafficAt }));
+    cfg.shadowRotateLast = rotation.lastSlotId; cfg.shadowRotateAt = rotation.lastRotateAt;
+    const s1 = slots[0];
+    cfg.shadowLastSyncAt = s1.lastSyncAt; cfg.shadowCounts = s1.counts; cfg.shadowSource = s1.source;
+    cfg.shadowLastError = s1.lastError; cfg.shadowTrafficAt = s1.trafficAt;
     try { saveCfg(); } catch {}
   }
-  async function connect(raw) {
+  async function connect(slot, raw) {
     const checked = assertShadowUrl(raw, getProductionUrl());
-    const pooled = withPoolLimit(checked);
     const { PrismaClient } = require('@prisma/client');
-    const client = new PrismaClient({ datasources: { db: { url: pooled } } });
+    const client = new PrismaClient({ datasources: { db: { url: withPoolLimit(checked) } } });
     try {
       await Promise.race([client.$queryRawUnsafe('SELECT 1'),
         new Promise((_, rej) => setTimeout(() => rej(new Error('影子库连接超时（15秒）')), 15000))]);
     } catch (e) { await client.$disconnect().catch(() => {}); throw new Error('影子库连不上：' + sanitize(e.message, checked)); }
-    if (db) await db.$disconnect().catch(() => {});
-    db = client; url = checked; state.configured = true; state.state = 'connected';
-    state.startedAt = state.startedAt || new Date().toISOString(); state.lastError = '';
+    if (slot.db) await slot.db.$disconnect().catch(() => {});
+    slot.db = client; slot.url = checked; slot.configured = true; slot.sameAsProduction = false;
+    slot.state = 'connected'; slot.startedAt = slot.startedAt || new Date().toISOString(); slot.lastError = '';
     return true;
   }
-  async function save(raw) {
+  async function ensureConnected(slot) {
+    if (slot.sameAsProduction || sameDatabaseUrl(slot.url, getProductionUrl())) {
+      slot.sameAsProduction = true; slot.state = 'production'; return false;
+    }
+    if (slot.db) return true;
+    let raw = slot.url;
+    if (!raw && slot.enc) raw = decryptUrl(slot.enc, getAdminPassword());
+    if (!raw) throw new Error('先在 /setup 保存' + slot.label + '连接串');
+    if (sameDatabaseUrl(raw, getProductionUrl())) {
+      slot.configured = true; slot.sameAsProduction = true; slot.state = 'production'; slot.url = normalizeUrl(raw); return false;
+    }
+    await connect(slot, raw); return true;
+  }
+  async function save(raw, slotId, meta = {}) {
+    const slot = byId(slotId);
+    if (meta.label) slot.label = String(meta.label).slice(0, 40);
+    if (meta.accountHint != null) slot.accountHint = String(meta.accountHint).slice(0, 80);
     const checked = assertShadowUrl(raw, getProductionUrl());
-    await connect(checked);
-    cfg.shadowDatabaseUrlEnc = encryptUrl(checked, getAdminPassword());
-    state.source = 'setup-encrypted'; persist(); startTimers();
+    // 防两槽填同一库（轮换分摊就失去意义）
+    for (const o of slots) if (o !== slot && o.url && sameDatabaseUrl(checked, o.url))
+      throw new Error('这个库已填在' + o.label + '，别重复填');
+    await connect(slot, checked);
+    slot.enc = encryptUrl(checked, getAdminPassword());
+    if (slot.id === 'slot1') cfg.shadowDatabaseUrlEnc = slot.enc;
+    slot.source = meta.source || 'setup-encrypted'; persist(); startTimers();
     return health();
   }
-  async function clear() {
-    if (timer) clearInterval(timer); if (syncTimer) clearInterval(syncTimer);
-    timer = syncTimer = null;
-    if (db) await db.$disconnect().catch(() => {});
-    db = null; url = ''; delete cfg.shadowDatabaseUrlEnc;
-    Object.assign(state, { configured: false, sameAsProduction: false, state: 'unconfigured', lastError: '' }); persist();
-    return health();
+  async function saveFromAiven({ slotId, project, service, token, label, accountHint }) {
+    const uri = await fetchAivenUri({ project, service, token }); // token 用完即弃，不落盘/日志
+    return save(uri, slotId, { label, accountHint, source: 'aiven-api' });
+  }
+  async function clear(slotId) {
+    const slot = byId(slotId);
+    if (slot.db) await slot.db.$disconnect().catch(() => {});
+    Object.assign(slot, { db: null, url: '', enc: '', configured: false, sameAsProduction: false, state: 'unconfigured', lastError: '' });
+    if (slot.id === 'slot1') delete cfg.shadowDatabaseUrlEnc;
+    persist(); return health();
   }
   async function snapshotFromLocalBackup() {
     try {
       const files = fs.readdirSync(backupDir).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
       if (!files.length) return null;
       const plain = ledgerBackup.decryptBackup(fs.readFileSync(path.join(backupDir, files[0])), getAdminPassword());
-      const data = JSON.parse(plain.toString());
-      return { data, source: 'local-backup:' + files[0] };
+      return { data: JSON.parse(plain.toString()), source: 'local-backup:' + files[0] };
     } catch (e) { return { error: '本地账本备份解不开：' + sanitize(e.message, '') }; }
   }
-  async function importSnapshot() {
-    if (state.sameAsProduction || sameDatabaseUrl(url, getProductionUrl())) {
-      state.sameAsProduction = true; state.state = 'production'; return health();
-    }
-    if (!db) throw new Error('先在 /setup 保存影子连接串');
-    if (busy) throw new Error('影子同步正在跑');
-    busy = true; state.state = 'syncing'; state.lastError = ''; state.progress = { stage: 'snapshot', doneRows: 0, totalRows: null };
-    state.importStartedAt = new Date().toISOString(); const importT0 = Date.now();
+  async function importSnapshot(slotId, opts = {}) {
+    const slot = byId(slotId);
+    if (!(await ensureConnected(slot))) return health();
+    if (busySlotId) throw new Error('影子同步正在跑（' + busySlotId + '）');
+    busySlotId = slot.id; slot.state = 'syncing'; slot.lastError = '';
+    slot.progress = { stage: 'snapshot', doneRows: 0, totalRows: null };
+    slot.importStartedAt = new Date().toISOString(); const t0 = Date.now();
     try {
       let snap = await snapshotFromLocalBackup();
       if (snap?.error) throw new Error(snap.error + '（不自动改拉生产，防烧流量）');
       if (!snap) {
+        if (opts.auto) throw new Error('没有本地备份，自动轮换跳过（不拉生产防烧流量）');
         const prod = getProductionPrisma();
         if (!prod) throw new Error('生产账本未连接且没有本地备份');
         snap = { data: await ledgerBackup.exportLedger(prod), source: 'production-snapshot-once' };
       }
-      delete snap.data.config; // 影子库不存机器人 token/配置
+      delete snap.data.config;
       const expected = summarizeTables(snap.data.tables);
-      state.progress = { stage: 'sync', table: null, doneRows: 0, totalRows: null };
-      const result = await syncSnapshot(db, snap.data, pr => { state.progress = { stage: 'sync', ...pr }; });
-      state.progress = { stage: 'verify', doneRows: state.progress?.doneRows || null, totalRows: state.progress?.totalRows || null };
-      const actual = summarizeTables(await readTables(db));
+      slot.progress = { stage: 'sync', table: null, doneRows: 0, totalRows: null };
+      const result = await syncSnapshot(slot.db, snap.data, pr => { slot.progress = { stage: 'sync', ...pr }; });
+      slot.progress = { stage: 'verify', doneRows: slot.progress?.doneRows || null, totalRows: slot.progress?.totalRows || null };
+      const actual = summarizeTables(await readTables(slot.db));
       const ok = JSON.stringify(expected.counts) === JSON.stringify(actual.counts)
         && expected.shareCodeHash === actual.shareCodeHash
         && expected.shareChunks.hash === actual.shareChunks.hash
         && expected.taskChunks.hash === actual.taskChunks.hash;
-      // 流量数字也存影子（用户 2026-12-21：就是个数字不占内存）：写 tv_meta 专用键，
-      // 在校验计数之后写，免得 tv_meta 多一行把校验判不一致；下次同步 prune 会先删再重写。
       const trafficSnap = snap.data.traffic || (getTrafficSnapshot ? getTrafficSnapshot() : null);
       if (trafficSnap) {
-        await db.$executeRawUnsafe('INSERT INTO tv_meta (key,value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value',
+        await slot.db.$executeRawUnsafe('INSERT INTO tv_meta (key,value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value',
           '__traffic_snapshot', JSON.stringify(trafficSnap));
-        state.trafficInShadow = true; state.trafficAt = new Date().toISOString();
+        slot.trafficInShadow = true; slot.trafficAt = new Date().toISOString();
       }
-      state.lastSyncAt = new Date().toISOString(); state.counts = actual.counts;
-      state.verify = { ok, at: state.lastSyncAt, expected, actual, result };
-      state.source = snap.source; state.state = ok ? 'verified' : 'verify-failed';
-      state.importElapsedS = Math.round((Date.now() - importT0) / 1000); state.progress = { stage: 'done', doneRows: state.progress?.totalRows || null, totalRows: state.progress?.totalRows || null };
-      state.lastError = ok ? '' : '影子校验不一致，看 health.shadowLedger.verify';
-      persist();
-      return health();
+      slot.lastSyncAt = new Date().toISOString(); slot.counts = actual.counts;
+      slot.verify = { ok, at: slot.lastSyncAt, expected, actual, result };
+      slot.source = snap.source; slot.state = ok ? 'verified' : 'verify-failed';
+      slot.importElapsedS = Math.round((Date.now() - t0) / 1000);
+      slot.progress = { stage: 'done', doneRows: slot.progress?.totalRows || null, totalRows: slot.progress?.totalRows || null };
+      slot.lastError = ok ? '' : '影子校验不一致，看 health.shadowLedger.slots';
+      persist(); return health();
     } catch (e) {
-      state.state = 'error'; state.failures++; state.importElapsedS = Math.round((Date.now() - importT0) / 1000);
-      state.lastError = sanitize(e.message, url); persist(); console.error('影子账本导入失败:', state.lastError); throw new Error(state.lastError);
-    } finally { busy = false; }
+      slot.state = 'error'; slot.failures++; slot.importElapsedS = Math.round((Date.now() - t0) / 1000);
+      slot.lastError = sanitize(e.message, slot.url); persist();
+      console.error('影子账本导入失败', slot.id, slot.lastError); throw new Error(slot.lastError);
+    } finally { busySlotId = null; }
   }
-  async function replayCheck() {
-    if (state.sameAsProduction || sameDatabaseUrl(url, getProductionUrl())) {
-      state.sameAsProduction = true; state.state = 'production'; return health();
-    }
-    if (!db || busy) return health();
+  async function replayCheck(slotId) {
+    const slot = slotId ? byId(slotId) : pickNextSlot(slots, rotation.lastSlotId) || slots[0];
+    try { if (!(await ensureConnected(slot))) return health(); } catch { return health(); }
+    if (!slot.db || busySlotId) return health();
     const t0 = Date.now();
     try {
-      // 只读回放真实节奏的轻量查询：队列计数/排队快照/分享列表/单码/电视台
-      await db.$queryRawUnsafe("SELECT status,count(*)::int AS n FROM offline_tasks GROUP BY status");
-      await db.$queryRawUnsafe("SELECT id,status,progress,share_code FROM offline_tasks WHERE status IN ('queued','downloading','uploading') ORDER BY created_at LIMIT 200");
-      await db.$queryRawUnsafe('SELECT "shortCode","fileName","sizeBytes" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 200');
-      await db.$queryRawUnsafe('SELECT "shortCode",length(COALESCE(chunks,\'\'))::int AS chunk_bytes FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 1');
-      await db.$queryRawUnsafe('SELECT count(*)::int AS n FROM tv_channels');
+      await slot.db.$queryRawUnsafe("SELECT status,count(*)::int AS n FROM offline_tasks GROUP BY status");
+      await slot.db.$queryRawUnsafe("SELECT id,status,progress,share_code FROM offline_tasks WHERE status IN ('queued','downloading','uploading') ORDER BY created_at LIMIT 200");
+      await slot.db.$queryRawUnsafe('SELECT "shortCode","fileName","sizeBytes" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 200');
+      await slot.db.$queryRawUnsafe('SELECT count(*)::int AS n FROM tv_channels');
       const ms = Date.now() - t0;
-      latencies.push(ms); if (latencies.length > 288) latencies.shift();
-      const sorted = [...latencies].sort((a, b) => a - b);
-      state.checks++; state.lastLatencyMs = ms;
-      state.p95LatencyMs = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
-      state.lastCheckAt = state.lastOkAt = new Date().toISOString();
-      if (state.state === 'connected' || state.state === 'error') state.state = state.verify?.ok ? 'verified' : 'replaying';
-      state.lastError = '';
+      slot.latencies.push(ms); if (slot.latencies.length > 288) slot.latencies.shift();
+      const sorted = [...slot.latencies].sort((a, b) => a - b);
+      slot.checks++; slot.lastLatencyMs = ms;
+      slot.p95LatencyMs = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+      slot.lastCheckAt = slot.lastOkAt = new Date().toISOString();
+      if (slot.state === 'connected' || slot.state === 'error') slot.state = slot.verify?.ok ? 'verified' : 'replaying';
+      slot.lastError = '';
     } catch (e) {
-      state.checks++; state.failures++; state.lastCheckAt = new Date().toISOString();
-      state.state = 'error'; state.lastError = sanitize(e.message, url);
+      slot.checks++; slot.failures++; slot.lastCheckAt = new Date().toISOString();
+      slot.state = 'error'; slot.lastError = sanitize(e.message, slot.url);
     }
+    return health();
+  }
+  // 定时轮换：每 intervalHours 只同步下一个影子（分摊各 Aiven 账号），
+  // 只用本地备份快照，不拉生产；失败记该槽、下一轮换下一个，不卡死。
+  async function rotateOnce() {
+    if (passive || busySlotId) return health();
+    const slot = pickNextSlot(slots, rotation.lastSlotId);
+    if (!slot) return health();
+    rotation.lastSlotId = slot.id; rotation.lastRotateAt = new Date().toISOString(); persist();
+    try { await importSnapshot(slot.id, { auto: true }); } catch {}
     return health();
   }
   function startTimers() {
-    if (passive || timer) return;
-    timer = setInterval(() => replayCheck().catch(() => {}), 15 * 60 * 1000); timer.unref?.(); // 主控低频：影子只读回放15分钟
-    // 增量/快照同步默认不自动全量拉生产（防 Supabase egress）；只做只读回放保活。
-    // 需要追平时管理员在 /setup 点“导入/同步快照”（优先本地备份，不烧生产流量）。
+    if (passive) return;
+    if (!timer) { timer = setInterval(() => replayCheck().catch(() => {}), 15 * 60 * 1000); timer.unref?.(); }
+    if (!rotateTimer) {
+      rotateTimer = setInterval(() => rotateOnce().catch(() => {}), rotation.intervalHours * 3600 * 1000);
+      rotateTimer.unref?.();
+    }
   }
   async function init() {
     if (passive) return health();
-    try {
-      let raw = '', src = '';
-      if (process.env.SHADOW_DATABASE_URL) { raw = process.env.SHADOW_DATABASE_URL; src = 'env'; }
-      else if (cfg.shadowDatabaseUrlEnc) { raw = decryptUrl(cfg.shadowDatabaseUrlEnc, getAdminPassword()); src = 'setup-encrypted'; }
-      else return health();
-      // 影子已转生产（2026-12-21 切 Aiven）：同库就停同步/回放，别自己刷自己
-      if (sameDatabaseUrl(raw, getProductionUrl())) {
-        state.configured = true; state.sameAsProduction = true; state.state = 'production';
-        state.source = src; state.lastError = ''; url = normalizeUrl(raw);
-        return health();
-      }
-      await connect(raw); state.source = src;
-      await ensureShadowTables(db); startTimers(); replayCheck().catch(() => {});
-    } catch (e) { state.configured = true; state.state = 'error'; state.lastError = sanitize(e.message, url); }
+    for (const slot of slots) {
+      try {
+        let raw = '';
+        if (slot.id === 'slot1' && process.env.SHADOW_DATABASE_URL) { raw = process.env.SHADOW_DATABASE_URL; slot.source = 'env'; }
+        else if (slot.enc) raw = decryptUrl(slot.enc, getAdminPassword());
+        else continue;
+        slot.configured = true;
+        if (sameDatabaseUrl(raw, getProductionUrl())) {
+          slot.sameAsProduction = true; slot.state = 'production'; slot.url = normalizeUrl(raw); slot.lastError = ''; continue;
+        }
+        await connect(slot, raw); await ensureShadowTables(slot.db);
+      } catch (e) { slot.configured = true; slot.state = 'error'; slot.lastError = sanitize(e.message, slot.url); }
+    }
+    startTimers(); replayCheck().catch(() => {});
+    // 开机后若距上次轮换已超间隔，延迟 10 分钟补一轮（错开启动高峰）
+    const last = rotation.lastRotateAt ? Date.parse(rotation.lastRotateAt) : 0;
+    if (pickNextSlot(slots, rotation.lastSlotId) && Date.now() - last > rotation.intervalHours * 3600 * 1000)
+      setTimeout(() => rotateOnce().catch(() => {}), 10 * 60 * 1000).unref?.();
     return health();
   }
-  // 转生产时取已保存的影子串（只给服务端内部用，绝不回显到页面/health）
-  function promotionUrl() {
-    if (url) return url;
-    if (process.env.SHADOW_DATABASE_URL) return normalizeUrl(process.env.SHADOW_DATABASE_URL);
-    if (cfg.shadowDatabaseUrlEnc) return decryptUrl(cfg.shadowDatabaseUrlEnc, getAdminPassword());
+  function promotionUrl(slotId) {
+    const slot = byId(slotId);
+    if (slot.url) return slot.url;
+    if (slot.id === 'slot1' && process.env.SHADOW_DATABASE_URL) return normalizeUrl(process.env.SHADOW_DATABASE_URL);
+    if (slot.enc) return decryptUrl(slot.enc, getAdminPassword());
     return '';
   }
-  function health() {
-    return { configured: state.configured, sameAsProduction: state.sameAsProduction, state: state.state, poolLimit: state.poolLimit,
-      poolBudget: 'each<=2,aiven-max20', startedAt: state.startedAt,
-      lastSyncAt: state.lastSyncAt, lastCheckAt: state.lastCheckAt, lastOkAt: state.lastOkAt,
-      checks: state.checks, failures: state.failures, lastLatencyMs: state.lastLatencyMs,
-      p95LatencyMs: state.p95LatencyMs, counts: state.counts,
-      verifyOk: state.verify ? !!state.verify.ok : null, source: state.source, progress: state.progress,
-      importStartedAt: state.importStartedAt, importElapsedS: state.importElapsedS, lastError: state.lastError || null,
-      trafficInShadow: state.trafficInShadow, trafficAt: state.trafficAt };
+  function slotHealth(x) {
+    return { id: x.id, label: x.label, accountHint: x.accountHint || null, configured: x.configured,
+      sameAsProduction: x.sameAsProduction, state: x.state, poolLimit: POOL_LIMIT, startedAt: x.startedAt,
+      lastSyncAt: x.lastSyncAt, lastCheckAt: x.lastCheckAt, lastOkAt: x.lastOkAt, checks: x.checks,
+      failures: x.failures, lastLatencyMs: x.lastLatencyMs, p95LatencyMs: x.p95LatencyMs, counts: x.counts,
+      verifyOk: x.verify ? !!x.verify.ok : null, source: x.source, progress: x.progress,
+      importStartedAt: x.importStartedAt, importElapsedS: x.importElapsedS, lastError: x.lastError || null,
+      trafficInShadow: x.trafficInShadow, trafficAt: x.trafficAt };
   }
-  function startImport() {
-    if (state.sameAsProduction || sameDatabaseUrl(url, getProductionUrl())) {
-      state.sameAsProduction = true; state.state = 'production'; return health();
-    }
-    if (!db) throw new Error('先在 /setup 保存影子连接串');
-    if (busy) return health();
-    // 后台跑：导入可能几十秒到几分钟，HTTP 请求等到底会被代理超时打断，
-    // 页面只看到「失败」而后台其实成功。立即返回，页面轮询 status 看进度/结果。
-    importSnapshot().catch(() => {});
+  function health() {
+    const list = slots.map(slotHealth);
+    const primary = list.find(x => x.configured && !x.sameAsProduction) || list[0];
+    const next = pickNextSlot(slots, rotation.lastSlotId);
+    return { ...primary, poolBudget: 'each<=2,separate-aiven-accounts',
+      slots: list, rotation: { ...rotation, nextSlotId: next ? next.id : null, busySlotId } };
+  }
+  function startImport(slotId) {
+    const slot = byId(slotId);
+    if (slot.sameAsProduction) return health();
+    if (!slot.enc && !slot.db) throw new Error('先在 /setup 保存' + slot.label + '连接串');
+    if (busySlotId) return health();
+    importSnapshot(slot.id).catch(() => {});
     return health();
   }
-  return { init, save, clear, importSnapshot, startImport, replayCheck, health, promotionUrl };
+  return { init, save, saveFromAiven, clear, importSnapshot, startImport, replayCheck, rotateOnce, health, promotionUrl };
 }
 
 module.exports = { POOL_LIMIT, normalizeUrl, assertShadowUrl, sameDatabaseUrl, countsDiff, withPoolLimit, encryptUrl, decryptUrl,
-  summarizeTables, ensureShadowTables, syncSnapshot, createShadowLedger };
+  summarizeTables, ensureShadowTables, syncSnapshot, createShadowLedger, SLOT_DEFS, pickNextSlot, extractAivenUri, fetchAivenUri };

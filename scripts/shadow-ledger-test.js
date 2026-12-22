@@ -32,9 +32,21 @@ const sh = require('../src/shadow-ledger');
   assert(sqls.some(s => s.startsWith('DELETE FROM')));
   const server = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
   for (const n of ['createShadowLedger', 'shadowLedger: shadowLedger.health()', '/api/shadow-ledger',
-    'Aiven 影子账本（不切生产）', 'shadowLedger.init()', 'startImport', "action === 'status'", 'dbProvider', '不能填生产格', 'ALLOW_AIVEN_PRODUCTION'])
+    'Aiven 多影子轮换', 'shadowLedger.init()', 'startImport', "action === 'status'", 'dbProvider', '不能填生产格', 'ALLOW_AIVEN_PRODUCTION'])
     assert(server.includes(n), 'server 缺接线 ' + n);
   const vps = fs.readFileSync(path.join(__dirname, '..', 'deploy', 'vps-postgres-hot-standby.sh'), 'utf8');
   assert(vps.includes("listen_addresses = 'localhost'") && vps.includes('read -r -s'));
+  
+  // 多影子轮换：跳过生产槽、轮流选
+  const fake=[{id:'slot1',configured:true,sameAsProduction:true},{id:'slot2',configured:true},{id:'slot3',configured:true}];
+  assert.strictEqual(sh.pickNextSlot(fake,null).id,'slot2');
+  assert.strictEqual(sh.pickNextSlot(fake,'slot2').id,'slot3');
+  assert.strictEqual(sh.pickNextSlot(fake,'slot3').id,'slot2');
+  assert.strictEqual(sh.extractAivenUri({service:{service_uri:'postgres://x'}}),'postgres://x');
+  const uri=await sh.fetchAivenUri({project:'xch666000-111d',service:'pg-724b54b',token:'t'},
+    async (url,opt)=>{assert(url.includes('/project/xch666000-111d/service/pg-724b54b'));assert(opt.headers.Authorization.startsWith('aivenv1 '));
+      return {ok:true,json:async()=>({service:{service_uri:'postgres://avnadmin:p@h.aivencloud.com:1/defaultdb?sslmode=require'}})};});
+  assert(uri.includes('aivencloud'));
+  for(const n of ['shadowSlotsHtml','aiven-fetch','rotateOnce','data-shact']) assert(server.includes(n),'缺 '+n);
   console.log('SHADOW_LEDGER_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });

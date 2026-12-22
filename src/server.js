@@ -3038,6 +3038,16 @@ app.get('/setup', async (req, res) => {
   let localBackups = [];
   try { localBackups = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')).sort().reverse().slice(0, 14); } catch {}
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
+  const shHealth = shadowLedger.health();
+  const shadowSlotsHtml = shHealth.slots.map(x => `<div class="row" style="display:block"><b>${esc(x.label)}</b> <small>${esc(x.accountHint || '')} 状态 ${esc(x.state)}${x.sameAsProduction ? '（就是生产库，轮换自动跳过）' : ''} 校验 ${x.verifyOk ? '通过' : '未通过/未导入'} 文件 ${(x.counts && x.counts.FileShare) ?? '-'} 上次同步 ${x.lastSyncAt ? esc(x.lastSyncAt.slice(0,16).replace('T',' ')) : '无'}${x.lastError ? ' ❌' + esc(x.lastError) : ''}</small>
+    <label><small>账号备注（如 xch666000@gmail.com，只记账号不记密码）</small></label><input name="shHint_${x.id}" value="${esc(x.accountHint || '')}" autocomplete="off">
+    <label><small>连接串（留空=不改；填 clear=清除本槽）</small></label><input type="password" name="shUrl_${x.id}" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
+    <button type="button" data-shact="save" data-slot="${x.id}">保存本槽</button><button type="button" data-shact="import" data-slot="${x.id}">同步校验本槽</button><button type="button" data-shact="check" data-slot="${x.id}">回放检查</button><button type="button" data-shact="promote" data-slot="${x.id}">切本槽为生产</button>
+    <details><summary><small>自动填入（不用手填长串）：Aiven API</small></summary>
+    <label><small>Aiven 项目名</small></label><input name="shProj_${x.id}" placeholder="如 xch666000-111d" autocomplete="off">
+    <label><small>Aiven 服务名</small></label><input name="shSvc_${x.id}" placeholder="如 pg-724b54b" autocomplete="off">
+    <label><small>Aiven API token（只用一次取连接串，不保存）</small></label><input type="password" name="shTok_${x.id}" autocomplete="off">
+    <button type="button" data-shact="aiven-fetch" data-slot="${x.id}">API 自动填入本槽</button></details></div>`).join('');
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
   res.send(page('配置', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div><nav class="nav"><a href="/">回首页</a></nav></div><div class="card">
     ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(panelSet(), '面板第二层锁：' + (panelSet() ? '已启用（登录后还要输第二层密码）' : '未启用（在下面设置）'))}${st(!!prisma, '生产账本：' + dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') + (dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '（Aiven 已是生产账本，影子同步已停）' : '（Aiven 只是影子，未切生产）'))}${st(shadowLedger.health().configured, 'Aiven 影子账本：' + shadowLedger.health().state + (shadowLedger.health().verifyOk ? '，校验通过' : ''))}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
@@ -3085,12 +3095,11 @@ app.get('/setup', async (req, res) => {
       <input type="file" name="bkFile" accept=".tgfsbak">
       <button type="button" id="bkrestore">上传并恢复账本</button>
     </form><p id="bkout"></p></div>
-    <div class="card"><div class="sec"><span class="chip">🪞</span>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? 'Aiven 生产账本（影子同步已停）' : 'Aiven 影子账本（不切生产）'}</div>
-    <p><small>把 Aiven Free PostgreSQL 的 Service URI 填这里（和上面生产连接串分开，千万别填错格）。加密存服务器持久卷、不回显；保存后点“导入/同步快照”，优先用本地最新账本备份导入，不烧 Supabase 流量；校验行数/shareCode/分片后，每 5 分钟只读回放压测。同步时流量数字也一并存进影子账本（就几个数字，不占地方），主控丢了也能补回。连接池固定 3，未来三线+影视总计不超过 12。</small></p>
-    <p><small><b>切 Aiven 为生产：</b>先点上面账本备份「立即备份一份」，再点「导入/同步快照并校验」，校验通过且计数与生产一致才能切（不一致会拒绝并报数，不硬切）。切后主控生产账本=Aiven，Supabase 保留只读回滚（旧串加密存本机，可一键切回）；<b>但各下载线和影视站还要逐个换成同一条 Aiven 连接串，否则会和主控分叉。</b>切换需在本卡填管理密码并二次确认，保存后自动重启生效，不用手填长串。</small></p>
-    <form id="shf"><label><small>管理密码（保存/同步已登录可留空；切Aiven为生产/切回Supabase必须填）</small></label><input type="password" name="shPassword" autocomplete="current-password">
-    <label><small>Aiven 影子连接串（留空=不改；填 clear=清除影子配置）</small></label><input type="password" name="shadowDatabaseUrl" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
-    <button type="button" id="shsave">保存影子连接串</button><button type="button" id="shimport">导入/同步快照并校验</button><button type="button" id="shcheck">立即只读回放检查</button>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '' : '<button type="button" id="shpromote">切Aiven为生产账本</button>'}${cfg.prevDatabaseUrlEnc ? '<button type="button" id="shrollback">切回Supabase（回滚）</button>' : ''}</form><p id="shout"></p></div>
+    <div class="card"><div class="sec"><span class="chip">🪞</span>Aiven 多影子轮换（分摊各账号）</div>
+    <p><small>三个影子槽，主控每 ${shHealth.rotation.intervalHours} 小时轮换同步一个（只用本地账本备份，不拉生产），各 Aiven 账号分摊。槽1旧影子若就是生产库会自动跳过；新账号填槽2、槽3。连接串加密存、不回显。填法二选一：①展开「自动填入」填项目名+服务名+Aiven API token，主控自己取连接串（token 不保存）；②浏览器接管时由助手从 Aiven 控制台复制 Service URI 粘进本槽，你不用手填长串。切生产：先同步校验本槽，计数与生产一致才准切，不一致拒绝；切后各下载线/影视站要逐个换同一串。</small></p>
+    <form id="shf"><label><small>管理密码（保存/同步已登录可留空；切生产必须填）</small></label><input type="password" name="shPassword" autocomplete="current-password">
+    ${shadowSlotsHtml}
+    <button type="button" data-shact="rotate">立即轮换同步下一个</button>${cfg.prevDatabaseUrlEnc ? '<button type="button" id="shrollback">切回旧生产（回滚）</button>' : ''}</form><p id="shout"></p></div>
     <div class="card"><div class="sec"><span class="chip">🌐</span>自定义外部线路</div>
     <p><small>把外部节点（比如 VPN 服务器上跑的反代）的域名加进来，保存后分享页和电视台的线路列表里就能切换，延迟真实实测。外部节点要先做好 HTTP 反代转发到源站 https://${LINK_HOST}（保留 Range 和路径，/ping、/p/、/tv/proxy 都要能通）；只有 VPN 没有反代是接不进来的。</small></p>
     <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}${l.note ? ' · ' + esc(l.note) : ''}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
@@ -3105,34 +3114,35 @@ app.get('/setup', async (req, res) => {
     </form><p id="lout"></p></div>
     <script>
 
-    const shShow=sh=>{const pr=sh.progress||{};shout.textContent=(sh.state==='verified'?'✅':sh.state==='error'||sh.state==='verify-failed'?'❌':'⏳')
-      +' 影子账本 '+sh.state+(pr.totalRows?('，进度 '+(pr.doneRows||0)+'/'+pr.totalRows+(pr.table?'（'+pr.table+'）':'')):'')
-      +'，校验 '+(sh.verifyOk?'通过':'未通过/未导入')+'，文件 '+((sh.counts&&sh.counts.FileShare)??'-')+' 条，任务 '+((sh.counts&&sh.counts.offline_tasks)??'-')+' 条'
-      +(sh.importElapsedS!=null?'，耗时 '+sh.importElapsedS+' 秒':'')+(sh.lastError?'；原因：'+sh.lastError:'');};
-    const shCall=async action=>{shout.textContent='影子账本处理中…别重复点';
+    const shShow=sh=>{const list=(sh.slots||[sh]).map(x=>(x.state==='verified'?'✅':x.state==='error'||x.state==='verify-failed'?'❌':'⏳')+' '+x.label+' '+x.state+' 校验'+(x.verifyOk?'通过':'未通过')+' 文件'+((x.counts&&x.counts.FileShare)??'-')+(x.lastError?' 原因:'+x.lastError:'')).join('；');
+      shout.textContent=list+'；轮换下个 '+(sh.rotation&&sh.rotation.nextSlotId||'无');};
+    const shVal=n=>{const e=document.querySelector('[name="'+n+'"]');return e?e.value:'';};
+    const shCall=async(action,slot)=>{shout.textContent='影子账本处理中…别重复点';
       try{
-        const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,adminPassword:document.querySelector('[name=shPassword]').value,shadowDatabaseUrl:document.querySelector('[name=shadowDatabaseUrl]').value})});
+        const body={action,slot,adminPassword:shVal('shPassword'),shadowDatabaseUrl:slot?shVal('shUrl_'+slot):'',accountHint:slot?shVal('shHint_'+slot):'',project:slot?shVal('shProj_'+slot):'',service:slot?shVal('shSvc_'+slot):'',aivenToken:slot?shVal('shTok_'+slot):''};
+        const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
         const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
-        if(!j.ok){shout.textContent='❌ 影子账本失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,200)||'服务器没返回原因');return;}
-        shShow(j.shadow);
-        if(action==='import'){for(let i=0;i<200&&j.shadow.state==='syncing';i++){await new Promise(r2=>setTimeout(r2,3000));
-          const r3=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'status',adminPassword:document.querySelector('[name=shPassword]').value})});
-          j=await r3.json().catch(()=>j);if(j.shadow)shShow(j.shadow);}}
-      }catch(e){shout.textContent='❌ 影子账本请求中断：'+e.message+'。后台可能还在跑，刷新页面看影子状态，别重复点导入。';}};
-    shsave.onclick=()=>shCall('save');shimport.onclick=()=>shCall('import');shcheck.onclick=()=>shCall('check');
-    const shSwitch=async(action,label)=>{
-      const pw=document.querySelector('[name=shPassword]').value||prompt('输入管理密码（切换账本需要）')||'';
+        if(!j.ok){shout.textContent='❌ 影子账本失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因');return;}
+        if(j.msg)shout.textContent='✅ '+j.msg; else shShow(j.shadow);
+        if(action==='import'||action==='rotate'){for(let i=0;i<200;i++){await new Promise(r2=>setTimeout(r2,3000));
+          const r3=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'status',adminPassword:shVal('shPassword')})});
+          j=await r3.json().catch(()=>j);if(j.shadow)shShow(j.shadow);
+          if(!j.shadow||!j.shadow.rotation||!j.shadow.rotation.busySlotId)break;}}
+      }catch(e){shout.textContent='❌ 影子账本请求中断：'+e.message+'。后台可能还在跑，刷新页面看影子状态，别重复点。';}};
+    const shSwitch=async(action,slot,label)=>{
+      const pw=shVal('shPassword')||prompt('输入管理密码（切换账本需要）')||'';
       if(!pw){shout.textContent='❌ 没填管理密码，已取消切换';return;}
       if(!confirm(label+'？切后主控生产账本随之切换并自动重启生效。各下载线和影视站还要逐个换同一条连接串，否则分叉。'))return;
       if(!confirm('再次确认：'+label+'？影子计数与生产不一致会被拒绝，不会硬切。'))return;
       shout.textContent=label+'处理中…别重复点';
       try{
-        const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,adminPassword:pw})});
+        const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,slot,adminPassword:pw})});
         const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
-        shout.textContent=j.ok?('✅ '+j.msg):('❌ '+label+'失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,300)||'服务器没返回原因'));
+        shout.textContent=j.ok?('✅ '+j.msg):('❌ '+label+'失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,300)||'服务器没返回原因'));
       }catch(e){shout.textContent='❌ 请求中断：'+e.message+'。可能已保存并在重启，稍等刷新页面看生产账本是哪家，别重复点。';}};
-    const shp=document.getElementById('shpromote');if(shp)shp.onclick=()=>shSwitch('promote','切Aiven为生产账本');
-    const shr=document.getElementById('shrollback');if(shr)shr.onclick=()=>shSwitch('rollback','切回Supabase');
+    document.querySelectorAll('[data-shact]').forEach(btn=>{btn.onclick=()=>{const a=btn.dataset.shact,slot=btn.dataset.slot;
+      if(a==='promote')shSwitch('promote',slot,'切本槽为生产账本');else shCall(a,slot);};});
+    const shr=document.getElementById('shrollback');if(shr)shr.onclick=()=>shSwitch('rollback',null,'切回旧生产');
     const bkPw=()=>document.querySelector('[name=bkPassword]').value;
     bknow.onclick=async()=>{bkout.textContent='备份中…（导出账本+双频道发送，可能要几十秒，别重复点）';
       try{
@@ -3383,14 +3393,15 @@ function aivenProductionUrl(raw) {
   if (!u.searchParams.has('sslmode')) u.searchParams.set('sslmode', 'require');
   return u.toString();
 }
-async function promoteShadowToProduction() {
+async function promoteShadowToProduction(slotId) {
   if (!prisma) throw new Error('生产账本未连接，不能切换');
   const curUrl = process.env.DATABASE_URL || cfg.databaseUrl || '';
-  if (dbProviderOf(curUrl) === 'aiven') throw new Error('Aiven 已经是生产账本，不用再切');
-  const sh = shadowLedger.health();
+  const shAll = shadowLedger.health();
+  const sh = (shAll.slots || []).find(x => x.id === (slotId || 'slot1')) || shAll;
+  if (sh.sameAsProduction) throw new Error('本槽就是当前生产库，不用切');
   if (sh.state !== 'verified' || !sh.verifyOk)
     throw new Error('影子账本还没校验通过（当前状态 ' + sh.state + '），先点「导入/同步快照并校验」通过后再切');
-  const shadowUrl = shadowLedger.promotionUrl();
+  const shadowUrl = shadowLedger.promotionUrl(slotId);
   if (!shadowUrl || dbProviderOf(shadowUrl) !== 'aiven')
     throw new Error('没找到已保存的 Aiven 影子连接串，先在影子卡保存并同步校验');
   const diff = countsDiff(sh.counts, await productionCounts());
@@ -3410,7 +3421,7 @@ async function rollbackToPrevProduction() {
   let prev = '';
   try { prev = decryptLedgerUrl(cfg.prevDatabaseUrlEnc, ADMIN_PASSWORD); }
   catch { throw new Error('旧生产连接串解不开（管理密码可能变过），不能一键切回'); }
-  if (!prev || dbProviderOf(prev) === 'aiven') throw new Error('保留的旧串不是 Supabase，已拒绝切回');
+  if (!prev) throw new Error('保留的旧串为空，已拒绝切回');
   cfg.databaseUrl = normalizeDatabaseUrl(prev);
   delete cfg.allowAivenProduction;
   delete cfg.prevDatabaseUrlEnc;
@@ -3421,25 +3432,29 @@ async function rollbackToPrevProduction() {
 app.post('/api/shadow-ledger', async (req, res) => {
   try {
     if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再操作）' });
-    if (PASSIVE) return res.status(400).json({ error: '影子账本只在华盛顿总控跑' });
+    if (PASSIVE) return res.status(400).json({ error: '影子账本只在主控跑' });
     const action = String(req.body?.action || '');
     if (action === 'promote' || action === 'rollback') {
       // 切换生产账本比普通影子操作严：必须显式填管理密码，已登录也不能免
       if (!passwordOk(req.body?.adminPassword))
         return res.status(401).json({ error: '切换账本需要填管理密码（在本卡管理密码格填，或弹窗输入）' });
-      const msg = action === 'promote' ? await promoteShadowToProduction() : await rollbackToPrevProduction();
+      const msg = action === 'promote' ? await promoteShadowToProduction(req.body?.slot) : await rollbackToPrevProduction();
       res.json({ ok: true, msg, shadow: shadowLedger.health() });
       scheduleSetupRestart();
       return;
     }
-    let shadow;
+    let shadow; const slot = String(req.body?.slot || 'slot1');
     if (action === 'save') {
       const v = String(req.body?.shadowDatabaseUrl || '').trim();
-      if (!v) return res.status(400).json({ error: '先填 Aiven 影子连接串' });
-      shadow = v.toLowerCase() === 'clear' ? await shadowLedger.clear() : await shadowLedger.save(v);
-    } else if (action === 'import') shadow = shadowLedger.startImport();
+      if (!v) return res.status(400).json({ error: '先填本槽连接串，或展开自动填入用 Aiven API' });
+      shadow = v.toLowerCase() === 'clear' ? await shadowLedger.clear(slot)
+        : await shadowLedger.save(v, slot, { accountHint: req.body?.accountHint });
+    } else if (action === 'aiven-fetch') shadow = await shadowLedger.saveFromAiven({ slotId: slot,
+        project: req.body?.project, service: req.body?.service, token: req.body?.aivenToken, accountHint: req.body?.accountHint });
+    else if (action === 'import') shadow = shadowLedger.startImport(slot);
+    else if (action === 'rotate') { shadowLedger.rotateOnce().catch(() => {}); shadow = shadowLedger.health(); }
     else if (action === 'status') shadow = shadowLedger.health();
-    else if (action === 'check') shadow = await shadowLedger.replayCheck();
+    else if (action === 'check') shadow = await shadowLedger.replayCheck(slot);
     else return res.status(400).json({ error: '动作不对' });
     res.json({ ok: true, shadow });
   } catch (e) { res.status(400).json({ error: sanitizeDbError(e.message, req.body?.shadowDatabaseUrl) }); }
