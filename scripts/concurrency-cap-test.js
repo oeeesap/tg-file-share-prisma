@@ -43,14 +43,14 @@ function cleanup(off) {
 }
 
 async function testCaps() {
-  const expect = { was: 1, sin: 2, 'vps-us': 2 };
+  const expect = { was: 1, sin: 2, 'vps-us': 2, panel: 0 }; // panel 主控 cap0 不领下载
   let totalActive = 0;
   for (const [worker, cap] of Object.entries(expect)) {
     const off = makeOffline(worker);
     assert.strictEqual(off._test.MAX_CONCURRENT, cap, worker + ' cap');
     const h = off.health();
     assert.strictEqual(h.cap, cap, 'health cap ' + worker);
-    assert.deepStrictEqual(h.workerCaps, { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3 }, 'health workerCaps 含 cf-http/vps-film');
+    assert.deepStrictEqual(h.workerCaps, { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3, panel: 0 }, 'health workerCaps 含 cf-http/vps-film');
     assert.strictEqual(h.totalCap, 9, '自动三线总cap=9');
     // 批量10个分到本线4个排队：只领满 cap，其余排队
     for (let i = 0; i < 4; i++) await mkQueued(off, worker + i, worker, (4 - i) * 60000);

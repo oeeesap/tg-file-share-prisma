@@ -581,8 +581,8 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3 }; // 自动三线 cap 共9（IDX3+idx-tw3+idx-fr3）；sin/was/vps-us 只保留历史徽章
-  const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] || 1;
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3, panel: 0 }; // 自动三线 cap 共9（IDX3+idx-tw3+idx-fr3）；sin/was/vps-us 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
+  const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] ?? 1; // 必须用 ??：panel 的 0 不能被 || 回退成 1
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;
   const activeTasks = new Set(); // 占着下载名额的任务 id（含电驴，电驴不在 running 里）
@@ -4004,6 +4004,7 @@ module.exports = function createOffline(deps) {
     return rows && rows[0] ? `${rows[0].q}:${rows[0].p}:${new Date(rows[0].mx).getTime()}` : null;
   }
   async function scheduleQueue(opts = {}) {
+    if (MAX_CONCURRENT <= 0) return; // cap0（如 panel 主控）直接不领下载，也不偷活
     // 账本流量优化：定时调度先查一行指纹，队列没变且刚全量调度过就跳过，
     // 不再三线每 45 秒/空名额每 5 秒反复拉任务列表。事件触发（入队/释放）强制。
     if (!opts.force) {
