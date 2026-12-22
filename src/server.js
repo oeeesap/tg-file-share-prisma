@@ -3197,7 +3197,7 @@ app.get('/setup', async (req, res) => {
       <button type="button" id="bkrestore">上传并恢复账本</button>
     </form><p id="bkout"></p></div>
     <div class="card"><div class="sec"><span class="chip">🪞</span>Aiven 多影子轮换（分摊各账号）</div>
-    <p><small>三个影子槽，主控每 ${shHealth.rotation.intervalHours} 小时轮换同步一个（只用本地账本备份，不拉生产），各 Aiven 账号分摊。槽1旧影子若就是生产库会自动跳过；新账号填槽2、槽3。连接串加密存、不回显。填法二选一：①展开「自动填入」填项目名+服务名+Aiven API token，主控自己取连接串（token 不保存）；②浏览器接管时由助手从 Aiven 控制台复制 Service URI 粘进本槽，你不用手填长串。切生产：先同步校验本槽，计数与生产一致才准切，不一致拒绝；切后各下载线/影视站要逐个换同一串。</small></p>
+    <p><small>四个影子槽，主控每 ${shHealth.rotation.intervalHours} 小时轮换同步一个（只用本地账本备份，不拉生产），各 Aiven 账号分摊。槽1旧影子若就是生产库会自动跳过；新账号填空槽（槽1/槽4）。连接串加密存、不回显。填法二选一：①展开「自动填入」填项目名+服务名+Aiven API token，主控自己取连接串（token 不保存）；②浏览器接管时由助手从 Aiven 控制台复制 Service URI 粘进本槽，你不用手填长串。切生产：先同步校验本槽，计数与生产一致才准切，不一致拒绝；切后各下载线/影视站要逐个换同一串。</small></p>
     <form id="shf"><label><small>管理密码（保存/同步已登录可留空；切生产必须填）</small></label><input type="password" name="shPassword" autocomplete="current-password">
     ${shadowSlotsHtml}
     <button type="button" data-shact="rotate">立即轮换同步下一个</button>${cfg.prevDatabaseUrlEnc ? '<button type="button" id="shrollback">切回旧生产（回滚）</button>' : ''}</form><p id="shout"></p></div>

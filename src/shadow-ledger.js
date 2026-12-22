@@ -190,6 +190,7 @@ const SLOT_DEFS = [
   { id: 'slot1', label: '影子1（旧）' },
   { id: 'slot2', label: '影子2' },
   { id: 'slot3', label: '影子3' },
+  { id: 'slot4', label: '影子4' },
 ];
 function pickNextSlot(slots, lastId) {
   const usable = (slots || []).filter(x => x && x.configured && !x.sameAsProduction);
