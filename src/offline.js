@@ -277,8 +277,48 @@ module.exports = function createOffline(deps) {
   // IDX 出口 UDP 实测全超时（2026-12-22 三线 btDiag warnings 全是 udp timeout），
   // IDX 线只 announce HTTP(S) tracker，省掉每轮十几个 UDP 超时占连接/刷 noPeers；
   // vps-film/was 能出 UDP 保留全列表。DHT 仍开（路由表有节点，靠 TCP peer）。
-  const btTrackersFor = wid => /^idx/.test(String(wid || ''))
-    ? BT_TRACKERS.filter(t => /^https?:/.test(t)) : BT_TRACKERS;
+  // 死 tracker（2026-12-22 实测 ENOTFOUND/连不上）：公共列表和磁力自带 tr= 都删，
+  // 免得每轮 announce 先等一串死域名超时、刷 noPeers。
+  const DEAD_TRACKER_HOSTS = ['tamersunion', 'moeking', 'openbittorrent', 'opentracker.i2p', 'tracker.tamersunion'];
+  const isDeadTracker = t => DEAD_TRACKER_HOSTS.some(h => String(t || '').toLowerCase().includes(h));
+  const isIdxWorker = wid => /^idx/.test(String(wid || ''));
+  // IDX 只 announce HTTP(S) 且端口 80/443/8080：UDP 全超时、高位 http 端口
+  // (1337/6969) 同样大概率被挡，留着只拖慢找源。vps-film 保留全列表。
+  const btTrackersFor = wid => isIdxWorker(wid)
+    ? BT_TRACKERS.filter(t => /^https?:/.test(t) && !isDeadTracker(t)
+        && /:(443|80|8080)\//.test(t))
+    : BT_TRACKERS.filter(t => !isDeadTracker(t));
+  const trackerAllowedFor = (t, wid) => !isDeadTracker(t)
+    && (!isIdxWorker(wid) || (/^https?:/i.test(t) && /:(443|80|8080)\//.test(t)));
+  // 磁力自带 tr= 是真凶：引擎会把磁力里的 udp:// tracker 和我们补的列表
+  // 合并 announce，之前只过滤公共列表、磁力自带 UDP 照样全超时（2026-12-22
+  // 三线 warnings 全是 udp tracker timed out）。进引擎前清洗磁力：IDX 线
+  // 只留 http(s) 80/443/8080 的 tr，其余线删死 tracker、保留 UDP。
+  // 只改引擎入参，账本里原地址不动（去重/历史判定不受影响）。
+  function sanitizeMagnetForWorker(link, wid = WORKER_ID) {
+    const str = String(link || '');
+    if (!/^magnet:\?/i.test(str)) return str;
+    const [head, query = ''] = str.split(/\?(.+)/s).filter((_, i) => i < 2);
+    if (!query) return str;
+    const kept = [];
+    for (const part of query.split('&')) {
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      const key = eq >= 0 ? part.slice(0, eq) : part;
+      if (key.toLowerCase() === 'tr' && eq >= 0) {
+        let tr = part.slice(eq + 1);
+        try { tr = decodeURIComponent(tr); } catch {}
+        if (!trackerAllowedFor(tr, wid)) continue;
+      }
+      kept.push(part);
+    }
+    return head + '?' + kept.join('&');
+  }
+  // aria2 兜底排除（.torrent 文件内 announce 清洗不了磁力那套）：
+  // IDX 线排除一切 udp tracker + 死 tracker，vps-film 只排除死的。
+  const aria2ExcludeTrackersFor = wid => isIdxWorker(wid)
+    ? '*udp*,' + DEAD_TRACKER_HOSTS.map(h => '*' + h + '*').join(',')
+    : DEAD_TRACKER_HOSTS.map(h => '*' + h + '*').join(',');
   // 共享 WebTorrent client（2026-12-22）：原来每任务新建 client，60 秒轮换
   // 一换线 DHT 路由表/peer 发现全清零、永远冷启动找源。共享一个 client，
   // 任务只 add/remove torrent，DHT 路由表跨任务跨轮换保留、越跑越热。
@@ -696,12 +736,18 @@ module.exports = function createOffline(deps) {
         const bytes = probeBytesOf(cur);
         // 涓流不算进展：60秒窗口内至少推进1MB才重置（约17KB/s），防8KB/s占名额57分钟
         if (w.advanceBytes == null) w.advanceBytes = bytes;
-        if (bytes - w.advanceBytes >= 1024 * 1024 || (!['magnet-bt','torrent'].includes(cur.kind) && bytes > w.advanceBytes)) { w.advanceBytes = bytes; w.lastAdvanceAt = now; }
+        // ed2k 和 BT 同口径：涓流/几 KB 不算进展，60 秒至少推进 1MB 才重置，
+        // 防 ed2k 0 速/涓流占名额不轮换（2026-12-22 用户：领了任务不下载）。
+        if (bytes - w.advanceBytes >= 1024 * 1024 || (!['magnet-bt','torrent','ed2k'].includes(cur.kind) && bytes > w.advanceBytes)) { w.advanceBytes = bytes; w.lastAdvanceAt = now; }
         if (bytes > w.lastBytes) w.lastBytes = bytes;
-        if (Number(cur.speedKbs || 0) >= 16 || (!['magnet-bt','torrent'].includes(cur.kind) && Number(cur.speedKbs || 0) > 0)) w.lastAdvanceAt = now; // BT涓流<16KB/s不重置
-        // 已连上源（备注已连接N>0）不算没找到源：给到3分钟拿片，防60秒轮换清peers（2026-12-22）
+        if (Number(cur.speedKbs || 0) >= 16 || (!['magnet-bt','torrent','ed2k'].includes(cur.kind) && Number(cur.speedKbs || 0) > 0)) w.lastAdvanceAt = now; // BT/ed2k涓流<16KB/s不重置
+        // 已连上源给到3分钟拿片，防60秒轮换清peers（2026-12-22）；但 ed2k
+        // 备注「已连接 X 个源（0 个正在发送）」是已知源不是在下，必须有
+        // 正在发送>0 才算找到源，否则 0 速 ed2k 被误判有源占名额 3 分钟。
+        const sendM = /（(\d+)\s*个正在发送）/.exec(cur.error || '');
         const peerM = /已连接\s*(\d+)\s*个源/.exec(cur.error || '');
-        if (peerM && Number(peerM[1]) > 0 && now - w.startedAt < 180 * 1000) w.lastAdvanceAt = now;
+        const hasLivePeer = sendM ? Number(sendM[1]) > 0 : (peerM && Number(peerM[1]) > 0);
+        if (hasLivePeer && now - w.startedAt < 180 * 1000) w.lastAdvanceAt = now;
         const info = activeTaskInfo.get(id);
         if (info) Object.assign(info, { status: cur.status, progress: cur.progress,
           uploadedBytes: cur.uploadedBytes, speedKbs: cur.speedKbs, probeElapsedS: Math.round((now - w.startedAt) / 1000) });
@@ -3053,7 +3099,7 @@ module.exports = function createOffline(deps) {
       const trackers = btTrackersFor(WORKER_ID);
       client = await ensureBtClient(WebTorrent); // 共享 client+已 listening：DHT 不清零、announce port 有效
       handle.client = client;
-      let input = task.link;
+      let input = sanitizeMagnetForWorker(task.link, WORKER_ID);
       if (task.kind === 'torrent')
         input = Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64');
       else if (st.torrentB64)
@@ -3443,7 +3489,7 @@ module.exports = function createOffline(deps) {
         return;
       }
     }
-    let input = task.link;
+    let input = sanitizeMagnetForWorker(task.link, WORKER_ID);
     if (task.kind === 'torrent') { // 种子文件存 base64 在 link 里，重启也能恢复
       input = path.join(dir, 'task.torrent');
       fs.writeFileSync(input, Buffer.from(task.link.replace(/^torrent-file:/, ''), 'base64'));
@@ -3462,6 +3508,7 @@ module.exports = function createOffline(deps) {
       const trackers = btTrackersFor(WORKER_ID).join(',');
       fs.mkdirSync(DIR, { recursive: true });
       args.push('--bt-tracker=' + trackers,
+        '--bt-exclude-tracker=' + aria2ExcludeTrackersFor(WORKER_ID),
         // 与 WebTorrent 同步固定监听端口：announce 带有效 port、入站可直连
         '--listen-port=' + BT_PORT, '--dht-listen-port=' + (BT_PORT + 1),
         '--enable-dht=true', '--enable-dht6=true', '--enable-peer-exchange=true', '--bt-enable-lpd=true',
@@ -4142,8 +4189,14 @@ module.exports = function createOffline(deps) {
         // 队尾冷却任务不挡正常任务；若只剩队尾任务，仍领最早队尾补满5条不空名额
         const eligible = readyQueued.length ? readyQueued
           : queued.filter(t => !attemptedClaim.has(t.id));
+        // ed2k 限并发：每线同时最多 1 条 ed2k（vps-film 2 条），防三条名额
+        // 全被 0 速电驴占住、磁力/http 没名额；队列只剩 ed2k 时放行补满不空等。
+        const ed2kActive = [...activeTaskInfo.values()].filter(x => x.kind === 'ed2k').length;
+        const ed2kCap = WORKER_ID === VPS_FILM ? 2 : 1;
+        const hasNonEd2k = eligible.some(t => t.kind !== 'ed2k');
         // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
-        const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT));
+        const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
+          && !(t.kind === 'ed2k' && ed2kActive >= ed2kCap && hasNonEd2k));
         if (!next) break;
         // 领取前跨线拦重复（重要指令）：同地址已有更早的排队/下载/上传/暂停，
         // 或已有完成版，这个后到排队行立马剔除、不启动引擎，同一轮紧接着领下一个。
@@ -4801,8 +4854,10 @@ module.exports = function createOffline(deps) {
             if (!ed2kTrackers.has(task.id)) ed2kTrackers.set(task.id, makeStallTracker(task, async () => {
               await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
               await njCmd(['--remote', 'add', task.link]).catch(() => {});
-            }, { probe: true, probeStartedAt: task.claimedAt || Date.now() }));
-            { const edTick = ed2kTrackers.get(task.id).tick(sig, sig > (task.uploadedBytes || 0));
+            }, { probe: true, probeStartedAt: task.claimedAt || Date.now(), minRateKBs: 16 }));
+            // 历史进度(sig>已转存)不算本轮找到源：续传任务一进来就绕过60秒
+            // 找源、0速占名额。只认本轮真速度/真字节增长，涓流<16KB/s轮换。
+            { const edTick = ed2kTrackers.get(task.id).tick(sig, patch.speedKbs > 0);
               if (edTick === 'requeue' || edTick === 'rotate') {
                 ed2kTrackers.delete(task.id);
                 await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
@@ -4818,7 +4873,7 @@ module.exports = function createOffline(deps) {
           if (!ed2kTrackers.has(task.id)) ed2kTrackers.set(task.id, makeStallTracker(task, async () => {
             await njCmd(['--remote', 'cancel', task.hash]).catch(() => {});
             await njCmd(['--remote', 'add', task.link]).catch(() => {});
-          }, { probe: true, probeStartedAt: task.claimedAt || Date.now() }));
+          }, { probe: true, probeStartedAt: task.claimedAt || Date.now(), minRateKBs: 16 }));
           { const edTick = ed2kTrackers.get(task.id).tick(task.uploadedBytes || 0, false);
             if (edTick === 'requeue' || edTick === 'rotate') {
               ed2kTrackers.delete(task.id);
@@ -5227,7 +5282,7 @@ module.exports = function createOffline(deps) {
           ageMin: t.createdAt ? Math.round((Date.now() - new Date(t.createdAt)) / 60000) : null }; }),
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
-    _test: { btTrackersFor, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
+    _test: { btTrackersFor, sanitizeMagnetForWorker, aria2ExcludeTrackersFor, isDeadTracker, DEAD_TRACKER_HOSTS, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,

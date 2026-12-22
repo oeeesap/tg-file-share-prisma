@@ -51,5 +51,24 @@ assert.ok(btTrackersFor('vps-film').some(t => t.startsWith('udp://')), 'vps-film
 assert.ok(/minRateKBs: 16/.test(src), '慢速涓流轮换');
 assert.ok(!/store\.onBytes[\s\S]{0,200}throttleDownload\(256/.test(src), 'store 刹车不再全局限速');
 console.log('5 IDX tracker/慢速轮换通过');
+// 磁力自带 tr= 清洗：IDX 删 UDP/高位/死 tracker，只留 https443；vps 保留 UDP 删死
+const { sanitizeMagnetForWorker, aria2ExcludeTrackersFor } = off._test;
+const mag = 'magnet:?xt=urn:btih:ABC&dn=x&tr=' + encodeURIComponent('udp://tracker.opentrackr.org:1337/announce')
+  + '&tr=' + encodeURIComponent('https://tracker.opentrackr.org:443/announce')
+  + '&tr=' + encodeURIComponent('udp://tracker.moeking.me:6969/announce')
+  + '&tr=' + encodeURIComponent('http://tracker.dler.org:6969/announce');
+const idxMag = decodeURIComponent(sanitizeMagnetForWorker(mag, 'idx'));
+assert.ok(!idxMag.includes('udp://') && !idxMag.includes('moeking') && !idxMag.includes(':6969'), 'IDX 磁力自带 UDP/死/高位 tracker 全删');
+assert.ok(idxMag.includes('https://tracker.opentrackr.org:443/announce') && idxMag.includes('xt=urn:btih:ABC'), 'IDX 保留 https443 tr 和 xt');
+const vpsMag = decodeURIComponent(sanitizeMagnetForWorker(mag, 'vps-film'));
+assert.ok(vpsMag.includes('udp://tracker.opentrackr.org:1337') && !vpsMag.includes('moeking'), 'vps-film 保留 UDP、删死 tracker');
+assert.ok(btTrackersFor('idx').every(t => /:(443|80|8080)\//.test(t)), 'IDX 公共 tracker 只 80/443/8080');
+assert.ok(aria2ExcludeTrackersFor('idx').includes('*udp*'), 'aria2 IDX 排除 udp tracker（.torrent 兜底）');
+assert.ok(/sanitizeMagnetForWorker\(task\.link, WORKER_ID\)/.test(src), 'WT/aria2 入口都清洗磁力');
+console.log('6 磁力自带 tracker 清洗通过');
+// ed2k 0速轮换+限并发
+assert.ok(/ed2kCap = WORKER_ID === VPS_FILM \? 2 : 1/.test(src), 'ed2k 每线限并发1（vps-film 2）');
+assert.ok(/tick\(sig, patch\.speedKbs > 0\)/.test(src), 'ed2k 历史进度不算找到源');
+assert.ok(/个正在发送/.test(src) && /hasLivePeer/.test(src), 'ed2k 0发送不算有源');
 console.log('MAGNET_SOURCE_TEST_PASS');
 process.exit(0);
