@@ -248,6 +248,23 @@ module.exports = function createOffline(deps) {
   // 主控内部接口，主控存频道+记账本；机器人/账本密钥不进 Worker，
   // Worker 只持一把与主控共享的内部接口密钥（CF_HTTP_KEY，secret 注入）。
   const CF_WORKER = 'cf-http';
+  // 公共 tracker（WebTorrent/aria2 共用，2026-12-22 扩充）：原来只有 9 个，
+  // 其中 https 的 tamersunion 实测连不上；IDX 出口 UDP 是否通未实测，
+  // 所以 UDP+HTTP(S) 都多备几个，任一通就能拿到 peer 列表（peer 本身走 TCP）。
+  // 磁力自带的 tr= 由引擎合并，不会被这份列表覆盖。
+  const BT_TRACKERS = [
+    'udp://tracker.opentrackr.org:1337/announce', 'http://tracker.opentrackr.org:1337/announce',
+    'udp://open.stealth.si:80/announce', 'udp://tracker.torrent.eu.org:451/announce',
+    'udp://exodus.desync.com:6969/announce', 'udp://tracker.dler.org:6969/announce',
+    'http://tracker.dler.org:6969/announce', 'udp://tracker.moeking.me:6969/announce',
+    'udp://tracker.openbittorrent.com:6969/announce', 'https://tracker.tamersunion.org:443/announce',
+    'udp://open.demonii.com:1337/announce', 'udp://tracker.internetwarriors.net:1337/announce',
+    'http://tracker.internetwarriors.net:1337/announce', 'udp://tracker.leechers-paradise.org:6969/announce',
+    'udp://coppersurfer.tk:6969/announce', 'udp://tracker.zer0day.to:1337/announce',
+    'udp://opentracker.i2p.rocks:6969/announce', 'udp://tracker.bittor.pw:1337/announce',
+    'udp://public.popcorn-tracker.org:6969/announce', 'udp://explodie.org:6969/announce',
+    'https://tracker.foreverpirates.co:443/announce',
+  ];
   const cfEligible = (kind, link) => kind === 'http' && /^https?:\/\//i.test(String(link || 'https://'));
   let cfLastSeenAt = 0; // cf 线最近心跳（claim 轮询/分片回传时更新），防 idx 线偷走它的排队任务
   // HTML 分享页探源解析（2026-12-22）：分享页地址被任何线抢走都会把
@@ -2892,14 +2909,11 @@ module.exports = function createOffline(deps) {
       const st = resume.state || {};
       st.fileIndex = st.fileIndex || 0;
       st.doneCodes = st.doneCodes || [];
-      const trackers = [
-        'udp://tracker.opentrackr.org:1337/announce', 'udp://open.stealth.si:80/announce',
-        'udp://tracker.torrent.eu.org:451/announce', 'udp://exodus.desync.com:6969/announce',
-        'udp://tracker.dler.org:6969/announce', 'udp://tracker.moeking.me:6969/announce',
-        'udp://tracker.openbittorrent.com:6969/announce', 'https://tracker.tamersunion.org:443/announce',
-        'http://tracker.dler.org:6969/announce',
-      ];
-      client = new WebTorrent({ maxConns: MAX_STREAM_CONCURRENT > 1 ? 6 : 8, uploadLimit: 64 * 1024 }); // 双流式时每任务少开连接，内存靠分片淘汰+RSS刹车
+      const trackers = BT_TRACKERS;
+      // maxConns 原来只有 6/8（默认 55）：peer 大多 choke/没我们要的片，
+      // 6 个连接很容易全是死源、一直链接中（2026-12-22 idx/tw 三条 peers=0 实测）。
+      // 连接本身不吃多少内存，内存靠分片淘汰+RSS刹车，放到 40。
+      client = new WebTorrent({ maxConns: 40, uploadLimit: 64 * 1024, lsd: false });
       handle.client = client;
       client.on('error', e => console.error('webtorrent client error:', e.message));
       let input = task.link;
@@ -2908,6 +2922,23 @@ module.exports = function createOffline(deps) {
       else if (st.torrentB64)
         input = Buffer.from(st.torrentB64, 'base64'); // aria2 已拿到的元数据，不用再找源拿
       const torrent = client.add(input, { announce: trackers, strategy: 'sequential', store: EvictStore, storeOpts: { taskId: task.id }, storeCacheSlots: 0 });
+      // 上一轮/上一条线找到的 peer 直接连，不等 tracker/DHT 重新发现
+      // （60 秒轮换后引擎全新建，DHT 路由表和 peer 列表全丢、从头找源，
+      // 冷门种子每轮都差一点就被换走，永远链接中——2026-12-22 实测）。
+      if (Array.isArray(st.peers)) for (const p of st.peers.slice(0, 50))
+        try { torrent.addPeer(p); } catch {}
+      const rememberPeers = () => {
+        try {
+          const peers = [...new Set((torrent.wires || [])
+            .map(w => w.remoteAddress && w.remotePort ? w.remoteAddress + ':' + w.remotePort : null)
+            .filter(Boolean))].slice(0, 50);
+          if (peers.length && JSON.stringify(peers) !== JSON.stringify(st.peers || [])) {
+            st.peers = peers;
+            saveStreamState(task, st).catch(() => {});
+          }
+        } catch {}
+      };
+      torrent.on('wire', () => rememberPeers());
       const getStore = () => EvictStore.byTask.get(task.id) || null;
       await taskStore.update(task.id, { mode: 'stream',
         error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
@@ -2973,9 +3004,11 @@ module.exports = function createOffline(deps) {
               reject(requeueErr());
             }
             else if (!st.torrentB64 && task.kind === 'magnet-bt' && hasBin('aria2c')
-              && Date.now() - lastProgressAt > 180 * 1000) {
-              // WebTorrent 3 分钟拿不到元数据：切 aria2 拿元数据（它有持久化 DHT 路由表），
-              // 拿到后会带着 .torrent 切回边下边转存，不会循环
+              && Date.now() - lastProgressAt > 30 * 1000 && !(torrent.numPeers > 0)) {
+              // WebTorrent 30 秒一个源都连不上/拿不到元数据：切 aria2 拿元数据
+              // （它有持久化 DHT 路由表+peer exchange），拿到后带着 .torrent
+              // 切回边下边转存，不会循环。原来写 180 秒，但找源 60 秒轮换先触发，
+              // 这条兜底永远轮不到（死代码，2026-12-22 排查确认）。
               clearInterval(stall);
               const err = new Error('__WT_METADATA_FALLBACK__');
               err.fallbackAria2 = true;
@@ -2990,6 +3023,13 @@ module.exports = function createOffline(deps) {
         });
       } catch (e) { clearInterval(noteTimer); throw e; }
       if (handle.cancelled) { clearInterval(noteTimer); return; }
+      // 元数据落库：下一轮/换线直接带 .torrent 启动，不再重新找源拿元数据
+      // （原来只有 aria2 路径存 torrentB64，WebTorrent 拿到的不存）。
+      if (!st.torrentB64 && torrent.torrentFile && torrent.torrentFile.length < 2 * 1024 * 1024) {
+        st.torrentB64 = Buffer.from(torrent.torrentFile).toString('base64');
+        saveStreamState(task, st).catch(() => {});
+      }
+      rememberPeers();
       const store = getStore();
       // 内存分片硬上限：超了直接暂停种子等转存排空（只限速 128K 仍会慢慢囤满，约 30 分钟 OOM 重启，2026-12-16 实测 RSS 每分钟涨约 30MB）
       let pausedForStore = false;
@@ -3263,23 +3303,16 @@ module.exports = function createOffline(deps) {
     if (task.kind === 'magnet-bt' || task.kind === 'torrent') {
       // 裸磁力（只有 xt、没 tr/dn）只能靠 DHT 找源，无入站端口时很慢：
       // 补公共 tracker + DHT 入口 + 持久化 DHT 路由表，提高找到源的概率
-      const trackers = [
-        'udp://tracker.opentrackr.org:1337/announce',
-        'udp://open.stealth.si:80/announce',
-        'udp://tracker.torrent.eu.org:451/announce',
-        'udp://exodus.desync.com:6969/announce',
-        'udp://tracker.dler.org:6969/announce',
-        'udp://tracker.moeking.me:6969/announce',
-        'udp://tracker.openbittorrent.com:6969/announce',
-        'https://tracker.tamersunion.org:443/announce',
-        'http://tracker.dler.org:6969/announce',
-      ].join(',');
+      const trackers = BT_TRACKERS.join(',');
       fs.mkdirSync(DIR, { recursive: true });
       args.push('--bt-tracker=' + trackers,
         '--enable-dht=true', '--enable-peer-exchange=true', '--bt-enable-lpd=true',
         '--dht-entry-point=router.bittorrent.com:6881',
+        '--dht-entry-point=dht.transmissionbt.com:6881',
+        '--dht-entry-point=router.utorrent.com:6881',
         '--dht-file-path=' + path.join(DIR, 'dht.dat'),
-        '--bt-max-peers=50', '--bt-request-peer-speed-limit=0');
+        '--bt-max-peers=80', '--bt-request-peer-speed-limit=0',
+        '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10');
       taskStore.update(task.id, { progress: 0,
         error: '找源/获取文件信息中：还没开始下文件，拿到文件大小先查空间够不够' }).catch(() => {});
     }
@@ -5016,5 +5049,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs } };
+      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, BT_TRACKERS } };
 };

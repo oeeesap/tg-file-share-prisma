@@ -1,0 +1,38 @@
+'use strict';
+// 磁力找源（2026-12-22 用户：一直链接中没效果）：
+// tracker 扩充（UDP+HTTP(S)）、WebTorrent maxConns 不再 6、
+// 30 秒无源切 aria2（原 180 秒被 60 秒轮换预empt 是死代码）、
+// 元数据/peers 落库换线不从头找。
+const fs = require('fs');
+const assert = require('assert');
+const createOffline = require('../src/offline');
+const src = fs.readFileSync(__dirname + '/../src/offline.js', 'utf8');
+const dir = '/tmp/tgfs-magnet-source-test';
+fs.rmSync(dir, { recursive: true, force: true });
+const off = createOffline({ DATA_DIR: dir, MAX_MB: 0, CHUNK_BYTES: 4 * 1024 * 1024,
+  fmtSize: n => n + 'B', cleanShareName: n => n, saveShare: async () => ({}),
+  sendChunkToTelegram: async () => ({}), notifyStorageAddress: async () => {},
+  tgSend: async () => {}, downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
+  cfg: {}, saveCfg: () => {}, getNotifyChatId: () => null, getPrisma: () => null,
+  ready: () => ({ ok: true }), workerId: 'idx', workerIds: ['idx', 'idx-tw', 'idx-fr'] });
+const { BT_TRACKERS } = off._test;
+assert.ok(BT_TRACKERS.length >= 18, 'tracker 至少 18 个，实际 ' + BT_TRACKERS.length);
+assert.ok(BT_TRACKERS.some(t => t.startsWith('udp://')), '有 UDP tracker');
+assert.ok(BT_TRACKERS.filter(t => /^https?:/.test(t)).length >= 4,
+  'HTTP(S) tracker 至少 4 个（IDX 出口 UDP 未实测，HTTP 兜底）');
+assert.strictEqual(new Set(BT_TRACKERS).size, BT_TRACKERS.length, 'tracker 无重复');
+console.log('1 tracker 扩充通过', BT_TRACKERS.length, '个');
+assert.ok(/maxConns: 40/.test(src), 'WebTorrent maxConns=40（不再 6/8）');
+assert.ok(!/maxConns: MAX_STREAM_CONCURRENT > 1 \? 6 : 8/.test(src), '旧 maxConns 6/8 已去掉');
+console.log('2 maxConns 通过');
+assert.ok(/30 \* 1000 && !\(torrent\.numPeers > 0\)/.test(src), 'WT 30 秒无源切 aria2');
+assert.ok(!/180 \* 1000/.test(src), '180 秒死代码兜底已去掉');
+console.log('3 提前切 aria2 通过');
+assert.ok(/st\.torrentB64 = Buffer\.from\(torrent\.torrentFile\)/.test(src), 'WT 元数据落库');
+assert.ok(/torrent\.addPeer\(p\)/.test(src) && /st\.peers = peers/.test(src), 'peers 落库+恢复直连');
+console.log('4 元数据/peers 落库通过');
+assert.ok(/--bt-tracker=' \+ trackers/.test(src) && /const trackers = BT_TRACKERS\.join/.test(src),
+  'aria2 用同一份 BT_TRACKERS');
+assert.ok(/--bt-max-peers=80/.test(src), 'aria2 bt-max-peers=80');
+console.log('MAGNET_SOURCE_TEST_PASS');
+process.exit(0);
