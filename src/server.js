@@ -65,7 +65,8 @@ const dbProviderOf = raw => {
 // （2026-12-22 vps-us 接回时 env 没补，/setup 生产格把 Aiven 串拦下报错）。
 // 主控/面板不在此列，误填影子串的拦截不变。
 const aivenProductionAllowed = () => process.env.ALLOW_AIVEN_PRODUCTION === '1' || cfg.allowAivenProduction === true
-  || process.env.WORKER_MODE === 'download-worker';
+  || process.env.WORKER_MODE === 'download-worker'
+  || /^uk-test(-sin|-was)?$/.test(String(process.env.WORKER_ID || '')); // 测试线同下载线：加入主控生产账本，env 丢了也放行
 // 影子转生产后 cfg 是准绳：启动脚本可能还导出旧环境变量，cfg 已切 Aiven 就以 cfg 为准，
 // 免得切了却还连 Supabase 分叉；回滚后 cfg 是 Supabase、环境变量残留 Aiven 也以 cfg 为准。
 if (cfg.databaseUrl && dbProviderOf(cfg.databaseUrl) === 'aiven' && aivenProductionAllowed())
@@ -3146,7 +3147,7 @@ app.get('/setup', async (req, res) => {
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
       <input type="password" name="adminPassword" required autocomplete="current-password">
-      <label><small>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '生产账本连接串（当前 Aiven，留空=不改；切回 Supabase 用下面 Aiven 卡的回滚按钮，别手填长串）' : (WORKER_MODE ? '生产账本连接串（当前 Supabase，留空=不改；下载线直接填主控生产 Aiven 串，管理密码一起填保存）' : '生产账本连接串（当前 Supabase，留空=不改；⚠️ Aiven 是影子账本，不要填这里，填下面影子卡）')}</small></label>
+      <label><small>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '生产账本连接串（当前 Aiven，留空=不改；切回 Supabase 用下面 Aiven 卡的回滚按钮，别手填长串）' : (WORKER_MODE ? '生产账本连接串（当前未接账本，留空=不改；下载线/测试线直接填主控生产 Aiven 串，管理密码一起填保存）' : '生产账本连接串（当前 Supabase，留空=不改；⚠️ Aiven 是影子账本，不要填这里，填下面影子卡）')}</small></label>
       <input type="password" name="databaseUrl" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
       <label><small>机器人 BOT_TOKEN（@BotFather 给的，留空=不改）</small></label>
       <input type="password" name="botToken" placeholder="123456:ABC…" autocomplete="off">
@@ -3318,15 +3319,21 @@ app.post('/setup', async (req, res) => {
       // 保存前先真连一次，连不上当场报错，不让用户保存完才发现没连上
       try {
         const { PrismaClient } = require('@prisma/client');
-        const test = new PrismaClient({ datasources: { db: { url: u } } });
-        try {
-          await Promise.race([
-            test.$queryRawUnsafe('SELECT 1'),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('连接超时（15秒）')), 15000)),
-          ]);
-        } finally { await test.$disconnect().catch(() => {}); }
+        let lastErr = null;
+        for (let attempt = 0; attempt < 2; attempt++) { // 华盛顿等远区首连 DNS/TLS 慢，15秒会误杀：放宽45秒并重试一次
+          const test = new PrismaClient({ datasources: { db: { url: u } } });
+          try {
+            await Promise.race([
+              test.$queryRawUnsafe('SELECT 1'),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('连接超时（45秒）')), 45000)),
+            ]);
+            lastErr = null; break;
+          } catch (e) { lastErr = e; } finally { await test.$disconnect().catch(() => {}); }
+        }
+        if (lastErr) throw lastErr;
       } catch (e) {
-        return res.status(400).json({ error: 'Prisma 连不上：' + sanitizeDbError(e.message, u) + '。检查是否复制了直连串（postgres://…@db.prisma.io:5432/…?sslmode=require）、是否复制完整。' });
+        console.error('/setup 生产串连不上:', sanitizeDbError(e.message, u));
+        return res.status(400).json({ error: '账本连不上：' + sanitizeDbError(e.message, u) + '。检查连接串是否复制完整（postgres://…?sslmode=require），再保存一次。' });
       }
       cfg.databaseUrl = u;
       // 手填非 Aiven 生产串=人工改生产，清转生产标志和旧回滚串，免得回滚按钮覆盖新串
