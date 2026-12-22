@@ -492,7 +492,10 @@ module.exports = function createOffline(deps) {
     const [online, loads] = await Promise.all([onlineWorkers(kind, link), workerLoads()]);
     // 磁力/ed2k/torrent：vps-film 在线就优先排它（cap3 并发，排队也先排它，
     // IDX 挡 UDP 下磁力 peers=0 白跑）；离线才回 IDX 三线均衡。
-    if (p2pEligible(kind) && online.includes(VPS_FILM) && !opts.excludeVpsFilm) {
+    // vps-film 只优先接满 cap3，超额磁力溢出 IDX 三线均衡（2026-12-22 实测：
+    // 全塞 vps-film 排队 62 条、IDX 9 个名额全闲置）。影视 VPS 流量也因此封顶。
+    if (p2pEligible(kind) && online.includes(VPS_FILM) && !opts.excludeVpsFilm
+      && (loads[VPS_FILM] || 0) < (WORKER_CAPS[VPS_FILM] || 3)) {
       reserveAssign(VPS_FILM); return VPS_FILM;
     }
     const candidates = (online.filter(id => id !== VPS_FILM).length
@@ -509,7 +512,7 @@ module.exports = function createOffline(deps) {
   // 改分配到闲线，不等偷活宽限。只动 queued，下载中的不搬；手动选线不干预。
   let lastRebalanceAt = 0;
   async function rebalanceQueuedAssignments(tasks, force = false) {
-    if (WORKER_ID !== 'was' || routeOf() !== 'auto') return 0;
+    if (!['was', 'panel'].includes(WORKER_ID) || routeOf() !== 'auto') return 0; // panel 主控协调再平衡（cap0 不下载）
     if (!force && Date.now() - lastRebalanceAt < 30000) return 0;
     lastRebalanceAt = Date.now();
     const online = await onlineWorkers().catch(() => []);
@@ -522,6 +525,7 @@ module.exports = function createOffline(deps) {
     if (vpsFresh) vpsFilmLastSeenAt = Date.now();
     const loads = {};
     for (const id of online) loads[id] = 0;
+    if (vpsFresh) loads[VPS_FILM] = 0;
     let total = 0;
     for (const t of tasks) {
       if (!['queued', 'downloading', 'uploading'].includes(t.status)) continue;
@@ -530,7 +534,7 @@ module.exports = function createOffline(deps) {
       if (w in loads) loads[w]++;
     }
     if (online.length < 2 && !tasks.some(t => t.status === 'queued' && !(t.assignedWorker in loads))) return 0;
-    const cap = Math.ceil(total / online.length);
+    const cap = Math.ceil(Math.max(0, total - Math.min(loads[VPS_FILM] || 0, WORKER_CAPS[VPS_FILM] || 3)) / online.length);
     let moved = 0;
     // 超额线的新排队任务先搬（老任务留原线快轮到），搬到负载最低的线
     const queuedDesc = tasks.filter(t => t.status === 'queued' && restartPriorityOf(t)?.phase !== 'restart-queued') // 重启优先尽量原线路，不再平衡搬走
@@ -540,16 +544,21 @@ module.exports = function createOffline(deps) {
       // cf-http 的 http 排队任务不搬走（它自己 cron 领）；cf 掉线或误分了非 http 才搬回 idx 三线
       if (from === CF_WORKER && cfFresh && cfEligible(t.kind, t.link)) continue;
       // 磁力存量排队搬去影视VPS线（它在线时）；已在 vps-film 的磁力不搬走
-      if (vpsFresh && p2pEligible(t.kind) && from !== VPS_FILM) {
+      if (vpsFresh && p2pEligible(t.kind) && from !== VPS_FILM
+        && (loads[VPS_FILM] || 0) < (WORKER_CAPS[VPS_FILM] || 3)) {
         await taskStore.update(t.id, { assignedWorker: VPS_FILM,
           error: '排队中：已分配到影视VPS线（磁力优先），前面完成自动开始' }).catch(() => {});
-        t.assignedWorker = VPS_FILM; if (from in loads) loads[from]--; moved++;
+        t.assignedWorker = VPS_FILM; if (from in loads) loads[from]--; loads[VPS_FILM]++; moved++;
         console.log('磁力排队搬影视VPS线:', t.name, from); continue;
       }
-      if (from === VPS_FILM && vpsFresh && p2pEligible(t.kind)) continue;
+      // vps-film 超 cap 的排队（新任务先溢出，老任务留 vps 快轮到）搬 IDX 闲线，
+      // 不再 62 条全堵 vps、IDX 全闲。http 误分 vps 也搬回。
+      if (from === VPS_FILM && vpsFresh && p2pEligible(t.kind)
+        && (loads[VPS_FILM] || 0) <= (WORKER_CAPS[VPS_FILM] || 3)) continue;
       const retired = !(from in loads); // was/vps-us/cf-http(掉线) 旧排队：搬到候选线，不留在死线
-      if (!retired && loads[from] <= cap) continue;
-      const to = online.filter(id => id !== from && (retired || loads[id] < cap))
+      const vpsExcess = from === VPS_FILM && ((loads[VPS_FILM] || 0) > (WORKER_CAPS[VPS_FILM] || 3) || !p2pEligible(t.kind));
+      if (!retired && !vpsExcess && loads[from] <= cap) continue;
+      const to = online.filter(id => id !== from && (retired || vpsExcess || loads[id] < cap))
         .sort((a, b) => loads[a] - loads[b])[0];
       if (!to) break;
       await taskStore.update(t.id, { assignedWorker: to,
@@ -4004,7 +4013,14 @@ module.exports = function createOffline(deps) {
     return rows && rows[0] ? `${rows[0].q}:${rows[0].p}:${new Date(rows[0].mx).getTime()}` : null;
   }
   async function scheduleQueue(opts = {}) {
-    if (MAX_CONCURRENT <= 0) return; // cap0（如 panel 主控）直接不领下载，也不偷活
+    if (MAX_CONCURRENT <= 0) {
+      // panel 主控 cap0 不领下载/不偷活，但要协调再平衡：存量排队溢出到闲线。
+      // rebalance 自带 30 秒节流；panel 定时调度 2 分钟一轮，低频不抢流量。
+      const snapshot = await taskStore.listByStatuses(
+        ['queued', 'downloading', 'uploading', 'paused'], 200).catch(() => []);
+      await rebalanceQueuedAssignments(snapshot).catch(() => {});
+      return;
+    }
     // 账本流量优化：定时调度先查一行指纹，队列没变且刚全量调度过就跳过，
     // 不再三线每 45 秒/空名额每 5 秒反复拉任务列表。事件触发（入队/释放）强制。
     if (!opts.force) {
@@ -4071,7 +4087,10 @@ module.exports = function createOffline(deps) {
           // vps-film 在线时它的磁力排队不许 IDX 偷走（IDX 挡 UDP 下不动）；
           // 心跳停 >150 秒才放行接管。
           if (t.assignedWorker === VPS_FILM && p2pEligible(t.kind)
-            && Date.now() - vpsFilmLastSeenAt < 150000) return false;
+            && Date.now() - vpsFilmLastSeenAt < 150000
+            && tasks.filter(x => x.assignedWorker === VPS_FILM
+              && ['downloading', 'uploading'].includes(x.status)).length < (WORKER_CAPS[VPS_FILM] || 3)) return false;
+          // vps-film 已满 cap 时 IDX 闲线可溢出领取其排队（原子领取防重复）
           // cf-http 在线时它的排队 http 任务不许 idx 线偷走（cf 每分钟 cron 领）；
           // cf 心跳停了（>150秒）才放行偷活/接管，不让任务干等。
           if (t.assignedWorker === CF_WORKER && Date.now() - cfLastSeenAt < 150000) return false;

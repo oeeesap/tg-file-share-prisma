@@ -34,9 +34,11 @@ function makeOffline(opts = {}) {
 
   // vps-film 在线：磁力/ed2k/torrent 全优先它（排队也排它）
   const on = makeOffline({ workerIds: ['idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film'] });
-  for (const kind of ['magnet-bt', 'ed2k', 'torrent'])
-    for (let i = 0; i < 4; i++)
-      assert.strictEqual(await on._test.assignWorker(kind), 'vps-film', kind + ' 优先 vps-film');
+  // vps 只优先接满 cap3，超额溢出 IDX 三线（62 条堵 vps、IDX 全闲的修复）
+  const firstPicks = [];
+  for (let i = 0; i < 12; i++) firstPicks.push(await on._test.assignWorker('magnet-bt'));
+  assert.deepStrictEqual(firstPicks.slice(0, 3), ['vps-film', 'vps-film', 'vps-film'], '前3优先 vps');
+  assert.ok(firstPicks.slice(3).every(w => ['idx', 'idx-tw', 'idx-fr'].includes(w)), '超额溢 IDX: ' + firstPicks);
   // http 不分 vps-film（三线+cf）
   for (let i = 0; i < 8; i++) {
     const w = await on._test.assignWorker('http', 'https://example.com/f' + i + '.mp4');
@@ -76,6 +78,17 @@ function makeOffline(opts = {}) {
   assert.strictEqual(byId.q2, 'vps-film', '存量 ed2k 搬 vps-film');
   assert.notStrictEqual(byId.q3, 'vps-film', 'http 不搬 vps-film');
   assert.strictEqual(byId.q4, 'vps-film', 'vps 磁力不搬走');
+
+  // 再平衡溢出：vps 排队 8 条只留 3，超额 5 搬 IDX；panel 可协调
+  const rb2 = makeOffline({ workerId: 'panel', workerIds: ['idx', 'idx-tw', 'idx-fr', 'vps-film'] });
+  for (let i = 0; i < 8; i++)
+    await rb2._test.taskStore.create({ id: 'v' + i, link: 'magnet:?xt=urn:btih:v' + i,
+      kind: 'magnet-bt', name: 'v' + i, size: 100, hash: '', status: 'queued',
+      assignedWorker: 'vps-film', createdAt: new Date(Date.now() + i * 1000).toISOString() });
+  await rb2._test.rebalanceQueuedAssignments(await rb2._test.taskStore.list(50), true);
+  const after = await rb2._test.taskStore.list(50);
+  assert.strictEqual(after.filter(t => t.assignedWorker === 'vps-film').length, 3, 'vps 只留 cap3');
+  assert.strictEqual(after.filter(t => ['idx', 'idx-tw', 'idx-fr'].includes(t.assignedWorker)).length, 5, '超额5溢 IDX');
 
   // 接线断言：徽章/下拉/路由/掉线接管/流量桶/部署脚本
   assert.ok(srv.includes('🎬 影视VPS线') && srv.includes('value="vps-film"'), '面板徽章+下拉');
