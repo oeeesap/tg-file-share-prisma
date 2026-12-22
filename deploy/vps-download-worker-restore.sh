@@ -62,7 +62,8 @@ if [ ! -f "$ENV_FILE" ]; then
   ask_secret LINE_PROXY_SECRET "线路密钥 LINE_PROXY_SECRET" 0
   ask_secret BOT_TOKEN "机器人 token BOT_TOKEN（worker 一般可不填）" 0
   {
-    echo "WORKER_MODE=1"
+    echo "WORKER_MODE=download-worker"
+    echo "ALLOW_AIVEN_PRODUCTION=1"
     echo "WORKER_ID=${WORKER_ID:-vps-us}"
     echo "PORT=${PORT:-80}"
     echo "DATA_DIR=$DATA_DIR_VAL"

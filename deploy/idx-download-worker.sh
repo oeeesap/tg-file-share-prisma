@@ -26,6 +26,7 @@ if [ "$WORKER_ID" = "idx" ]; then DEFAULT_DATA_DIR="$PWD/.idx-worker-data"; else
 export DATA_DIR="${DATA_DIR:-$DEFAULT_DATA_DIR}"
 export PORT="${PORT:-8081}"
 export RESTART_ON_SETUP=1
+export ALLOW_AIVEN_PRODUCTION=1
 mkdir -p "$DATA_DIR"
 echo "IDX 下载线启动: WORKER_ID=$WORKER_ID cap=3 转码=${TRANSCODE_WORKER:-不启用} PORT=$PORT DATA_DIR=$DATA_DIR"
 echo "首次请打开预览地址 /setup 填生产连接串+管理密码（一起填）"

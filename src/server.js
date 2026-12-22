@@ -59,7 +59,12 @@ const dbProviderOf = raw => {
       : h.includes('prisma.io') ? 'prisma' : h.includes('neon') ? 'neon' : h ? 'other' : 'none';
   } catch { return 'none'; }
 };
-const aivenProductionAllowed = () => process.env.ALLOW_AIVEN_PRODUCTION === '1' || cfg.allowAivenProduction === true;
+// 下载线（WORKER_MODE=download-worker）是加入主控已切好的生产账本，不是把空影子切成生产，
+// 直接放行填生产 Aiven 串，免得每条线都要先补 ALLOW_AIVEN_PRODUCTION env 才能填
+// （2026-12-22 vps-us 接回时 env 没补，/setup 生产格把 Aiven 串拦下报错）。
+// 主控/面板不在此列，误填影子串的拦截不变。
+const aivenProductionAllowed = () => process.env.ALLOW_AIVEN_PRODUCTION === '1' || cfg.allowAivenProduction === true
+  || process.env.WORKER_MODE === 'download-worker';
 // 影子转生产后 cfg 是准绳：启动脚本可能还导出旧环境变量，cfg 已切 Aiven 就以 cfg 为准，
 // 免得切了却还连 Supabase 分叉；回滚后 cfg 是 Supabase、环境变量残留 Aiven 也以 cfg 为准。
 if (cfg.databaseUrl && dbProviderOf(cfg.databaseUrl) === 'aiven' && aivenProductionAllowed())
@@ -3069,8 +3074,8 @@ app.get('/setup', async (req, res) => {
     <form id="f">
       <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
       <input type="password" name="adminPassword" required autocomplete="current-password">
-      <label><small>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '生产账本连接串（当前 Aiven，留空=不改；切回 Supabase 用下面 Aiven 卡的回滚按钮，别手填长串）' : '生产账本连接串（当前 Supabase，留空=不改；⚠️ Aiven 是影子账本，不要填这里，填下面影子卡）'}</small></label>
-      <input type="password" name="databaseUrl" placeholder="postgres://…@db.prisma.io:5432/postgres?sslmode=require" autocomplete="off">
+      <label><small>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '生产账本连接串（当前 Aiven，留空=不改；切回 Supabase 用下面 Aiven 卡的回滚按钮，别手填长串）' : (WORKER_MODE ? '生产账本连接串（当前 Supabase，留空=不改；下载线直接填主控生产 Aiven 串，管理密码一起填保存）' : '生产账本连接串（当前 Supabase，留空=不改；⚠️ Aiven 是影子账本，不要填这里，填下面影子卡）')}</small></label>
+      <input type="password" name="databaseUrl" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
       <label><small>机器人 BOT_TOKEN（@BotFather 给的，留空=不改）</small></label>
       <input type="password" name="botToken" placeholder="123456:ABC…" autocomplete="off">
       <label><small>第二入口机器人 BOT_TOKEN（可选，如 @xlooop_bot 在 @BotFather 里的 token；填了它也能私聊发磁力/电驴/迅雷/http 地址和种子排队下载，完成地址回它私聊；分片仍存主机器人频道。注意：每个机器人只能有一个 webhook，保存后它的 webhook 会改绑到这里，原来绑在别处的服务就收不到它的消息了，确认它没在别处用再填。留空=不改，填 clear=解除接入）</small></label>
