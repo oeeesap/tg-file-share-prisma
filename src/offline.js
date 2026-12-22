@@ -1090,6 +1090,56 @@ module.exports = function createOffline(deps) {
     streamState: r.stream_state || '{}', assignedWorker: r.assigned_worker || '', workerId: r.worker_id || '',
     leaseUntil: r.lease_until || null, createdAt: r.created_at, updatedAt: r.updated_at,
     speedKbs: Number(r.speed_kbs || 0) });
+  // KB/s 校正（2026-12-22 用户实测：频道分片一直在涨，面板却多条 0、
+  // 一条假 22528KB/s）：引擎瞬时速度会陈旧/归零，不能直接当显示速度。
+  // 以真实字节推进为准：已转存分片字节与进度折算字节取大者，60 秒窗口
+  // 平均（4MB 分片粒度下不跳数）；引擎报速只作窗口内的突发参考并封顶。
+  // 字节 20 秒不推进却报 >4MB/s = 陈旧假速度（真 4MB/s 必有分片/进度
+  // 推进），归零；慢速电驴分片间隔可达几十秒，低速报速照常信任。
+  const speedSamples = new Map(); // id -> {points:[{at,bytes}],lastBytes,lastAdvanceAt}
+  function reportedSpeedKbs(t) {
+    if (Number(t.speedKbs) > 0) return Math.round(Number(t.speedKbs));
+    const m = String(t.error || '').match(/速度\s*([\d.]+)\s*([KMG]i?B)\/s/i)
+      || String(t.error || '').match(/·\s*([\d.]+)\s*([KMG]i?B)\/s/i);
+    return m ? Math.round(parseSpeedKBs(m[1] + m[2] + '/s')) : 0;
+  }
+  function calibratedSpeedKbs(t, now = Date.now()) {
+    if (!t || !['downloading', 'uploading'].includes(t.status)) {
+      if (t && t.id) speedSamples.delete(t.id);
+      return 0;
+    }
+    const uploaded = Number(t.uploadedBytes || 0);
+    const byProgress = Number(t.size) > 0 && Number(t.progress) > 0
+      ? Number(t.size) * Number(t.progress) / 100 : 0;
+    const bytes = uploaded > 0 ? uploaded : byProgress; // 有分片以分片为准，进度陈旧不遮住分片增速
+    const bytesKnown = bytes > 0;
+    const fresh = !t.updatedAt || now - new Date(t.updatedAt).getTime() < 30000;
+    const reported = fresh ? reportedSpeedKbs(t) : 0;
+    if (!bytesKnown) return Math.min(reported, 102400);
+    let sm = speedSamples.get(t.id);
+    if (!sm || bytes < sm.lastBytes) { // 新任务/重启重置：重新起采样
+      sm = { points: [{ at: now, bytes }], lastBytes: bytes, lastAdvanceAt: now };
+      speedSamples.set(t.id, sm);
+      return Math.min(reported, 102400);
+    }
+    if (bytes > sm.lastBytes) { sm.lastBytes = bytes; sm.lastAdvanceAt = now; }
+    const lastPoint = sm.points[sm.points.length - 1];
+    if (bytes !== lastPoint.bytes || now - lastPoint.at >= 5000)
+      sm.points.push({ at: now, bytes });
+    while (sm.points.length > 2 && sm.points[1].at < now - 75000) sm.points.shift();
+    if (speedSamples.size > 500) { // 防采样表无限涨：清掉 5 分钟没推进的
+      for (const [id, v] of speedSamples)
+        if (now - v.lastAdvanceAt > 300000) speedSamples.delete(id);
+    }
+    const noAdvanceMs = now - sm.lastAdvanceAt;
+    if (noAdvanceMs > 20000 && reported > 4096) return 0; // 陈旧假高速
+    const base = sm.points.find(pt => pt.at >= now - 60000) || sm.points[0];
+    const spanMs = now - base.at;
+    if (spanMs < 8000) return Math.min(reported, 102400);
+    const rate = Math.max(0, (bytes - base.bytes) / spanMs * 1000 / 1024);
+    if (rate > 0) return Math.round(Math.max(rate, Math.min(reported, rate * 3 + 256)));
+    return reported > 4096 ? 0 : reported; // 窗口内没推进：只信低速报速
+  }
   const taskStore = {
     async create(t) {
       const prisma = getPrisma();
@@ -1216,24 +1266,21 @@ module.exports = function createOffline(deps) {
     // 为 0 时解析备注里的速度）；30 秒内有更新才算，防旧速度残留。
     // 只查下载中任务的速度小字段（最多十几行），不拉 chunks 等大字段。
     async totalSpeed() {
-      const speedOf = (kbs, error) => {
-        if (Number(kbs) > 0) return Math.round(Number(kbs));
-        const m = String(error || '').match(/速度\s*([\d.]+)\s*([KMG]i?B)\/s/i)
-          || String(error || '').match(/·\s*([\d.]+)\s*([KMG]i?B)\/s/i);
-        if (!m) return 0;
-        const mul = { KB: 1, KIB: 1, MB: 1024, MIB: 1024, GB: 1048576, GIB: 1048576 };
-        return Math.round(Number(m[1]) * (mul[m[2].toUpperCase()] || 0));
-      };
       const prisma = getPrisma();
       if (prisma) {
         const rows = await prisma.$queryRawUnsafe(
-          `SELECT worker_id, assigned_worker, speed_kbs, error
+          `SELECT id, worker_id, assigned_worker, speed_kbs, error, status,
+                  uploaded_bytes, progress, size, updated_at
            FROM offline_tasks WHERE status IN ('downloading','uploading')
              AND updated_at > NOW() - INTERVAL '30 seconds'`).catch(() => null);
         if (!rows) return null;
         let total = 0; const byWorker = {};
         for (const r of rows) {
-          const v = speedOf(r.speed_kbs, r.error); total += v;
+          const v = calibratedSpeedKbs({ id: r.id, status: r.status,
+            uploadedBytes: Number(r.uploaded_bytes || 0), progress: Number(r.progress || 0),
+            size: r.size != null ? Number(r.size) : null,
+            speedKbs: Number(r.speed_kbs || 0), error: r.error || '',
+            updatedAt: r.updated_at }); total += v;
           const w = r.worker_id || r.assigned_worker || 'was';
           byWorker[w] = (byWorker[w] || 0) + v;
         }
@@ -1242,7 +1289,7 @@ module.exports = function createOffline(deps) {
       let total = 0, n = 0; const byWorker = {};
       for (const t of memTasks.values())
         if (['downloading','uploading'].includes(t.status)) {
-          const v = speedOf(t.speedKbs, t.error); total += v; n++;
+          const v = calibratedSpeedKbs(t); total += v; n++;
           const w = t.workerId || t.assignedWorker || 'was';
           byWorker[w] = (byWorker[w] || 0) + v;
         }
@@ -1313,6 +1360,8 @@ module.exports = function createOffline(deps) {
       return true;
     },
     async update(id, patch) {
+      const snap = activeTaskInfo.get(id);
+      if (snap) Object.assign(snap, patch); // health 快照跟随真实进度/速度
       const prisma = getPrisma();
       if (prisma) {
         const cols = { status: 'status', progress: 'progress', error: 'error', shareCode: 'share_code', name: 'name', size: 'size',
@@ -3744,7 +3793,8 @@ module.exports = function createOffline(deps) {
       }
       // 只有文件阶段的百分比才是文件进度；元数据阶段进度保持 0 并标注阶段
       if (filePhase && sum.pct != null)
-        taskStore.update(task.id, { progress: Math.min(99, sum.pct) }).catch(() => {});
+        taskStore.update(task.id, { progress: Math.min(99, sum.pct),
+          speedKbs: Math.round(parseSpeedKBs(sum.speed || '0B')) }).catch(() => {});
       // 直链总量从汇总行得知时也查空间（提交时不知道大小）；大文件切边下边转存
       if (!task.size && sum.totalBytes && isFilePhase(task, sum)) {
         if (streamable(task.kind) && shouldStream(sum.totalBytes) && !aria2KeepDownload(sum.totalBytes)) {
@@ -4138,6 +4188,7 @@ module.exports = function createOffline(deps) {
           { onStdout: d => { writeChain = writeChain.then(() => uploader.write(d)).catch(e => { writeErr = e; }); },
             onLine: l => { const pr = videoSite.parseProgressLine(l);
               if (pr) taskStore.update(task.id, { progress: pr.percent,
+                speedKbs: Math.round(parseSpeedKBs(pr.speed)),
                 error: `边下边转存中：${pr.percent}%${pr.speed ? ' · ' + pr.speed : ''}${pr.eta ? ' · 剩余 ' + pr.eta : ''}，已转存 ${fmtMB(uploader.uploaded)}` }).catch(() => {}); } });
         handle.child = spawnYtDlp.lastChild;
         const dl = await dlPromise;
@@ -5404,6 +5455,8 @@ module.exports = function createOffline(deps) {
 
   return { parseLink, parseTorrent, createTask, createTasks, extractDownloadLinks, createTorrentTask,
     listTasks: async () => { const ts = await taskStore.list(200); // 200条：只取30条时新任务会把旧的已完成挤出面板，看着像地址丢了
+      for (const t of ts) if (['downloading', 'uploading'].includes(t.status)) {
+        t.speedKbs = calibratedSpeedKbs(t); t.speedCalibrated = true; }
       state.taskDiag = ts.filter(t => t.mode === 'stream').map(t => {
         const cs = parseJsonSafe(t.chunksJson, []);
         return { status: t.status, size: t.size, uploadedBytes: t.uploadedBytes,
@@ -5448,5 +5501,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
+      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };

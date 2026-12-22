@@ -2124,6 +2124,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
       const fresh = t.updatedAt && Date.now() - new Date(t.updatedAt).getTime() < 30000;
       if (!fresh) return 0;
       if (Number(t.speedKbs) > 0) return Math.round(Number(t.speedKbs));
+      if (t.speedCalibrated) return 0; // 已校正为0，别再从备注解析陈旧假速度
       const m = String(t.error || '').match(/速度\s*([\d.]+)\s*([KMG]i?B)\/s/i) || String(t.error || '').match(/·\s*([\d.]+)\s*([KMG]i?B)\/s/i);
       if (!m) return 0;
       const mul = { KB: 1, KIB: 1, MB: 1024, MIB: 1024, GB: 1048576, GIB: 1048576 };
