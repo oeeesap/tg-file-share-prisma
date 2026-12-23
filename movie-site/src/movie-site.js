@@ -195,7 +195,7 @@ const card = w => { const i = w.primary || w; const meta = w.meta || i.meta || n
 const rating = meta && meta.rating ? '★ ' + meta.rating : '';
 return `<a class="poster" data-fcat="${esc(workCategory(w))}" data-fgenre="${esc(normGenres(meta).join(','))}" data-fregion="${esc(workRegions(w).join(','))}" data-fyear="${esc(workYearBucket(w))}" href="/detail/${esc(w.id || i.code || w.code)}" title="${esc(w.title)}">
 <span class="ph"><span class="ph-title">${esc(w.title)}</span>
-<img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=2&s=card" onerror="this.remove()">
+<img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=${esc(i.posterVer || 2)}&s=card" onerror="this.remove()">
 ${w.quality? `<span class="qbadge">${esc(w.quality)}</span>`: ''}
 ${w.cat === 'series' && w.episodeCount? `<span class="epbadge">${w.episodeCount} 集</span>`: ''}
 <span class="pbar2" data-prog="${esc(i.code)}" hidden><i></i></span></span>
@@ -211,7 +211,7 @@ const grid = list => list.length
 : `<div class="empty">这里还没有片子。<br><a class="btn" href="${esc(homeHref)}">去离线下载</a></div>`;
 
 const heroHtml = hero &&!searching && cat === 'home'? `<section class="hero" id="hero">
-<img class="hero-bg" id="heroBg" fetchpriority="high" decoding="async" alt="" src="/backdrop/${esc(hero.primary.code)}?v=2" onerror="this.onerror=null;this.src='/poster/${esc(hero.primary.code)}?v=2'">
+<img class="hero-bg" id="heroBg" fetchpriority="high" decoding="async" alt="" src="/backdrop/${esc(hero.primary.code)}?v=${esc(hero.primary.posterVer || 2)}" onerror="this.onerror=null;this.src='/poster/${esc(hero.primary.code)}?v=${esc(hero.primary.posterVer || 2)}'">
 <div class="hero-shade"></div>
 <div class="hero-in">
 <div class="hero-kicker">今日推荐 · 最近完成</div>
@@ -231,7 +231,7 @@ const recent = items.slice(0, 6);
 const recentHtml =!searching && cat === 'home' && recent.length? `<section class="rowsec">
 <div class="rowhead"><h2>最近下载完成</h2><small>共 ${items.length} 个文件 · 下载完自动上架</small></div>
 <div class="recent">${recent.map(i => `<a class="ritem" href="/watch/${esc(i.code)}">
-<span class="rthumb"><span class="ph-title sm">${esc(i.title)}</span>${i.kind === 'video'? `<img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=2&s=card" onerror="this.remove()">`: ''}</span>
+<span class="rthumb"><span class="ph-title sm">${esc(i.title)}</span>${i.kind === 'video'? `<img loading="lazy" decoding="async" fetchpriority="low" width="342" height="513" alt="" src="/poster/${esc(i.code)}?v=${esc(i.posterVer || 2)}&s=card" onerror="this.remove()">`: ''}</span>
 <span class="rinfo"><b>${esc(i.title)}</b><small>${esc(i.sizeLabel)} · ${esc(fmtDate(i.createdAt))}</small></span>
 <span class="done">✓ 已完成</span></a>`).join('')}</div></section>`: '';
 
@@ -398,7 +398,7 @@ document.getElementById('heroMeta').textContent='继续观看';
 var play=document.getElementById('heroPlay');
 play.textContent='▶ 继续观看';play.href='/watch/'+best.code+'#t='+Math.floor(best.p.t);
 var bg=document.getElementById('heroBg');
-if(bg){bg.onerror=function(){bg.remove();};bg.src='/poster/'+best.code+'?v=2';}
+if(bg){bg.onerror=function(){bg.remove();};bg.src='/poster/'+best.code+'?v='+(best.posterVer||2);}
 document.getElementById('continueTxt').textContent='已观看 '+fmt(best.p.t)+' / '+fmt(best.p.d);
 document.getElementById('continueFill').style.width=Math.min(100,best.p.t/best.p.d*100)+'%';
 box.hidden=false;
@@ -498,7 +498,7 @@ h2{font-size:20px;margin:30px 0 14px}
 <a href="/" style="margin-left:auto">🎬 影视站</a><a href="${esc(homeHref)}">⚡ 离线下载</a><a href="/logout">退出</a></header>
 <main class="wrap">
 <section class="hero">
-<img class="hero-bg" alt="" src="/backdrop/${esc(p.code)}?v=2" onerror="this.onerror=null;this.src='/poster/${esc(p.code)}?v=2'">
+<img class="hero-bg" alt="" src="/backdrop/${esc(p.code)}?v=${esc(p.posterVer || 2)}" onerror="this.onerror=null;this.src='/poster/${esc(p.code)}?v=${esc(p.posterVer || 2)}'">
 <div class="hero-shade"></div><div class="hero-in">
 <h1>${esc(w.title)}</h1>
 <div class="meta">${[w.year, w.quality, meta && meta.rating ? '★ ' + meta.rating : '', (meta && meta.genres || []).join(' / '), w.cat === 'series' ? w.episodeCount + ' 集' : ''].filter(Boolean).map(esc).join(' · ')}</div>

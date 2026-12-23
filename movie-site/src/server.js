@@ -221,6 +221,12 @@ async function worksAndItems() {
   const key = rows.length + ':' + (rows[0] && rows[0].shortCode || '') + ':' + Object.keys(autoState.entries).length + ':' + Object.values(autoState.entries).filter(e => e && e.matched).length;
   if (worksCache.data && worksCache.key === key && Date.now() - worksCache.at < 15000) return worksCache.data;
   const items = toItems(rows);
+  // 自定义海报版本号：换图后 URL 变化，绕开手机浏览器旧占位图缓存（v=2 曾缓存7天）
+  await ensurePosterShardTable().catch(() => {});
+  for (const i of items) {
+    const rec = posterShards.get('custom:' + i.code);
+    if (rec) i.posterVer = 'c' + crypto.createHash('sha256').update(String(rec.fileId)).digest('hex').slice(0, 10);
+  }
   const works = automation.groupWorks(items);
   const data = { rows, err, items, works };
   worksCache = { at: Date.now(), key, data };
@@ -1741,6 +1747,7 @@ const server = http.createServer(async (req, res) => {
           try { fs.unlinkSync(path.join(POSTER_DIR, 'custom-' + c + '.img')); } catch {}
           if (getPool()) await getPool().query('DELETE FROM "MoviePosterShard" WHERE "key"=$1', ['custom:' + c]).catch(() => {});
         }
+        worksCache.at = 0;
         return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, removed: true }));
       }
       const dataBase64 = String(j.dataBase64 || '').replace(/^data:image\/[a-z]+;base64,/, '');
@@ -1767,6 +1774,7 @@ const server = http.createServer(async (req, res) => {
         try { fs.mkdirSync(POSTER_DIR, { recursive: true });
           fs.writeFileSync(path.join(POSTER_DIR, 'custom-' + c + '.img'), Buffer.from(dataBase64, 'base64')); } catch {}
       }
+      worksCache.at = 0;
       return send(req, res, 200, 'application/json', JSON.stringify({ ok: true }));
     }
     if (p === '/fix' && req.method === 'POST') {
