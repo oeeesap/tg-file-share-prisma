@@ -88,10 +88,13 @@ const works = new Map();
 const seenDup = new Set();
 for (const it of items) {
 if (it.kind!== 'video') continue;
-const dupKey = it.uniqueId? 'uid:' + it.uniqueId
-: (it.sizeBytes? 'ns:' + normKey(it.fileName) + ':' + it.sizeBytes: '');
-const isDup = dupKey && seenDup.has(dupKey);
-if (dupKey) seenDup.add(dupKey);
+// 重复判定多键并行：同 uniqueId / 同名同大小 / 同剧同季集同文件名（大小差几字节、uid 不同也算同一份）
+const dupKeys = [];
+if (it.uniqueId) dupKeys.push('uid:' + it.uniqueId);
+if (it.sizeBytes) dupKeys.push('ns:' + normKey(it.fileName) + ':' + it.sizeBytes);
+if (it.cat === 'series' && it.episode != null) dupKeys.push('ep:' + (it.workKey || workKeyOf(it)) + ':' + (it.season || 1) + ':' + it.episode + ':' + normKey(it.fileName));
+const isDup = dupKeys.some(k => seenDup.has(k));
+dupKeys.forEach(k => seenDup.add(k));
 const key = it.workKey || workKeyOf(it);
 if (!works.has(key)) {
 works.set(key, {
