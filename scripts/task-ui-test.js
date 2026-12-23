@@ -79,3 +79,11 @@ assert.ok(src.includes('pausedAutoQueue') && src.includes('暂停自动入队'),
 assert.ok(src.includes("const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker)"),
   '排队徽章用分配线路，与文案一致');
 assert.ok(src.includes('重启优先恢复') && src.includes('restartPhase'), 'UI重启优先恢复');
+
+// 面板全宽贴边（用户2026-12-23定）：手机左右到头小内边距，宽屏限宽居中，无横向滚动
+assert.ok(src.includes('.wrap{width:100%;max-width:none;margin:0 auto;padding:12px 9px 44px}'), '面板全宽贴边');
+assert.ok(src.includes('@media(min-width:1101px){.wrap{max-width:1080px'), '宽屏限1080居中');
+assert.ok(src.includes('@media(max-width:560px){.wrap{padding:10px 8px 40px}'), '手机8px内边距');
+assert.ok(!src.includes('.wrap{max-width:820px'), '旧820限宽已去掉');
+assert.ok(src.includes('overflow-x:hidden'), '防横向滚动');
+console.log('PANEL_FULLWIDTH_TEST_PASS');

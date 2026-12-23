@@ -1222,7 +1222,7 @@ if (WORKER_MODE) app.use((req, res, next) => {
   // 第二线不开公开面板：根路径伪装普通个人小站；只留健康检查；还没配置时允许 /setup 填 DATABASE_URL 一次
   if (req.path === '/health' || req.path === '/ping') return next();
   if (req.path === '/setup') return next(); // 已配置也可进：保存需管理密码校验，换账本连接串（如 Prisma→Neon）走这里
-  if (req.path === '/' || req.path === '/index.html') return res.type('html').send(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>山茶手记</title><style>body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f3ec;color:#3a332a}main{max-width:680px;margin:0 auto;padding:64px 24px}h1{font-size:32px;margin:0 0 8px}p{line-height:1.9;color:#6b6154}.card{background:#fff;border:1px solid #e8dfd2;border-radius:16px;padding:24px;margin-top:28px;box-shadow:0 8px 30px rgba(90,70,40,.06)}small{color:#a2937f}</style></head><body><main><h1>山茶手记</h1><p>记录日常、读书和旅行的小站，慢慢更新。</p><div class="card"><h2>最近</h2><p>整理旧照片，补几篇游记。天气好的时候去走走，回来再写。</p><small>© 山茶手记</small></div></main></body></html>`);
+  if (req.path === '/' || req.path === '/index.html') return res.type('html').send(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>山茶手记</title><style>body{margin:0;overflow-x:hidden;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f3ec;color:#3a332a}main{max-width:680px;margin:0 auto;padding:64px 24px}h1{font-size:32px;margin:0 0 8px}p{line-height:1.9;color:#6b6154}.card{background:#fff;border:1px solid #e8dfd2;border-radius:16px;padding:24px;margin-top:28px;box-shadow:0 8px 30px rgba(90,70,40,.06)}small{color:#a2937f}</style></head><body><main><h1>山茶手记</h1><p>记录日常、读书和旅行的小站，慢慢更新。</p><div class="card"><h2>最近</h2><p>整理旧照片，补几篇游记。天气好的时候去走走，回来再写。</p><small>© 山茶手记</small></div></main></body></html>`);
   return res.status(404).send('not found');
 });
 // 区域线路实例（旧金山旧实例 / PROXY_TO 实例）只做反代到华盛顿源站：
@@ -1374,7 +1374,9 @@ const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charse
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title === '极速影音中心' ? title : title + ' · 极速影音中心')}</title>
 <style>*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;line-height:1.55;min-height:100vh;background:radial-gradient(900px 520px at 85% -10%,rgba(29,78,137,.85),transparent 60%),radial-gradient(700px 480px at -10% 30%,rgba(14,116,144,.35),transparent 55%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
-.wrap{max-width:820px;margin:0 auto;padding:18px 14px 48px}
+/* 面板全宽贴边（用户2026-12-23定）：手机左右延伸到头只留9px防贴字，宽屏>1100限1080居中防太散 */
+.wrap{width:100%;max-width:none;margin:0 auto;padding:12px 9px 44px}
+@media(min-width:1101px){.wrap{max-width:1080px;padding:18px 14px 48px}}
 .topbar{position:sticky;top:10px;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:16px;border-radius:16px;background:rgba(8,25,47,.72);border:1px solid rgba(140,190,255,.28);backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .brand{display:flex;align-items:center;gap:8px;font-size:19px;font-weight:800;letter-spacing:.02em;white-space:nowrap}.brand .logo{width:28px;height:28px;border-radius:8px;flex:0 0 28px;box-shadow:0 3px 10px rgba(2,132,199,.4)}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
 .nav{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
@@ -1533,7 +1535,7 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 .troute .local{color:#38bdf8;text-shadow:0 0 8px rgba(56,189,248,.65)}.troute .builtin{color:#c084fc;text-shadow:0 0 8px rgba(192,132,252,.65)}
 .troute small{display:block;margin-top:6px;line-height:1.55}
 @media(max-width:560px){.traffic-grid{gap:6px}.tcard{padding:8px}.tcard b{font-size:13px}.tcard small{font-size:11px}.troute .rrow{font-size:12px}}
-@media(max-width:560px){.wrap{padding:12px 10px 40px}.card{padding:15px 13px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
+@media(max-width:560px){.wrap{padding:10px 8px 40px}.card{padding:15px 12px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
 // ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
