@@ -1946,33 +1946,48 @@ async function panelHome(req, res) {
       window.__bulkBusy=false;loadTasks();};
     if($('resumeAllBtn'))$('resumeAllBtn').onclick=()=>bulkOps('resume-all');
     if($('pauseAllBtn'))$('pauseAllBtn').onclick=()=>bulkOps('pause-all');
-    let fcIds=[];
+    let fcIds=[],fcReIds=[];
     if($('failedCleanupBtn'))$('failedCleanupBtn').onclick=async()=>{
       const box=$('ofailedCleanup');box.style.display='';box.innerHTML='<small>⏳ 筛选中…</small>';
       try{const r=await fetch('/api/offline/failed-cleanup');const j=await r.json();
-        fcIds=(j.items||[]).map(x=>x.id);
+        fcIds=(j.items||[]).map(x=>x.id);fcReIds=(j.requeue||[]).map(x=>x.id);
+        const fmtD=v=>v?new Date(v).toLocaleString('zh-CN',{hour12:false}):'';
+        const rowHtml=x=>'<div style="padding:5px 0;border-bottom:1px solid rgba(128,128,128,.18)">'+escH(x.name)
+          +'<br><small>🕐 '+fmtD(x.createdAt)+' · '+escH(x.error||'')+(x.failures?' · 失败 '+x.failures+' 次':'')+'</small></div>';
         const rescueHtml=(j.rescueTotal?'<div style="border:1px solid rgba(255,180,60,.5);border-radius:10px;padding:10px;margin-top:8px">'
           +'<b>🛟 中途停了·待救 '+j.rescueTotal+' 条（不删）</b><small>：已经下过一部分/转存过分片，先留着，后面想办法救。</small>'
           +'<div style="max-height:200px;overflow:auto;margin:8px 0;font-size:13px">'
           +(j.rescue||[]).map(x=>'<div style="padding:5px 0;border-bottom:1px solid rgba(128,128,128,.18)">'+escH(x.name)
-            +'<br><small>进度 '+x.progress+'% · 已转存 '+x.uploadedMB+'MB（'+x.chunkCount+' 片）· '+escH(x.error||'')+'</small></div>').join('')
+            +'<br><small>🕐 '+fmtD(x.createdAt)+' · 进度 '+x.progress+'% · 已转存 '+x.uploadedMB+'MB（'+x.chunkCount+' 片）· '+escH(x.error||'')+'</small></div>').join('')
           +'</div></div>':'');
-        if(!j.total){box.innerHTML='<small>✅ 没有可清理的失败任务（没下到的/红XXX已停下的都是 0 条）。</small>'+rescueHtml;return;}
-        const fmtD=v=>v?new Date(v).toLocaleString('zh-CN',{hour12:false}):'';
-        box.innerHTML='<div style="border:1px solid rgba(255,90,90,.45);border-radius:10px;padding:10px">'
-          +'<b>🧹 可清理 '+j.total+' 条</b><small>：A 从没下到数据 '+j.a+' 条 · B 多次失败红XXX已停下 '+j.b+' 条。有进度/已转存分片/已完成的不会删。</small>'
+        const reHtml=(j.requeueTotal?'<div style="border:1px solid rgba(80,220,160,.5);border-radius:10px;padding:10px;margin-bottom:8px">'
+          +'<b>🛟 可救·重新排队 '+j.requeueTotal+' 条</b><small>：旧空间不足/网络解析类/最近48小时刚放进来的，现在能下，不删。重新排队排队尾、自动分流。</small>'
           +'<div style="max-height:260px;overflow:auto;margin:8px 0;font-size:13px">'
-          +j.items.map(x=>'<div style="padding:5px 0;border-bottom:1px solid rgba(128,128,128,.18)"><b>['+x.cat+']</b> '+escH(x.name)
-            +'<br><small>'+escH(x.error||'')+(x.failures?' · 失败 '+x.failures+' 次':'')+' · '+fmtD(x.createdAt)+'</small></div>').join('')
+          +(j.requeue||[]).map(rowHtml).join('')
+          +'</div><button id="fcReBtn" type="button">▶️ 重新排队这 '+j.requeueTotal+' 条</button></div>'
+          :'<div style="margin-bottom:8px"><small>🛟 可救·重新排队 0 条。</small></div>');
+        const delHtml=(j.total?'<div style="border:1px solid rgba(255,90,90,.45);border-radius:10px;padding:10px">'
+          +'<b>🧹 可剔除 '+j.total+' 条</b><small>：只剩真多次失败死源（超过48小时、非空间不足/网络类）。有进度/已转存分片/已完成的不会删。</small>'
+          +'<div style="max-height:260px;overflow:auto;margin:8px 0;font-size:13px">'
+          +(j.items||[]).map(rowHtml).join('')
           +'</div><button id="fcDelBtn" type="button">🗑️ 剔除这 '+j.total+' 条</button> '
-          +'<button id="fcCloseBtn" type="button">先不删</button></div>'+rescueHtml;
-        $('fcCloseBtn').onclick=()=>{box.style.display='none';};
-        $('fcDelBtn').onclick=async()=>{
-          if(!confirm('确定剔除这 '+fcIds.length+' 条失败任务吗？删了任务和原始地址就没了（有进度/已完成的不会动）。剔除后同地址可重新扔进来下载。'))return;
+          +'<button id="fcCloseBtn" type="button">先不删</button></div>'
+          :'<div><small>🧹 可剔除 0 条，没有真死源要清。</small> <button id="fcCloseBtn" type="button">关闭</button></div>');
+        box.innerHTML=reHtml+delHtml+rescueHtml;
+        if($('fcCloseBtn'))$('fcCloseBtn').onclick=()=>{box.style.display='none';};
+        if($('fcReBtn'))$('fcReBtn').onclick=async()=>{
+          const btn=$('fcReBtn');btn.disabled=true;btn.textContent='重新排队中…';
+          try{const r2=await fetch('/api/offline/failed-requeue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:fcReIds})});
+            const j2=await r2.json().catch(()=>({}));
+            box.innerHTML='<small>'+(j2.ok?('✅ 已重新排队 '+j2.queued+' 条'+(j2.skipped?'，'+j2.skipped+' 条复核不符跳过':'')+'，排在队尾自动分流下载。'):('❌ '+(j2.error||'重新排队失败')))+'</small>';
+          }catch(e){box.innerHTML='<small>❌ 重新排队失败：'+escH(e.message)+'</small>';}
+          loadTasks();};
+        if($('fcDelBtn'))$('fcDelBtn').onclick=async()=>{
+          if(!confirm('确定剔除这 '+fcIds.length+' 条真死源吗？删了任务和原始地址就没了（可救/待救/有进度/已完成/48小时内新放的都不会动）。剔除后同地址可重新扔进来下载。'))return;
           const btn=$('fcDelBtn');btn.disabled=true;btn.textContent='剔除中…';
           try{const r2=await fetch('/api/offline/failed-cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:fcIds})});
             const j2=await r2.json().catch(()=>({}));
-            box.innerHTML='<small>'+(j2.ok?('✅ 已剔除 '+j2.deleted+' 条'+(j2.skipped?'，'+j2.skipped+' 条复核不符跳过':'')+'，还剩可清理 '+j2.remaining+' 条。'):('❌ '+(j2.error||'剔除失败')))+'</small>';
+            box.innerHTML='<small>'+(j2.ok?('✅ 已剔除 '+j2.deleted+' 条'+(j2.skipped?'，'+j2.skipped+' 条复核不符跳过':'')+'，还剩可剔除 '+j2.remaining+' 条。'):('❌ '+(j2.error||'剔除失败')))+'</small>';
           }catch(e){box.innerHTML='<small>❌ 剔除失败：'+escH(e.message)+'</small>';}
           loadTasks();};
       }catch(e){box.innerHTML='<small>❌ 筛选失败：'+escH(e.message)+'</small>';}};
@@ -2207,6 +2222,9 @@ app.get('/api/offline/failed-cleanup', requireAuthApi, async (req, res) => {
 });
 app.post('/api/offline/failed-cleanup', requireAuthApi, async (req, res) => {
   res.json(await offline.cleanupFailedTasks(req.body?.ids));
+});
+app.post('/api/offline/failed-requeue', requireAuthApi, async (req, res) => {
+  res.json(await offline.requeueFailedTasks(req.body?.ids));
 });
 app.post('/api/offline/pause-all', requireAuthApi, async (req, res) => {
   res.json(await offline.pauseAll());

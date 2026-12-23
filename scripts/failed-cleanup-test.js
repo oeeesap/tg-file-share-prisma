@@ -24,11 +24,24 @@ async function mk(id, patch) {
   return t;
 }
 (async () => {
-  await mk('a1', { error: '找不到源' }); // A
-  await mk('b1', { error: '未知错误 XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试',
-    streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) }); // B
+  const old = new Date(Date.now() - 72 * 3600 * 1000);
+  const freshT = new Date(Date.now() - 12 * 3600 * 1000); // 昨晚刚放进来
+  await mk('a1', { error: '找不到源', createdAt: old }); // 没停死 -> 可救 R
+  await mk('b1', { error: '未知错误（退出码 1） XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试',
+    createdAt: old,
+    streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped', legacyRescueAt: 1 } }) }); // 退出码1 -> 可救 R
+  await mk('space1', { error: '文件 1735.8MB 比较大，之前因服务器空间不足失败。现在支持边下边转存，点重试即可顺序下载、满 4MB 转存电报',
+    createdAt: old,
+    streamState: JSON.stringify({ autoRetry: { failures: 1, phase: 'hard', legacyRescueAt: 1 } }) }); // 空间不足 -> 可救 R
+  await mk('fresh1', { error: '找不到源 XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试',
+    createdAt: freshT,
+    streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) }); // 48h内 -> 可救不删
+  await mk('dead1', { error: '找不到源 XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试',
+    createdAt: old,
+    streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) }); // 老死源 -> 可剔除 D
   await mk('b2', { error: 'DRM XXX 出错：这类错误自动重试也没用，已停下等手动处理',
-    streamState: JSON.stringify({ autoRetry: { failures: 1, phase: 'hard' } }) }); // B
+    createdAt: old,
+    streamState: JSON.stringify({ autoRetry: { failures: 1, phase: 'hard' } }) }); // D
   await mk('prog', { progress: 40, uploadedBytes: 4194304, chunkCount: 1,
     error: 'x XXX 已停下', streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) }); // 有断点不删
   await mk('done1', { status: 'done', progress: 100, shareCode: 'abc' }); // done 不删
@@ -38,28 +51,43 @@ async function mk(id, patch) {
     streamState: JSON.stringify({ autoRetry: { failures: 1, phase: 'priority-wait' } }) }); // A（没下到）
 
   const list = await off.listFailedCleanup();
-  assert.strictEqual(list.total, 4, '总数应4: ' + JSON.stringify(list));
-  assert.strictEqual(list.a, 2, 'A应2');
-  assert.strictEqual(list.b, 2, 'B应2');
-  assert.strictEqual(new Set(list.items.map(x => x.id)).size, 4, '去重');
+  assert.strictEqual(list.total, 2, '可剔除应2(dead1/b2): ' + JSON.stringify(list));
+  assert.deepStrictEqual(list.items.map(x => x.id).sort(), ['b2', 'dead1'], '可删只剩死源');
+  assert.ok(list.requeue.some(x => x.id === 'space1'), '空间不足进可救不进可删');
+  assert.ok(list.requeue.some(x => x.id === 'b1'), '退出码1进可救');
+  assert.ok(list.requeue.some(x => x.id === 'fresh1'), '昨晚新建进可救不进可删');
+  assert.ok(list.requeue.every(x => x.createdAt), '名单带创建时间');
+  assert.strictEqual(new Set([...list.items, ...list.requeue].map(x => x.id)).size,
+    list.total + list.requeueTotal, '三区去重');
   // 中途停了·待救：红XXX但有进度/分片的不进可删名单，进待救区
   assert.ok(!list.items.some(x => x.id === 'prog'), '有进度红XXX不进可删名单');
   assert.strictEqual(list.rescueTotal, 1, '待救应1: ' + JSON.stringify(list.rescue));
   assert.strictEqual(list.rescue[0].id, 'prog');
   assert.strictEqual(list.rescue[0].progress, 40);
 
-  // 前端名单混入不该删的 id：服务端复核只删口径内
-  const r = await off.cleanupFailedTasks(['a1', 'b1', 'prog', 'done1', 'queue1', 'share1']);
-  assert.strictEqual(r.deleted, 2, '只删a1/b1: ' + JSON.stringify(r));
+  // 前端名单混入不该删的 id：服务端复核只删 D 区，48h内/可救拦截
+  const r = await off.cleanupFailedTasks(['a1', 'b1', 'space1', 'fresh1', 'dead1', 'prog', 'done1', 'queue1', 'share1']);
+  assert.strictEqual(r.deleted, 1, '只删dead1: ' + JSON.stringify(r));
   const left = (await T.taskStore.list(100)).map(t => t.id);
-  for (const id of ['prog', 'done1', 'queue1', 'share1', 'b2', 'wait1'])
+  for (const id of ['a1', 'b1', 'space1', 'fresh1', 'prog', 'done1', 'queue1', 'share1', 'b2', 'wait1'])
     assert.ok(left.includes(id), id + ' 应保留');
-  assert.ok(!left.includes('a1') && !left.includes('b1'), 'a1/b1 应已删');
-  assert.strictEqual(r.remaining, 2, '还剩 b2/wait1');
+  assert.ok(!left.includes('dead1'), 'dead1 应已删');
+  assert.strictEqual(r.remaining, 1, '还剩 b2');
+  // 可救重新排队：状态 queued、停止/legacyRescueAt 标记清除
+  const rq = await off.requeueFailedTasks(['space1', 'fresh1', 'dead1', 'prog']);
+  assert.strictEqual(rq.queued, 2, '只排space1/fresh1: ' + JSON.stringify(rq));
+  const after = await T.taskStore.list(100);
+  for (const id of ['space1', 'fresh1']) {
+    const t = after.find(x => x.id === id);
+    assert.strictEqual(t.status, 'queued', id + ' 应queued');
+    const ar = T.autoRetryOf(t);
+    assert.strictEqual(ar.phase, 'normal-queued', id + ' 标记应清');
+    assert.ok(!ar.legacyRescueAt, id + ' legacyRescueAt 应清');
+  }
   // 剔除后同地址重新扔进来：没下到的删掉后不判重复、能入队
   const magnet = 'magnet:?xt=urn:btih:' + 'a'.repeat(40) + '&dn=readd.mp4';
   await mk('readd-old', { link: magnet, name: 'readd.mp4', hash: 'a'.repeat(40),
-    error: '找不到源 XXX 已停下',
+    error: '找不到源 XXX 已停下', createdAt: old,
     streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) });
   const r2 = await off.cleanupFailedTasks(['readd-old']);
   assert.strictEqual(r2.deleted, 1, 'readd-old 应剔除');

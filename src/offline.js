@@ -5526,20 +5526,35 @@ module.exports = function createOffline(deps) {
     return { ok: failed.length === 0, dryRun: false, matched: hits.length,
       deleted, failed, sample };
   }
-  // ---------- 清理没下到的失败任务（用户 2026-12-23） ----------
-  // A 从没下到数据：failed 且 progress=0、uploadedBytes=0、chunkCount=0、无分享码。
-  // B 多次失败红XXX已停下：failed 且 autoRetry.phase 为 stopped（重试耗尽）/
-  //   hard（硬错误停下），或 error 含「已停下」；priority-wait（2分钟后自动
-  //   重试）不算，还会自己重试。B 同样要求无进度/无转存分片/无分享码——
-  //   有断点的红XXX保留续传，绝不删。done/下载中/排队/上传中/暂停永不命中。
-  function classifyFailedCleanup(t) {
+  // ---------- 清理没下到的失败任务（用户 2026-12-23，口径修正版） ----------
+  // 三区（拿不准归可救、不归可删）：
+  // 🛟 可救·重新排队 R：failed、无进度/无转存分片/无分享码，且属可重试类——
+  //   旧空间不足/边下边转存文案、aria2 退出码1/未知错误、引擎销毁、电报限流、
+  //   网络/连接/超时/解析类（换线可能就通）、还没停死的（priority-wait 等
+  //   还会自动重试）、以及创建时间在最近 48 小时内的（昨晚刚扔的新资源，
+  //   不能当老死源清掉，用户 2026-12-23 补充）。重新排队不受 legacyRescueAt
+  //   旧标记挡（a00f030 自动捞回只捞一次，再失败就停死，名单里堆了上百条
+  //   空间不足类，就是这个原因）。
+  // 🧹 可剔除 D：只剩真多次失败死源——autoRetry stopped/hard、非可重试类、
+  //   无进度/无分片/无分享码、且创建时间超过 48 小时。
+  // 🛟 中途停了·待救：failed/cancelled/paused 且有进度/分片，不删（见下）。
+  // done/下载中/排队/上传中/暂停永不命中可救/可剔除。
+  const CLEANUP_FRESH_MS = 48 * 3600 * 1000;
+  const isRescuableError = msg =>
+    /空间不足|边下边转存|磁盘|下不下|未知错误|退出码 ?1|引擎|destroyed|限流|Too Many|retry after|连接|网络|超时|timeout|ECONN|ETIMEDOUT|EAI_AGAIN|socket|解析|海外|返回空|spawn|ENOENT|ENOMEM|内存|找源中|正在找源/i
+      .test(String(msg || ''));
+  function classifyFailedCleanup(t, now = Date.now()) {
     if (!t || t.status !== 'failed') return null;
     if (Number(t.progress || 0) > 0 || Number(t.uploadedBytes || 0) > 0
       || Number(t.chunkCount || 0) > 0 || t.shareCode) return null;
     const ar = autoRetryOf(t);
-    const stopped = ar && ['stopped', 'hard'].includes(ar.phase)
+    const errText = String(t.error || '') + ' ' + String(ar?.lastError || '');
+    const stopped = (ar && ['stopped', 'hard'].includes(ar.phase))
       || /已停下/.test(String(t.error || ''));
-    return stopped ? 'B' : 'A'; // A/B 去重：已停下的归 B，其余没下到的归 A
+    const createdMs = t.createdAt ? new Date(t.createdAt).getTime() : 0;
+    const fresh = createdMs > 0 && now - createdMs < CLEANUP_FRESH_MS;
+    if (!stopped || fresh || isRescuableError(errText)) return 'R';
+    return 'D';
   }
   // 中途停了·待救（用户 2026-12-23 硬约束）：failed/cancelled/paused 且已有
   // 进度/已转存分片的，绝不进可删名单，单列出来后面想办法救。
@@ -5550,7 +5565,7 @@ module.exports = function createOffline(deps) {
   }
   async function listFailedCleanup() {
     const tasks = await taskStore.listByStatuses(['failed', 'cancelled', 'paused'], 500).catch(() => []);
-    const items = [], rescue = [];
+    const items = [], requeue = [], rescue = [];
     for (const t of tasks) {
       if (isRescueTask(t)) {
         rescue.push({ id: t.id, name: t.name, kind: t.kind, status: t.status,
@@ -5563,22 +5578,46 @@ module.exports = function createOffline(deps) {
       }
       const cat = classifyFailedCleanup(t);
       if (!cat) continue;
-      items.push({ id: t.id, name: t.name, kind: t.kind, cat,
+      const row = { id: t.id, name: t.name, kind: t.kind, cat,
         error: String(t.error || '').slice(0, 160),
         failures: Number(autoRetryOf(t)?.failures || 0),
-        createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null });
+        createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null };
+      (cat === 'R' ? requeue : items).push(row);
     }
-    return { ok: true, total: items.length,
-      a: items.filter(x => x.cat === 'A').length,
-      b: items.filter(x => x.cat === 'B').length, items,
+    return { ok: true, total: items.length, items,
+      requeueTotal: requeue.length, requeue,
       rescueTotal: rescue.length, rescue };
   }
-  // 批量剔除：不信任前端名单，逐 id 重新读账本复核口径才删；
-  // 前端没传 ids 时按当前口径全删。返回实际删除数。
-  // 剔除后同地址可重新扔进来（用户 2026-12-23）：清掉该任务对应的去重
-  // 历史残留——dedupe_log 里同名且 keeper 不是 done 的行（keeper=done 的
-  // 是真已完成分享，绝不清）、本机冷却标记，并失效历史索引缓存。
-  // 历史重复判定本身只认 done 任务+已分享，失败任务删掉后同地址自然放行。
+  // 可救批量重新排队：逐 id 复核口径，清 autoRetry 停止/legacyRescueAt 旧标记，
+  // 改 queued 排队尾（queuedAt 逐条递增错开，不一股脑冲），自动分流下载。
+  async function requeueFailedTasks(ids) {
+    const want = Array.isArray(ids) && ids.length ? new Set(ids.map(String)) : null;
+    const { requeue } = await listFailedCleanup();
+    let queued = 0; const skipped = [];
+    for (const it of requeue) {
+      if (want && !want.has(String(it.id))) continue;
+      const cur = await taskStore.getLight(it.id).catch(() => null);
+      if (!cur || classifyFailedCleanup(cur) !== 'R') { skipped.push(it.id); continue; }
+      cooldownUntil.delete(it.id);
+      const assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
+      await setAutoRetry(cur, { failures: 0, phase: 'normal-queued',
+        failedAt: Date.now(), retryAt: null, queuedAt: Date.now() + queued * 1000,
+        lastError: '' }).catch(() => {});
+      await taskStore.update(it.id, { status: 'queued', assignedWorker,
+        workerId: null, speedKbs: 0,
+        error: '可救任务已重新排队（边下边转存，自动分流，排在队尾）' }).catch(() => {});
+      await clearLease(it.id).catch(() => {});
+      queued++;
+      await new Promise(r2 => setTimeout(r2, 30)); // 主控低频
+    }
+    if (queued) setTimeout(() => scheduleQueue().catch(() => {}), 300);
+    return { ok: true, queued, skipped: skipped.length,
+      remaining: (await listFailedCleanup()).requeueTotal };
+  }
+  // 批量剔除：不信任前端名单，逐 id 重新读账本复核口径（只删 D 区，
+  // 48 小时内/可救类服务端同样拦截）；前端没传 ids 时按当前 D 口径全删。
+  // 剔除后同地址可重新扔进来（用户 2026-12-23）：清 dedupe_log 同名且
+  // keeper 不是 done 的残留+冷却标记+失效历史缓存，keeper=done 绝不清。
   async function clearDedupeHistoryFor(task) {
     cooldownUntil.delete(task.id);
     historyIndexCache = null; historyIndexAt = 0;
@@ -5600,7 +5639,7 @@ module.exports = function createOffline(deps) {
     for (const it of items) {
       if (want && !want.has(String(it.id))) continue;
       const cur = await taskStore.getLight(it.id).catch(() => null);
-      if (!cur || !classifyFailedCleanup(cur)) { skipped.push(it.id); continue; }
+      if (!cur || classifyFailedCleanup(cur) !== 'D') { skipped.push(it.id); continue; }
       const r = await deleteTask(it.id).catch(e => ({ ok: false, error: e.message }));
       if (r.ok) { deleted++; await clearDedupeHistoryFor(cur).catch(() => {}); }
       else skipped.push(it.id);
@@ -5632,7 +5671,7 @@ module.exports = function createOffline(deps) {
       });
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init, cfClaim, cfChunk, cfFinish, cfFail, cfHeartbeat,
-    cleanupTrackerFragments, isTrackerFragment, listFailedCleanup, cleanupFailedTasks, classifyFailedCleanup,
+    cleanupTrackerFragments, isTrackerFragment, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, classifyFailedCleanup,
     taskCounts: () => taskStore.counts(),
     dedupeLog: limit => listDedupeLog(limit),
     dedupeCount: () => dedupeCount(),
@@ -5668,5 +5707,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, UK_SFO_DAILY_CAP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      classifyFailedCleanup, isRescueTask, listFailedCleanup, cleanupFailedTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
+      classifyFailedCleanup, isRescueTask, isRescuableError, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };
