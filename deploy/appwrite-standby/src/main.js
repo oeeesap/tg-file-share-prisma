@@ -83,7 +83,7 @@ ${stat('排队', byStatus.queued)}${stat('已完成', byStatus.done)}${stat('失
 <div class="card c-green"><h3>线路心跳</h3><table><tr><th>线路</th><th>模式</th><th>活跃</th><th>最后心跳</th></tr>
 ${d.workers.map(w => `<tr><td>${esc(w.worker_id)}</td><td>${esc(w.mode)}</td><td>${w.active ?? ''}</td><td>${esc(fmtTime(w.heartbeat_at))}</td></tr>`).join('') || '<tr><td colspan="4">暂无</td></tr>'}
 </table></div>
-<div class="card c-purple"><h3>进行中 / 失败任务</h3><table><tr><th>名称</th><th>状态</th><th>进度</th><th>线路</th></tr>
+<div class="card c-purple"><h3>进行中 / 失败任务</h3><table><tr><th>名称</th><th>状态</th><th>进度</th><th>线路</th><th>错误原因</th></tr>
 ${d.tasks.map(t => `<tr><td>${esc(t.name || t.kind)}</td><td><span class="pill st-${esc(t.status)}">${esc(t.status)}</span></td><td>${t.progress != null ? Math.round(Number(t.progress)) + '%' : ''}</td><td>${esc(t.assigned_worker || '')}</td></tr>`).join('') || '<tr><td colspan="4">暂无</td></tr>'}
 </table></div>
 <div class="card c-gold"><h3>最近分享</h3><table><tr><th>文件</th><th>大小</th><th>线路</th><th>时间</th></tr>
