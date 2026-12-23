@@ -12,7 +12,15 @@ const shell = (title, body) => `<!doctype html><html lang="zh-CN"><head><meta ch
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
 <style>body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:linear-gradient(160deg,#0a1f3d,#0d3b4c 60%,#0a5c4a);color:#eaf6ff;min-height:100vh}
 .wrap{max-width:860px;margin:0 auto;padding:28px 18px 60px}h1{font-size:26px;margin:8px 0 4px}.sub{opacity:.75;font-size:14px}
-.card{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);border-radius:16px;padding:18px;margin-top:18px;backdrop-filter:blur(8px)}
+.card{position:relative;background:linear-gradient(165deg,rgba(255,255,255,.13),rgba(255,255,255,.05));border:1px solid rgba(255,255,255,.18);border-radius:20px;padding:20px;margin-top:20px;backdrop-filter:blur(14px);box-shadow:0 18px 44px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.22);overflow:hidden}
+.card::before{content:"";position:absolute;inset:0 0 auto 0;height:4px;background:var(--accent,#7cc4ff)}
+.card h3{margin:2px 0 12px;font-size:17px;letter-spacing:.04em;display:flex;align-items:center;gap:9px}
+.card h3::before{content:"";width:11px;height:11px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+.c-blue{--accent:#4da3ff}.c-green{--accent:#2ee6a8}.c-purple{--accent:#b45cff}.c-gold{--accent:#ffb02e}
+.pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2)}
+.st-downloading,.st-uploading{color:#9fe8c0}.st-queued{color:#d3b3ff}.st-failed{color:#ffb3b3}.st-done{color:#ffe1a8}
+.num{background:linear-gradient(180deg,#fff,#bfe0ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+tr:hover td{background:rgba(255,255,255,.05)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px}.num{font-size:28px;font-weight:700}.lab{opacity:.75;font-size:13px}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:8px 6px;border-bottom:1px solid rgba(255,255,255,.12);text-align:left;word-break:break-all}
 input{padding:12px;border-radius:10px;border:1px solid rgba(255,255,255,.3);background:rgba(0,0,0,.25);color:#fff;width:min(320px,80%)}
@@ -67,18 +75,18 @@ module.exports = async ({ req, res, log, error }) => {
     const byStatus = Object.fromEntries(d.counts.map(r => [r.status, r.n]));
     const stat = (lab, n) => `<div><div class="num">${n ?? 0}</div><div class="lab">${lab}</div></div>`;
     const html = shell('备用面板', `
-<h1>备用面板 · 只读</h1><p class="sub">账本直读 · ${esc(fmtTime(Date.now()))}（北京时间）</p>
-<div class="card"><div class="grid">
+<div class="dots"><i style="background:#ff4d4d;color:#ff4d4d"></i><i style="background:#ff9f2e;color:#ff9f2e;animation-delay:.15s"></i><i style="background:#2ee66b;color:#2ee66b;animation-delay:.3s"></i><i style="background:#b45cff;color:#b45cff;animation-delay:.45s"></i></div><h1>备用面板 · 只读</h1><p class="sub">账本直读 · ${esc(fmtTime(Date.now()))}（北京时间）</p>
+<div class="card c-blue"><h3>总览</h3><div class="grid">
 ${stat('分享总数', d.total)}${stat('下载中', (byStatus.downloading || 0) + (byStatus.uploading || 0))}
 ${stat('排队', byStatus.queued)}${stat('已完成', byStatus.done)}${stat('失败', byStatus.failed)}
 </div></div>
-<div class="card"><h3>线路心跳</h3><table><tr><th>线路</th><th>模式</th><th>活跃</th><th>最后心跳</th></tr>
+<div class="card c-green"><h3>线路心跳</h3><table><tr><th>线路</th><th>模式</th><th>活跃</th><th>最后心跳</th></tr>
 ${d.workers.map(w => `<tr><td>${esc(w.worker_id)}</td><td>${esc(w.mode)}</td><td>${w.active ?? ''}</td><td>${esc(fmtTime(w.heartbeat_at))}</td></tr>`).join('') || '<tr><td colspan="4">暂无</td></tr>'}
 </table></div>
-<div class="card"><h3>进行中 / 失败任务</h3><table><tr><th>名称</th><th>状态</th><th>进度</th><th>线路</th></tr>
-${d.tasks.map(t => `<tr><td>${esc(t.name || t.kind)}</td><td>${esc(t.status)}</td><td>${t.progress != null ? Math.round(Number(t.progress)) + '%' : ''}</td><td>${esc(t.assigned_worker || '')}</td></tr>`).join('') || '<tr><td colspan="4">暂无</td></tr>'}
+<div class="card c-purple"><h3>进行中 / 失败任务</h3><table><tr><th>名称</th><th>状态</th><th>进度</th><th>线路</th></tr>
+${d.tasks.map(t => `<tr><td>${esc(t.name || t.kind)}</td><td><span class="pill st-${esc(t.status)}">${esc(t.status)}</span></td><td>${t.progress != null ? Math.round(Number(t.progress)) + '%' : ''}</td><td>${esc(t.assigned_worker || '')}</td></tr>`).join('') || '<tr><td colspan="4">暂无</td></tr>'}
 </table></div>
-<div class="card"><h3>最近分享</h3><table><tr><th>文件</th><th>大小</th><th>线路</th><th>时间</th></tr>
+<div class="card c-gold"><h3>最近分享</h3><table><tr><th>文件</th><th>大小</th><th>线路</th><th>时间</th></tr>
 ${d.shares.map(s => `<tr><td>${esc(s.fileName)}</td><td>${esc(fmtSize(s.sizeBytes))}</td><td>${esc(s.downloadWorker || '')}</td><td>${esc(fmtTime(s.createdAt))}</td></tr>`).join('')}
 </table></div>`);
     return res.send(html, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
