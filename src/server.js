@@ -3061,6 +3061,20 @@ app.post('/api/poster-store', async (req, res) => {
   try {
     if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
     if (!BOT_TOKEN || !STORAGE_CHAT_ID) return res.status(503).json({ error: '源站机器人/频道未配置' });
+    if (req.body?.dataBase64) {
+      // 自定义海报（影视站用户上传）：只收图片字节，存主+备份频道，账本记映射
+      const buf = Buffer.from(String(req.body.dataBase64), 'base64');
+      if (!buf.length || buf.length > 4 * 1024 * 1024) return res.status(400).json({ error: '图片大小不对（最大4MB）' });
+      const isJpg = buf[0] === 0xff && buf[1] === 0xd8;
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50;
+      const isWebp = buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP';
+      if (!isJpg && !isPng && !isWebp) return res.status(400).json({ error: '只收 JPG/PNG/WebP 图片' });
+      const ext = isPng ? 'png' : isWebp ? 'webp' : 'jpg';
+      const mime = isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg';
+      const name = 'poster-custom-' + crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16) + '.' + ext;
+      const rec = await sendChunkToTelegram(buf, name, mime);
+      return res.json({ ok: true, ...rec });
+    }
     const u = new URL(String(req.body?.url || ''));
     if (u.protocol !== 'https:' || u.hostname !== 'image.tmdb.org' || !/^\/t\/p\/(w342|w500|w780|w1280)\//.test(u.pathname))
       return res.status(400).json({ error: '只收 TMDB 海报/背景图地址' });

@@ -514,7 +514,16 @@ ${eps ? `<h2>选集</h2><div class="eps">${eps}</div>` : ''}
 <input name="title" placeholder="正确片名" value="${esc(w.title)}" size="26">
 <button type="submit">改片名并重新匹配</button></form>
 <small>改完会自动重新去 TMDB 采集海报简介；匹配不到就回退抽帧封面，不会乱配。</small>
-<p id="fixOut"></p></div>
+<p id="fixOut"></p>
+<div style="margin-top:16px;border-top:1px dashed rgba(140,190,255,.25);padding-top:14px">
+<b>没有海报？自己上传一张</b>
+<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+<input type="file" id="posterFile" accept="image/jpeg,image/png,image/webp" style="color:#cfe6ff;font-size:13px">
+<button type="button" id="posterUp">上传自定义海报</button>
+<button type="button" id="posterRm" style="background:rgba(255,255,255,.08)">恢复默认海报</button>
+</div>
+<small>JPG/PNG/WebP，最大 4MB。上传后存电报频道备份，换机也不丢；竖版图效果最好。</small>
+<p id="posterOut"></p></div></div>
 </main>
 <script>
 fixForm.onsubmit=async e=>{e.preventDefault();fixOut.textContent='提交中…';
@@ -523,6 +532,24 @@ body:JSON.stringify({codes:${JSON.stringify(w.codes)},title:fixForm.title.value.
 const j=await r.json().catch(()=>({}));
 fixOut.textContent=j.ok?'已提交，重新识别中，稍后刷新':'失败：'+(j.error||r.status);
 if(j.ok)setTimeout(()=>location.reload(),2500);};
+posterUp.onclick=async()=>{
+const f=posterFile.files[0];
+if(!f){posterOut.textContent='先选一张图片';return;}
+if(f.size>4*1024*1024){posterOut.textContent='图片太大了，最大 4MB';return;}
+posterOut.textContent='上传中…';
+const dataUrl=await new Promise(r=>{const fr=new FileReader();fr.onload=()=>r(fr.result);fr.readAsDataURL(f);});
+const r=await fetch('/custom-poster',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({codes:${JSON.stringify(w.codes)},dataBase64:dataUrl})});
+const j=await r.json().catch(()=>({}));
+posterOut.textContent=j.ok?'海报已保存，刷新中…':'失败：'+(j.error||r.status);
+if(j.ok)setTimeout(()=>location.reload(),1200);};
+posterRm.onclick=async()=>{
+posterOut.textContent='恢复中…';
+const r=await fetch('/custom-poster',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({codes:${JSON.stringify(w.codes)},remove:true})});
+const j=await r.json().catch(()=>({}));
+posterOut.textContent=j.ok?'已恢复默认，刷新中…':'失败：'+(j.error||r.status);
+if(j.ok)setTimeout(()=>location.reload(),1200);};
 </script></body></html>`;
 }
 

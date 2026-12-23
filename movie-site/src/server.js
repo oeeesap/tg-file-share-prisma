@@ -1443,6 +1443,13 @@ function send(req, res, status, type, body, extra) {
   res.writeHead(status, headers); res.end(buf);
 }
 const vendorCache = {}; // vendor 文件启动后常驻内存，不再每请求读盘
+function readBodyBig(req, max = 8 * 1024 * 1024) {
+  return new Promise(resolve => {
+    const chunks = []; let n = 0;
+    req.on('data', c => { n += c.length; if (n > max) { req.destroy(); return; } chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8'))); req.on('error', () => resolve(''));
+  });
+}
 function readBody(req) {
   return new Promise(resolve => {
     let s = ''; req.on('data', c => { s += c; if (s.length > 65536) req.destroy(); });
@@ -1667,6 +1674,28 @@ const server = http.createServer(async (req, res) => {
       if (!row || mediaKind(row.fileName, row.mimeType) !== 'video') return send(req, res, 404, 'text/plain', 'not found');
       const entry = autoState.entries[row.shortCode];
       const meta = entry && entry.meta;
+      // 自定义海报优先（用户上传，存电报频道+账本映射，本地热缓存）
+      if (!posterShards.has('custom:' + row.shortCode)) await ensurePosterShardTable().catch(() => {});
+      if (posterShards.has('custom:' + row.shortCode)) {
+        const cf = path.join(POSTER_DIR, 'custom-' + row.shortCode + '.img');
+        let buf = null;
+        if (fs.existsSync(cf)) buf = fs.readFileSync(cf);
+        else {
+          const rec = posterShards.get('custom:' + row.shortCode);
+          const qs = new URLSearchParams({ fileId: rec.fileId, chatId: rec.chatId || '',
+            messageId: rec.messageId ? String(rec.messageId) : '',
+            backup: rec.backup ? JSON.stringify(rec.backup) : '' });
+          const rr = await fetch(SOURCE_BASE + '/api/poster-file?' + qs,
+            { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(30000) }).catch(() => null);
+          if (rr && rr.ok) { buf = Buffer.from(await rr.arrayBuffer());
+            try { fs.mkdirSync(POSTER_DIR, { recursive: true }); fs.writeFileSync(cf, buf); } catch {} }
+        }
+        if (buf && buf.length > 100) {
+          const ct = buf[0] === 0x89 ? 'image/png' : (buf.slice(0, 4).toString() === 'RIFF' ? 'image/webp' : 'image/jpeg');
+          res.writeHead(200, { 'Content-Type': ct, 'Cache-Control': 'private, max-age=300' });
+          return res.end(buf);
+        }
+      }
       const tmdbPath = meta && (posterM[1] === 'backdrop' ? meta.backdropPath : meta.posterPath);
       if (tmdbPath) {
         const size = posterM[1] === 'backdrop' ? 'w1280' : (url.searchParams.get('s') === 'card' ? 'w500' : 'w780'); // 卡片 w500 够清晰又轻，详情/播放 w780 高清
@@ -1700,6 +1729,45 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, 'text/html; charset=utf-8',
         movieSite.renderDetailPage({ work, logo: LOGO, sourceBase: SOURCE_BASE }),
         { 'Cache-Control': 'private, no-cache' });
+    }
+    if (p === '/custom-poster' && req.method === 'POST') {
+      // 自定义海报：用户上传图片 → 经源站存电报双频道，账本 MoviePosterShard 记 custom:<code> 映射
+      const j = JSON.parse(await readBodyBig(req) || '{}');
+      const codes = Array.isArray(j.codes) ? j.codes.filter(c => /^[A-Za-z0-9_-]+$/.test(c)).slice(0, 100) : [];
+      if (!codes.length) return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '缺片子' }));
+      if (j.remove) {
+        for (const c of codes) {
+          posterShards.delete('custom:' + c);
+          try { fs.unlinkSync(path.join(POSTER_DIR, 'custom-' + c + '.img')); } catch {}
+          if (getPool()) await getPool().query('DELETE FROM "MoviePosterShard" WHERE "key"=$1', ['custom:' + c]).catch(() => {});
+        }
+        return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, removed: true }));
+      }
+      const dataBase64 = String(j.dataBase64 || '').replace(/^data:image\/[a-z]+;base64,/, '');
+      if (!dataBase64 || dataBase64.length > 6 * 1024 * 1024)
+        return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '图片太大或为空（最大4MB）' }));
+      if (!SOURCE_BASE || !cfg('REFRESH_KEY'))
+        return send(req, res, 503, 'application/json', JSON.stringify({ ok: false, error: '源站未配置' }));
+      const r = await fetch(SOURCE_BASE + '/api/poster-store', { method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-refresh-key': cfg('REFRESH_KEY') },
+        body: JSON.stringify({ dataBase64 }), signal: AbortSignal.timeout(60000) });
+      const out = await r.json().catch(() => null);
+      if (!r.ok || !out?.ok || !out.fileId)
+        return send(req, res, 502, 'application/json', JSON.stringify({ ok: false, error: (out && out.error) || ('源站 HTTP ' + r.status) }));
+      const rec = { fileId: out.fileId, chatId: out.chatId || null, messageId: out.messageId || null,
+        backup: out.backup || null, size: out.size || 0 };
+      await ensurePosterShardTable();
+      for (const c of codes) {
+        posterShards.set('custom:' + c, rec);
+        if (getPool()) await getPool().query(`INSERT INTO "MoviePosterShard" ("key","fileId","chatId","messageId","backup","sizeBytes")
+          VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT ("key") DO UPDATE SET
+          "fileId"=EXCLUDED."fileId","chatId"=EXCLUDED."chatId","messageId"=EXCLUDED."messageId",
+          "backup"=EXCLUDED."backup","sizeBytes"=EXCLUDED."sizeBytes","updatedAt"=now()`,
+          ['custom:' + c, rec.fileId, rec.chatId, rec.messageId, rec.backup ? JSON.stringify(rec.backup) : null, rec.size]).catch(() => {});
+        try { fs.mkdirSync(POSTER_DIR, { recursive: true });
+          fs.writeFileSync(path.join(POSTER_DIR, 'custom-' + c + '.img'), Buffer.from(dataBase64, 'base64')); } catch {}
+      }
+      return send(req, res, 200, 'application/json', JSON.stringify({ ok: true }));
     }
     if (p === '/fix' && req.method === 'POST') {
       const j = JSON.parse(await readBody(req) || '{}');
