@@ -29,6 +29,23 @@ function encodeRows(rows) {
   return (rows || []).map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, encodeValue(v)])));
 }
 
+// v2（2026-12-23 管理密码哈希化）：自动备份时服务器只有哈希没有明文。
+// 头里带哈希的盐；密钥 = sha256('tgfs-backup-v2' + scrypt(管理密码,盐))。
+// 恢复时输管理密码派生同一材料即可解；服务器自动恢复/影子导入传已存哈希也能解。
+// v1 旧备份（scrypt(明文密码,随机盐)）解密路径不变，恢复时填管理密码照常解。
+function backupKeyV2(hashBytes) {
+  return crypto.createHash('sha256').update('tgfs-backup-v2\0').update(hashBytes).digest();
+}
+function encryptBackupWithHash(plainBuf, storedHash) {
+  const m = /^scrypt:([0-9a-f]{32}):([0-9a-f]{64})$/.exec(String(storedHash || ''));
+  if (!m) throw new Error('还没设管理密码，备份没法加密：先在 /setup 设管理密码');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', backupKeyV2(Buffer.from(m[2], 'hex')), iv);
+  const body = Buffer.concat([cipher.update(zlib.gzipSync(plainBuf)), cipher.final()]);
+  const header = Buffer.from(JSON.stringify({ magic: MAGIC, v: 2, kdf: 'scrypt-hash', salt: m[1],
+    iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') }) + '\n');
+  return Buffer.concat([header, body]);
+}
 function encryptBackup(plainBuf, password) {
   if (!password) throw new Error('还没设管理密码，备份没法加密：先在 /setup 设管理密码');
   const salt = crypto.randomBytes(16), iv = crypto.randomBytes(12);
@@ -43,7 +60,18 @@ function decryptBackup(buf, password) {
   if (nl < 0) throw new Error('不是账本备份文件');
   let h; try { h = JSON.parse(buf.subarray(0, nl).toString()); } catch { throw new Error('不是账本备份文件'); }
   if (h.magic !== MAGIC) throw new Error('不是账本备份文件');
-  const key = crypto.scryptSync(String(password || ''), Buffer.from(h.salt, 'base64'), 32);
+  let key;
+  if (h.v === 2) {
+    // password 可为管理密码明文（恢复时用户填）或已存哈希串（自动恢复/影子导入）
+    const m = /^scrypt:([0-9a-f]{32}):([0-9a-f]{64})$/.exec(String(password || ''));
+    const hashBytes = m ? Buffer.from(m[2], 'hex')
+      : crypto.scryptSync(String(password || ''), String(h.salt || ''), 32);
+    key = backupKeyV2(hashBytes);
+  } else {
+    if (/^scrypt:[0-9a-f]{32}:[0-9a-f]{64}$/.test(String(password || '')))
+      throw new Error('这是旧格式备份，要在恢复时填管理密码才能解（哈希解不开旧备份）');
+    key = crypto.scryptSync(String(password || ''), Buffer.from(h.salt, 'base64'), 32);
+  }
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(h.iv, 'base64'));
   decipher.setAuthTag(Buffer.from(h.tag, 'base64'));
   let gz;
@@ -204,4 +232,4 @@ async function sendWithRetry(sendFn, opts = {}) {
   return last;
 }
 
-module.exports = { parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };
+module.exports = { encryptBackupWithHash, parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };

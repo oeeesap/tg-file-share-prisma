@@ -125,7 +125,26 @@ function persistChatCfg() {
 }
 let BASE_URL = (process.env.BASE_URL || cfg.baseUrl || '').replace(/\/$/, '');
 let WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || cfg.webhookSecret || '';
-let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || cfg.adminPassword || '';
+// 第一层管理密码只存 scrypt 哈希（2026-12-23 用户批准）：旧明文启动时自动转哈希清明文；
+// 哈希串作派生材料供 HMAC/备份/连接串加密，登录校验走 scrypt 比对。
+const adminMigration = panelLock.migrateAdminPassword(cfg, process.env.ADMIN_PASSWORD || '');
+let ADMIN_PASSWORD_HASH = adminMigration.hash;
+const adminSet = () => panelLock.isAdminHash(ADMIN_PASSWORD_HASH);
+const ADMIN_KEY = () => ADMIN_PASSWORD_HASH; // 派生材料（不是密码本身）
+let adminMigratedPendingBackup = adminMigration.migrated;
+// 换钥：旧明文/旧哈希加密的影子连接串、旧生产串，迁移/改密码/采纳账本哈希时重加密
+function rekeyAdminMaterial(oldMaterial, newHash) {
+  if (!oldMaterial || !newHash || oldMaterial === newHash) return;
+  const re = enc => { try { return encryptLedgerUrl(decryptLedgerUrl(enc, oldMaterial), newHash); } catch { return enc; } };
+  if (cfg.prevDatabaseUrlEnc) cfg.prevDatabaseUrlEnc = re(cfg.prevDatabaseUrlEnc);
+  if (cfg.shadowDatabaseUrlEnc) cfg.shadowDatabaseUrlEnc = re(cfg.shadowDatabaseUrlEnc);
+  if (Array.isArray(cfg.shadowSlots)) for (const x of cfg.shadowSlots) if (x.enc) x.enc = re(x.enc);
+}
+if (adminMigration.migrated) {
+  if (adminMigration.oldPlain) rekeyAdminMaterial(adminMigration.oldPlain, ADMIN_PASSWORD_HASH);
+  try { saveCfg(); } catch {}
+  console.log('管理密码已迁移为哈希存储，明文已清除');
+}
 // 面板第二层密码哈希（用户在 /setup 自己设置，只存 scrypt 哈希不存明文；空=未启用第二层）
 let PANEL_PASSWORD_HASH = panelLock.isPanelHash(cfg.panelPasswordHash) ? cfg.panelPasswordHash : '';
 let BOT_USERNAME = cfg.botUsername || '';
@@ -362,7 +381,7 @@ function getLineProxy() {
   if (sel && sel.builtin) hosts = [...hosts.filter(h => h.id === sel.id), ...hosts.filter(h => h.id !== sel.id)];
   return hosts.length ? { secret: LINE_PROXY_SECRET, hosts } : null;
 }
-const dlFetchSig = (url, exp) => crypto.createHmac('sha256', ADMIN_PASSWORD || 'tgfs-dl')
+const dlFetchSig = (url, exp) => crypto.createHmac('sha256', ADMIN_KEY() || 'tgfs-dl')
   .update('dl-fetch:' + exp + ':' + url).digest('hex');
 // 自带线路 dl-fetch 签名：用线路密钥签，线路实例（只有 LINE_PROXY_SECRET、
 // 没有管理密码）也能验签并自己取源；公式与 src/line-proxy.js 保持一致。
@@ -1088,7 +1107,7 @@ const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null
 // Aiven 影子账本（不切生产）：/setup 填连接串加密存卷，导入快照+只读回放，health 看状态
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
-  getAdminPassword: () => ADMIN_PASSWORD, cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
+  getAdminKeyMaterial: () => ADMIN_KEY(), cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
   getTrafficSnapshot: () => traffic.snapshot() });
 async function sendBackupToChannel(buf, name, caption, onlyKeys) {
   // 主频道+备份频道各发一份，防任一频道被冻结。逐目标顺序错峰发送（间隔3秒，
@@ -1155,7 +1174,7 @@ async function resendPendingBackup() {
 async function runLedgerBackup(reason = 'manual') {
   if (backupState.running) return { ok: false, error: '账本备份正在跑，等它跑完' };
   if (!prisma) return { ok: false, error: 'Prisma 还没连上，没法备份账本' };
-  if (!ADMIN_PASSWORD) return { ok: false, error: '还没设管理密码，备份没法加密' };
+  if (!adminSet()) return { ok: false, error: '还没设管理密码，备份没法加密' };
   backupState.running = true;
   try {
     const data = await ledgerBackup.exportLedger(prisma, { config: {
@@ -1163,13 +1182,13 @@ async function runLedgerBackup(reason = 'manual') {
       storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
       backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
       addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
-      webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
+      webhookSecret: WEBHOOK_SECRET, adminPasswordHash: ADMIN_PASSWORD_HASH, botUsername: BOT_USERNAME || '',
       botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '',
       customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
       deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] },
       traffic: traffic.snapshot() });
     const name = ledgerBackup.backupFileName();
-    const buf = ledgerBackup.encryptBackup(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD);
+    const buf = ledgerBackup.encryptBackupWithHash(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD_HASH);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
     fs.writeFileSync(path.join(BACKUP_DIR, name), buf, { mode: 0o600 });
     for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 14))
@@ -1312,18 +1331,18 @@ const uploadChunk = multer({ storage: multer.memoryStorage(), limits: { fileSize
 const AUTH_COOKIE = 'tgfs_auth';
 const AUTH_TTL_MS = 30 * 24 * 3600 * 1000;
 function authToken(exp) {
-  const sig = crypto.createHmac('sha256', ADMIN_PASSWORD).update('tgfs:' + exp).digest('hex');
+  const sig = crypto.createHmac('sha256', ADMIN_KEY()).update('tgfs:' + exp).digest('hex');
   return exp + '.' + sig;
 }
 function isAuthed(req) {
-  if (!ADMIN_PASSWORD) return false;
-  if (req.headers['x-admin-password'] === ADMIN_PASSWORD) return true; // API 客户端
+  if (!adminSet()) return false;
+  if (req.headers['x-admin-password'] && passwordOk(req.headers['x-admin-password'])) return true; // API 客户端
   const raw = String(req.headers.cookie || '').split(';').map(s => s.trim())
     .find(s => s.startsWith(AUTH_COOKIE + '='));
   if (!raw) return false;
   const [exp, sig] = decodeURIComponent(raw.slice(AUTH_COOKIE.length + 1)).split('.');
   if (!exp || !sig || Number(exp) < Date.now()) return false;
-  const expect = crypto.createHmac('sha256', ADMIN_PASSWORD).update('tgfs:' + exp).digest('hex');
+  const expect = crypto.createHmac('sha256', ADMIN_KEY()).update('tgfs:' + exp).digest('hex');
   const a = Buffer.from(sig), b = Buffer.from(expect);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
@@ -1338,18 +1357,18 @@ const safeNext = n => (typeof n === 'string' && n.startsWith('/') && !n.startsWi
 // 第二层锁：设了面板密码后，光登录不够，还要解锁才能看首页/电视台/下载等面板功能；
 // 分享链接 /s /d /p 不走这里、不受影响。x-admin-password 头是管理凭据本身，直接放行。
 const panelSet = () => panelLock.isPanelHash(PANEL_PASSWORD_HASH);
-const isUnlockedReq = req => req.headers['x-admin-password'] === ADMIN_PASSWORD && !!ADMIN_PASSWORD
-  || panelLock.isUnlocked(req.headers.cookie, PANEL_PASSWORD_HASH, ADMIN_PASSWORD);
+const isUnlockedReq = req => (!!req.headers['x-admin-password'] && passwordOk(req.headers['x-admin-password']))
+  || panelLock.isUnlocked(req.headers.cookie, PANEL_PASSWORD_HASH, ADMIN_KEY());
 function setUnlockCookie(req, res) {
   if (!panelSet()) return;
   const exp = Date.now() + panelLock.UNLOCK_TTL_MS;
   const secure = req.headers['x-forwarded-proto'] === 'https' ||
     (req.headers.host && !req.headers.host.includes('localhost'));
   res.append('Set-Cookie',
-    `${panelLock.UNLOCK_COOKIE}=${encodeURIComponent(panelLock.unlockToken(PANEL_PASSWORD_HASH, ADMIN_PASSWORD, exp))}; Path=/; Max-Age=${panelLock.UNLOCK_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
+    `${panelLock.UNLOCK_COOKIE}=${encodeURIComponent(panelLock.unlockToken(PANEL_PASSWORD_HASH, ADMIN_KEY(), exp))}; Path=/; Max-Age=${panelLock.UNLOCK_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
 }
 function requireAuthPage(req, res, next) {
-  if (!ADMIN_PASSWORD) return res.redirect('/setup'); // 还没设管理密码，先去配置页设
+  if (!adminSet()) return res.redirect('/setup'); // 还没设管理密码，先去配置页设
   const d = panelLock.decideAccess({ authed: isAuthed(req), panelSet: panelSet(), unlocked: isUnlockedReq(req) });
   if (d === 'ok') return next();
   const back = encodeURIComponent(req.originalUrl || '/');
@@ -1363,10 +1382,7 @@ function requireAuthApi(req, res, next) {
 }
 const loginFails = new Map(); // ip -> {n, until} 简单防爆破
 function passwordOk(input) {
-  if (!ADMIN_PASSWORD || !input) return false;
-  const a = crypto.createHash('sha256').update(String(input)).digest();
-  const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
-  return crypto.timingSafeEqual(a, b);
+  return !!input && panelLock.verifyAdminPassword(String(input), ADMIN_PASSWORD_HASH);
 }
 
 const LOGO = require('./logo');
@@ -1541,7 +1557,7 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 // ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
 const { cinemaBarHtml, cinemaScript } = require('./cinema');
 const tv = require('./tv')({ getPrisma: () => prisma, esc, page, requireAuthPage, requireAuthApi,
-  playLinesWithIp, flagImg, getProxySecret: () => ADMIN_PASSWORD + '|' + PANEL_PASSWORD_HASH,
+  playLinesWithIp, flagImg, getProxySecret: () => ADMIN_KEY() + '|' + PANEL_PASSWORD_HASH,
   sharedKeyOk: req => movieKeyOk(req) });
 tv.mount(app);
 
@@ -1635,7 +1651,7 @@ app.get('/cinema/poster/:code', requireAuthPage, async (req, res) => {
 });
 
 app.get('/login', (req, res) => {
-  if (!ADMIN_PASSWORD) return res.redirect('/setup');
+  if (!adminSet()) return res.redirect('/setup');
   if (isAuthed(req)) return res.redirect(panelSet() && !isUnlockedReq(req)
     ? '/unlock?next=' + encodeURIComponent(safeNext(req.query.next)) : safeNext(req.query.next));
   res.send(page('登录', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div></div><div class="card">
@@ -1650,7 +1666,7 @@ app.get('/login', (req, res) => {
     if(j.ok)location.href=j.next||'/panel';else out.textContent='❌ '+(j.error||'登录失败');};</script>`));
 });
 app.post('/login', (req, res) => {
-  if (!ADMIN_PASSWORD) return res.status(400).json({ error: '还没设管理密码，先打开 /setup 设置' });
+  if (!adminSet()) return res.status(400).json({ error: '还没设管理密码，先打开 /setup 设置' });
   const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'unknown';
   const rec = loginFails.get(ip);
   if (rec && rec.until > Date.now())
@@ -1669,7 +1685,7 @@ app.post('/login', (req, res) => {
 });
 const unlockFails = new Map(); // ip -> {n, until} 第二层防爆破（与登录分开计数）
 app.get('/unlock', (req, res) => {
-  if (!ADMIN_PASSWORD) return res.redirect('/setup');
+  if (!adminSet()) return res.redirect('/setup');
   if (!isAuthed(req)) return res.redirect('/login?next=' + encodeURIComponent(safeNext(req.query.next)));
   if (!panelSet() || isUnlockedReq(req)) return res.redirect(safeNext(req.query.next));
   res.send(page('面板锁定', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心</span></div></div><div class="card">
@@ -3313,8 +3329,10 @@ app.get('/setup', async (req, res) => {
     ${st(!!prisma, 'Prisma 数据库')}${st(!!BOT_TOKEN, '电报机器人')}${st(!!BOT_TOKEN_2, '第二入口机器人' + (BOT2_USERNAME ? ' @' + esc(BOT2_USERNAME) : '') + '（只发地址下载）')}${st(!!STORAGE_CHAT_ID, '分片存档：' + storageLabel())}${st(dualChannel(), '双频道备份：' + backupLabel())}${st(addressChannel(), '地址频道（只收地址）：' + addressLabel())}${st(panelSet(), '面板第二层锁：' + (panelSet() ? '已启用（登录后还要输第二层密码）' : '未启用（在下面设置）'))}${st(!!prisma, '生产账本：' + dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') + (dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '（Aiven 已是生产账本，影子同步已停）' : '（Aiven 只是影子，未切生产）'))}${st(shadowLedger.health().configured, 'Aiven 影子账本：' + shadowLedger.health().state + (shadowLedger.health().verifyOk ? '，校验通过' : ''))}${st(!!backupState.lastOkAt, '账本备份：' + (backupState.lastOkAt ? '上次 ' + backupState.lastOkAt.slice(0, 16).replace('T', ' ') + ' UTC' : '还没备过（开机后自动备）'))}
     ${prismaError ? `<p><small>❌ Prisma 没连上：${esc(prismaError)}</small></p>` : ''}
     <form id="f">
-      <label><small>${ADMIN_PASSWORD ? '管理密码（验证身份）' : '设置管理密码（至少4位，记住它）'}</small></label>
+      <label><small>${adminSet() ? '管理密码（验证身份，只存哈希不存明文）' : '设置管理密码（至少4位，记住它）'}</small></label>
       <input type="password" name="adminPassword" required autocomplete="current-password">
+      <label><small>🔑 改管理密码（可选，至少4位；填了就换新密码，旧登录自动失效要重新登录，旧备份仍用旧密码解。留空=不改）</small></label>
+      <input type="password" name="newAdminPassword" placeholder="留空不改" autocomplete="new-password">
       <label><small>${dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || '') === 'aiven' ? '生产账本连接串（当前 Aiven，留空=不改；切回 Supabase 用下面 Aiven 卡的回滚按钮，别手填长串）' : (WORKER_MODE ? '生产账本连接串（当前未接账本，留空=不改；下载线/测试线直接填主控生产 Aiven 串，管理密码一起填保存）' : '生产账本连接串（当前 Supabase，留空=不改；⚠️ Aiven 是影子账本，不要填这里，填下面影子卡）')}</small></label>
       <input type="password" name="databaseUrl" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
       <label><small>机器人 BOT_TOKEN（@BotFather 给的，留空=不改）</small></label>
@@ -3466,15 +3484,26 @@ app.post('/setup', async (req, res) => {
     // 面板第二层先校验再动任何配置，避免首次设置时管理密码写一半、面板密码被拒
     const panelActEarly = panelLock.panelPasswordAction(b.panelPassword);
     if (panelActEarly.action === 'set') {
-      const problem = panelLock.panelPasswordProblem(panelActEarly.password, ADMIN_PASSWORD || b.adminPassword);
+      const problem = panelLock.panelPasswordProblem(panelActEarly.password, adminSet() ? ADMIN_PASSWORD_HASH : b.adminPassword);
       if (problem) return res.status(400).json({ error: problem });
     }
-    if (ADMIN_PASSWORD) {
-      if (b.adminPassword !== ADMIN_PASSWORD) return res.status(401).json({ error: '管理密码不对' });
+    if (adminSet()) {
+      if (!passwordOk(b.adminPassword)) return res.status(401).json({ error: '管理密码不对' });
     } else {
       if (!b.adminPassword || String(b.adminPassword).length < 4)
         return res.status(400).json({ error: '先设置一个至少4位的管理密码' });
-      cfg.adminPassword = String(b.adminPassword); ADMIN_PASSWORD = cfg.adminPassword;
+      ADMIN_PASSWORD_HASH = panelLock.hashAdminPassword(String(b.adminPassword));
+      cfg.adminPasswordHash = ADMIN_PASSWORD_HASH; delete cfg.adminPassword;
+    }
+    let adminPwMsg = '';
+    if (b.newAdminPassword) {
+      if (String(b.newAdminPassword).length < 4)
+        return res.status(400).json({ error: '新管理密码至少4位' });
+      const oldKey = ADMIN_KEY();
+      ADMIN_PASSWORD_HASH = panelLock.hashAdminPassword(String(b.newAdminPassword));
+      cfg.adminPasswordHash = ADMIN_PASSWORD_HASH; delete cfg.adminPassword;
+      rekeyAdminMaterial(oldKey, ADMIN_PASSWORD_HASH); // 影子/旧生产串换新钥，不解不开
+      adminPwMsg = '管理密码已更换，旧登录已失效，重启后用新密码重新登录；旧备份仍用旧密码解、新备份用新密码解。';
     }
     if (b.databaseUrl) {
       const u = normalizeDatabaseUrl(b.databaseUrl);
@@ -3600,7 +3629,7 @@ app.post('/setup', async (req, res) => {
     let panelMsg = '';
     const panelAct = panelLock.panelPasswordAction(b.panelPassword);
     if (panelAct.action === 'set') {
-      const problem = panelLock.panelPasswordProblem(panelAct.password, ADMIN_PASSWORD);
+      const problem = panelLock.panelPasswordProblem(panelAct.password, ADMIN_PASSWORD_HASH);
       if (problem) return res.status(400).json({ error: problem });
       PANEL_PASSWORD_HASH = panelLock.hashPanelPassword(panelAct.password);
       cfg.panelPasswordHash = PANEL_PASSWORD_HASH;
@@ -3637,7 +3666,7 @@ app.post('/setup', async (req, res) => {
       const j2 = await bindWebhook2(webhookTargetHost());
       hookMsg += j2?.ok ? '第二机器人 webhook 已绑定。' : '第二机器人 webhook 绑定失败：' + (j2?.description || '');
     }
-    hookMsg += bot2Msg + panelMsg + linkMsg;
+    hookMsg += bot2Msg + panelMsg + linkMsg + adminPwMsg;
     setAuthCookie(req, res); setUnlockCookie(req, res); // 刚设第二层别把自己锁在外面，本机直接解锁
     res.json({ ok: true, msg: `已保存，正在重启生效（约半分钟）。${storageMsg}${hookMsg}重启后刷新首页，配置状态应全绿。` });
     scheduleSetupRestart();
@@ -3682,7 +3711,7 @@ async function promoteShadowToProduction(slotId) {
     throw new Error('影子计数与生产不一致，已拒绝切换：'
       + diff.map(d => d.table + ' 影子' + d.shadow + '/生产' + d.production).join('，')
       + '。先点账本备份「立即备份一份」，再「导入/同步快照并校验」，然后立刻切。');
-  if (curUrl) cfg.prevDatabaseUrlEnc = encryptLedgerUrl(curUrl, ADMIN_PASSWORD);
+  if (curUrl) cfg.prevDatabaseUrlEnc = encryptLedgerUrl(curUrl, ADMIN_KEY());
   cfg.databaseUrl = aivenProductionUrl(shadowUrl);
   cfg.allowAivenProduction = true;
   cfg.ledgerPromotedAt = new Date().toISOString();
@@ -3692,7 +3721,7 @@ async function promoteShadowToProduction(slotId) {
 async function rollbackToPrevProduction() {
   if (!cfg.prevDatabaseUrlEnc) throw new Error('没有保留的旧生产连接串，不能一键切回');
   let prev = '';
-  try { prev = decryptLedgerUrl(cfg.prevDatabaseUrlEnc, ADMIN_PASSWORD); }
+  try { prev = decryptLedgerUrl(cfg.prevDatabaseUrlEnc, ADMIN_KEY()); }
   catch { throw new Error('旧生产连接串解不开（管理密码可能变过），不能一键切回'); }
   if (!prev) throw new Error('保留的旧串为空，已拒绝切回');
   cfg.databaseUrl = normalizeDatabaseUrl(prev);
@@ -3752,8 +3781,9 @@ app.post('/api/backup-download', async (req, res) => {
 const uploadBackup = multer({ storage: multer.memoryStorage(), limits: { fileSize: 64 * 1024 * 1024 } });
 // 恢复共用：上传文件 / 服务器本地备份都走这里。只补缺失、不覆盖；
 // 流量按日合并补回（旧主控备份灌新主控累加、重复恢复不重复计，见 traffic.mergeSnapshot）。
-async function restoreLedgerFromBuffer(buf, sourceName) {
-  const plain = ledgerBackup.decryptBackup(buf, ADMIN_PASSWORD);
+async function restoreLedgerFromBuffer(buf, sourceName, passwordInput) {
+  // 新备份 v2 用哈希材料或管理密码都能解；旧备份 v1 必须填管理密码（明文已不存）
+  const plain = ledgerBackup.decryptBackup(buf, passwordInput || ADMIN_KEY());
   const data = JSON.parse(plain.toString());
   await ensureTables(); // 新库先建表再灌记录
   const result = await ledgerBackup.importLedger(prisma, data);
@@ -3768,7 +3798,11 @@ async function restoreLedgerFromBuffer(buf, sourceName) {
   let cfgMsg = '';
   if (data.config && !BOT_TOKEN) {
     const saved = { ...data.config }; delete saved.publicHost; delete saved.baseUrl; delete saved.linkHost;
+    if (saved.adminPassword && !saved.adminPasswordHash)
+      saved.adminPasswordHash = panelLock.hashAdminPassword(String(saved.adminPassword)); // 旧备份明文当场转哈希
+    delete saved.adminPassword;
     Object.assign(cfg, saved);
+    if (panelLock.isAdminHash(cfg.adminPasswordHash)) ADMIN_PASSWORD_HASH = cfg.adminPasswordHash;
     BOT_TOKEN = saved.botToken || BOT_TOKEN;
     BOT_USERNAME = saved.botUsername || BOT_USERNAME;
     if (saved.botToken2 && saved.botToken2 !== BOT_TOKEN) BOT_TOKEN_2 = saved.botToken2;
@@ -3786,7 +3820,7 @@ app.post('/api/backup-restore', uploadBackup.single('file'), async (req, res) =>
     if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再恢复）' });
     if (!prisma) return res.status(400).json({ error: 'Prisma 还没连上：先把新库直连串填到上面保存建表，再来恢复' });
     if (!req.file) return res.status(400).json({ error: '先选择备份文件，或点「从服务器本地备份恢复」不用上传' });
-    res.json(await restoreLedgerFromBuffer(req.file.buffer, '上传文件'));
+    res.json(await restoreLedgerFromBuffer(req.file.buffer, '上传文件', req.body?.adminPassword));
   } catch (e) { console.error('backup-restore error:', e); res.status(400).json({ error: String((e && e.message) || e || '恢复失败，未知错误') }); }
 });
 // 从服务器本地备份恢复：备份本就存持久卷，不用下载再上传（IDX 接管点不到本地文件时用这个）。
@@ -3800,7 +3834,7 @@ app.post('/api/backup-restore-local', async (req, res) => {
     const want = path.basename(String(req.body?.file || ''));
     const name = want ? files.find(f => f === want) : files[0];
     if (!name) return res.status(404).json({ error: '本地没有这份备份：' + want });
-    res.json(await restoreLedgerFromBuffer(fs.readFileSync(path.join(BACKUP_DIR, name)), '本地备份 ' + name));
+    res.json(await restoreLedgerFromBuffer(fs.readFileSync(path.join(BACKUP_DIR, name)), '本地备份 ' + name, req.body?.adminPassword));
   } catch (e) { console.error('backup-restore-local error:', e); res.status(400).json({ error: String((e && e.message) || e || '恢复失败，未知错误') }); }
 });
 
@@ -4199,7 +4233,7 @@ async function backupConfigToDb() {
   const current = { botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
     backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
     addressChatId: ADDRESS_CHAT_ID, addressChatTitle: ADDRESS_CHAT_TITLE, addressChatType: ADDRESS_CHAT_TYPE,
-    webhookSecret: WEBHOOK_SECRET, adminPassword: ADMIN_PASSWORD, botUsername: BOT_USERNAME || '',
+    webhookSecret: WEBHOOK_SECRET, adminPasswordHash: ADMIN_PASSWORD_HASH, botUsername: BOT_USERNAME || '',
     botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '',
     movieSiteUrl: cfg.movieSiteUrl || '', movieRefreshKey: cfg.movieRefreshKey || '', cfHttpKey: cfg.cfHttpKey || '' };
@@ -4266,8 +4300,24 @@ async function syncConfigWithDb() {
         cfg.botToken2 = BOT_TOKEN_2; cfg.bot2Username = BOT2_USERNAME; cfg.bot2OwnerChatId = BOT2_OWNER_CHAT_ID; cfg.webhookSecret2 = WEBHOOK_SECRET_2;
         try { saveCfg(); } catch {}
       }
+      // 管理密码哈希以账本为准统一各实例派生材料；账本还是旧明文则当场转哈希，
+      // 随后 backupConfigToDb 覆盖 app_config，明文从账本清除
+      if (panelLock.isAdminHash(saved?.adminPasswordHash) && saved.adminPasswordHash !== ADMIN_PASSWORD_HASH) {
+        const oldKey = ADMIN_KEY();
+        ADMIN_PASSWORD_HASH = saved.adminPasswordHash; cfg.adminPasswordHash = ADMIN_PASSWORD_HASH;
+        delete cfg.adminPassword; rekeyAdminMaterial(oldKey, ADMIN_PASSWORD_HASH);
+        try { saveCfg(); } catch {}
+      } else if (saved?.adminPassword && !adminSet()) {
+        ADMIN_PASSWORD_HASH = panelLock.hashAdminPassword(String(saved.adminPassword));
+        cfg.adminPasswordHash = ADMIN_PASSWORD_HASH; delete cfg.adminPassword;
+        try { saveCfg(); } catch {}
+      }
       ensureSeedCustomLine(); // 内含退役线路清理，备份回 Prisma 的是清理后的配置
       await backupConfigToDb();
+      if (adminMigratedPendingBackup && !PASSIVE) {
+        adminMigratedPendingBackup = false;
+        setTimeout(() => runLedgerBackup('admin-hash-migration').catch(() => {}), 30000).unref?.();
+      }
     } else {
       const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
       if (rows?.[0]?.value) {
@@ -4289,7 +4339,9 @@ async function syncConfigWithDb() {
           WEBHOOK_SECRET_2 = saved.webhookSecret2 || WEBHOOK_SECRET_2;
         }
         WEBHOOK_SECRET = saved.webhookSecret || WEBHOOK_SECRET;
-        ADMIN_PASSWORD = saved.adminPassword || ADMIN_PASSWORD;
+        if (panelLock.isAdminHash(saved.adminPasswordHash)) ADMIN_PASSWORD_HASH = saved.adminPasswordHash;
+        else if (saved.adminPassword) ADMIN_PASSWORD_HASH = panelLock.hashAdminPassword(String(saved.adminPassword));
+        delete saved.adminPassword; if (ADMIN_PASSWORD_HASH) saved.adminPasswordHash = ADMIN_PASSWORD_HASH;
         Object.assign(cfg, saved);
         PANEL_PASSWORD_HASH = panelLock.isPanelHash(cfg.panelPasswordHash) ? cfg.panelPasswordHash : '';
         ensureSeedCustomLine(); try { saveCfg(); } catch {}

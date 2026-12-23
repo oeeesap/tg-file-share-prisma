@@ -30,8 +30,31 @@ function verifyPanelPassword(pw, stored) {
 function panelPasswordProblem(pw, adminPassword) {
   const p = String(pw || '');
   if (p.length < 4) return '面板密码至少 4 位';
-  if (adminPassword && p === String(adminPassword)) return '面板密码不能和管理密码相同，要设一个不一样的才算第二层';
+  // adminPassword 可传明文（首次设置）或已存哈希（2026-12-23 起管理密码只存哈希）
+  const same = isPanelHash(adminPassword) ? verifyPanelPassword(p, adminPassword)
+    : (adminPassword && p === String(adminPassword));
+  if (same) return '面板密码不能和管理密码相同，要设一个不一样的才算第二层';
   return '';
+}
+// 第一层管理密码与第二层同一套 scrypt 哈希（2026-12-23 用户批准：不再明文落盘）。
+// 哈希串本身作派生材料：HMAC/备份加密/连接串加密都用它，登录仍须输原密码校验；
+// 拿到哈希不能反推密码登录（但能解备份/伪造签名，见记事本说明）。
+const hashAdminPassword = hashPanelPassword;
+const verifyAdminPassword = verifyPanelPassword;
+const isAdminHash = isPanelHash;
+// cfg 迁移：有哈希用哈希；只有旧明文（cfg 或环境变量）则转哈希并清明文。
+// 返回 {hash, migrated, oldPlain}，oldPlain 只供迁移时换钥重加密旧密文，用完即弃不落盘。
+function migrateAdminPassword(cfg, envPlain) {
+  if (isPanelHash(cfg.adminPasswordHash)) {
+    const hadPlain = !!cfg.adminPassword;
+    delete cfg.adminPassword;
+    return { hash: cfg.adminPasswordHash, migrated: hadPlain, oldPlain: '' };
+  }
+  const plain = cfg.adminPassword || envPlain || '';
+  if (!plain) return { hash: '', migrated: false, oldPlain: '' };
+  cfg.adminPasswordHash = hashPanelPassword(plain);
+  delete cfg.adminPassword;
+  return { hash: cfg.adminPasswordHash, migrated: true, oldPlain: String(plain) };
 }
 function unlockToken(panelHash, adminPassword, exp) {
   const sig = crypto.createHmac('sha256', String(panelHash) + '|' + String(adminPassword || ''))
@@ -66,4 +89,5 @@ function panelPasswordAction(input) {
 }
 
 module.exports = { UNLOCK_COOKIE, UNLOCK_TTL_MS, hashPanelPassword, isPanelHash,
-  verifyPanelPassword, panelPasswordProblem, unlockToken, isUnlocked, decideAccess, panelPasswordAction };
+  verifyPanelPassword, panelPasswordProblem, unlockToken, isUnlocked, decideAccess, panelPasswordAction,
+  hashAdminPassword, verifyAdminPassword, isAdminHash, migrateAdminPassword };

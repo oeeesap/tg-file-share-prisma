@@ -1,6 +1,6 @@
 'use strict';
 /** Aiven 影子账本：只导入/只读回放，不切生产、不写生产。
- * 连接串由管理员在 /setup 填，AES-256-GCM(scrypt(管理密码)) 加密存持久卷 cfg，
+ * 连接串由管理员在 /setup 填，AES-256-GCM(scrypt(管理密码哈希材料)) 加密存持久卷 cfg，
  * 不回显、不进日志/GitHub。连接池固定 2；Aiven max_connections=20，多实例共用。 */
 const crypto = require('crypto');
 const fs = require('fs');
@@ -218,7 +218,7 @@ async function fetchAivenUri({ project, service, token }, fetchImpl = fetch) {
 }
 
 function createShadowLedger(deps) {
-  const { getProductionPrisma, getProductionUrl, getAdminPassword, cfg, saveCfg, backupDir, passive, getTrafficSnapshot } = deps;
+  const { getProductionPrisma, getProductionUrl, getAdminKeyMaterial, cfg, saveCfg, backupDir, passive, getTrafficSnapshot } = deps;
   // cfg.shadowSlots: [{id,label,accountHint,enc,lastSyncAt,counts,verifyOk,source,lastError,trafficAt}]
   // 旧 cfg.shadowDatabaseUrlEnc 自动迁为 slot1；连接串只加密存，不回显。
   if (!Array.isArray(cfg.shadowSlots)) cfg.shadowSlots = [];
@@ -271,7 +271,7 @@ function createShadowLedger(deps) {
     }
     if (slot.db) return true;
     let raw = slot.url;
-    if (!raw && slot.enc) raw = decryptUrl(slot.enc, getAdminPassword());
+    if (!raw && slot.enc) raw = decryptUrl(slot.enc, getAdminKeyMaterial());
     if (!raw) throw new Error('先在 /setup 保存' + slot.label + '连接串');
     if (sameDatabaseUrl(raw, getProductionUrl())) {
       slot.configured = true; slot.sameAsProduction = true; slot.state = 'production'; slot.url = normalizeUrl(raw); return false;
@@ -287,7 +287,7 @@ function createShadowLedger(deps) {
     for (const o of slots) if (o !== slot && o.url && sameDatabaseUrl(checked, o.url))
       throw new Error('这个库已填在' + o.label + '，别重复填');
     await connect(slot, checked);
-    slot.enc = encryptUrl(checked, getAdminPassword());
+    slot.enc = encryptUrl(checked, getAdminKeyMaterial());
     if (slot.id === 'slot1') cfg.shadowDatabaseUrlEnc = slot.enc;
     slot.source = meta.source || 'setup-encrypted'; persist(); startTimers();
     return health();
@@ -307,7 +307,7 @@ function createShadowLedger(deps) {
     try {
       const files = fs.readdirSync(backupDir).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
       if (!files.length) return null;
-      const plain = ledgerBackup.decryptBackup(fs.readFileSync(path.join(backupDir, files[0])), getAdminPassword());
+      const plain = ledgerBackup.decryptBackup(fs.readFileSync(path.join(backupDir, files[0])), getAdminKeyMaterial());
       return { data: JSON.parse(plain.toString()), source: 'local-backup:' + files[0] };
     } catch (e) { return { error: '本地账本备份解不开：' + sanitize(e.message, '') }; }
   }
@@ -404,7 +404,7 @@ function createShadowLedger(deps) {
       try {
         let raw = '';
         if (slot.id === 'slot1' && process.env.SHADOW_DATABASE_URL) { raw = process.env.SHADOW_DATABASE_URL; slot.source = 'env'; }
-        else if (slot.enc) raw = decryptUrl(slot.enc, getAdminPassword());
+        else if (slot.enc) raw = decryptUrl(slot.enc, getAdminKeyMaterial());
         else continue;
         slot.configured = true;
         if (sameDatabaseUrl(raw, getProductionUrl())) {
@@ -424,7 +424,7 @@ function createShadowLedger(deps) {
     const slot = byId(slotId);
     if (slot.url) return slot.url;
     if (slot.id === 'slot1' && process.env.SHADOW_DATABASE_URL) return normalizeUrl(process.env.SHADOW_DATABASE_URL);
-    if (slot.enc) return decryptUrl(slot.enc, getAdminPassword());
+    if (slot.enc) return decryptUrl(slot.enc, getAdminKeyMaterial());
     return '';
   }
   function slotHealth(x) {
