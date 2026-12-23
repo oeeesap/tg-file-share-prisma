@@ -2023,6 +2023,13 @@ module.exports = function createOffline(deps) {
     const m = String(msg || '').match(/retry after (\d+)/i);
     return (m ? Math.min(300, Number(m[1])) : 30) * 1000;
   };
+  // 存量两类失败自动捞回一次（2026-12-23 核查：5bcc134 只给退出码1加了日志
+  // 真因、没写自动重排，空间不足又被 isHardFailure 判 hard，失败数不降反升）：
+  // ①旧「服务器磁盘空间不足」——现在边下边转存能下，不该卡着等逐个点重试；
+  // ②aria2「未知错误（退出码 1）」已把重试次数烧光停下的——新版带真因再试一次。
+  // 只捞一次：legacyRescueAt 标记随 failTask 保留，再失败就停下等手动，不循环。
+  const isLegacySpaceOrExit1 = msg =>
+    /磁盘空间不足|服务器空间不足|未知错误（退出码 ?1）|aria2 出错（退出码 ?1）/.test(String(msg || ''));
   // 幂等销毁 WebTorrent client：已销毁/重复调用都不抛，不掩盖原始错误
   function destroyBtClient(client) {
     if (!client || client.destroyed) return;
@@ -2091,6 +2098,7 @@ module.exports = function createOffline(deps) {
       notifyText = `❌ 离线下载出错：${task.name}\n${raw.slice(0, 200)}\n2分钟后优先自动重试，断点续传。`;
     }
     if (progress != null) patch.progress = progress;
+    if (prev.legacyRescueAt) ar.legacyRescueAt = prev.legacyRescueAt; // 捞回标记不丢，防反复捞
     await setAutoRetry(base, ar);
     if (ar.phase === 'normal-queued') await setQueueDemotion(base, '优先重试仍出错：' + raw).catch(() => {});
     if (demoteCooldownMs) await setQueueDemotion(base, raw, demoteCooldownMs).catch(() => {});
@@ -2109,7 +2117,7 @@ module.exports = function createOffline(deps) {
     if (!force && Date.now() - lastAutoRetryScanAt < 4000) return 0;
     lastAutoRetryScanAt = Date.now();
     const tasks = await taskStore.listByStatuses(['failed'], 200).catch(() => []);
-    let promoted = 0;
+    let promoted = 0, legacyRescued = 0;
     for (const t of tasks.filter(x => x.status === 'failed')) {
       const ar = autoRetryOf(t);
       if (!ar) {
@@ -2150,6 +2158,30 @@ module.exports = function createOffline(deps) {
           return true;
         }).catch(() => ({ skipped: true }));
         if (!r.skipped && r.result) { promoted++; console.log('引擎销毁/限流失败自动回队列', t.name); }
+        continue;
+      }
+      // 存量空间不足/退出码1已停任务：捞回普通排队尾只试一次（排在普通排队
+      // 后面，不冲掉正在排的正常任务；分到各线由 assignWorker 定）。每轮最多
+      // 捞 20 条防账本突发，30 秒一轮几分钟捞完；真死源再失败就停，不循环。
+      if (['stopped', 'hard'].includes(ar.phase) && !ar.legacyRescueAt
+        && legacyRescued < 20
+        && (isLegacySpaceOrExit1(ar.lastError) || isLegacySpaceOrExit1(t.error))) {
+        const r = await shardLock.withLock('auto-retry:' + t.id, 30000, async () => {
+          const cur = await taskStore.get(t.id).catch(() => null);
+          const curAr = cur && autoRetryOf(cur);
+          if (!cur || cur.status !== 'failed' || !curAr || curAr.legacyRescueAt
+            || !['stopped', 'hard'].includes(curAr.phase)
+            || !(isLegacySpaceOrExit1(curAr.lastError) || isLegacySpaceOrExit1(cur.error))) return false;
+          const assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
+          await setAutoRetry(cur, { failures: 0, phase: 'normal-queued',
+            failedAt: curAr.failedAt || Date.now(), retryAt: null, queuedAt: Date.now(),
+            legacyRescueAt: Date.now(), lastError: curAr.lastError || '' });
+          await taskStore.update(t.id, { status: 'queued', assignedWorker, workerId: null, speedKbs: 0,
+            error: '旧空间不足/未知错误已自动重新排队（边下边转存，断点续传，已转存分片不重下）' });
+          await clearLease(t.id);
+          return true;
+        }).catch(() => ({ skipped: true }));
+        if (!r.skipped && r.result) { promoted++; legacyRescued++; console.log('存量空间不足/退出码1自动重新排队', t.name); }
         continue;
       }
       if (ar.phase !== 'priority-wait' || !ar.retryAt || ar.retryAt > Date.now()) continue;
@@ -5553,5 +5585,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, UK_SFO_DAILY_CAP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
+      failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };

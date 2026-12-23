@@ -154,6 +154,46 @@ async function dedupeCap() {
   console.log('同地址不双下 + cap 通过');
 }
 
+async function legacySpaceExit1Rescue() {
+  // 2026-12-23 核查：存量空间不足(hard)+aria2退出码1(stopped) 必须自动捞回
+  // 普通排队尾只试一次；真硬错误不捞；再失败不循环捞。
+  const off = makeOffline('sin'); const T = off._test;
+  assert.strictEqual(T.isLegacySpaceOrExit1('下载失败：服务器磁盘空间不足。文件 900MB'), true);
+  assert.strictEqual(T.isLegacySpaceOrExit1('下载失败：未知错误（退出码 1）｜ERROR x'), true);
+  assert.strictEqual(T.isLegacySpaceOrExit1('下载失败：文件已经存在（退出码 13）'), false, '退出码13不算退出码1');
+  assert.strictEqual(T.isLegacySpaceOrExit1('HTTP 404 Not Found'), false);
+  const space = await mk(off, 'lg-space', 'failed', 'sin');
+  await T.setAutoRetry(space, { failures: 1, phase: 'hard', failedAt: Date.now() - 60000,
+    lastError: '下载失败：服务器磁盘空间不足。文件 900MB，下不下' });
+  const exit1 = await mk(off, 'lg-exit1', 'failed', 'sin');
+  await T.setAutoRetry(exit1, { failures: 3, phase: 'stopped', failedAt: Date.now() - 60000,
+    lastError: '下载失败：未知错误（退出码 1）' });
+  const drm = await mk(off, 'lg-drm', 'failed', 'sin');
+  await T.setAutoRetry(drm, { failures: 1, phase: 'hard', failedAt: Date.now() - 60000,
+    lastError: '这个视频带 DRM 版权保护' });
+  assert.strictEqual(await T.promoteDueAutoRetries(true), 2, '空间+退出码1各捞回一条');
+  for (const id of ['lg-space', 'lg-exit1']) {
+    const cur = await row(off, id);
+    assert.strictEqual(cur.status, 'queued', id + ' 应重新排队');
+    assert.strictEqual(T.autoRetryOf(cur).phase, 'normal-queued', id + ' 普通排队尾');
+    assert.ok(T.autoRetryOf(cur).legacyRescueAt, id + ' 带捞回标记');
+  }
+  assert.strictEqual((await row(off, 'lg-drm')).status, 'failed', 'DRM真硬错误不捞');
+  // 捞回后被领(normal-active)再失败 -> 停下，标记保留，promoter 不再捞
+  const claimed = await row(off, 'lg-exit1');
+  await T.setAutoRetry(claimed, { ...T.autoRetryOf(claimed), phase: 'normal-active' });
+  await T.taskStore.update('lg-exit1', { status: 'downloading' });
+  await T.failTask(await row(off, 'lg-exit1'), '下载失败：未知错误（退出码 1）｜ERROR dead', null);
+  let cur = await row(off, 'lg-exit1');
+  assert.strictEqual(cur.status, 'failed');
+  assert.strictEqual(T.autoRetryOf(cur).phase, 'stopped');
+  assert.ok(T.autoRetryOf(cur).legacyRescueAt, '再失败标记不丢');
+  assert.strictEqual(await T.promoteDueAutoRetries(true), 0, '只捞一次不循环');
+  assert.strictEqual((await row(off, 'lg-exit1')).status, 'failed');
+  cleanup(off);
+  console.log('存量空间不足/退出码1自动捞回一次 通过');
+}
+
 (async () => {
   await new Promise(r => hang.listen(0, '127.0.0.1', r));
   port = hang.address().port;
@@ -162,6 +202,7 @@ async function dedupeCap() {
   for (let r = 0; r < 20; r++) await round(r);
   console.log('出错->2分钟优先->仍错普通排队->仍错停XXX 20轮通过');
   await hardAndLegacy();
+  await legacySpaceExit1Rescue();
   await dedupeCap();
   // UI 文案接线
   const src = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');
