@@ -34,15 +34,55 @@ const DECODER = `var __dk=[${K1}].map(function(b,i){return b^[${K2}][i]^[${K3}][
   + 'function __d(s){var b=Buffer.from(s,"base64");for(var i=0;i<b.length;i++)b[i]^=__dk[i%__dk.length];return b.toString("utf8")}\n';
 const SENSITIVE = /^(\/(api|webhook2?|setup|panel|unlock|health|ping)(\/|$|\?)|https?:\/\/api\.telegram)/i;
 const KEYWORD = /(webhook|botToken|movieRefresh|cfHttp|secret|adminPassword|refresh-key)/i;
+// Encrypt only real JS string literals, located via the acorn AST.
+// A regex over minified code also matched quoted text inside template
+// literals (panel HTML: href="/setup", <input name="adminPassword">),
+// turning it into literal __d("...") in the rendered page and breaking
+// links/forms (2026-12-23). Template quasi text is never a Literal node,
+// so AST ranges leave rendered HTML untouched; ${...} expressions and
+// route strings still encrypt. Object keys / import sources are skipped:
+// replacing those with a call would be invalid syntax.
 function encryptStrings(code) {
-  let n = 0;
-  const out = code.replace(/"([^"\\\n]{2,120})"/g, (m, s) => {
-    if (!/^[A-Za-z0-9_\/.\-:?=&%+]+$/.test(s)) return m;
-    if (!SENSITIVE.test(s) && !KEYWORD.test(s)) return m;
-    n++;
-    return `__d("${encStr(s)}")`;
-  });
-  return { code: out, count: n };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-ast-'));
+  const file = path.join(tmp, 'bundle.js');
+  fs.writeFileSync(file, code);
+  let ast;
+  try {
+    const json = execFileSync('npx', ['-y', 'acorn', '--ecma2024', file],
+      { encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 });
+    ast = JSON.parse(json);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  const hits = [];
+  (function walk(node, parent, key) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const c of node) walk(c, parent, key); return; }
+    if (node.type === 'Literal' && typeof node.value === 'string'
+      && (node.raw[0] === '"' || node.raw[0] === "'")) {
+      const s = node.value;
+      const isKey = parent && !parent.computed && parent.key === node
+        && ['Property', 'MethodDefinition', 'PropertyDefinition'].includes(parent.type);
+      const isSource = parent && parent.source === node;
+      const isDirective = parent && parent.type === 'ExpressionStatement' && parent.directive;
+      if (!isKey && !isSource && !isDirective
+        && s.length >= 2 && s.length <= 120
+        && /^[A-Za-z0-9_\/.\-:?=&%+]+$/.test(s)
+        && (SENSITIVE.test(s) || KEYWORD.test(s))) {
+        hits.push(node);
+      }
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'start' || k === 'end') continue;
+      walk(node[k], node, k);
+    }
+  })(ast, null, null);
+  hits.sort((a, b) => b.start - a.start);
+  let out = code;
+  for (const node of hits) {
+    out = out.slice(0, node.start) + `__d("${encStr(node.value)}")` + out.slice(node.end);
+  }
+  return { code: out, count: hits.length };
 }
 
 function scrub(code) {
@@ -80,6 +120,11 @@ function main() {
   code = DECODER + enc.code;
   for (const bad of ['xccde', 'xlkk', 'ysdd']) {
     if (new RegExp(bad, 'i').test(code)) throw new Error(`scrub failed: ${bad} remains`);
+  }
+  // Regression guard (2026-12-23): a __d() call must never land in rendered
+  // HTML attribute text; that breaks panel links/forms on the phone.
+  if (/(href|name|action|src|onclick)=__d\(/.test(code)) {
+    throw new Error('string encryption leaked into HTML attribute text');
   }
   fs.mkdirSync(path.join(PANEL, 'app'), { recursive: true });
   const parts = 12;

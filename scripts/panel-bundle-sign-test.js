@@ -35,9 +35,24 @@ assert(!code.includes('/api/offline'), 'plaintext path gone');
 const round = eval(DECODER + '(__d("' + code.match(/__d\("([^"]+)"\)/)[1] + '"))');
 assert.strictEqual(round, '/api/offline/rescue');
 
+// Regression (2026-12-23): quoted text inside template-literal HTML must
+// NOT be encrypted — href="/setup" became href=__d("...") in the rendered
+// panel and the settings link 404'd. Same for form field names. Real JS
+// literals (routes, ${...} expressions) still encrypt; object keys don't.
+const tpl = encryptStrings(
+  'const h=`<nav><a href="/setup">⚙️ 设置</a><input name="adminPassword"></nav>${f("/api/x")}`;'
+  + 'app.get("/setup",h);const o={"adminPassword":1};');
+assert(tpl.code.includes('href="/setup"'), 'settings href untouched: ' + tpl.code);
+assert(tpl.code.includes('name="adminPassword"'), 'form field name untouched');
+assert(!/(href|name|action|src|onclick)=__d\(/.test(tpl.code), 'no __d() in HTML attributes');
+assert(tpl.code.includes('{"adminPassword":1}'), 'object key untouched');
+assert(tpl.count === 2, 'only route + ${} literal encrypted, got ' + tpl.count);
+
 const joined = fs.readdirSync(path.join(PANEL, 'app')).filter(f => f.startsWith('part')).sort()
   .map(f => fs.readFileSync(path.join(PANEL, 'app', f), 'utf8')).join('');
 for (const badStr of ['xccde', 'xlkk', 'ysdd']) assert(!new RegExp(badStr, 'i').test(joined), badStr + ' scrubbed');
 assert(joined.includes('__d("'), 'bundle carries encrypted strings');
+assert(!/(href|name|action|src|onclick)=__d\(/.test(joined), 'bundle: no __d() in HTML attributes');
+assert(joined.includes('href="/setup"'), 'bundle: panel settings link renders /setup');
 
 console.log('PANEL_BUNDLE_SIGN_TEST_PASS');
