@@ -1601,7 +1601,7 @@ function queuePoster(code) {
 app.get('/cinema', requireAuthPage, async (req, res) => {
   const cat = ['movie', 'series', 'library'].includes(req.query.cat) ? req.query.cat : 'home';
   const q = String(req.query.q || '').trim().slice(0, 60);
-  const rows = await store.list(200).catch(() => []);
+  const rows = await store.list(500).catch(() => []); // 分享已327，200上限会让老片在/cinema消失（2026-12-23 同类挤出）
   let items = rows
     .filter(r => !r.expiresAt || new Date(r.expiresAt) > new Date())
     .map(r => ({ code: r.shortCode, fileName: r.fileName,

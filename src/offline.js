@@ -939,7 +939,10 @@ module.exports = function createOffline(deps) {
           if (/^njmule-.*-static$/.test(n)) fs.rmSync(path.join(njDir, n), { recursive: true, force: true });
     } catch {}
     try {
-      const tasks = await taskStore.list(200).catch(() => []);
+      // keep 集必须覆盖全部非done：旧版 list(200) 最新窗口会把老排队任务
+      // 挤出 keep、误删其断点残留（同 2026-12-23 面板挤出问题）
+      const tasks = await taskStore.listByStatuses(
+        ['downloading', 'queued', 'uploading', 'paused', 'failed', 'cancelled'], 2000).catch(() => []);
       const disk = diskInfo(DATA_DIR);
       const pressure = forcePressure || !!(disk && disk.freeMB < CLEANUP_FREE_MB);
       const keep = new Set(tasks.filter(t => ['downloading', 'queued', 'uploading'].includes(t.status)
@@ -1209,6 +1212,58 @@ module.exports = function createOffline(deps) {
         return rows.map(mapTaskRow);
       }
       return [...memTasks.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+    },
+    // 面板专用合并查询（2026-12-23 修「已下载完成越来越少」）：旧版
+    // listTasks 只 list(200) 全状态按创建时间取最新，排队182+下载13+
+    // 失败46 超过200 后，老 done 被挤出面板（账本 done=198 只显示43，
+    // 数据没丢看着像丢了）。非 done 与 done 分开取名额、一条 SQL 合并：
+    // 非 done 500（下载/排队/暂停优先，排队按创建时间升序保 FIFO 序号，
+    // 失败/取消靠后），done 最近 300（有分享码优先、按更新时间倒序）。
+    // 投影仍 TASK_LIST_COLS 轻字段；面板 30 秒轮询、只在面板打开时拉，
+    // 当前约 440 行。调度不走这里，仍用 listByStatuses 快照。
+    async listForPanel(activeLimit = 500, doneLimit = 300) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `(SELECT ${TASK_LIST_COLS} FROM offline_tasks WHERE status <> 'done'
+             ORDER BY CASE status WHEN 'downloading' THEN 0 WHEN 'uploading' THEN 0
+                        WHEN 'queued' THEN 1 WHEN 'paused' THEN 2
+                        WHEN 'failed' THEN 3 WHEN 'cancelled' THEN 4 ELSE 5 END,
+                      CASE WHEN status IN ('queued','paused') THEN created_at END ASC,
+                      created_at DESC LIMIT $1)
+           UNION ALL
+           (SELECT ${TASK_LIST_COLS} FROM offline_tasks WHERE status = 'done'
+             ORDER BY (COALESCE(share_code,'') <> '') DESC, updated_at DESC LIMIT $2)`,
+          activeLimit, doneLimit).catch(() => []);
+        return rows.map(mapTaskRow);
+      }
+      const rank = { downloading: 0, uploading: 0, queued: 1, paused: 2, failed: 3, cancelled: 4 };
+      const all = [...memTasks.values()];
+      const active = all.filter(t => t.status !== 'done').sort((a, b) =>
+        ((rank[a.status] ?? 5) - (rank[b.status] ?? 5))
+        || (['queued', 'paused'].includes(a.status)
+          ? new Date(a.createdAt) - new Date(b.createdAt)
+          : new Date(b.createdAt) - new Date(a.createdAt))).slice(0, activeLimit);
+      const done = all.filter(t => t.status === 'done').sort((a, b) =>
+        ((b.shareCode ? 1 : 0) - (a.shareCode ? 1 : 0))
+        || new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt)).slice(0, doneLimit);
+      const seen = new Set(); const out = [];
+      for (const t of [...active, ...done]) if (!seen.has(t.id)) { seen.add(t.id); out.push(t); }
+      return out;
+    },
+    // 最近 done（按更新倒序）：retryTask 查同地址已完成用，不走 list(200)
+    // 创建时间窗口，老 done 不被排队任务挤出（同 2026-12-23 面板问题）。
+    async listDoneRecent(limit = 500) {
+      const prisma = getPrisma();
+      if (prisma) {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT ${TASK_LIST_COLS} FROM offline_tasks WHERE status = 'done'
+           ORDER BY updated_at DESC LIMIT $1`, limit).catch(() => []);
+        return rows.map(mapTaskRow);
+      }
+      return [...memTasks.values()].filter(t => t.status === 'done')
+        .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt))
+        .slice(0, limit);
     },
     async listByStatuses(statuses, limit = 200) {
       const prisma = getPrisma();
@@ -2116,7 +2171,7 @@ module.exports = function createOffline(deps) {
   async function promoteDueAutoRetries(force = false) {
     if (!force && Date.now() - lastAutoRetryScanAt < 4000) return 0;
     lastAutoRetryScanAt = Date.now();
-    const tasks = await taskStore.listByStatuses(['failed'], 200).catch(() => []);
+    const tasks = await taskStore.listByStatuses(['failed'], 500).catch(() => []); // 失败超200时老失败也要能被自动重试扫描到
     let promoted = 0, legacyRescued = 0;
     for (const t of tasks.filter(x => x.status === 'failed')) {
       const ar = autoRetryOf(t);
@@ -2322,7 +2377,7 @@ module.exports = function createOffline(deps) {
     }).catch(() => ({ ok: false }));
   }
   async function recoverRestartTasks() {
-    const tasks = await taskStore.list(500).catch(() => []);
+    const tasks = await taskStore.listByStatuses(['downloading', 'uploading'], 500).catch(() => []); // 只查下载中，不被新排队挤出恢复窗口
     let recovered = 0;
     for (const t of tasks.filter(x => mine(x) && ['downloading', 'uploading'].includes(x.status))
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)
@@ -2632,7 +2687,7 @@ module.exports = function createOffline(deps) {
       offset, chunkCount: chunks.length, chunkBytes: CHUNK_BYTES };
   };
   async function cfClaim() {
-    const all = await taskStore.listByStatuses(['queued', 'downloading'], 200).catch(() => []);
+    const all = await taskStore.listByStatuses(['queued', 'downloading'], 400).catch(() => []); // 排队超200时 cf 分配的任务别被挤出领取窗口
     const mineCf = all.filter(t => t.assignedWorker === CF_WORKER || t.workerId === CF_WORKER);
     const active = mineCf.filter(t => t.status === 'downloading'
       && t.leaseUntil && new Date(t.leaseUntil).getTime() > Date.now()).length;
@@ -4363,7 +4418,7 @@ module.exports = function createOffline(deps) {
       // panel 主控 cap0 不领下载/不偷活，但要协调再平衡：存量排队溢出到闲线。
       // rebalance 自带 30 秒节流；panel 定时调度 2 分钟一轮，低频不抢流量。
       const snapshot = await taskStore.listByStatuses(
-        ['queued', 'downloading', 'uploading', 'paused'], 200).catch(() => []);
+        ['queued', 'downloading', 'uploading', 'paused'], 400).catch(() => []); // 排队已182，200窗口快满，扩到400防排队挤不进调度/再平衡
       await rebalanceQueuedAssignments(snapshot).catch(() => {});
       return;
     }
@@ -4392,7 +4447,7 @@ module.exports = function createOffline(deps) {
       // 本轮只拉一份轻量快照（queued/downloading/uploading/paused + 重复候选），
       // 幽灵清理/再平衡/领取/排队备注全复用，不再一轮调度拉 4-6 次 list(200)。
       const snapshot = await taskStore.listByStatuses(
-        ['queued', 'downloading', 'uploading', 'paused'], 200).catch(() => []);
+        ['queued', 'downloading', 'uploading', 'paused'], 400).catch(() => []); // 排队已182，200窗口快满，扩到400防排队挤不进调度/再平衡
       for (const t of await taskStore.listDuplicateCandidates(200).catch(() => []))
         if (!snapshot.some(x => x.id === t.id)) snapshot.push(t);
       const dropFromSnapshot = id => {
@@ -5259,8 +5314,8 @@ module.exports = function createOffline(deps) {
     await cleanupStale();
     // 修正旧版误报的空间失败：进度停在元数据阶段 99%、错误是“未知错误（退出码1）”的，
     // 改成明确提示并清掉残留；磁力/直链大文件现在能边下边转存，提示点重试即可
-    for (const t of (await taskStore.list(500).catch(() => []))
-      .filter(t => t.status === 'failed' && t.size)) {
+    for (const t of (await taskStore.listByStatuses(['failed'], 500).catch(() => []))
+      .filter(t => t.size)) {
       const dir = path.join(INCOMING, t.id);
       const err = spaceError(t.size, dirDiskBytes(dir));
       if (err && /未知错误|退出码|磁盘|空间|下不下/.test(t.error || '')) {
@@ -5275,7 +5330,7 @@ module.exports = function createOffline(deps) {
     await dedupeDoneDuplicates().catch(() => {});
     // 恢复未完成任务：全部先入队，最多 2 个同时下（重启不能一股脑全拉起来把内存撑爆）。
     // 只自动重试“引擎没装好”类失败，磁盘不足等失败等用户点重试，别重启就反复下满磁盘
-    const tasks = await taskStore.list(200).catch(() => []);
+    const tasks = await taskStore.listByStatuses(['downloading', 'queued', 'uploading', 'failed'], 1000).catch(() => []); // 重启恢复覆盖全部未完成，老排队不被挤出
     for (const t of tasks.filter(t => mine(t) && restartPriorityOf(t)?.phase !== 'restart-queued' && (['downloading', 'queued', 'uploading'].includes(t.status)
       || (t.status === 'failed' && /引擎安装|引擎启动|安装超时/.test(t.error || ''))
       // 退出码13残留文件白失败（VPS S01E07/08/09 实测）：重启自动重新排队，
@@ -5366,8 +5421,8 @@ module.exports = function createOffline(deps) {
   }
 
   async function retryTask(id, req, chatId) {
-    const tasks = await taskStore.list(200);
-    const t = tasks.find(x => x.id === id);
+    // 按 id 直查：旧版 list(200) 窗口外老失败任务点「继续」会报任务不存在
+    const t = await taskStore.getLight(id).catch(() => null);
     if (!t) return { ok: false, error: '任务不存在' };
     if (running.has(id) || ['downloading', 'uploading', 'queued'].includes(t.status))
       return { ok: false, error: '这个任务已经在下载了' };
@@ -5382,7 +5437,8 @@ module.exports = function createOffline(deps) {
         error: '这个文件历史库/影视站已经有了，重复任务已自动剔除，不再下载' };
     }
     // 下载完成监测：同地址已有完成任务，这个重复任务自动取消剔除，不再继续下
-    const doneDup = tasks.find(x => x.id !== t.id && x.status === 'done' && sameTaskKey(x, t));
+    const doneDup = (await taskStore.listDoneRecent(500).catch(() => []))
+      .find(x => x.id !== t.id && sameTaskKey(x, t));
     if (doneDup) {
       noteDedupe(t, doneDup, 'retry-done');
       await stopTask(t).catch(() => {});
@@ -5446,9 +5502,8 @@ module.exports = function createOffline(deps) {
     bulkPausing = true;
     let paused = 0;
     try {
-      const tasks = await taskStore.list(500).catch(() => []);
+      const tasks = await taskStore.listByStatuses(['downloading', 'queued', 'uploading'], 1000).catch(() => []); // 一键暂停覆盖全部进行中，不被新任务挤出
       for (const t of tasks) {
-        if (!['downloading', 'queued', 'uploading'].includes(t.status)) continue;
         const wasMine = mine(t) || t.workerId === WORKER_ID;
         if (wasMine) await stopTask(t).catch(() => {});
         cooldownUntil.delete(t.id);
@@ -5467,8 +5522,7 @@ module.exports = function createOffline(deps) {
   // 一键全部下载/继续：已取消/失败的全重新排队（暂停已自动入队，不在这里重复领；
   // 流式1个、超5GB独占等规矩照旧由 scheduleQueue 把关），已完成/在下的不动
   async function resumeAll(req, chatId) {
-    const tasks = (await taskStore.list(200).catch(() => []))
-      .filter(t => ['cancelled', 'failed'].includes(t.status))
+    const tasks = (await taskStore.listByStatuses(['cancelled', 'failed'], 500).catch(() => [])) // 一键全部下载覆盖全部失败/取消，老失败不漏
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     let resumed = 0, skipped = 0;
     for (const t of tasks) {
@@ -5511,7 +5565,7 @@ module.exports = function createOffline(deps) {
     return false;
   }
   async function cleanupTrackerFragments(dryRun = true) {
-    const tasks = await taskStore.list(500).catch(() => []);
+    const tasks = await taskStore.listByStatuses(['downloading', 'queued', 'uploading', 'paused', 'failed', 'cancelled'], 1000).catch(() => []);
     const hits = tasks.filter(isTrackerFragment);
     const sample = hits.slice(0, 10).map(t => ({ id: t.id, name: t.name,
       kind: t.kind, status: t.status,
@@ -5694,7 +5748,7 @@ module.exports = function createOffline(deps) {
   }
 
   return { parseLink, parseTorrent, createTask, createTasks, extractDownloadLinks, createTorrentTask,
-    listTasks: async () => { const ts = await taskStore.list(200); // 200条：只取30条时新任务会把旧的已完成挤出面板，看着像地址丢了
+    listTasks: async () => { const ts = await taskStore.listForPanel(500, 300); // 非done500+done300分开取名额：排队再多也不挤出已完成（2026-12-23 修只显示43）
       for (const t of ts) if (['downloading', 'uploading'].includes(t.status)) {
         t.speedKbs = calibratedSpeedKbs(t); t.speedCalibrated = true; }
       state.taskDiag = ts.filter(t => t.mode === 'stream').map(t => {

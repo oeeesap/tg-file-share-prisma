@@ -1,4 +1,6 @@
-// 任务列表上限测试：超过30条时旧的已完成不能被新任务挤出面板
+// 任务列表上限测试：排队/失败再多，老的已完成也不能被挤出面板
+// （2026-12-23 实测：排队182+下载13+失败46 超过旧 list(200) 窗口，
+// 账本 done=198 面板只显示43。修复：非done500+done300 分开取名额合并）
 const fs = require('fs');
 fs.rmSync('/tmp/tgfs-list-test', { recursive: true, force: true });
 const assert = require('assert');
@@ -14,15 +16,31 @@ const offline = createOffline({
 });
 (async () => {
   const { taskStore } = offline._test;
-  await taskStore.create({ id: 'old-done', link: 'magnet:?xt=urn:btih:old', kind: 'magnet-bt',
-    name: 'old.mp4', size: 1, hash: 'old', status: 'done' });
-  await taskStore.update('old-done', { shareCode: 'OLDCODE1' });
-  for (let i = 0; i < 35; i++)
-    await taskStore.create({ id: 'new' + i, link: 'https://example.com/' + i + '.mp4',
-      kind: 'http', name: i + '.mp4', size: 1, hash: '', status: 'failed' });
+  // 先建 60 条已完成（最老），再灌 250 排队 + 50 失败把总数顶到 360
+  for (let i = 0; i < 60; i++) {
+    await taskStore.create({ id: 'done' + i, link: 'magnet:?xt=urn:btih:done' + i,
+      kind: 'magnet-bt', name: 'done' + i + '.mp4', size: 1, hash: 'done' + i, status: 'done' });
+    await taskStore.update('done' + i, { shareCode: 'CODE' + i });
+  }
+  for (let i = 0; i < 250; i++)
+    await taskStore.create({ id: 'q' + i, link: 'https://example.com/q' + i + '.mp4',
+      kind: 'http', name: 'q' + i + '.mp4', size: 1, hash: '', status: 'queued' });
+  for (let i = 0; i < 50; i++)
+    await taskStore.create({ id: 'f' + i, link: 'https://example.com/f' + i + '.mp4',
+      kind: 'http', name: 'f' + i + '.mp4', size: 1, hash: '', status: 'failed' });
   const tasks = await offline.listTasks();
-  assert.strictEqual(tasks.length, 36, '应返回全部36条: ' + tasks.length);
-  assert.ok(tasks.find(t => t.id === 'old-done' && t.shareCode === 'OLDCODE1'), '旧已完成地址还在列表');
+  const byStatus = {};
+  for (const t of tasks) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
+  assert.strictEqual(byStatus.done, 60, '已完成应全部60条: ' + JSON.stringify(byStatus));
+  assert.strictEqual(byStatus.queued, 250, '排队应全部250条: ' + JSON.stringify(byStatus));
+  assert.strictEqual(byStatus.failed, 50, '失败应全部50条: ' + JSON.stringify(byStatus));
+  assert.strictEqual(tasks.length, 360, '应返回全部360条: ' + tasks.length);
+  assert.strictEqual(new Set(tasks.map(t => t.id)).size, 360, '合并后不应有重复 id');
+  assert.ok(tasks.find(t => t.id === 'done0' && t.shareCode === 'CODE0'), '最老的已完成地址还在列表');
+  // retryTask 同地址已完成判定走 listDoneRecent，老 done 也要查得到
+  const recentDone = await taskStore.listDoneRecent(500);
+  assert.strictEqual(recentDone.length, 60, 'listDoneRecent 应含全部60条 done');
+  assert.ok(recentDone.find(t => t.id === 'done0'), 'listDoneRecent 含最老 done');
   console.log('LIST_LIMIT_TEST_PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
