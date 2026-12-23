@@ -151,15 +151,16 @@ if [ ! -x "$DATA_DIR/node/bin/node" ]; then
 fi
 export PATH="$DATA_DIR/node/bin:$PATH"
 STAGE="$DATA_DIR/.stage"
-rm -rf "$STAGE" && mkdir -p "$STAGE"
+# /data only 1GB: free space first (old prev bundle + npm cache), and extract
+# only panel/ from the repo tarball (whole repo filled the disk 2026-12-23).
+rm -rf "$STAGE" "$DATA_DIR/panel-prev" "$DATA_DIR/.npm-cache" && mkdir -p "$STAGE"
 export SIGNATURE_OK=0
-if curl -fsSL "$REPO_TARBALL" -o "$STAGE/panel.tgz" && tar -xzf "$STAGE/panel.tgz" -C "$STAGE"; then
+if curl -fsSL "$REPO_TARBALL" -o "$STAGE/panel.tgz" && tar -xzf "$STAGE/panel.tgz" -C "$STAGE" --wildcards '*/panel/*' && rm -f "$STAGE/panel.tgz"; then
   SRC="$(find "$STAGE" -maxdepth 2 -type d -name panel | head -1)"
   if [ -n "$SRC" ] && node "$SRC/verify.js" "$SRC" > "$STAGE/verify.json"; then
     export SIGNATURE_OK=1
     export BUNDLE_VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version)' "$STAGE/verify.json")"
-    rm -rf "$DATA_DIR/panel-prev"
-    [ -d "$DATA_DIR/panel/app" ] && cp -r "$DATA_DIR/panel" "$DATA_DIR/panel-prev" 2>/dev/null || true
+    [ -d "$DATA_DIR/panel/app" ] && cp -r "$DATA_DIR/panel/app" "$DATA_DIR/panel-prev-app" 2>/dev/null || true
     rm -rf "$DATA_DIR/panel/app" "$DATA_DIR/panel/prisma"
     cp -r "$SRC/app" "$SRC/prisma" "$DATA_DIR/panel/"
     cp "$SRC/package.json" "$SRC/manifest.json" "$SRC/manifest.sig" "$SRC/verify.js" "$DATA_DIR/panel/"
