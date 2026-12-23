@@ -1528,7 +1528,7 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 @keyframes tshine{0%,100%{filter:brightness(1)}50%{filter:brightness(1.45) saturate(1.3)}}
 @keyframes tsweep{from{background-position:180% 0}to{background-position:-80% 0}}
 .troute{margin-top:8px;border-radius:14px;padding:10px 12px;border:1px solid rgba(125,211,252,.4);background:linear-gradient(150deg,rgba(2,32,71,.8),rgba(14,116,144,.45) 55%,rgba(76,29,149,.45));box-shadow:inset 0 1px 0 rgba(186,230,253,.35)}
-.troute .rhead{font-weight:750;margin-bottom:6px}.troute .rrow{display:flex;justify-content:space-between;gap:8px;padding:3px 0;font-size:13px}
+.troute .rhead{font-weight:750;display:flex;align-items:center;gap:6px}.troute .rhead.open{margin-bottom:6px}.troute .fold-body{margin-top:2px}.troute .rrow{display:flex;justify-content:space-between;gap:8px;padding:3px 0;font-size:13px}
 .troute .rrow b{white-space:nowrap}.troute .vps{color:#fbbf24;text-shadow:0 0 8px rgba(251,191,36,.65)}
 .troute .local{color:#38bdf8;text-shadow:0 0 8px rgba(56,189,248,.65)}.troute .builtin{color:#c084fc;text-shadow:0 0 8px rgba(192,132,252,.65)}
 .troute small{display:block;margin-top:6px;line-height:1.55}
@@ -1818,6 +1818,11 @@ async function panelHome(req, res) {
         try{localStorage.setItem(key,open?'1':'0');}catch{}});};
     initFold('fold-odone','odoneHead','odone');
     initFold('fold-recent','recentHead','recentList');
+    // 今日各线路流量折叠：otraffic 每轮轮询重渲染，用事件委托绑一次，展开状态记 localStorage
+    {const ot=$('otraffic');if(ot)ot.addEventListener('click',e=>{const head=e.target.closest('#trafficLinesHead');if(!head)return;
+      const body=$('trafficLinesBody');if(!body)return;const open=!body.classList.contains('open');
+      head.classList.toggle('open',open);body.classList.toggle('open',open);head.setAttribute('aria-expanded',open);
+      try{localStorage.setItem('fold-traffic-lines',open?'1':'0');}catch{}});}
     const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
     const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'XXX 出错',cancelled:'🚫 已取消',paused:'⏸️ 已暂停'};
     let recentRows=[],recentShowAll=false;
@@ -1855,11 +1860,13 @@ async function panelHome(req, res) {
           return '<div class="rrow"><span>'+hb+' '+escH(l.name)+cap+wait+'</span><b>'+fm(l.today.total)+' · '+pct(l.today.total)+'</b></div>'
             +'<div class="rrow"><span><small>⬇ 下载 '+fm(l.today.rx)+'　⬆ 上传 '+fm(l.today.tx)+'　本周 '+fm(l.week.total)+'　本月 '+fm(l.month.total)+'</small></span></div>';
         }).join('');
+        const tOpen=(()=>{try{return localStorage.getItem('fold-traffic-lines')==='1';}catch{return false;}})();
         $('otraffic').innerHTML='<div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<span class="eq"><i></i><i></i><i></i><i></i></span><small>各线网卡实测 · 心跳上报汇总</small></div><div class="traffic-grid">'
           +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>'
-          +'<div class="troute"><div class="rhead">🔎 今日各线路流量</div>'
+          +'<div class="troute"><div class="rhead fold-head'+(tOpen?' open':'')+'" id="trafficLinesHead" role="button" tabindex="0" aria-expanded="'+tOpen+'">🔎 今日各线路流量<span class="cnt">'+(j.traffic.lines||[]).length+' 条线</span><span class="arrow">▾</span></div>'
+          +'<div class="fold-body'+(tOpen?' open':'')+'" id="trafficLinesBody">'
           +(tlines||'<div class="rrow"><span>各线流量待上报，拉新代码后自动汇总</span></div>')
-          +'<small>口径：⬇下载=下文件，⬆上传=分片上传电报，两者都计，同一文件经一条线下载+上传约2倍；每条线只算自己网卡，主控汇总不重复加。旧金山日封顶5GB按它本机网卡不变。</small></div>';}
+          +'<small>口径：⬇下载=下文件，⬆上传=分片上传电报，两者都计，同一文件经一条线下载+上传约2倍；每条线只算自己网卡，主控汇总不重复加。旧金山日封顶5GB按它本机网卡不变。</small></div></div>';}
       // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};

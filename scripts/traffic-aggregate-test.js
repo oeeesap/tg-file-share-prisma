@@ -61,4 +61,9 @@ assert(off.includes('workerTrafficRows'), '缺汇总读口');
 assert(srv.includes('aggregateTraffic') && srv.includes('trafficAll'), '面板未汇总');
 assert(srv.includes('全线路汇总') && srv.includes('今日各线路流量'), '面板文案未改');
 assert(!srv.includes('今日流量来源（自动识别）'), '旧来源识别卡应撤');
+// 今日各线路流量折叠（2026-12-23 用户要求）：汇总常显、分线默认折叠、状态记 localStorage
+assert(srv.includes('trafficLinesHead') && srv.includes('trafficLinesBody'), '分线折叠结构缺失');
+assert(srv.includes("localStorage.getItem('fold-traffic-lines')"), '折叠状态未读 localStorage');
+assert(srv.includes("localStorage.setItem('fold-traffic-lines'"), '折叠状态未存 localStorage');
+assert(srv.includes("closest('#trafficLinesHead')"), '折叠点击未用事件委托（重渲染会丢）');
 console.log('TRAFFIC_AGGREGATE_TEST_PASS');
