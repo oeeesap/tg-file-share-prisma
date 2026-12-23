@@ -1,0 +1,64 @@
+'use strict';
+/** 全线路流量汇总回归（2026-12-23）：面板只算当前服务器被用户指出偏小。
+ *  断言：各线相加、本机不双计、过期上报不冒充今日、cf-http 并入不双计、
+ *  离线线标注、旧金山封顶口径（本机 today）不变。 */
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const { aggregateTraffic, dayKey } = require('../src/traffic');
+
+const now = Date.parse('2026-12-23T22:00:00+08:00');
+const GB = 1e9;
+const local = {
+  since: now - 86400e3, caps: {}, lineStatus: [],
+  today: { rx: 1 * GB, tx: 1 * GB, total: 2 * GB,
+    lines: [{ id: 'cf-http', rx: 0.5 * GB, tx: 0.5 * GB, total: 1 * GB }] },
+  week: { rx: 2 * GB, tx: 2 * GB, total: 4 * GB,
+    lines: [{ id: 'cf-http', rx: 0.5 * GB, tx: 0.5 * GB, total: 1 * GB }] },
+  month: { rx: 3 * GB, tx: 3 * GB, total: 6 * GB,
+    lines: [{ id: 'cf-http', rx: 1 * GB, tx: 1 * GB, total: 2 * GB }] },
+};
+const rep = (d, w, m, at = now - 60e3) => ({ at, day: dayKey(now),
+  today: { rx: d, tx: d }, week: { rx: w, tx: w }, month: { rx: m, tx: m } });
+const rows = [
+  { worker_id: 'panel', mode: 'primary', heartbeat_at: new Date(now - 30e3),
+    traffic: rep(9 * GB, 9 * GB, 9 * GB) }, // 本机行不得双计
+  { worker_id: 'idx', mode: 'download-worker', heartbeat_at: new Date(now - 60e3),
+    traffic: rep(10 * GB, 20 * GB, 30 * GB) },
+  { worker_id: 'idx-tw', mode: 'download-worker', heartbeat_at: new Date(now - 3600e3),
+    traffic: rep(5 * GB, 5 * GB, 5 * GB, now - 3600e3) }, // 今日离线仍计今日
+  { worker_id: 'uk-test', mode: 'download-worker-traffic-capped',
+    heartbeat_at: new Date(now - 60e3), traffic: rep(2.5 * GB, 4 * GB, 4 * GB) },
+  { worker_id: 'vps-us', mode: 'download-worker',
+    heartbeat_at: new Date(now - 2 * 86400e3),
+    traffic: rep(7 * GB, 7 * GB, 7 * GB, now - 2 * 86400e3) }, // 过期：今日/本周不计，本月计
+  { worker_id: 'sin', mode: 'download-worker',
+    heartbeat_at: new Date(now - 40 * 86400e3), traffic: rep(1, 1, 1, now - 40 * 86400e3) }, // 本月无心跳不列
+  { worker_id: 'cf-http', mode: 'cf-http', heartbeat_at: new Date(now - 60e3), traffic: null },
+];
+const agg = aggregateTraffic(local, rows, { localId: 'panel', now });
+const byId = Object.fromEntries(agg.lines.map(l => [l.id, l]));
+assert.strictEqual(byId.panel.today.total, 2 * GB, '本机用 local 不双计');
+assert.strictEqual(byId.idx.name, 'xielin1919-idx');
+assert.strictEqual(byId['idx-tw'].online, false, '离线标注');
+assert.strictEqual(byId['idx-tw'].today.total, 10 * GB, '今日离线线今日流量仍计');
+assert.strictEqual(byId['uk-test'].capped, true);
+assert.strictEqual(byId['uk-test'].today.total, 5 * GB, '旧金山本机口径不变');
+assert.strictEqual(byId['vps-us'].today.total, 0, '过期上报不冒充今日');
+assert.strictEqual(byId['vps-us'].month.total, 14 * GB, '本月内上报计本月');
+assert.ok(!byId.sin, '本月无心跳旧线不列');
+assert.strictEqual(byId['cf-http'].today.total, 1 * GB, 'cf-http 并入');
+// 今日 = panel2 + idx20 + tw10 + uk5 + cf1 = 38GB
+assert.strictEqual(agg.today.total, 38 * GB, '今日汇总 ' + agg.today.total / GB);
+assert.strictEqual(agg.today.rx, 19 * GB);
+assert.strictEqual(agg.lines[0].id, 'idx', '按今日流量降序');
+
+// 源码接线：心跳带流量、面板读汇总
+const off = fs.readFileSync(path.join(__dirname, '..', 'src/offline.js'), 'utf8');
+const srv = fs.readFileSync(path.join(__dirname, '..', 'src/server.js'), 'utf8');
+assert(off.includes('traffic_json') && off.includes('getTrafficReport'), '心跳未带流量');
+assert(off.includes('workerTrafficRows'), '缺汇总读口');
+assert(srv.includes('aggregateTraffic') && srv.includes('trafficAll'), '面板未汇总');
+assert(srv.includes('全线路汇总') && srv.includes('今日各线路流量'), '面板文案未改');
+assert(!srv.includes('今日流量来源（自动识别）'), '旧来源识别卡应撤');
+console.log('TRAFFIC_AGGREGATE_TEST_PASS');

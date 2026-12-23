@@ -531,14 +531,24 @@ module.exports = function createOffline(deps) {
       await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS app_workers (
         worker_id TEXT PRIMARY KEY, mode TEXT DEFAULT '', active INTEGER DEFAULT 0,
         heartbeat_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`).catch(()=>{});
+      // 全线路流量汇总（2026-12-23）：心跳带本机网卡今日/本周/本月，
+      // 主控面板汇总各线，不再只算当前服务器一台。
+      await prisma.$executeRawUnsafe(
+        `ALTER TABLE app_workers ADD COLUMN IF NOT EXISTS traffic_json TEXT DEFAULT ''`).catch(()=>{});
       workerTableReady = true;
     }
+    let trafficJson = '';
+    try {
+      const rep = deps.getTrafficReport && deps.getTrafficReport();
+      if (rep) trafficJson = JSON.stringify(rep).slice(0, 2000);
+    } catch {}
     await prisma.$executeRawUnsafe(
-      `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at) VALUES($1,$2,$3,NOW())
-       ON CONFLICT(worker_id) DO UPDATE SET mode=$2,active=$3,heartbeat_at=NOW()`,
+      `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at,traffic_json) VALUES($1,$2,$3,NOW(),$4)
+       ON CONFLICT(worker_id) DO UPDATE SET mode=$2,active=$3,heartbeat_at=NOW(),
+         traffic_json=CASE WHEN $4<>'' THEN $4 ELSE app_workers.traffic_json END`,
       WORKER_ID, (WORKER_ID === UK_SFO && ukSfoTrafficState().capped)
         ? 'download-worker-traffic-capped'
-        : WORKER_MODE ? 'download-worker' : 'primary', activeTasks.size).catch(()=>{});
+        : WORKER_MODE ? 'download-worker' : 'primary', activeTasks.size, trafficJson).catch(()=>{});
     if (activeTasks.size)
       await prisma.$executeRawUnsafe(
         `UPDATE offline_tasks SET lease_until=NOW()+($1::int * INTERVAL '1 millisecond'), heartbeat_at=NOW()
@@ -549,6 +559,20 @@ module.exports = function createOffline(deps) {
     const rows = await prisma.$queryRawUnsafe(
       `SELECT active, mode FROM app_workers WHERE worker_id=$1 AND heartbeat_at > NOW() - INTERVAL '2 minutes'`, id).catch(()=>[]);
     return rows && rows.length ? { active: Number(rows[0].active||0), mode: String(rows[0].mode || '') } : null;
+  }
+  // 全线路流量汇总用：本月内有心跳的线 + 各自上报的流量（小表，面板低频读）
+  async function workerTrafficRows() {
+    const prisma = getPrisma(); if (!prisma) return [];
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT worker_id, mode, active, heartbeat_at, traffic_json FROM app_workers
+       WHERE heartbeat_at > NOW() - INTERVAL '35 days' ORDER BY heartbeat_at DESC LIMIT 50`)
+      .catch(() => []);
+    return (rows || []).map(r => {
+      let traffic = null;
+      try { traffic = r.traffic_json ? JSON.parse(r.traffic_json) : null; } catch {}
+      return { worker_id: r.worker_id, mode: r.mode || '', active: Number(r.active || 0),
+        heartbeat_at: r.heartbeat_at, traffic };
+    });
   }
   // 批量分配预留：assign 后任务落库前先占位，后续分配立刻看得到前一个，
   // 一次扔 10 个不会全堆一条线（用户 2026-12-20 重要分配规则）。
@@ -5761,6 +5785,7 @@ module.exports = function createOffline(deps) {
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init, cfClaim, cfChunk, cfFinish, cfFail, cfHeartbeat,
     cleanupTrackerFragments, isTrackerFragment, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, classifyFailedCleanup,
     taskCounts: () => taskStore.counts(),
+    workerTrafficRows,
     dedupeLog: limit => listDedupeLog(limit),
     dedupeCount: () => dedupeCount(),
     totalSpeed: () => taskStore.totalSpeed(),

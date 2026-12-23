@@ -285,4 +285,92 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
   return { sample, summary, record, snapshot, mergeSnapshot, _state: () => state };
 }
 
-module.exports = { createTraffic, parseNetDev, dayKey, weekStartKey, addDays, classifyRoute };
+// 全线路汇总（2026-12-23 用户指出流量卡只算当前服务器、今天不止这么点）：
+// 每条线只报自己本机网卡（下=下载文件，上=分片上传电报，两者都计，
+// 同一文件经线下载+上传约 2 倍）；主控把各线心跳上报的今日/本周/本月
+// 相加，不重复计。cf-http 是 Worker 没网卡，它的字节记在主控 routes.lines
+// 里（不在主控网卡总量内），单独并入不双计。
+const LINE_NAMES = {
+  panel: '主控本机', was: 'xch888111-IDX老主控', idx: 'xielin1919-idx',
+  'idx-fr': 'ffgzs1521-idx-fr', 'idx-tw': 'xielin5533-idx-tw',
+  'uk-test': '77777777bbc-旧金山', 'vps-film': '影视VPS',
+  'cf-http': 'ccty111222-cf-http', 'vps-us': '美国VPS',
+  'uk-test-sin': '新加坡测试线', 'uk-test-was': '华盛顿测试线', sin: '新加坡线',
+};
+const num = v => Math.max(0, Number(v) || 0);
+function periodOf(x) {
+  const rx = num(x && x.rx), tx = num(x && x.tx);
+  return { rx, tx, total: rx + tx };
+}
+/** local=本机 summary()，rows=app_workers 心跳行
+ *  [{worker_id, mode, heartbeat_at, traffic:{at,day,today,week,month}}]。
+ *  opts: {localId, now}。上报过期（at 早于该周期起点）不计入该周期，
+ *  防离线线旧数字冒充今日；今日有心跳/在线的线都列出，离线标注。 */
+function aggregateTraffic(local, rows, opts = {}) {
+  const now = Number(opts.now) || Date.now();
+  const localId = String(opts.localId || 'panel');
+  const todayKey = dayKey(now);
+  const dayStart = Date.parse(todayKey + 'T00:00:00+08:00');
+  const weekStart = Date.parse(weekStartKey(now) + 'T00:00:00+08:00');
+  const monthStart = Date.parse(todayKey.slice(0, 8) + '01T00:00:00+08:00');
+  const starts = { today: dayStart, week: weekStart, month: monthStart };
+  const lines = [];
+  const seen = new Set();
+  const pushLine = (id, src, extra = {}) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const line = { id, name: LINE_NAMES[id] || id, ...extra };
+    for (const p of ['today', 'week', 'month']) line[p] = periodOf(src && src[p]);
+    lines.push(line);
+  };
+  // 本机一行（cap0 主控应很小；老主控 was 本机即它自己网卡）
+  pushLine(localId, local, { local: true, online: true, heartbeatAt: now, mode: 'primary' });
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const id = String((r && (r.worker_id || r.workerId || r.id)) || '');
+    if (!id || id === localId || id === 'cf-http') continue; // cf 无网卡，下面单独并入
+    const hb = r.heartbeat_at ? new Date(r.heartbeat_at).getTime()
+      : Number(r.heartbeatAt) || 0;
+    const rep = (r.traffic && typeof r.traffic === 'object') ? r.traffic : null;
+    const at = rep ? Number(rep.at) || hb : 0;
+    // 本月内没心跳的旧线不列（已删/长期离线），免得面板堆死线
+    if (!hb || hb < monthStart) continue;
+    const src = {};
+    for (const p of ['today', 'week', 'month'])
+      src[p] = (rep && at >= starts[p]) ? rep[p] : null;
+    pushLine(id, src, {
+      online: now - hb < 5 * 60e3, heartbeatAt: hb,
+      mode: String(r.mode || ''), reported: !!rep,
+      capped: String(r.mode || '').includes('traffic-capped'),
+    });
+  }
+  // cf-http 无网卡上报：用本机 routes.lines 里的 cf 字节（今日/本月）
+  if (!seen.has('cf-http')) {
+    const lt = (local && local.today && local.today.lines || []).find(l => l.id === 'cf-http');
+    const lw = (local && local.week && local.week.lines || []).find(l => l.id === 'cf-http');
+    const lm = (local && local.month && local.month.lines || []).find(l => l.id === 'cf-http');
+    const row = (Array.isArray(rows) ? rows : [])
+      .find(r => String(r && (r.worker_id || r.workerId || r.id)) === 'cf-http');
+    const hb = row && row.heartbeat_at ? new Date(row.heartbeat_at).getTime() : 0;
+    if (lt || lw || lm || hb >= monthStart)
+      pushLine('cf-http', { today: lt, week: lw, month: lm }, {
+        online: hb ? now - hb < 5 * 60e3 : false, heartbeatAt: hb || null,
+        mode: 'cf-http', reported: !!(lt || lm),
+      });
+  }
+  const sum = p => lines.reduce((a, l) => ({
+    rx: a.rx + l[p].rx, tx: a.tx + l[p].tx, total: a.total + l[p].total,
+  }), { rx: 0, tx: 0, total: 0 });
+  lines.sort((a, b) => (b.today.total - a.today.total)
+    || (b.month.total - a.month.total) || a.id.localeCompare(b.id));
+  return {
+    aggregate: true, at: now, day: todayKey,
+    since: local ? local.since : null,
+    caps: local ? local.caps : null,
+    lineStatus: local ? local.lineStatus : [],
+    today: sum('today'), week: sum('week'), month: sum('month'),
+    lines,
+    local: local ? { today: periodOf(local.today), week: periodOf(local.week), month: periodOf(local.month) } : null,
+  };
+}
+
+module.exports = { createTraffic, parseNetDev, dayKey, weekStartKey, addDays, classifyRoute, aggregateTraffic, LINE_NAMES };

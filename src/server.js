@@ -14,7 +14,7 @@ const path = require('path');
 const express = require('express');
 const multer = require('multer');
 const { MAX_RANGE_BYTES, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
-const { createTraffic, classifyRoute } = require('./traffic');
+const { createTraffic, classifyRoute, aggregateTraffic, dayKey: trafficDayKey } = require('./traffic');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, mergeMirrorChunks, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel } = require('./dual');
 const { createShardLock, singleFlight } = require('./shard-lock');
 const { extractDownloadLinksDetailed } = require('./links');
@@ -1008,6 +1008,10 @@ const offline = require('./offline')({
   getDownloadWorkerRoute: () => cfg.downloadWorkerRoute || 'auto',
   recordTraffic: (route, rx, tx) => traffic.record(route, rx, tx),
   getTrafficTodayTotal: () => traffic.sample().today.total,
+  // 心跳上报本机网卡流量，主控面板全线路汇总（2026-12-23）
+  getTrafficReport: () => { const s = traffic.sample(); const p = x => ({ rx: x.rx, tx: x.tx });
+    return { at: Date.now(), day: trafficDayKey(), since: s.since,
+      today: p(s.today), week: p(s.week), month: p(s.month) }; },
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -1748,7 +1752,7 @@ async function panelHome(req, res) {
     <button id="offlineBtn" type="submit">开始离线下载</button> <small>服务器先下好，自动转存电报并在机器人里回下载地址；${MAX_MB > 0 ? '上限 ' + MAX_LABEL : '大小无上限，边下边转存、排队下载'}。视频网站只解析公开、无 DRM、无需登录/付费的内容，付费/会员/私密/直播会明确拒绝。也可以直接把地址发给机器人。</small></form>
     <p id="oout" style="min-height:26px;font-weight:600;margin:10px 0 0"></p>
     <p><small id="odisk"></small></p>
-    <div class="traffic" id="otraffic"><div class="traffic-head"><span class="ticon">📊</span>服务器流量<small>华盛顿源站 · 网卡实测</small></div><small>统计中…</small></div>
+    <div class="traffic" id="otraffic"><div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<small>各线网卡实测 · 心跳上报汇总</small></div><small>统计中…</small></div>
     <p id="otaskerr" style="margin:4px 0 0"></p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
     <button id="resumeAllBtn" type="button">▶️ 一键全部下载</button>
@@ -1843,20 +1847,19 @@ async function panelHome(req, res) {
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
       if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
         const card=(ico,label,x)=>'<div class="tcard"><span class="tico">'+ico+'</span><b>'+label+' '+fm(x.total)+'</b><small><span class="dn">⬇ 下载 '+fm(x.rx)+'</span><br><span class="up">⬆ 上传 '+fm(x.tx)+'</span></small></div>';
-        const rt=j.traffic.today.routes||{},pct=n=>j.traffic.today.total?Math.round((Number(n)||0)/j.traffic.today.total*100)+'%':'—';
-        const rrow=(cls,label,x)=>'<div class="rrow"><span class="'+cls+'">'+label+'</span><b>'+fm(x&&x.total)+' · '+pct(x&&x.total)+'</b></div>';
-        const vpsLines=(j.traffic.lineStatus||[]).filter(l=>l.todayTotal>0||l.monthTotal>0)
-          .map(l=>escH(l.name)+' 今日'+fm(l.todayTotal)+'('+l.dailyPct+'%上限) 本月'+fm(l.monthTotal)+'('+l.monthlyPct+'%)'+(l.level==='over'?' ⚠️已达上限自动避开':l.level==='warn'?' ⚠️接近上限':'')).join(' · ');
-        const wm=(label,x)=>label+' 外部VPS '+fm(x.routes&&x.routes.vps&&x.routes.vps.total)+' · 直达 '+fm(x.routes&&x.routes.local&&x.routes.local.total);
-        $('otraffic').innerHTML='<div class="traffic-head"><span class="ticon">📊</span>服务器流量<span class="eq"><i></i><i></i><i></i><i></i></span><small>华盛顿源站 · 网卡实测<br>从 '+(j.traffic.since?new Date(j.traffic.since).toLocaleDateString('zh-CN'):'今天')+' 开始统计</small></div><div class="traffic-grid">'
+        const pct=n=>j.traffic.today.total?Math.round((Number(n)||0)/j.traffic.today.total*100)+'%':'—';
+        const tlines=(j.traffic.lines||[]).map(l=>{
+          const hb=l.online?'🟢':(l.heartbeatAt?'⚪ 离线·最后心跳 '+new Date(l.heartbeatAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'⚪');
+          const cap=l.capped?' ⚠️今日已达封顶休息':(l.id==='uk-test'?'（日封顶5GB）':'');
+          const wait=l.reported===false?' · 流量待上报（拉新代码后自动有）':'';
+          return '<div class="rrow"><span>'+hb+' '+escH(l.name)+cap+wait+'</span><b>'+fm(l.today.total)+' · '+pct(l.today.total)+'</b></div>'
+            +'<div class="rrow"><span><small>⬇ 下载 '+fm(l.today.rx)+'　⬆ 上传 '+fm(l.today.tx)+'　本周 '+fm(l.week.total)+'　本月 '+fm(l.month.total)+'</small></span></div>';
+        }).join('');
+        $('otraffic').innerHTML='<div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<span class="eq"><i></i><i></i><i></i><i></i></span><small>各线网卡实测 · 心跳上报汇总</small></div><div class="traffic-grid">'
           +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>'
-          +'<div class="troute"><div class="rhead">🔎 今日流量来源（自动识别）</div>'
-          +rrow('vps','🌐 外部VPS线路'+(vpsLines?'（'+vpsLines+'）':''),rt.vps)
-          +rrow('local','🖥️ 当前服务器直达',rt.local)
-          +rrow('builtin','🚀 自带线路（旧金山/新加坡/达拉斯/法兰克福）',rt.builtin)
-          +rrow('','⚙️ 当前服务器其他（找源下载/转存电报等）',rt.other)
-          +'<small>'+wm('本周',j.traffic.week)+'；'+wm('本月',j.traffic.month)
-          +'。经线路的流量同时经过源站，已含在上方总量里，不重复加；识别从今天上线后开始累计。</small></div>';}
+          +'<div class="troute"><div class="rhead">🔎 今日各线路流量</div>'
+          +(tlines||'<div class="rrow"><span>各线流量待上报，拉新代码后自动汇总</span></div>')
+          +'<small>口径：⬇下载=下文件，⬆上传=分片上传电报，两者都计，同一文件经一条线下载+上传约2倍；每条线只算自己网卡，主控汇总不重复加。旧金山日封顶5GB按它本机网卡不变。</small></div>';}
       // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
@@ -2196,6 +2199,16 @@ app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent')
       task: { id: task.id, name: task.name, kind: task.kind, status: task.status, shareCode: task.shareCode || '' } });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
+// 全线路流量汇总（2026-12-23）：本机网卡 + 各线心跳上报，20 秒缓存护主控/账本。
+let trafficAllCache = { at: 0, body: null };
+async function trafficAll() {
+  if (trafficAllCache.body && Date.now() - trafficAllCache.at < 20000)
+    return trafficAllCache.body;
+  const rows = await offline.workerTrafficRows().catch(() => []);
+  const body = aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID });
+  trafficAllCache = { at: Date.now(), body };
+  return body;
+}
 // 总速度轻量口：每秒刷新只查一行聚合（400ms 缓存护主控），不拉任务列表/账本大字段。
 let totalSpeedCache = { at: 0, body: null };
 app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
@@ -2217,7 +2230,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   const queueDemotionOf = t => { try { return JSON.parse(t.streamState || '{}').queueDemotion || null; } catch { return null; } };
   const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
-  res.json({ ok: true, engine: offline.health(), traffic: traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
+  res.json({ ok: true, engine: offline.health(), traffic: await trafficAll().catch(() => traffic.sample()), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
@@ -3132,6 +3145,7 @@ app.get('/health', async (req, res) => {
     testLine: await Promise.race([testLine.healthAsync(),
       new Promise(r => setTimeout(() => r(testLine.health()), 3000))]),
     traffic: traffic.sample(),
+    trafficAll: await trafficAll().catch(() => null),
     dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''), dbPoolLimit: DB_POOL_LIMIT, configSync: configSyncState,
     ledgerPromote: { available: true, allowAivenProduction: aivenProductionAllowed(), hasRollback: !!cfg.prevDatabaseUrlEnc },
     shadowLedger: shadowLedger.health(),
