@@ -98,13 +98,15 @@ module.exports = function createTranscode(deps) {
   // 用户 2026-12-20 明确决定：先把转码停了，恢复等用户再说。
   // 转码与流式下载+播放同挤 1vCPU/1GB 华盛顿，实例约每 100 秒被挤死重启，
   // 外部线路全部回源失败。默认暂停（不删已生成档位、不清队列状态）。
-  // 2026-12-20 晚用户批准把转码搬到 IDX 慢慢转：只有设了
-  // TRANSCODE_WORKER=<本线WORKER_ID> 的线（IDX 脚本设 idx）才跑转码，
-  // 华盛顿不设 TRANSCODE_ENABLED 保持暂停；单任务、nice19、下载满时暂停 ffmpeg。
+  // 2026-12-20 晚曾把转码搬到 IDX idx 线慢慢转；2026-12-23 用户拍板
+  // 「先把转码挪走，不管转码了」：idx 线监控老超时（下载cap3+转码+xray 太重），
+  // 转码执行端先停、待定新家，不塞给其他下载线。代码层硬停：TRANSCODE_WORKER
+  // 单独不再启用（idx 运行中的 shell 已 export 它，光改启动脚本不生效）；
+  // 将来新家显式设 TRANSCODE_ENABLED=1 才启用，且 idx 永不做执行端。
   const WORKER_ID = deps.workerId || 'was';
   const TRANSCODE_WORKER = String(process.env.TRANSCODE_WORKER || '');
-  const IS_TC_WORKER = !!TRANSCODE_WORKER && TRANSCODE_WORKER === WORKER_ID;
-  const PAUSED = !(process.env.TRANSCODE_ENABLED === '1' || IS_TC_WORKER);
+  const IS_TC_WORKER = process.env.TRANSCODE_ENABLED === '1' && WORKER_ID !== 'idx';
+  const PAUSED = !IS_TC_WORKER;
   const queue = []; // {code, quality}
   const queuedKeys = new Set();
   let running = null; // {code, quality, progress, startedAt}
@@ -267,7 +269,7 @@ module.exports = function createTranscode(deps) {
   }
 
   async function pump() {
-    if (PAUSED) { lastWaitReason = 'paused-by-user'; return; }
+    if (PAUSED) { lastWaitReason = 'no-executor'; return; }
     if (running || !queue.length) return;
     // 流式下载(WebTorrent)+转码同跑实测把 1GB 实例挤爆重启（2026-12-16）：
     // 有流式下载时转码排队等待，下载结束自动开始；普通下载时单线程 nice 可共存
@@ -486,7 +488,7 @@ module.exports = function createTranscode(deps) {
       await enqueueShare(row).catch(() => {});
   }
   async function init() {
-    if (PAUSED) { lastWaitReason = 'paused-by-user'; console.log('转码在本线暂停（TRANSCODE_WORKER=' + (TRANSCODE_WORKER || '未设') + ' 本线=' + WORKER_ID + '）'); return; }
+    if (PAUSED) { lastWaitReason = 'no-executor'; console.log('转码暂无执行端（2026-12-23 已从 idx 挪走待定新家，本线=' + WORKER_ID + ' 不领转码）'); return; }
     // 重启恢复：只有转码线自己把 running 档位重新排队（华盛顿重启不能把 IDX 正在转的打回队列）
     const prisma = getPrisma();
     if (prisma) {
@@ -505,8 +507,11 @@ module.exports = function createTranscode(deps) {
   return {
     QUALITIES, enqueueShare, variantsFor, init,
     getVariant: (code, q) => vstore.get(code, q),
-    health: () => ({ ffmpeg: !!ffmpegBin(), paused: PAUSED, worker: WORKER_ID, transcodeWorker: TRANSCODE_WORKER || null, enabledHere: !PAUSED, queued: queue.length,
-      waitReason: PAUSED ? 'paused-by-user' : (running ? '' : lastWaitReason),
+    health: () => ({ ffmpeg: !!ffmpegBin(), paused: PAUSED, worker: WORKER_ID, transcodeWorker: TRANSCODE_WORKER || null, enabledHere: !PAUSED,
+      executor: PAUSED ? null : WORKER_ID,
+      note: PAUSED ? '转码暂无执行端（2026-12-23 已从 idx 挪走，待定新家；已有档位照常播，原画不受影响）' : '',
+      queued: queue.length,
+      waitReason: PAUSED ? 'no-executor' : (running ? '' : lastWaitReason),
       queueQualities: queue.map(j => j.quality), lastFailure,
       nextQuality: queue.length ? (queue.some(j => j.quality === 1080) ? 1080
         : queue.some(j => j.quality === 720) ? 720 : queue[0].quality) : null,

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Firebase Studio / IDX 下载线（idx/idx-tw/idx-fr 均 cap3；WORKER_ID 参数化：idx=1919试用线含转码，idx-tw/idx-fr 只下载）
+# Firebase Studio / IDX 下载线（idx/idx-tw/idx-fr 均 cap3 只下载；转码 2026-12-23 已从 idx 挪走待定新家）
 # 台湾线用法：WORKER_ID=idx-tw PORT=8081 bash deploy/idx-download-worker.sh
 # fr 线用法：WORKER_ID=idx-fr PORT=8081 bash deploy/idx-download-worker.sh（法国旗只是标记，出口地区未实测）
 # 用法：在 IDX 工作区终端运行 bash idx-download-worker.sh
@@ -20,15 +20,15 @@ if [ ! -d node_modules ]; then
 fi
 export WORKER_MODE=download-worker
 export WORKER_ID="${WORKER_ID:-idx}"
-# 转码只在 1919 的 idx 线跑（单任务/下载满暂停让路）；idx-tw 等其他线不启用转码
-if [ "$WORKER_ID" = "idx" ]; then export TRANSCODE_WORKER=idx; else unset TRANSCODE_WORKER; fi
+# 转码 2026-12-23 已从 idx 挪走（监控老超时，先停待定新家）：所有 IDX 线都不启用
+unset TRANSCODE_WORKER TRANSCODE_ENABLED
 if [ "$WORKER_ID" = "idx" ]; then DEFAULT_DATA_DIR="$PWD/.idx-worker-data"; else DEFAULT_DATA_DIR="$PWD/.${WORKER_ID}-worker-data"; fi
 export DATA_DIR="${DATA_DIR:-$DEFAULT_DATA_DIR}"
 export PORT="${PORT:-8081}"
 export RESTART_ON_SETUP=1
 export ALLOW_AIVEN_PRODUCTION=1
 mkdir -p "$DATA_DIR"
-echo "IDX 下载线启动: WORKER_ID=$WORKER_ID cap=3 转码=${TRANSCODE_WORKER:-不启用} PORT=$PORT DATA_DIR=$DATA_DIR"
+echo "IDX 下载线启动: WORKER_ID=$WORKER_ID cap=3 转码=不启用 PORT=$PORT DATA_DIR=$DATA_DIR"
 echo "首次请打开预览地址 /setup 填生产连接串+管理密码（一起填）"
 # 自动拉新代码（2026-12-22：idx/tw 跑了 10 小时旧代码，磁力修复推了
 # GitHub 线上没生效）：每轮启动前 pull，后台每 30 分钟查远端，

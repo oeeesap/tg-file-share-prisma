@@ -1066,10 +1066,9 @@ const transcode = require('./transcode')({
   isDownloadBusy: () => offline.health(),
   shardLock, workerId: WORKER_ID,
 });
-// 转码只在指定线跑（2026-12-20 用户批准搬 IDX）：TRANSCODE_WORKER=idx 时 IDX 线转，
-// 华盛顿不设 TRANSCODE_ENABLED 保持暂停，不拖主控。下载完成在本线入队，另有定时扫账本兜底。
-const TRANSCODE_HERE = process.env.TRANSCODE_ENABLED === '1'
-  || (!!process.env.TRANSCODE_WORKER && process.env.TRANSCODE_WORKER === WORKER_ID);
+// 转码执行端（2026-12-23 用户拍板从 IDX idx 线挪走，先停待定新家）：
+// TRANSCODE_WORKER 单独不再启用，只有将来新家显式 TRANSCODE_ENABLED=1 且非 idx 才转。
+const TRANSCODE_HERE = process.env.TRANSCODE_ENABLED === '1' && WORKER_ID !== 'idx';
 onShareSaved = row => (TRANSCODE_HERE ? transcode.enqueueShare(row) : null);
 
 // ---------- Prisma 账本预防备份：防 Prisma 被删账本没了、分片对不上号 ----------
@@ -2788,7 +2787,7 @@ app.get('/api/variants/:code', async (req, res) => {
   // 有人打开播放页查状态 = 正在等这部：优先排队转码（影视站轮询也走这里）
   if (TRANSCODE_HERE) transcode.enqueueShare(row, { priority: true }).catch(() => {});
   const variants = await transcode.variantsFor(row).catch(() => []);
-  res.json({ ok: true, variants: variants.map(v => ({ quality: v.quality, status: v.status,
+  res.json({ ok: true, transcodeNote: TRANSCODE_HERE ? '' : '转码暂无执行端，兼容档/720p/480p 排队等待（原画照常播）', variants: variants.map(v => ({ quality: v.quality, status: v.status,
     progress: v.progress || 0, size: v.size != null ? String(v.size) : null, error: v.error || '' })) });
 });
 // 播放热路径缓存：播放器一次播放发很多 Range 请求，每次都查 Prisma（新加坡）
@@ -2815,7 +2814,7 @@ async function variantSource(row, req) {
   if (cachedVs && cachedVs.exp > Date.now()) return cachedVs.vs;
   const v = await transcode.getVariant(row.shortCode, q).catch(() => null);
   if (!v || v.status !== 'done')
-    return { error: v?.status === 'skipped' ? (q === 1080 ? '原画已兼容，不用兼容档' : `原画分辨率更低，没有 ${q}p 档`) : `${q === 1080 ? '兼容档' : q + 'p'} 还在生成中，稍后再试` };
+    return { error: v?.status === 'skipped' ? (q === 1080 ? '原画已兼容，不用兼容档' : `原画分辨率更低，没有 ${q}p 档`) : `${q === 1080 ? '兼容档' : q + 'p'} 转码暂无执行端，排队等待中，先看原画` };
   let chunks = null;
   try { chunks = JSON.parse(v.chunksJson || 'null'); } catch {}
   if (!Array.isArray(chunks) || !chunks.length) return { error: `${q}p 记录不完整` };
