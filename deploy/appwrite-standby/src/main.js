@@ -44,6 +44,8 @@ const loginPage = err => shell('备用面板', `
 <button type="submit">进入</button></form>
 ${err ? `<p class="err">${esc(err)}</p>` : ''}</div>`);
 
+function errOf(t){ if(t.error) return String(t.error).slice(0,160);
+  try{ const st=JSON.parse(t.stream_state||'{}'); const ar=st.autoRetry||{}; return String(ar.lastError||'').slice(0,160);}catch{return ''} }
 async function panelData() {
   const connStr = String(process.env.DATABASE_URL || '').replace(/^prisma\+/, '').replace(/([?&])sslmode=[^&]*/g, '$1').replace(/[?&]$/, '').replace('?&', '?'); // sslmode=require 会被 pg 按 verify-full 校验 Aiven 证书而挂，剥掉后用下方 ssl 配置
   const client = new Client({ connectionString: connStr, ssl: { rejectUnauthorized: false }, connectionTimeoutMillis: 10000, query_timeout: 20000 });
@@ -52,7 +54,7 @@ async function panelData() {
     const counts = (await client.query(`SELECT status, COUNT(*)::int AS n FROM offline_tasks GROUP BY status`)).rows;
     const shares = (await client.query(`SELECT "shortCode","fileName","sizeBytes","downloadWorker","createdAt" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 30`)).rows;
     const workers = (await client.query(`SELECT worker_id, mode, active, heartbeat_at FROM app_workers ORDER BY heartbeat_at DESC LIMIT 30`).catch(() => ({ rows: [] }))).rows;
-    const tasks = (await client.query(`SELECT name, kind, status, progress, assigned_worker, created_at FROM offline_tasks WHERE status IN ('queued','downloading','uploading','failed') ORDER BY created_at DESC LIMIT 30`).catch(() => ({ rows: [] }))).rows;
+    const tasks = (await client.query(`SELECT name, kind, status, progress, assigned_worker, created_at, error, stream_state FROM offline_tasks WHERE status IN ('queued','downloading','uploading','failed') ORDER BY created_at DESC LIMIT 30`).catch(() => ({ rows: [] }))).rows;
     const total = (await client.query(`SELECT COUNT(*)::int AS n FROM "FileShare"`)).rows[0].n;
     return { counts, shares, workers, tasks, total };
   } finally { await client.end().catch(() => {}); }
@@ -84,7 +86,7 @@ ${stat('排队', byStatus.queued)}${stat('已完成', byStatus.done)}${stat('失
 ${d.workers.map(w => `<tr><td>${esc(w.worker_id)}</td><td>${esc(w.mode)}</td><td>${w.active ?? ''}</td><td>${esc(fmtTime(w.heartbeat_at))}</td></tr>`).join('') || '<tr><td colspan="4">暂无</td></tr>'}
 </table></div>
 <div class="card c-purple"><h3>进行中 / 失败任务</h3><table><tr><th>名称</th><th>状态</th><th>进度</th><th>线路</th><th>错误原因</th></tr>
-${d.tasks.map(t => `<tr><td>${esc(t.name || t.kind)}</td><td><span class="pill st-${esc(t.status)}">${esc(t.status)}</span></td><td>${t.progress != null ? Math.round(Number(t.progress)) + '%' : ''}</td><td>${esc(t.assigned_worker || '')}</td></tr>`).join('') || '<tr><td colspan="4">暂无</td></tr>'}
+${d.tasks.map(t => `<tr><td>${esc(t.name || t.kind)}</td><td><span class="pill st-${esc(t.status)}">${esc(t.status)}</span></td><td>${t.progress != null ? Math.round(Number(t.progress)) + '%' : ''}</td><td>${esc(t.assigned_worker || '')}</td><td style="color:#ffb3b3;font-size:12px;max-width:220px">${esc(errOf(t))}</td></tr>`).join('') || '<tr><td colspan="4">暂无</td></tr>'}
 </table></div>
 <div class="card c-gold"><h3>最近分享</h3><table><tr><th>文件</th><th>大小</th><th>线路</th><th>时间</th></tr>
 ${d.shares.map(s => `<tr><td>${esc(s.fileName)}</td><td>${esc(fmtSize(s.sizeBytes))}</td><td>${esc(s.downloadWorker || '')}</td><td>${esc(fmtTime(s.createdAt))}</td></tr>`).join('')}
