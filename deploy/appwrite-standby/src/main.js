@@ -37,7 +37,8 @@ const loginPage = err => shell('备用面板', `
 ${err ? `<p class="err">${esc(err)}</p>` : ''}</div>`);
 
 async function panelData() {
-  const client = new Client({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, connectionTimeoutMillis: 10000, query_timeout: 20000 });
+  const connStr = String(process.env.DATABASE_URL || '').replace(/^prisma\+/, '').replace(/([?&])sslmode=[^&]*/g, '$1').replace(/[?&]$/, '').replace('?&', '?'); // sslmode=require 会被 pg 按 verify-full 校验 Aiven 证书而挂，剥掉后用下方 ssl 配置
+  const client = new Client({ connectionString: connStr, ssl: { rejectUnauthorized: false }, connectionTimeoutMillis: 10000, query_timeout: 20000 });
   await client.connect();
   try {
     const counts = (await client.query(`SELECT status, COUNT(*)::int AS n FROM offline_tasks GROUP BY status`)).rows;
@@ -62,7 +63,7 @@ module.exports = async ({ req, res, log, error }) => {
   if (!process.env.DATABASE_URL)
     return res.send(shell('备用面板', '<h1>备用面板</h1><div class="card"><p class="err">还没填 DATABASE_URL 环境变量。</p></div>'), 503, { 'Content-Type': 'text/html; charset=utf-8' });
   try {
-    const d = await panelData();
+    const d = await Promise.race([panelData(), new Promise((_, rej) => setTimeout(() => rej(new Error('账本连接超时（20秒），稍后再试')), 20000))]);
     const byStatus = Object.fromEntries(d.counts.map(r => [r.status, r.n]));
     const stat = (lab, n) => `<div><div class="num">${n ?? 0}</div><div class="lab">${lab}</div></div>`;
     const html = shell('备用面板', `
