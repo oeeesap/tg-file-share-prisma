@@ -111,18 +111,23 @@ w.versions.push({...it, dup:!!isDup});
 if (w.cat === 'series') {
 const ek = (it.season || 1) + ':' + (it.episode == null? 'x' + it.code: it.episode);
 if (!w.episodes.has(ek)) w.episodes.set(ek, []);
-w.episodes.get(ek).push(it);
+w.episodes.get(ek).push({...it, dup:!!isDup});
 }
 }
 const out = [];
 for (const w of works.values()) {
 const byQuality = (a, b) => (b.qualityRank - a.qualityRank) || ((b.sizeBytes || 0) - (a.sizeBytes || 0));
-w.versions.sort(byQuality);
-const eps = [...w.episodes.entries()].map(([ek, list]) => {
+// 全部版本按季集升序排（同集再按画质），没识别出集数的排最后；电影仍按画质
+const epNum = v => (v.episode == null ? Number.MAX_SAFE_INTEGER : v.episode);
+w.versions.sort(w.cat === 'series'
+  ? (a, b) => ((a.season || 1) - (b.season || 1)) || (epNum(a) - epNum(b)) || byQuality(a, b)
+  : byQuality);
+const eps = [...w.episodes.entries()].map(([ek, rawList]) => {
+const list = rawList.filter(v => !v.dup);
 list.sort(byQuality);
 const p = list[0];
 return { season: p.season || 1, episode: p.episode, label: p.episodeLabel || ek, code: p.code, versions: list};
-}).sort((a, b) => (a.season - b.season) || ((a.episode || 0) - (b.episode || 0)));
+}).sort((a, b) => (a.season - b.season) || (epNum(a) - epNum(b)));
 w.episodeList = eps;
 w.episodeCount = eps.length;
 w.primary = w.cat === 'series' && eps.length? eps[eps.length - 1].versions[0]: w.versions[0];

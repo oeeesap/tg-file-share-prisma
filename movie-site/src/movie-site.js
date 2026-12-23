@@ -453,7 +453,7 @@ function renderDetailPage({ work, logo, sourceBase = '' }) {
   const homeHref = sourceBase ? sourceBase.replace(/\/+$/, '') + '/' : '#';
   const eps = (w.episodeList || []).map(e =>
     `<a class="ep" href="/watch/${esc(e.code)}">${esc(e.label)}${e.versions.length > 1 ? ` <small>${e.versions.length} 版本</small>` : ''}</a>`).join('');
-  const vers = (w.versions || []).map(v =>
+  const vers = (w.versions || []).filter(v => !v.dup).map(v =>
     `<a class="ver" href="/watch/${esc(v.code)}"><b>${esc(v.episodeLabel || v.quality || '原画')}</b><small>${esc([v.quality, v.sizeLabel, v.fileName].filter(Boolean).join(' · '))}</small></a>`).join('');
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
