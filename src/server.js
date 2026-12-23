@@ -1719,9 +1719,11 @@ async function panelHome(req, res) {
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
     <button id="resumeAllBtn" type="button">▶️ 一键全部下载</button>
     <button id="pauseAllBtn" type="button">⏸️ 一键全部暂停后自动入队</button>
+    <button id="failedCleanupBtn" type="button">🧹 清理失败</button>
     <span class="totalspeed" id="totalSpeed" title="全部下载中任务实时速度合计">⚡ 总速度 0 KB/s</span>
     <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。自动分流同时下多条（旧金山1/影视VPS3/IDX三线9/美国VPS2/cf-http2），其余紫色排队。</small></div>
     <div class="dedupelog" id="odedupe">⏭️ 已剔除 … 条</div>
+    <div id="ofailedCleanup" style="display:none;margin:8px 0"></div>
     <div id="otasks"></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
@@ -1944,6 +1946,30 @@ async function panelHome(req, res) {
       window.__bulkBusy=false;loadTasks();};
     if($('resumeAllBtn'))$('resumeAllBtn').onclick=()=>bulkOps('resume-all');
     if($('pauseAllBtn'))$('pauseAllBtn').onclick=()=>bulkOps('pause-all');
+    let fcIds=[];
+    if($('failedCleanupBtn'))$('failedCleanupBtn').onclick=async()=>{
+      const box=$('ofailedCleanup');box.style.display='';box.innerHTML='<small>⏳ 筛选中…</small>';
+      try{const r=await fetch('/api/offline/failed-cleanup');const j=await r.json();
+        fcIds=(j.items||[]).map(x=>x.id);
+        if(!j.total){box.innerHTML='<small>✅ 没有可清理的失败任务（没下到的/红XXX已停下的都是 0 条）。</small>';return;}
+        const fmtD=v=>v?new Date(v).toLocaleString('zh-CN',{hour12:false}):'';
+        box.innerHTML='<div style="border:1px solid rgba(255,90,90,.45);border-radius:10px;padding:10px">'
+          +'<b>🧹 可清理 '+j.total+' 条</b><small>：A 从没下到数据 '+j.a+' 条 · B 多次失败红XXX已停下 '+j.b+' 条。有进度/已转存分片/已完成的不会删。</small>'
+          +'<div style="max-height:260px;overflow:auto;margin:8px 0;font-size:13px">'
+          +j.items.map(x=>'<div style="padding:5px 0;border-bottom:1px solid rgba(128,128,128,.18)"><b>['+x.cat+']</b> '+escH(x.name)
+            +'<br><small>'+escH(x.error||'')+(x.failures?' · 失败 '+x.failures+' 次':'')+' · '+fmtD(x.createdAt)+'</small></div>').join('')
+          +'</div><button id="fcDelBtn" type="button">🗑️ 剔除这 '+j.total+' 条</button> '
+          +'<button id="fcCloseBtn" type="button">先不删</button></div>';
+        $('fcCloseBtn').onclick=()=>{box.style.display='none';};
+        $('fcDelBtn').onclick=async()=>{
+          if(!confirm('确定剔除这 '+fcIds.length+' 条失败任务吗？删了任务和原始地址就没了（有进度/已完成的不会动）。'))return;
+          const btn=$('fcDelBtn');btn.disabled=true;btn.textContent='剔除中…';
+          try{const r2=await fetch('/api/offline/failed-cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:fcIds})});
+            const j2=await r2.json().catch(()=>({}));
+            box.innerHTML='<small>'+(j2.ok?('✅ 已剔除 '+j2.deleted+' 条'+(j2.skipped?'，'+j2.skipped+' 条复核不符跳过':'')+'，还剩可清理 '+j2.remaining+' 条。'):('❌ '+(j2.error||'剔除失败')))+'</small>';
+          }catch(e){box.innerHTML='<small>❌ 剔除失败：'+escH(e.message)+'</small>';}
+          loadTasks();};
+      }catch(e){box.innerHTML='<small>❌ 筛选失败：'+escH(e.message)+'</small>';}};
     otasks.addEventListener('change',taskOps);
     $('odone').addEventListener('change',taskOps);
     async function submitOffline(link){
@@ -2167,6 +2193,14 @@ app.post('/api/maintenance/tracker-fragments', async (req, res) => {
   }
   try { res.json(await offline.cleanupTrackerFragments(dryRun)); }
   catch (e) { res.status(500).json({ error: e.message }); }
+});
+// 清理没下到的失败任务：GET 只筛选计数+名单不删；POST 二次确认后批量剔除，
+// 服务端逐 id 复核口径（见 offline.classifyFailedCleanup），不信任前端名单。
+app.get('/api/offline/failed-cleanup', requireAuthApi, async (req, res) => {
+  res.json(await offline.listFailedCleanup());
+});
+app.post('/api/offline/failed-cleanup', requireAuthApi, async (req, res) => {
+  res.json(await offline.cleanupFailedTasks(req.body?.ids));
 });
 app.post('/api/offline/pause-all', requireAuthApi, async (req, res) => {
   res.json(await offline.pauseAll());
