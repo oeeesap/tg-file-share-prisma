@@ -1262,10 +1262,62 @@ const LOCAL_BUILTIN = [
     url: 'https://stream.jmtv.com.cn/xwzh/sd/live.m3u8', logo: '',
     group: '湖北地方', favorite: false },
 ];
-function mergeCctv(channels) {
+// 日本/韩国频道（2026-12-23 用户要加日韩台，优选 HD 实测能看）：
+// 只加官方/授权公开源，2026-12-23 逐条实测 m3u8 200+分片可下+分辨率：
+// NHK World-Japan 1080p（nhkworld.jp 官方 smarttv 源）、NHK World Premium 720p、
+// Weathernews 720p（官方 Akamai 源）、QVC Japan 1080p（官方 CDN）、
+// Shop Channel 720p（shopch.jp 官方）、GSTV 720p、Arirang TV 1080p（韩国国际放送
+// 官方 Akamai 源）。KBS News 24 720p 走 KBS 官方接口动态取签名地址（见下）。
+// 没加：KBS1/KBS2 官方源地区限制 403、KBS World 官方只有 480p、EBS 只有 400p、
+// 日テレNEWS24 官方源连接被断（地区限制）、YTN/연합뉴스TV 只有官方 YouTube 直播。
+const JP_FLAG = 'https://flagcdn.com/w160/jp.png';
+const KR_FLAG = 'https://flagcdn.com/w160/kr.png';
+const JPKR_BUILTIN = [
+  { id: 'jp-nhk-world', name: 'NHK World-Japan（1080p）',
+    url: 'https://masterpl.hls.nhkworld.jp/hls/w/live/smarttv.m3u8',
+    logo: JP_FLAG, group: '日本频道', favorite: false },
+  { id: 'jp-nhk-premium', name: 'NHK World Premium（720p）',
+    url: 'https://media-tyo.hls.nhkworld.jp/hls/wp/live/master.m3u8',
+    logo: JP_FLAG, group: '日本频道', favorite: false },
+  { id: 'jp-weathernews', name: 'Weathernews 天气（720p）',
+    url: 'https://rch01e-alive-hls.akamaized.net/38fb45b25cdb05a1/out/v1/4e907bfabc684a1dae10df8431a84d21/index.m3u8',
+    logo: JP_FLAG, group: '日本频道', favorite: false },
+  { id: 'jp-qvc', name: 'QVC Japan（1080p）',
+    url: 'https://d1flvb4iqlercm.cloudfront.net/live/live_1080p_2nd.m3u8',
+    logo: JP_FLAG, group: '日本频道', favorite: false },
+  { id: 'jp-shopch', name: 'Shop Channel（720p）',
+    url: 'https://stream3.shopch.jp/HLS/master.m3u8',
+    logo: JP_FLAG, group: '日本频道', favorite: false },
+  { id: 'jp-gstv', name: 'GSTV（720p）',
+    url: 'https://japaneast.av.mk.io/mediakindcdn-mediakind/ca01a143-f823-4432-b670-c22ff9643ce4/index.qfm/manifest(format=m3u8-cmaf)',
+    logo: JP_FLAG, group: '日本频道', favorite: false },
+  { id: 'kr-arirang', name: 'Arirang TV（1080p）',
+    url: 'https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8',
+    logo: KR_FLAG, group: '韩国频道', favorite: false },
+];
+// KBS 官方接口动态签名地址（约 2 天过期，不能写死）：服务端 10 分钟缓存刷新，
+// 取不到就不出这个台，不出死链接。2026-12-23 实测 News24 720p 分片+密钥可下。
+let kbsCache = { at: 0, channels: [] };
+async function kbsChannels() {
+  if (Date.now() - kbsCache.at < 10 * 60 * 1000) return kbsCache.channels;
+  const out = [];
+  try {
+    const r = await fetch('https://mn.kbs.co.kr/api/getNewsLiveStreamUrl?channel=news24',
+      { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(8000) });
+    const j = r.ok ? await r.json().catch(() => null) : null;
+    const u = j && j.data && j.data.streamUrl;
+    if (u && /^https:\/\//.test(u)) out.push({ id: 'kr-kbs-news24',
+      name: 'KBS News 24（720p）', url: u, logo: KR_FLAG,
+      group: '韩国频道', favorite: false });
+  } catch {}
+  kbsCache = { at: Date.now(), channels: out.length ? out : kbsCache.channels };
+  return kbsCache.channels;
+}
+async function mergeCctv(channels) {
   const seen = new Set(channels.flatMap(c => [c.name, c.url]));
-  return [...channels, ...[...CCTV_BUILTIN, ...LOCAL_BUILTIN]
-    .filter(c => !seen.has(c.name) && !seen.has(c.url))];
+  const extra = [...CCTV_BUILTIN, ...LOCAL_BUILTIN, ...JPKR_BUILTIN,
+    ...(await kbsChannels().catch(() => []))];
+  return [...channels, ...extra.filter(c => !seen.has(c.name) && !seen.has(c.url))];
 }
 async function tvData(force) {
   // 有令牌缓存 30 秒防抖；没令牌的兜底只缓存 5 秒，避免令牌空窗被放大
@@ -1297,7 +1349,7 @@ async function tvData(force) {
   }
   if (!data) data = { channels: [], proxyToken: '',
     error: '频道没取到：确认源站地址和即时触发密钥已填（/setup），或稍后刷新。', syncedAt: 0 };
-  data.channels = mergeCctv(data.channels);
+  data.channels = await mergeCctv(data.channels);
   if (data && data.proxyToken) tvDiag = { tokenOk: true, err: '', at: Date.now() };
   tvCache = { at: Date.now(), data };
   return data;

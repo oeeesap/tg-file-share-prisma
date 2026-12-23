@@ -467,10 +467,10 @@ function normalizeChannels(list){
     if(!byBase[base]||hdScore(c)>hdScore(byBase[base]))byBase[base]=c;
   });
   var out=Object.keys(byBase).map(function(k){return byBase[k];});
-  var order={'华语频道':0,'电影频道':1,'音乐频道':2};
+  var order={'华语频道':0,'日本频道':1,'韩国频道':2,'电影频道':3,'音乐频道':4};
   out.sort(function(a,b){
     var oa=order[catOf(a)],ob=order[catOf(b)];
-    oa=oa==null?3:oa;ob=ob==null?3:ob;
+    oa=oa==null?5:oa;ob=ob==null?5:ob;
     if(oa!==ob)return oa-ob;
     if(!!b.favorite!==!!a.favorite)return b.favorite?1:-1;
     if(hdScore(b)!==hdScore(a))return hdScore(b)-hdScore(a);
