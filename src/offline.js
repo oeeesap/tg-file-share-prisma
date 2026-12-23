@@ -5558,6 +5558,10 @@ module.exports = function createOffline(deps) {
   }
   // 中途停了·待救（用户 2026-12-23 硬约束）：failed/cancelled/paused 且已有
   // 进度/已转存分片的，绝不进可删名单，单列出来后面想办法救。
+  // HTML 分享页误下坏任务：回到队伍大概率还会失败，建议剔除后重投真地址；
+  // 但不替用户删，仍允许点回到队伍（用户 2026-12-23）。
+  const isSharePageBadError = msg =>
+    /HTML|分享页|没找到文件直链|不是文件|页面里没找到/i.test(String(msg || ''));
   function isRescueTask(t) {
     return t && ['failed', 'cancelled', 'paused'].includes(t.status)
       && (Number(t.progress || 0) > 0 || Number(t.uploadedBytes || 0) > 0
@@ -5573,6 +5577,7 @@ module.exports = function createOffline(deps) {
           uploadedMB: Math.round(Number(t.uploadedBytes || 0) / 104857.6) / 10,
           chunkCount: Number(t.chunkCount || 0),
           error: String(t.error || '').slice(0, 160),
+          sharePageBad: isSharePageBadError(t.error),
           createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null });
         continue;
       }
@@ -5613,6 +5618,35 @@ module.exports = function createOffline(deps) {
     if (queued) setTimeout(() => scheduleQueue().catch(() => {}), 300);
     return { ok: true, queued, skipped: skipped.length,
       remaining: (await listFailedCleanup()).requeueTotal };
+  }
+  // 待救回到队伍（用户 2026-12-23：中途停了2条没看到按钮）：逐 id 复核
+  // isRescueTask，改 queued 排队尾，清 autoRetry 停止/legacyRescueAt 标记，
+  // 保留 progress/uploaded_bytes/chunk_count/chunks_json 断点续传（不碰这些
+  // 字段），assignedWorker 重新自动分流换线（ENOMEM 那条避开原线内存问题，
+  // 调度无内存维度时靠自动分流+闲线偷活）。done/下载中/排队永不动。
+  async function requeueRescueTasks(ids) {
+    const want = Array.isArray(ids) && ids.length ? new Set(ids.map(String)) : null;
+    const { rescue } = await listFailedCleanup();
+    let queued = 0; const skipped = [];
+    for (const it of rescue) {
+      if (want && !want.has(String(it.id))) continue;
+      const cur = await taskStore.getLight(it.id).catch(() => null);
+      if (!cur || !isRescueTask(cur)) { skipped.push(it.id); continue; }
+      cooldownUntil.delete(it.id);
+      const assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
+      await setAutoRetry(cur, { failures: 0, phase: 'normal-queued',
+        failedAt: Date.now(), retryAt: null, queuedAt: Date.now() + queued * 1000,
+        lastError: '' }).catch(() => {});
+      await taskStore.update(it.id, { status: 'queued', assignedWorker,
+        workerId: null, speedKbs: 0,
+        error: '待救任务已回到队伍（断点续传，已转存分片不重下，排在队尾自动分流）' }).catch(() => {});
+      await clearLease(it.id).catch(() => {});
+      queued++;
+      await new Promise(r2 => setTimeout(r2, 30)); // 主控低频
+    }
+    if (queued) setTimeout(() => scheduleQueue().catch(() => {}), 300);
+    return { ok: true, queued, skipped: skipped.length,
+      remaining: (await listFailedCleanup()).rescueTotal };
   }
   // 批量剔除：不信任前端名单，逐 id 重新读账本复核口径（只删 D 区，
   // 48 小时内/可救类服务端同样拦截）；前端没传 ids 时按当前 D 口径全删。
@@ -5671,7 +5705,7 @@ module.exports = function createOffline(deps) {
       });
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init, cfClaim, cfChunk, cfFinish, cfFail, cfHeartbeat,
-    cleanupTrackerFragments, isTrackerFragment, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, classifyFailedCleanup,
+    cleanupTrackerFragments, isTrackerFragment, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, classifyFailedCleanup,
     taskCounts: () => taskStore.counts(),
     dedupeLog: limit => listDedupeLog(limit),
     dedupeCount: () => dedupeCount(),
@@ -5707,5 +5741,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, UK_SFO_DAILY_CAP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      classifyFailedCleanup, isRescueTask, isRescuableError, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
+      classifyFailedCleanup, isRescueTask, isRescuableError, isSharePageBadError, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };

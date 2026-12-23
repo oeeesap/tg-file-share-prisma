@@ -100,5 +100,36 @@ async function mk(id, patch) {
     status: 'done', progress: 100, shareCode: 'done123' });
   const dup = await off.createTask(magnet2, null, null);
   assert.ok(dup.duplicate && dup.alreadyDone, '已有完成分享应判重复: ' + JSON.stringify(dup));
+  // 待救回到队伍：断点保留、标记清除、done/下载中不动、HTML误下有提示标记
+  await mk('rescue2', { progress: 0, uploadedBytes: 8388608, chunkCount: 2,
+    chunksJson: JSON.stringify([{ size: 4194304 }, { size: 4194304 }]),
+    error: 'spawn ENOMEM XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试',
+    streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped', legacyRescueAt: 1 } }) });
+  await mk('html1', { progress: 99, uploadedBytes: 0, chunkCount: 1,
+    error: '这是 HTML 分享页，页面里没找到文件直链 XXX 出错：已停下等手动处理',
+    streamState: JSON.stringify({ autoRetry: { failures: 1, phase: 'hard' } }) });
+  await mk('dl1', { status: 'downloading', progress: 10, uploadedBytes: 4194304, chunkCount: 1 });
+  const list2 = await off.listFailedCleanup();
+  assert.ok(list2.rescue.some(x => x.id === 'rescue2'), 'ENOMEM待救应在名单');
+  assert.strictEqual(list2.rescue.find(x => x.id === 'html1').sharePageBad, true, 'HTML误下应标sharePageBad');
+  assert.strictEqual(list2.rescue.find(x => x.id === 'rescue2').sharePageBad, false, 'ENOMEM不标HTML');
+  const rr = await off.requeueRescueTasks(['prog', 'rescue2', 'done1', 'dl1', 'b2']);
+  assert.strictEqual(rr.queued, 2, '只回prog/rescue2: ' + JSON.stringify(rr));
+  const after2 = await T.taskStore.list(100);
+  for (const id of ['prog', 'rescue2']) {
+    const t = after2.find(x => x.id === id);
+    assert.strictEqual(t.status, 'queued', id + ' 应queued');
+    const ar = T.autoRetryOf(t);
+    assert.strictEqual(ar.phase, 'normal-queued', id + ' 标记应清');
+    assert.ok(!ar.legacyRescueAt, id + ' legacyRescueAt 应清');
+  }
+  const r2t = after2.find(x => x.id === 'rescue2');
+  assert.strictEqual(r2t.uploadedBytes, 8388608, '已转存字节保留');
+  assert.strictEqual(r2t.chunkCount, 2, '分片数保留');
+  assert.strictEqual(JSON.parse(r2t.chunksJson).length, 2, 'chunksJson保留');
+  assert.strictEqual(after2.find(x => x.id === 'prog').progress, 40, '进度保留');
+  assert.strictEqual(after2.find(x => x.id === 'done1').status, 'done', 'done不动');
+  assert.strictEqual(after2.find(x => x.id === 'dl1').status, 'downloading', '下载中不动');
+  assert.strictEqual(after2.find(x => x.id === 'html1').status, 'failed', '没点的HTML待救不动');
   console.log('FAILED_CLEANUP_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });
