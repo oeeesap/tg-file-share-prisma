@@ -1041,6 +1041,13 @@ module.exports = function createOffline(deps) {
       })());
     let msg = `下载失败：${ARIA2_ERR_ZH[code] || 'aria2 出错'}（退出码 ${code}）`;
     if ([2, 6, 29].includes(code)) msg += '。可以点重试再试一次';
+    // 退出码1「未知错误」把 aria2 日志最后一行真因带上（2026-12-23 idx-fr
+    // 一批失败全是未知错误、面板看不出原因）：取 ERROR/Exception 行，没有就取末行
+    if (code === 1 && tail) {
+      const lines = String(tail).split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+      const hit = [...lines].reverse().find(x => /error|exception|failed|cannot|unable|denied|refused|timed out/i.test(x)) || lines[lines.length - 1];
+      if (hit) msg += '｜' + hit.replace(/\[#[^\]]*\]/g, '').slice(0, 140);
+    }
     return msg;
   }
   // 解析 aria2 汇总行 [#hash 已下/总量(百分比) CN:源数 DL:速度]
