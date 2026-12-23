@@ -3145,6 +3145,8 @@ app.get('/health', async (req, res) => {
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
     movieRefresh: { ...movieRefreshState, ...(() => { const c = movieRefreshConfig(); return { configured: !!(c.base && c.key), urlConfigured: !!c.base, keyConfigured: !!c.key }; })() },
     downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(), workerId: WORKER_ID, workerMode: WORKER_MODE, standby: STANDBY, downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
+    bundleVersion: process.env.BUNDLE_VERSION || null,
+    signatureOk: process.env.SIGNATURE_OK === '1' ? true : (process.env.SIGNATURE_OK === '0' ? false : null),
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
     uptimeS: Math.round(process.uptime()),
