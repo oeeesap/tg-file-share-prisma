@@ -5541,10 +5541,26 @@ module.exports = function createOffline(deps) {
       || /已停下/.test(String(t.error || ''));
     return stopped ? 'B' : 'A'; // A/B 去重：已停下的归 B，其余没下到的归 A
   }
+  // 中途停了·待救（用户 2026-12-23 硬约束）：failed/cancelled/paused 且已有
+  // 进度/已转存分片的，绝不进可删名单，单列出来后面想办法救。
+  function isRescueTask(t) {
+    return t && ['failed', 'cancelled', 'paused'].includes(t.status)
+      && (Number(t.progress || 0) > 0 || Number(t.uploadedBytes || 0) > 0
+        || Number(t.chunkCount || 0) > 0);
+  }
   async function listFailedCleanup() {
-    const tasks = await taskStore.listByStatuses(['failed'], 500).catch(() => []);
-    const items = [];
+    const tasks = await taskStore.listByStatuses(['failed', 'cancelled', 'paused'], 500).catch(() => []);
+    const items = [], rescue = [];
     for (const t of tasks) {
+      if (isRescueTask(t)) {
+        rescue.push({ id: t.id, name: t.name, kind: t.kind, status: t.status,
+          progress: Math.round(Number(t.progress || 0)),
+          uploadedMB: Math.round(Number(t.uploadedBytes || 0) / 104857.6) / 10,
+          chunkCount: Number(t.chunkCount || 0),
+          error: String(t.error || '').slice(0, 160),
+          createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null });
+        continue;
+      }
       const cat = classifyFailedCleanup(t);
       if (!cat) continue;
       items.push({ id: t.id, name: t.name, kind: t.kind, cat,
@@ -5554,7 +5570,8 @@ module.exports = function createOffline(deps) {
     }
     return { ok: true, total: items.length,
       a: items.filter(x => x.cat === 'A').length,
-      b: items.filter(x => x.cat === 'B').length, items };
+      b: items.filter(x => x.cat === 'B').length, items,
+      rescueTotal: rescue.length, rescue };
   }
   // 批量剔除：不信任前端名单，逐 id 重新读账本复核口径才删；
   // 前端没传 ids 时按当前口径全删。返回实际删除数。
@@ -5632,5 +5649,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, UK_SFO_DAILY_CAP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      classifyFailedCleanup, listFailedCleanup, cleanupFailedTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
+      classifyFailedCleanup, isRescueTask, listFailedCleanup, cleanupFailedTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };

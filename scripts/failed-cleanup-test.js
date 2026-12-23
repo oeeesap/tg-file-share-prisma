@@ -42,6 +42,11 @@ async function mk(id, patch) {
   assert.strictEqual(list.a, 2, 'A应2');
   assert.strictEqual(list.b, 2, 'B应2');
   assert.strictEqual(new Set(list.items.map(x => x.id)).size, 4, '去重');
+  // 中途停了·待救：红XXX但有进度/分片的不进可删名单，进待救区
+  assert.ok(!list.items.some(x => x.id === 'prog'), '有进度红XXX不进可删名单');
+  assert.strictEqual(list.rescueTotal, 1, '待救应1: ' + JSON.stringify(list.rescue));
+  assert.strictEqual(list.rescue[0].id, 'prog');
+  assert.strictEqual(list.rescue[0].progress, 40);
 
   // 前端名单混入不该删的 id：服务端复核只删口径内
   const r = await off.cleanupFailedTasks(['a1', 'b1', 'prog', 'done1', 'queue1', 'share1']);

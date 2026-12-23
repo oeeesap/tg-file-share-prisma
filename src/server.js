@@ -1951,7 +1951,13 @@ async function panelHome(req, res) {
       const box=$('ofailedCleanup');box.style.display='';box.innerHTML='<small>⏳ 筛选中…</small>';
       try{const r=await fetch('/api/offline/failed-cleanup');const j=await r.json();
         fcIds=(j.items||[]).map(x=>x.id);
-        if(!j.total){box.innerHTML='<small>✅ 没有可清理的失败任务（没下到的/红XXX已停下的都是 0 条）。</small>';return;}
+        const rescueHtml=(j.rescueTotal?'<div style="border:1px solid rgba(255,180,60,.5);border-radius:10px;padding:10px;margin-top:8px">'
+          +'<b>🛟 中途停了·待救 '+j.rescueTotal+' 条（不删）</b><small>：已经下过一部分/转存过分片，先留着，后面想办法救。</small>'
+          +'<div style="max-height:200px;overflow:auto;margin:8px 0;font-size:13px">'
+          +(j.rescue||[]).map(x=>'<div style="padding:5px 0;border-bottom:1px solid rgba(128,128,128,.18)">'+escH(x.name)
+            +'<br><small>进度 '+x.progress+'% · 已转存 '+x.uploadedMB+'MB（'+x.chunkCount+' 片）· '+escH(x.error||'')+'</small></div>').join('')
+          +'</div></div>':'');
+        if(!j.total){box.innerHTML='<small>✅ 没有可清理的失败任务（没下到的/红XXX已停下的都是 0 条）。</small>'+rescueHtml;return;}
         const fmtD=v=>v?new Date(v).toLocaleString('zh-CN',{hour12:false}):'';
         box.innerHTML='<div style="border:1px solid rgba(255,90,90,.45);border-radius:10px;padding:10px">'
           +'<b>🧹 可清理 '+j.total+' 条</b><small>：A 从没下到数据 '+j.a+' 条 · B 多次失败红XXX已停下 '+j.b+' 条。有进度/已转存分片/已完成的不会删。</small>'
@@ -1959,7 +1965,7 @@ async function panelHome(req, res) {
           +j.items.map(x=>'<div style="padding:5px 0;border-bottom:1px solid rgba(128,128,128,.18)"><b>['+x.cat+']</b> '+escH(x.name)
             +'<br><small>'+escH(x.error||'')+(x.failures?' · 失败 '+x.failures+' 次':'')+' · '+fmtD(x.createdAt)+'</small></div>').join('')
           +'</div><button id="fcDelBtn" type="button">🗑️ 剔除这 '+j.total+' 条</button> '
-          +'<button id="fcCloseBtn" type="button">先不删</button></div>';
+          +'<button id="fcCloseBtn" type="button">先不删</button></div>'+rescueHtml;
         $('fcCloseBtn').onclick=()=>{box.style.display='none';};
         $('fcDelBtn').onclick=async()=>{
           if(!confirm('确定剔除这 '+fcIds.length+' 条失败任务吗？删了任务和原始地址就没了（有进度/已完成的不会动）。'))return;
