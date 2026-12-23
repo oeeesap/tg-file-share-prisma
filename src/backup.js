@@ -171,4 +171,37 @@ function backupFileName(date = new Date()) {
   return `ledger-backup-${bj.getUTCFullYear()}${p(bj.getUTCMonth() + 1)}${p(bj.getUTCDate())}-${p(bj.getUTCHours())}${p(bj.getUTCMinutes())}.tgfsbak`;
 }
 
-module.exports = { MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };
+
+/** 解析 Telegram 429 retry_after（秒）：响应体 parameters.retry_after 优先，其次文案 retry after N。 */
+function parseRetryAfter(json, text) {
+  const v = Number(json && json.parameters && json.parameters.retry_after);
+  if (Number.isFinite(v) && v > 0) return v;
+  const m = String(text || (json && json.description) || '').match(/retry after\s*(\d+)/i);
+  return m ? Number(m[1]) : null;
+}
+/**
+ * 逐目标发送重试：sendFn(attempt) 返回 {ok, messageId, error, retryAfterSec} 或抛错。
+ * 429 按 retry_after+1 秒等（封顶60s），其他错误指数退避 2/4/8…封顶60s；
+ * 最多 maxAttempts 次、总等待封顶 maxWaitMs。sleep 可注入方便测。
+ */
+async function sendWithRetry(sendFn, opts = {}) {
+  const maxAttempts = opts.maxAttempts || 6;
+  const maxWaitMs = opts.maxWaitMs ?? 300000;
+  const sleep = opts.sleep || (ms => new Promise(r => setTimeout(r, ms)));
+  let waited = 0, last = { ok: false, error: '未发送' };
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try { last = await sendFn(attempt) || { ok: false, error: '无响应' }; }
+    catch (e) { last = { ok: false, error: String((e && e.message) || e), retryAfterSec: parseRetryAfter(null, e && e.message) }; }
+    last.attempts = attempt;
+    if (last.ok || attempt === maxAttempts) return last;
+    const waitMs = last.retryAfterSec
+      ? Math.min(60000, (Number(last.retryAfterSec) + 1) * 1000)
+      : Math.min(60000, 2000 * 2 ** (attempt - 1));
+    if (waited + waitMs > maxWaitMs) return last;
+    waited += waitMs;
+    await sleep(waitMs);
+  }
+  return last;
+}
+
+module.exports = { parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };

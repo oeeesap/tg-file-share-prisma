@@ -1087,36 +1087,67 @@ const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
   getAdminPassword: () => ADMIN_PASSWORD, cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
   getTrafficSnapshot: () => traffic.snapshot() });
-async function sendBackupToChannel(buf, name, caption) {
-  // 主频道+备份频道各发一份，防任一频道被冻结；并行发送（顺序发两遍容易
-  // 拖过代理超时，前端只看到「备份失败」），一边失败不影响另一边，
-  // 失败原因带回 health/前端，不再无细节。
+async function sendBackupToChannel(buf, name, caption, onlyKeys) {
+  // 主频道+备份频道各发一份，防任一频道被冻结。逐目标顺序错峰发送（间隔3秒，
+  // 降低同时撞 Telegram 限流）；单目标遇 429 按 retry_after+1 秒重试、其他错误
+  // 指数退避，最多6次总等待封顶5分钟（2026-12-23 主频道两次 retry after 失败实证）。
+  // 一边失败不影响另一边，attempts/messageId 带回 health/面板。
   const targets = [
     { key: 'primary', chatId: STORAGE_CHAT_ID },
     { key: 'backup', chatId: BACKUP_CHAT_ID },
-  ].filter((t, i, a) => t.chatId && a.findIndex(x => String(x.chatId) === String(t.chatId)) === i);
-  const result = { primary: null, backup: null, errors: {} };
-  await Promise.all(targets.map(async ({ key, chatId }) => {
-    try {
+  ].filter((t, i, a) => t.chatId && (!onlyKeys || onlyKeys.includes(t.key))
+    && a.findIndex(x => String(x.chatId) === String(t.chatId)) === i);
+  const result = { primary: null, backup: null, errors: {}, attempts: {}, messageIds: {} };
+  for (const [i, { key, chatId }] of targets.entries()) {
+    if (i > 0) await new Promise(r => setTimeout(r, 3000)); // 错峰
+    const r = await ledgerBackup.sendWithRetry(async () => {
       const fd = new FormData();
       fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
       fd.append('caption', caption);
       fd.append('document', new Blob([buf], { type: 'application/octet-stream' }), name);
-      const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
+      const resp = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
         { method: 'POST', body: fd, signal: AbortSignal.timeout(90000) });
-      const j = await r.json().catch(() => null);
-      result[key] = !!j?.ok;
-      if (!j?.ok) {
-        result.errors[key] = String(j?.description || ('HTTP ' + r.status)).slice(0, 200);
-        console.error('账本备份发频道失败', key, result.errors[key]);
-      }
-    } catch (e) {
-      result[key] = false;
-      result.errors[key] = String(e.message || e).slice(0, 200);
-      console.error('账本备份发频道失败', key, result.errors[key]);
-    }
-  }));
+      const j = await resp.json().catch(() => null);
+      if (j?.ok) return { ok: true, messageId: j.result?.message_id || null };
+      const error = String(j?.description || ('HTTP ' + resp.status)).slice(0, 200);
+      return { ok: false, error, retryAfterSec: ledgerBackup.parseRetryAfter(j, error) };
+    });
+    result[key] = !!r.ok; result.attempts[key] = r.attempts;
+    if (r.messageId) result.messageIds[key] = r.messageId;
+    if (!r.ok) { result.errors[key] = r.error; console.error('账本备份发频道失败', key, r.error, 'attempts=' + r.attempts); }
+    else if (r.attempts > 1) console.log('账本备份发频道重试成功', key, 'attempts=' + r.attempts);
+  }
   return result;
+}
+// 未发成目标补发队列：失败文件保留本地，pending 落 cfg，重启/每小时检查自动补发
+// 只补未确认目标；补成清队列。主控低频：只在开机2分钟与每小时 tick 时查。
+let backupResendRunning = false;
+async function resendPendingBackup() {
+  const pending = cfg.ledgerBackupPending;
+  if (!pending || !pending.file || !pending.keys?.length || backupResendRunning || backupState.running) return;
+  if (!BOT_TOKEN || !(BACKUP_CHAT_ID || STORAGE_CHAT_ID)) return;
+  const file = path.join(BACKUP_DIR, path.basename(pending.file));
+  if (!fs.existsSync(file)) { cfg.ledgerBackupPending = null; try { saveCfg(); } catch {} return; }
+  backupResendRunning = true;
+  try {
+    const buf = fs.readFileSync(file);
+    const channels = await sendBackupToChannel(buf, pending.file,
+      `🗄️ 账本备份 ${pending.file}（补发）\n这是账本的加密备份（管理密码加密），之前限流没发成，现补发。别删、别开自动删除。`, pending.keys);
+    const still = pending.keys.filter(k => !channels[k]);
+    cfg.ledgerBackupPending = still.length ? { ...pending, keys: still, lastTryAt: new Date().toISOString() } : null;
+    if (backupState.lastFile === pending.file) {
+      backupState.channels = { ...(backupState.channels || {}), ...Object.fromEntries(pending.keys.map(k => [k, channels[k]])),
+        errors: { ...(backupState.channels?.errors || {}), ...channels.errors },
+        attempts: { ...(backupState.channels?.attempts || {}), ...channels.attempts },
+        messageIds: { ...(backupState.channels?.messageIds || {}), ...channels.messageIds } };
+      for (const k of pending.keys) if (channels[k]) delete backupState.channels.errors[k];
+      backupState.channelOk = !!(backupState.channels.primary || backupState.channels.backup);
+      cfg.ledgerBackupChannels = backupState.channels; cfg.ledgerBackupChannelOk = backupState.channelOk;
+    }
+    try { saveCfg(); } catch {}
+    console.log('账本备份补发', pending.file, pending.keys.join(','), 'still=', still.join(',') || 'none');
+  } catch (e) { console.error('账本备份补发失败:', e.message); }
+  finally { backupResendRunning = false; }
 }
 async function runLedgerBackup(reason = 'manual') {
   if (backupState.running) return { ok: false, error: '账本备份正在跑，等它跑完' };
@@ -1156,7 +1187,10 @@ async function runLedgerBackup(reason = 'manual') {
     backupState.channels = channels;
     cfg.ledgerBackupLastOkAt = backupState.lastOkAt; cfg.ledgerBackupLastFile = name;
     cfg.ledgerBackupCounts = data.counts; cfg.ledgerBackupChannelOk = channelOk;
-    cfg.ledgerBackupChannels = channels; try { saveCfg(); } catch {}
+    cfg.ledgerBackupChannels = channels;
+    const failedKeys = channels ? ['primary', 'backup'].filter(k => channels[k] === false) : [];
+    cfg.ledgerBackupPending = failedKeys.length ? { file: name, keys: failedKeys, at: new Date().toISOString() } : null;
+    try { saveCfg(); } catch {}
     console.log(`账本备份(${reason}) ${name} ${countsText} primary=${channels?.primary} backup=${channels?.backup}`);
     if (reason !== 'manual' && notifyChatId())
       tgSend(notifyChatId(), `🗄️ 账本备份完成：${name}\n${countsText}\n已存持久卷，主频道${channels?.primary ? '✅' : '❌'} 备份频道${channels?.backup ? '✅' : '❌'}。账本出事时在 /setup 上传备份文件恢复。`).catch(() => {});
@@ -1171,6 +1205,7 @@ async function runLedgerBackup(reason = 'manual') {
 }
 function scheduleLedgerBackup() {
   const tick = () => {
+    resendPendingBackup().catch(() => {});
     if (ledgerBackup.backupDue(backupState.lastOkAt, Date.now(), BACKUP_INTERVAL_MS))
       runLedgerBackup('auto').catch(() => {});
   };
@@ -3103,7 +3138,7 @@ app.get('/health', async (req, res) => {
     shadowLedger: shadowLedger.health(),
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
-      running: backupState.running, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
+      running: backupState.running, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
     transcode: transcode.health(), shareDup: await store.dupStats().catch(() => null),
     webhookHost: webhookBoundHost || cfg.publicHost || null, linkHost: LINK_HOST,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
@@ -3345,12 +3380,12 @@ app.get('/setup', async (req, res) => {
       if(a==='promote')shSwitch('promote',slot,'切本槽为生产账本');else shCall(a,slot);};});
     const shr=document.getElementById('shrollback');if(shr)shr.onclick=()=>shSwitch('rollback',null,'切回旧生产');
     const bkPw=()=>document.querySelector('[name=bkPassword]').value;
-    bknow.onclick=async()=>{bkout.textContent='备份中…（导出账本+双频道发送，可能要几十秒，别重复点）';
+    bknow.onclick=async()=>{bkout.textContent='备份中…（导出账本+双频道发送，遇限流会自动重试，可能要几分钟，别重复点）';
       try{
         const r=await fetch('/api/backup-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
         const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
         const ch=j.channels||{};
-        const chText='主频道'+(ch.primary?'✅':'❌'+(ch.errors&&ch.errors.primary?'（'+ch.errors.primary+'）':''))+' 备份频道'+(ch.backup?'✅':'❌'+(ch.errors&&ch.errors.backup?'（'+ch.errors.backup+'）':''));
+        const att=k=>(ch.attempts&&ch.attempts[k]>1?'（重试'+ch.attempts[k]+'次）':'');const chText='主频道'+(ch.primary?'✅'+att('primary'):'❌'+att('primary')+(ch.errors&&ch.errors.primary?'（'+ch.errors.primary+'）':''))+' 备份频道'+(ch.backup?'✅'+att('backup'):'❌'+att('backup')+(ch.errors&&ch.errors.backup?'（'+ch.errors.backup+'）':''));
         bkout.textContent=j.ok?('✅ 已备份 '+j.file+'，文件记录 '+(j.counts&&j.counts.FileShare)+' 条，'+chText)
           :('❌ 备份失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。刷新页面看上次备份时间，刚更新过就是已备好、只是响应没回来。');
       }catch(e){bkout.textContent='❌ 备份请求中断：'+e.message+'。刷新页面看上次备份时间，刚更新过就是已备好；没更新再点一次。';}};

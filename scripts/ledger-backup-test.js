@@ -103,12 +103,34 @@ const bk = require('../src/backup');
     ['ledger-backup-20261210-0100.tgfsbak']);
   assert(/^ledger-backup-\d{8}-\d{4}\.tgfsbak$/.test(bk.backupFileName()));
 
+
+  // 限流重试：429 retry_after 后成功 / 多次429放弃 / 只重试失败目标
+  assert.strictEqual(bk.parseRetryAfter({ parameters: { retry_after: 9 } }), 9);
+  assert.strictEqual(bk.parseRetryAfter(null, 'Too Many Requests: retry after 3'), 3);
+  const waits = []; const fakeSleep = async ms => waits.push(ms);
+  let n = 0;
+  const sr1 = await bk.sendWithRetry(async () => (++n < 3
+    ? { ok: false, error: 'Too Many Requests: retry after 9', retryAfterSec: 9 }
+    : { ok: true, messageId: 42 }), { sleep: fakeSleep });
+  assert(sr1.ok && sr1.attempts === 3 && sr1.messageId === 42);
+  assert.deepStrictEqual(waits, [10000, 10000]);
+  const sr2 = await bk.sendWithRetry(async () => ({ ok: false, error: 'Too Many Requests: retry after 9', retryAfterSec: 9 }),
+    { sleep: fakeSleep, maxAttempts: 3 });
+  assert(!sr2.ok && sr2.attempts === 3 && /retry after 9/.test(sr2.error));
+  // 双频道一成一败：成功目标只发1次，失败目标重试到成功
+  const calls = { primary: 0, backup: 0 };
+  for (const key of ['primary', 'backup'])
+    await bk.sendWithRetry(async () => { calls[key]++;
+      return key === 'backup' && calls[key] < 2
+        ? { ok: false, error: 'retry after 1', retryAfterSec: 1 } : { ok: true }; }, { sleep: fakeSleep });
+  assert.deepStrictEqual(calls, { primary: 1, backup: 2 });
+
   // 接线断言：定时、频道发送、setup 卡、恢复入口、health
   const server = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
   for (const needle of ['scheduleLedgerBackup()', 'runLedgerBackup', 'sendBackupToChannel',
     '/api/backup-now', '/api/backup-download', '/api/backup-restore', '/api/backup-restore-local',
     '从服务器本地备份恢复', 'bklocal', 'mergeSnapshot', 'traffic.snapshot()', 'pgbouncer', '账本备份（防 Prisma 出事）',
-    'ledgerBackup: { lastOkAt'])
+    'ledgerBackup: { lastOkAt', 'sendWithRetry', 'resendPendingBackup', 'ledgerBackupPending'])
     assert(server.includes(needle), 'server.js 缺接线: ' + needle);
 
   console.log('LEDGER_BACKUP_TEST_PASS');
