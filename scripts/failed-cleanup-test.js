@@ -56,5 +56,21 @@ async function mk(id, patch) {
     assert.ok(left.includes(id), id + ' 应保留');
   assert.ok(!left.includes('a1') && !left.includes('b1'), 'a1/b1 应已删');
   assert.strictEqual(r.remaining, 2, '还剩 b2/wait1');
+  // 剔除后同地址重新扔进来：没下到的删掉后不判重复、能入队
+  const magnet = 'magnet:?xt=urn:btih:' + 'a'.repeat(40) + '&dn=readd.mp4';
+  await mk('readd-old', { link: magnet, name: 'readd.mp4', hash: 'a'.repeat(40),
+    error: '找不到源 XXX 已停下',
+    streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) });
+  const r2 = await off.cleanupFailedTasks(['readd-old']);
+  assert.strictEqual(r2.deleted, 1, 'readd-old 应剔除');
+  const again = await off.createTask(magnet, null, null);
+  assert.ok(!again.duplicate && !again.alreadyDone, '同地址应允许重新下载: ' + JSON.stringify(again));
+  assert.ok(['queued', 'downloading'].includes(again.task.status), '重新入队状态: ' + again.task.status);
+  // 同地址若已有完成分享仍判重复
+  const magnet2 = 'magnet:?xt=urn:btih:' + 'b'.repeat(40) + '&dn=havedone.mp4';
+  await mk('havedone', { link: magnet2, name: 'havedone.mp4', hash: 'b'.repeat(40),
+    status: 'done', progress: 100, shareCode: 'done123' });
+  const dup = await off.createTask(magnet2, null, null);
+  assert.ok(dup.duplicate && dup.alreadyDone, '已有完成分享应判重复: ' + JSON.stringify(dup));
   console.log('FAILED_CLEANUP_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });

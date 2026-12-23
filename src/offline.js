@@ -5575,6 +5575,24 @@ module.exports = function createOffline(deps) {
   }
   // 批量剔除：不信任前端名单，逐 id 重新读账本复核口径才删；
   // 前端没传 ids 时按当前口径全删。返回实际删除数。
+  // 剔除后同地址可重新扔进来（用户 2026-12-23）：清掉该任务对应的去重
+  // 历史残留——dedupe_log 里同名且 keeper 不是 done 的行（keeper=done 的
+  // 是真已完成分享，绝不清）、本机冷却标记，并失效历史索引缓存。
+  // 历史重复判定本身只认 done 任务+已分享，失败任务删掉后同地址自然放行。
+  async function clearDedupeHistoryFor(task) {
+    cooldownUntil.delete(task.id);
+    historyIndexCache = null; historyIndexAt = 0;
+    loadDedupeLocal();
+    const before = dedupeLocal.length;
+    dedupeLocal = dedupeLocal.filter(r =>
+      !(r.name === task.name && r.keeperStatus !== 'done'));
+    if (dedupeLocal.length !== before) saveDedupeLocal();
+    const prisma = getPrisma();
+    if (prisma && await ensureDedupeTable(prisma))
+      await prisma.$executeRawUnsafe(
+        `DELETE FROM dedupe_log WHERE name=$1 AND COALESCE(keeper_status,'')<>'done'`,
+        String(task.name || '')).catch(() => {});
+  }
   async function cleanupFailedTasks(ids) {
     const want = Array.isArray(ids) && ids.length ? new Set(ids.map(String)) : null;
     const { items } = await listFailedCleanup();
@@ -5584,7 +5602,8 @@ module.exports = function createOffline(deps) {
       const cur = await taskStore.getLight(it.id).catch(() => null);
       if (!cur || !classifyFailedCleanup(cur)) { skipped.push(it.id); continue; }
       const r = await deleteTask(it.id).catch(e => ({ ok: false, error: e.message }));
-      if (r.ok) deleted++; else skipped.push(it.id);
+      if (r.ok) { deleted++; await clearDedupeHistoryFor(cur).catch(() => {}); }
+      else skipped.push(it.id);
       await new Promise(r2 => setTimeout(r2, 30)); // 主控低频
     }
     return { ok: true, deleted, skipped: skipped.length,

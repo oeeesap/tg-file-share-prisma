@@ -1968,7 +1968,7 @@ async function panelHome(req, res) {
           +'<button id="fcCloseBtn" type="button">先不删</button></div>'+rescueHtml;
         $('fcCloseBtn').onclick=()=>{box.style.display='none';};
         $('fcDelBtn').onclick=async()=>{
-          if(!confirm('确定剔除这 '+fcIds.length+' 条失败任务吗？删了任务和原始地址就没了（有进度/已完成的不会动）。'))return;
+          if(!confirm('确定剔除这 '+fcIds.length+' 条失败任务吗？删了任务和原始地址就没了（有进度/已完成的不会动）。剔除后同地址可重新扔进来下载。'))return;
           const btn=$('fcDelBtn');btn.disabled=true;btn.textContent='剔除中…';
           try{const r2=await fetch('/api/offline/failed-cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:fcIds})});
             const j2=await r2.json().catch(()=>({}));
