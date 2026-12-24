@@ -68,8 +68,17 @@ function makeOffline(opts = {}) {
   assert.strictEqual(cappedSelf._test.UK_SFO_DAILY_CAP_BYTES, 5e9, '旧金山日上限5GB');
   assert.strictEqual(cappedSelf._test.ukSfoTrafficState().capped, true, '到5GB封顶');
   assert.strictEqual(cappedSelf.health().ukSfoTrafficCapped, true, 'health 暴露封顶');
-  const underSelf = makeOffline({ workerId: 'uk-test', getTrafficTodayTotal: () => 4.9e9 });
-  assert.strictEqual(underSelf._test.ukSfoTrafficState().capped, false, '未到5GB不封');
+  const underSelf = makeOffline({ workerId: 'uk-test', getTrafficTodayTotal: () => 3.9e9 });
+  assert.strictEqual(underSelf._test.ukSfoTrafficState().capped, false, '未到4GB停领线不封');
+  // 硬上限两道闸（2026-12-24 用户强调绝不能超5GB）：4GB停领、4.5GB暂停在下
+  assert.strictEqual(cappedSelf._test.UK_SFO_CLAIM_BYTES, 4e9, '停领线4GB');
+  assert.strictEqual(cappedSelf._test.UK_SFO_STOP_BYTES, 4.5e9, '暂停线4.5GB留500MB余量');
+  const claimSelf = makeOffline({ workerId: 'uk-test', getTrafficTodayTotal: () => 4.1e9 });
+  assert.strictEqual(claimSelf._test.ukSfoTrafficState().capped, true, '到4GB停领');
+  assert.strictEqual(claimSelf._test.ukSfoTrafficState().stop, false, '4.1GB还没到暂停线');
+  const stopSelf = makeOffline({ workerId: 'uk-test', getTrafficTodayTotal: () => 4.6e9 });
+  assert.strictEqual(stopSelf._test.ukSfoTrafficState().stop, true, '到4.5GB暂停在下');
+  assert.ok(offSrc.includes('ukSfoCapWatchdog') && offSrc.includes('5000'), '5秒看门狗接线');
   const cappedPanel = makeOffline({ ukSfoCapped: true,
     workerIds: ['idx', 'idx-tw', 'idx-fr', 'cf-http', 'vps-film', 'uk-test'] });
   const pickCapped = await cappedPanel._test.assignWorker('magnet-bt');

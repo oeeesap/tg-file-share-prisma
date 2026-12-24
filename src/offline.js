@@ -260,25 +260,51 @@ module.exports = function createOffline(deps) {
   const p2pEligible = kind => ['magnet-bt', 'ed2k', 'torrent'].includes(kind);
   let vpsFilmLastSeenAt = 0; // 防 IDX 线偷走 vps-film 排队的磁力任务
   let ukSfoLastSeenAt = 0; // 防其他线偷走旧金山排队的 P2P 任务
-  // 旧金山日流量硬封顶 5GB（2026-12-22 用户定：不压怕同账号主控实例被删）：
-  // 按本机网卡今日总流量（下+上）算，到了就不再领新任务，心跳模式标
-  // traffic-capped，主控自动分流/再平衡跳过它、排队任务让给影视VPS/IDX，
-  // 次日流量桶翻天自动恢复。手动锁旧金山仍尊重，但要等次日才领。
+  // 旧金山日流量硬上限 5GB（2026-12-22 用户定，12-24 强调绝不能超）：
+  // 按本机网卡今日总流量（下+上）算。旧机制只停领新任务、正在下的不掐，
+  // 大文件把当日冲到 9.64GB。现分两道闸留足余量：今日 ≥4GB 不再领新任务
+  // （心跳标 traffic-capped，分流跳过）；≥4.5GB 立刻暂停正在下的任务
+  // （断点/已转存分片保留，自动入队让给其他线），5 秒一查本机网卡
+  // （不查账本）。余量 500MB 覆盖 5 秒间隔的在途流量（按 20MB/s 合计
+  // 也只有约 100MB）、正在传的 4MB 分片、心跳/账本小流量，宁可提前停。
+  // 次日流量桶翻天（北京时间 0 点）自动恢复。手动锁旧金山仍尊重，但等次日。
   const UK_SFO_DAILY_CAP_BYTES = Number(deps.ukSfoDailyCapBytes) > 0
     ? Number(deps.ukSfoDailyCapBytes)
     : (Number(process.env.UK_SFO_DAILY_GB) > 0 ? Number(process.env.UK_SFO_DAILY_GB) * 1e9 : 5e9);
   let ukSfoCappedKnown = !!deps.ukSfoCapped; // 其他线从心跳模式得知旧金山已封顶
+  const UK_SFO_CLAIM_BYTES = Math.max(0, UK_SFO_DAILY_CAP_BYTES - 1e9); // ≥4GB 停领
+  const UK_SFO_STOP_BYTES = Math.max(UK_SFO_CLAIM_BYTES, UK_SFO_DAILY_CAP_BYTES - 5e8); // ≥4.5GB 暂停在下
   let ukSfoTodayCache = { at: 0, total: null };
   function ukSfoTrafficState() {
-    if (WORKER_ID !== UK_SFO) return { capped: ukSfoCappedKnown, todayBytes: null, capBytes: UK_SFO_DAILY_CAP_BYTES };
-    if (Date.now() - ukSfoTodayCache.at > 20000) {
+    if (WORKER_ID !== UK_SFO) return { capped: ukSfoCappedKnown, stop: ukSfoCappedKnown,
+      todayBytes: null, capBytes: UK_SFO_DAILY_CAP_BYTES,
+      claimBytes: UK_SFO_CLAIM_BYTES, stopBytes: UK_SFO_STOP_BYTES };
+    if (Date.now() - ukSfoTodayCache.at > 4000) {
       let total = null;
       try { total = Number(deps.getTrafficTodayTotal && deps.getTrafficTodayTotal()); } catch {}
       ukSfoTodayCache = { at: Date.now(), total: Number.isFinite(total) ? total : null };
     }
     const todayBytes = ukSfoTodayCache.total;
-    return { capped: todayBytes != null && todayBytes >= UK_SFO_DAILY_CAP_BYTES,
-      todayBytes, capBytes: UK_SFO_DAILY_CAP_BYTES };
+    const capped = todayBytes != null && todayBytes >= UK_SFO_CLAIM_BYTES;
+    ukSfoCappedKnown = capped; // 本机分配/暂停自动入队也跳过旧金山，不再分回来
+    return { capped, stop: todayBytes != null && todayBytes >= UK_SFO_STOP_BYTES,
+      todayBytes, capBytes: UK_SFO_DAILY_CAP_BYTES,
+      claimBytes: UK_SFO_CLAIM_BYTES, stopBytes: UK_SFO_STOP_BYTES };
+  }
+  // 硬上限看门狗：只在旧金山本机跑，5 秒查一次本机网卡（不查账本）；
+  // 到 4.5GB 暂停正在下的任务，断点保留、自动入队让给其他线，绝不冲过 5GB。
+  let ukSfoWatchdogBusy = false;
+  async function ukSfoCapWatchdog() {
+    if (WORKER_ID !== UK_SFO || ukSfoWatchdogBusy) return false;
+    if (!ukSfoTrafficState().stop || !activeTasks.size) return false;
+    ukSfoWatchdogBusy = true;
+    try {
+      for (const id of [...activeTasks]) {
+        console.log('旧金山线今日流量到硬上限余量线，暂停任务让给其他线（断点保留）', id);
+        await pauseTask(id).catch(e => console.error('旧金山封顶暂停失败', id, e.message));
+      }
+      return true;
+    } finally { ukSfoWatchdogBusy = false; }
   }
   // 公共 tracker（WebTorrent/aria2 共用，2026-12-22 扩充）：原来只有 9 个，
   // 其中 https 的 tamersunion 实测连不上；IDX 出口 UDP 是否通未实测，
@@ -4509,8 +4535,9 @@ module.exports = function createOffline(deps) {
         else if (Array.isArray(deps.workerIds) && deps.workerIds.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
       }
       const attemptedClaim = new Set(); // 本轮领不到的行不再重试，防租约/账本异常时死循环
+      await ukSfoCapWatchdog().catch(() => {}); // 到余量线先暂停在下的，再谈领活
       const trafficCappedHere = WORKER_ID === UK_SFO && ukSfoTrafficState().capped;
-      if (trafficCappedHere) console.log('旧金山线今日流量已达5GB封顶，不再领新任务，排队让给其他线');
+      if (trafficCappedHere) console.log('旧金山线今日流量已达停领线（4GB），不再领新任务，排队让给其他线');
       while (!trafficCappedHere && activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = snapshot;
         // 空闲线尽快捡活（用户强调）：给分配线 10 秒先领，闲线随后立刻领，
@@ -5374,6 +5401,10 @@ module.exports = function createOffline(deps) {
     }
     await workerHeartbeat().catch(() => {});
     setInterval(() => workerHeartbeat().catch(() => {}), 60000).unref?.();
+    if (WORKER_ID === UK_SFO) {
+      ukSfoCapWatchdog().catch(() => {}); // 开机先查：已超余量线立刻暂停，不等调度
+      setInterval(() => ukSfoCapWatchdog().catch(() => {}), 5000).unref?.();
+    }
     // 指令轮询：面板在华盛顿暂停/取消/删除新加坡任务时，本机看到状态变化停引擎；
     // 华盛顿看门狗：新加坡租约过期（掉线）的下载中任务收回华盛顿续传
     setInterval(async () => {
@@ -5793,7 +5824,7 @@ module.exports = function createOffline(deps) {
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, cap: MAX_CONCURRENT, maxConcurrent: MAX_CONCURRENT,
-      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, vpsFilmWorker: VPS_FILM, vpsFilmCap: WORKER_CAPS[VPS_FILM], vpsFilmLastSeenAgoS: vpsFilmLastSeenAt ? Math.round((Date.now() - vpsFilmLastSeenAt) / 1000) : null, ukSfoWorker: UK_SFO, ukSfoCap: WORKER_CAPS[UK_SFO], ukSfoLastSeenAgoS: ukSfoLastSeenAt ? Math.round((Date.now() - ukSfoLastSeenAt) / 1000) : null, ukSfoDailyCapBytes: UK_SFO_DAILY_CAP_BYTES, ukSfoTrafficCapped: ukSfoTrafficState().capped, ukSfoTodayBytes: ukSfoTrafficState().todayBytes, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0) + WORKER_CAPS[UK_SFO] + WORKER_CAPS[VPS_FILM] + WORKER_CAPS[CF_WORKER],
+      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, vpsFilmWorker: VPS_FILM, vpsFilmCap: WORKER_CAPS[VPS_FILM], vpsFilmLastSeenAgoS: vpsFilmLastSeenAt ? Math.round((Date.now() - vpsFilmLastSeenAt) / 1000) : null, ukSfoWorker: UK_SFO, ukSfoCap: WORKER_CAPS[UK_SFO], ukSfoLastSeenAgoS: ukSfoLastSeenAt ? Math.round((Date.now() - ukSfoLastSeenAt) / 1000) : null, ukSfoDailyCapBytes: UK_SFO_DAILY_CAP_BYTES, ukSfoClaimBytes: UK_SFO_CLAIM_BYTES, ukSfoStopBytes: UK_SFO_STOP_BYTES, ukSfoTrafficCapped: ukSfoTrafficState().capped, ukSfoTodayBytes: ukSfoTrafficState().todayBytes, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0) + WORKER_CAPS[UK_SFO] + WORKER_CAPS[VPS_FILM] + WORKER_CAPS[CF_WORKER],
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: Math.round([...EvictStore.byTask.values()].reduce((a, x) => a + (x.bytes || 0), 0) / 1048576),
       streamStores: EvictStore.byTask.size, rssMB: Math.round(process.memoryUsage().rss / 1048576),
@@ -5819,6 +5850,6 @@ module.exports = function createOffline(deps) {
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
-      cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, UK_SFO_DAILY_CAP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
+      cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, ukSfoCapWatchdog, UK_SFO_DAILY_CAP_BYTES, UK_SFO_CLAIM_BYTES, UK_SFO_STOP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       classifyFailedCleanup, isRescueTask, isRescuableError, isSharePageBadError, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };
