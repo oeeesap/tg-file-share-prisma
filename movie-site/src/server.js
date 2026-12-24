@@ -1463,20 +1463,66 @@ async function tvRelay(req, res, url) {
 }
 
 function disguisePage() {
+  const LANGS = {"en": {"label": "English", "kicker": "DIGNITY · CARE · SAFETY", "title": "Protect the<br>Vulnerable", "sub": "Children & Elders · Say No to Violence", "lead": "Every child deserves a safe childhood, and every elder a life of dignity. Violence has no place in our homes, schools or streets — kindness is the strength that holds a community together.", "c1t": "Protect Children", "c1": "Guard their innocence, listen to their voices, and keep every child safe from harm, neglect and fear.", "c2t": "Care for Elders", "c2": "Honour those who raised us. Patience, respect and companionship are the least we owe our elders.", "c3t": "Say No to Violence", "c3": "Reject violence in every form. Choose dialogue over anger, and compassion over cruelty.", "quote": "“A society is judged by how it treats its children and its elders.”", "foot": "Guardians of Dignity Initiative"}, "de": {"label": "Deutsch", "kicker": "WÜRDE · FÜRSORGE · SICHERHEIT", "title": "Schützt die<br>Schwächsten", "sub": "Kinder & Ältere · Nein zur Gewalt", "lead": "Jedes Kind verdient eine sichere Kindheit und jeder ältere Mensch ein Leben in Würde. Gewalt hat keinen Platz in unseren Häusern, Schulen oder Straßen.", "c1t": "Kinder schützen", "c1": "Bewahren wir ihre Unschuld, hören wir ihre Stimmen und schützen wir jedes Kind vor Schaden und Angst.", "c2t": "Ältere achten", "c2": "Ehren wir jene, die uns großgezogen haben — mit Geduld, Respekt und Nähe.", "c3t": "Nein zur Gewalt", "c3": "Lehnen wir Gewalt in jeder Form ab. Wählen wir Dialog statt Wut und Mitgefühl statt Grausamkeit.", "quote": "„Eine Gesellschaft wird daran gemessen, wie sie Kinder und Ältere behandelt.“", "foot": "Initiative Würde bewahren"}, "fr": {"label": "Français", "kicker": "DIGNITÉ · SOIN · SÉCURITÉ", "title": "Protégeons les<br>plus fragiles", "sub": "Enfants & Aînés · Non à la violence", "lead": "Chaque enfant mérite une enfance en sécurité, chaque aîné une vie digne. La violence n'a pas sa place dans nos foyers, nos écoles ni nos rues.", "c1t": "Protéger les enfants", "c1": "Préservons leur innocence, écoutons leurs voix et protégeons chaque enfant du mal et de la peur.", "c2t": "Veiller sur les aînés", "c2": "Honorons ceux qui nous ont élevés : patience, respect et présence leur sont dus.", "c3t": "Non à la violence", "c3": "Refusons la violence sous toutes ses formes. Choisissons le dialogue et la compassion.", "quote": "« On juge une société à la manière dont elle traite ses enfants et ses aînés. »", "foot": "Initiative Dignité pour Tous"}, "ru": {"label": "Русский", "kicker": "ДОСТОИНСТВО · ЗАБОТА · БЕЗОПАСНОСТЬ", "title": "Защитим<br>слабых", "sub": "Дети и пожилые · Нет насилию", "lead": "Каждый ребёнок заслуживает безопасного детства, а каждый пожилой человек — достойной жизни. Насилию нет места в наших домах, школах и на улицах.", "c1t": "Защищать детей", "c1": "Берегите их невинность, слушайте их голоса и защищайте каждого ребёнка от вреда и страха.", "c2t": "Заботиться о пожилых", "c2": "Чтите тех, кто нас вырастил: терпение, уважение и внимание — наш долг.", "c3t": "Нет насилию", "c3": "Отвергайте насилие в любой форме. Выбирайте диалог вместо гнева и сострадание вместо жестокости.", "quote": "«Общество судят по тому, как оно относится к детям и пожилым.»", "foot": "Инициатива «Достоинство для всех»"}, "it": {"label": "Italiano", "kicker": "DIGNITÀ · CURA · SICUREZZA", "title": "Proteggiamo i<br>più fragili", "sub": "Bambini & Anziani · No alla violenza", "lead": "Ogni bambino merita un'infanzia sicura e ogni anziano una vita dignitosa. La violenza non ha posto nelle nostre case, scuole o strade.", "c1t": "Proteggere i bambini", "c1": "Custodiamo la loro innocenza, ascoltiamo le loro voci e proteggiamo ogni bambino da danni e paura.", "c2t": "Prendersi cura degli anziani", "c2": "Onoriamo chi ci ha cresciuti: pazienza, rispetto e vicinanza sono il minimo che dobbiamo loro.", "c3t": "No alla violenza", "c3": "Rifiutiamo la violenza in ogni forma. Scegliamo il dialogo e la compassione.", "quote": "«Una società si giudica da come tratta i suoi bambini e i suoi anziani.»", "foot": "Iniziativa Dignità per Tutti"}, "tr": {"label": "Türkçe", "kicker": "ONUR · ŞEFKAT · GÜVENLİK", "title": "Savunmasızları<br>Koruyalım", "sub": "Çocuklar & Yaşlılar · Şiddete Hayır", "lead": "Her çocuk güvenli bir çocukluğu, her yaşlı onurlu bir yaşamı hak eder. Şiddetin evlerimizde, okullarımızda ve sokaklarımızda yeri yoktur.", "c1t": "Çocukları Koruyun", "c1": "Masumiyetlerini koruyun, seslerini dinleyin ve her çocuğu zarardan ve korkudan uzak tutun.", "c2t": "Yaşlılara Sahip Çıkın", "c2": "Bizi büyütenlere saygı gösterin: sabır, hürmet ve yakınlık onlara borcumuzdur.", "c3t": "Şiddete Hayır", "c3": "Şiddetin her türlüsünü reddedin. Öfke yerine diyaloğu, zulüm yerine merhameti seçin.", "quote": "“Bir toplum, çocuklarına ve yaşlılarına nasıl davrandığıyla yargılanır.”", "foot": "Onur İçin El Ele Girişimi"}, "zh": {"label": "中文", "kicker": "尊严 · 关爱 · 安全", "title": "守护<br>弱者", "sub": "保护儿童 · 关爱老人 · 反对暴力", "lead": "每个孩子都应拥有安全的童年，每位老人都应享有有尊严的晚年。暴力在家庭、校园与街头都没有容身之地，善意才是维系社会的力量。", "c1t": "保护儿童", "c1": "守护他们的天真，倾听他们的声音，让每个孩子远离伤害、忽视与恐惧。", "c2t": "关爱老人", "c2": "敬重养育我们的人。耐心、尊重与陪伴，是我们欠老人的最起码的回报。", "c3t": "反对暴力", "c3": "拒绝一切形式的暴力。以对话代替愤怒，以同情代替残忍。", "quote": "“一个社会如何对待儿童与老人，决定了它的文明高度。”", "foot": "尊严守护倡议"}};
+  const pills = Object.keys(LANGS).map(k =>
+    `<button class="pill" data-lang="${k}" onclick="setLang('${k}')">${LANGS[k].label}</button>`).join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Aqua Verde — Protect Our Water</title><meta name="robots" content="noindex,nofollow">
-<style>body{margin:0;font-family:Georgia,serif;background:linear-gradient(160deg,#06281e,#0b4f3a 55%,#0e6e52);color:#eafff5;min-height:100vh}
-main{max-width:760px;margin:0 auto;padding:64px 24px 40px}h1{font-size:42px;margin:0 0 8px}.sub{opacity:.85;font-size:18px}
-.card{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);border-radius:16px;padding:22px;margin:22px 0;line-height:1.7}
-.dots{display:flex;gap:14px;margin:26px 0}.dots i{width:14px;height:14px;border-radius:50%;display:block}
-footer{opacity:.65;font-size:13px;padding:24px;text-align:center}footer a{color:#c9ffe6}</style></head>
-<body><main><h1>Aqua Verde</h1><p class="sub">Protect Our Water · Schützt unser Wasser · Protégeons notre eau</p>
-<div class="dots"><i style="background:#ff4d4d"></i><i style="background:#ff9f2e"></i><i style="background:#2ee66b"></i><i style="background:#b45cff"></i></div>
-<div class="card"><p>Clean water is a shared responsibility. Small choices — saving every drop, keeping rivers free of waste, and planting along the banks — protect the springs our communities depend on.</p>
-<p>Sauberes Wasser ist eine gemeinsame Verantwortung. Jeder gesparte Tropfen zählt.</p>
-<p>L'eau propre est une responsabilité partagée. Chaque goutte compte.</p></div>
-<div class="card"><p>Our volunteers monitor local waterways, restore wetlands, and teach the next generation to care for the sources of life.</p></div>
-</main><footer>Aqua Verde Association · <a href="/login?next=/">Members</a></footer></body></html>`;
+<title>Protect Children &amp; Elders — Say No to Violence</title><meta name="robots" content="noindex,nofollow">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Georgia,'Times New Roman',serif;color:#f3ead8;min-height:100vh;
+background:radial-gradient(900px 500px at 50% -80px,rgba(212,175,55,.16),transparent 60%),linear-gradient(165deg,#03130c,#06231a 45%,#0a3527 100%)}
+main{max-width:1080px;margin:0 auto;padding:34px 22px 10px;text-align:center}
+.pills{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:44px}
+.pill{font-family:inherit;font-size:13px;letter-spacing:.04em;color:#e8dcc0;background:rgba(255,255,255,.05);
+border:1px solid rgba(212,175,55,.35);border-radius:999px;padding:7px 16px;cursor:pointer;transition:.25s}
+.pill:hover{border-color:rgba(212,175,55,.8)}.pill.on{background:linear-gradient(180deg,#e6c56a,#c9a13b);color:#231a05;border-color:transparent;font-weight:bold}
+.kicker{letter-spacing:.55em;font-size:12px;color:#cdb271;text-indent:.55em}
+.dove{font-size:44px;margin:18px 0 2px;filter:drop-shadow(0 0 14px rgba(255,240,200,.55))}
+h1{font-size:clamp(44px,9vw,84px);line-height:1.08;margin:8px 0 14px;font-weight:600;
+background:linear-gradient(180deg,#f7e7b8,#d9b45c 55%,#a97f2c);-webkit-background-clip:text;background-clip:text;color:transparent}
+.rule{display:flex;align-items:center;gap:16px;max-width:560px;margin:20px auto}.rule i{flex:1;height:1px;background:linear-gradient(90deg,transparent,rgba(212,175,55,.65),transparent)}
+.rule b{color:#d9b45c;font-size:12px}
+.sub{font-size:clamp(17px,3.4vw,23px);letter-spacing:.28em;text-indent:.28em;color:#f0e4c8}
+.lead{max-width:760px;margin:26px auto 8px;line-height:1.95;font-size:16px;color:rgba(243,234,216,.86)}
+.dots{display:flex;gap:16px;justify-content:center;margin:26px 0 6px}.dots i{width:11px;height:11px;border-radius:50%;display:block;box-shadow:0 0 10px currentColor}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px;margin:30px 0;text-align:left}
+.card{background:linear-gradient(170deg,rgba(255,255,255,.07),rgba(255,255,255,.025));border:1px solid rgba(212,175,55,.28);
+border-radius:18px;padding:26px 24px;backdrop-filter:blur(6px)}
+.card .no{font-size:12px;letter-spacing:.35em;color:#cdb271}.card .ic{font-size:30px;margin:14px 0 10px}
+.card h2{margin:0 0 10px;font-size:21px;color:#f5e9cd;font-weight:600}
+.card p{margin:0;line-height:1.85;font-size:14.5px;color:rgba(243,234,216,.82)}
+.quote{font-size:clamp(19px,3.6vw,26px);line-height:1.7;color:#f5e9cd;margin:38px auto 6px;max-width:820px}
+.qk{letter-spacing:.5em;text-indent:.5em;font-size:11px;color:#cdb271;margin-bottom:30px}
+.wave{display:block;width:100%;height:70px;margin-top:10px}
+footer{opacity:.6;font-size:13px;padding:6px 24px 30px;text-align:center;background:#04180f}
+footer a{color:#e8dcc0;text-decoration:none}footer a:hover{text-decoration:underline}
+</style></head><body><main>
+<nav class="pills">${pills}</nav>
+<div class="kicker" data-i="kicker"></div><div class="dove">🕊️</div>
+<h1 data-i="title"></h1>
+<div class="rule"><i></i><b>◆</b><i></i></div>
+<div class="sub" data-i="sub"></div>
+<p class="lead" data-i="lead"></p>
+<div class="dots"><i style="background:#ff4d4d;color:#ff4d4d"></i><i style="background:#ff9f2e;color:#ff9f2e"></i><i style="background:#2ee66b;color:#2ee66b"></i><i style="background:#b45cff;color:#b45cff"></i></div>
+<section class="cards">
+<div class="card"><div class="no">01</div><div class="ic">🌱</div><h2 data-i="c1t"></h2><p data-i="c1"></p></div>
+<div class="card"><div class="no">02</div><div class="ic">💚</div><h2 data-i="c2t"></h2><p data-i="c2"></p></div>
+<div class="card"><div class="no">03</div><div class="ic">🕊️</div><h2 data-i="c3t"></h2><p data-i="c3"></p></div>
+</section>
+<div class="rule"><i></i><b>◆</b><i></i></div>
+<p class="quote" data-i="quote"></p><div class="qk">DIGNITY · CARE · SAFETY</div>
+</main>
+<svg class="wave" viewBox="0 0 1440 90" preserveAspectRatio="none"><path d="M0,55 C240,95 480,15 720,50 C960,85 1200,20 1440,55 L1440,90 L0,90 Z" fill="#04180f"/></svg>
+<footer><span data-i="foot"></span> · <a href="/login?next=/">Members</a></footer>
+<script>
+var LANGS=${JSON.stringify(LANGS)};
+function setLang(k){var d=LANGS[k]||LANGS.en;document.documentElement.lang=k;
+document.querySelectorAll('[data-i]').forEach(function(el){el.innerHTML=d[el.getAttribute('data-i')]||'';});
+document.querySelectorAll('.pill').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-lang')===k);});
+try{localStorage.setItem('dg-lang',k);}catch(e){}}
+var init='en';try{init=localStorage.getItem('dg-lang')||((navigator.language||'en').slice(0,2));}catch(e){}
+setLang(LANGS[init]?init:'en');
+</script></body></html>`;
 }
 function setupPage() {
   const has = k => fileCfg[k] || process.env[k] ? '（已填，留空不改）' : '';
