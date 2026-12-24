@@ -109,11 +109,16 @@ function normalizeLines(arr) {
         note: String(x.note || d.note || '').slice(0, 60) };
     });
 }
+// 备用站本机播放限制（用户 2026-12-24）：只接外部播放，本机线路直接剔除，
+// 手动/自动都选不到本机，播放流量绝不走备用实例。主站不受影响。
+const isLocalPlayLine = x => /本机/.test(String(x?.name || ''))
+  || (!!SOURCE_BASE && String(x?.base || '').replace(/\/+$/, '') === String(SOURCE_BASE).replace(/\/+$/, ''));
 function playLines() {
   if (STANDBY_FILM) {
     refreshSharedLines().catch(() => {});
-    const shared = normalizeLines(sharedLines);
+    const shared = normalizeLines(sharedLines).filter(x => !isLocalPlayLine(x));
     if (shared.length) return shared;
+    return []; // 没拉到外部线路就空着，绝不回退本机/SOURCE_BASE 播放
   }
   try {
     const arr = JSON.parse(cfg('PLAY_LINES') || '[]');
@@ -1643,7 +1648,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/ping' || p === '/healthz') {
       return send(req, res, 200, 'application/json', JSON.stringify({
         ok: true, db: !!DATABASE_URL, dbHost: DB_HOST_KIND, dbRows: dbDiag.rows, dbErr: dbDiag.errKind || null, dbAt: dbDiag.at,
-        source: !!SOURCE_BASE, lines: playLines().length, linesShared: normalizeLines(sharedLines).length, demo: DEMO_DATA, standby: STANDBY_FILM, refreshConfigured: !!cfg('REFRESH_KEY'),
+        source: !!SOURCE_BASE, lines: playLines().length, linesShared: STANDBY_FILM ? normalizeLines(sharedLines).filter(x => !isLocalPlayLine(x)).length : normalizeLines(sharedLines).length, demo: DEMO_DATA, standby: STANDBY_FILM, refreshConfigured: !!cfg('REFRESH_KEY'),
         tmdb: tmdb.enabled, tmdbErr: tmdb.lastError || autoState.tmdbErr || null, scanned: Object.keys(autoState.entries).length,
         matched: Object.values(autoState.entries).filter(e => e && e.matched).length, lastScanAt: autoState.lastScanAt || 0,
         tvTokenOk: tvDiag.tokenOk, tvErr: tvDiag.err || null, posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
