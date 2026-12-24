@@ -2067,7 +2067,7 @@ async function panelHome(req, res) {
           +'<br><small>🕐 '+fmtD(x.createdAt)+' · '+escH(x.error||'')+(x.failures?' · 失败 '+x.failures+' 次':'')+'</small></div>';
         const rescueHtml=(j.rescueTotal?'<div style="border:1px solid rgba(255,180,60,.5);border-radius:10px;padding:10px;margin-top:8px">'
           +'<b>🛟 中途停了·待救 '+j.rescueTotal+' 条（不删）</b><small>：已经下过一部分/转存过分片，点「回到队伍」断点续传、自动换线。</small>'
-          +(j.rescueTotal>1?' <button id="fcRescueAllBtn" type="button">▶️ 全部回到队伍（'+j.rescueTotal+' 条）</button>':'')
+          +' <button id="fcRescueAllBtn" type="button">▶️ 全部回到队伍（'+j.rescueTotal+' 条）</button>'
           +'<div style="max-height:240px;overflow:auto;margin:8px 0;font-size:13px">'
           +(j.rescue||[]).map(x=>'<div style="padding:5px 0;border-bottom:1px solid rgba(128,128,128,.18)">'+escH(x.name)
             +'<br><small>🕐 '+fmtD(x.createdAt)+' · 进度 '+x.progress+'% · 已转存 '+x.uploadedMB+'MB（'+x.chunkCount+' 片）· '+escH(x.error||'')+'</small>'
@@ -2076,9 +2076,10 @@ async function panelHome(req, res) {
           +'</div></div>':'');
         const reHtml=(j.requeueTotal?'<div style="border:1px solid rgba(80,220,160,.5);border-radius:10px;padding:10px;margin-bottom:8px">'
           +'<b>🛟 可救·重新排队 '+j.requeueTotal+' 条</b><small>：旧空间不足/网络解析类/最近48小时刚放进来的，现在能下，不删。重新排队排队尾、自动分流。</small>'
+          +' <button id="fcReBtn" type="button">▶️ 全部重新排队（'+j.requeueTotal+' 条）</button>'
           +'<div style="max-height:260px;overflow:auto;margin:8px 0;font-size:13px">'
           +(j.requeue||[]).map(rowHtml).join('')
-          +'</div><button id="fcReBtn" type="button">▶️ 重新排队这 '+j.requeueTotal+' 条</button></div>'
+          +'</div></div>'
           :'<div style="margin-bottom:8px"><small>🛟 可救·重新排队 0 条。</small></div>');
         const delHtml=(j.total?'<div style="border:1px solid rgba(255,90,90,.45);border-radius:10px;padding:10px">'
           +'<b>🧹 可剔除 '+j.total+' 条</b><small>：只剩真多次失败死源（超过48小时、非空间不足/网络类）。有进度/已转存分片/已完成的不会删。</small>'
@@ -2087,7 +2088,11 @@ async function panelHome(req, res) {
           +'</div><button id="fcDelBtn" type="button">🗑️ 剔除这 '+j.total+' 条</button> '
           +'<button id="fcCloseBtn" type="button">先不删</button></div>'
           :'<div><small>🧹 可剔除 0 条，没有真死源要清。</small> <button id="fcCloseBtn" type="button">关闭</button></div>');
-        box.innerHTML=reHtml+delHtml+rescueHtml;
+        const allBackTotal=(j.requeueTotal||0)+(j.rescueTotal||0);
+        const allHtml=allBackTotal?('<div style="border:1px solid rgba(120,200,255,.55);border-radius:10px;padding:10px;margin-bottom:8px">'
+          +'<b>▶️ 一次性全部回到队伍 '+allBackTotal+' 条</b><small>：可救重新排队 '+(j.requeueTotal||0)+' 条 + 待救回到队伍 '+(j.rescueTotal||0)+' 条，一次点完，逐条复核，有进度/分片绝不删、断点续传。</small>'
+          +' <button id="fcAllBackBtn" type="button" style="font-size:15px;padding:8px 14px">▶️ 一次性全部回到队伍（'+allBackTotal+' 条）</button></div>'):'';
+        box.innerHTML=allHtml+reHtml+rescueHtml+delHtml;
         if($('fcCloseBtn'))$('fcCloseBtn').onclick=()=>{box.style.display='none';};
         if($('fcReBtn'))$('fcReBtn').onclick=async()=>{
           const btn=$('fcReBtn');btn.disabled=true;btn.textContent='重新排队中…';
@@ -2105,6 +2110,18 @@ async function panelHome(req, res) {
           loadTasks();};
         box.querySelectorAll('.fcRescueBtn').forEach(b=>{b.onclick=()=>rescueBack([b.dataset.id],b);});
         if($('fcRescueAllBtn'))$('fcRescueAllBtn').onclick=()=>rescueBack((j.rescue||[]).map(x=>x.id),$('fcRescueAllBtn'));
+        if($('fcAllBackBtn'))$('fcAllBackBtn').onclick=async()=>{
+          const btn=$('fcAllBackBtn');btn.disabled=true;btn.textContent='一次性回到队伍中…';
+          try{let q1=0,s1=0,q2=0,s2=0;
+            if(fcReIds.length){const r1=await fetch('/api/offline/failed-requeue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:fcReIds})});
+              const j1=await r1.json().catch(()=>({}));if(!j1.ok)throw new Error(j1.error||'可救重新排队失败');q1=j1.queued||0;s1=j1.skipped||0;}
+            const rescueIds=(j.rescue||[]).map(x=>x.id);
+            if(rescueIds.length){const r2=await fetch('/api/offline/rescue-requeue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:rescueIds})});
+              const j2=await r2.json().catch(()=>({}));if(!j2.ok)throw new Error(j2.error||'待救回到队伍失败');q2=j2.queued||0;s2=j2.skipped||0;}
+            box.innerHTML='<small>✅ 一次性全部回到队伍 '+(q1+q2)+' 条（可救 '+q1+' + 待救 '+q2+'）'
+              +((s1+s2)?'，'+(s1+s2)+' 条复核不符跳过':'')+'，断点续传、排在队尾自动分流。</small>';
+          }catch(e){box.innerHTML='<small>❌ 一次性回到队伍失败：'+escH(e.message)+'</small>';}
+          loadTasks();};
         if($('fcDelBtn'))$('fcDelBtn').onclick=async()=>{
           if(!confirm('确定剔除这 '+fcIds.length+' 条真死源吗？删了任务和原始地址就没了（可救/待救/有进度/已完成/48小时内新放的都不会动）。剔除后同地址可重新扔进来下载。'))return;
           const btn=$('fcDelBtn');btn.disabled=true;btn.textContent='剔除中…';
