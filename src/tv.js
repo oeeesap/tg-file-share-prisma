@@ -698,10 +698,11 @@ module.exports = function createTv(deps) {
   function mount(app) {
     app.get('/tv', requireAuthPage, async (req, res) => {
       const lines = playLinesWithIp ? await playLinesWithIp().catch(() => []) : [];
-      const lineBar = lines.length ? `<div class="btnrow region-panel" id="tvlinebar">
-        <span class="qnow" id="tvlinenow">当前线路：${flagImg(lines[0].cc)}${esc(lines[0].country)}${lines[0].city ? ' · ' + esc(lines[0].city) : ''} · ${esc(lines[0].name)}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}</span>
+      const lineBar = `<div class="btnrow region-panel" id="tvlinebar">
+        <span class="qnow" id="tvlinenow">${lines.length ? `当前线路：${flagImg(lines[0].cc)}${esc(lines[0].country)}${lines[0].city ? ' · ' + esc(lines[0].city) : ''} · ${esc(lines[0].name)}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}` : '<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路（无外部线路）</span>'}</span>
         ${lines.map((l, i) => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" data-health="${l.health === false ? '0' : '1'}" class="qbtn${i === 0 ? ' on' : ''}" aria-pressed="${i === 0}" ${!l.host ? 'disabled' : ''}>${i === 0 ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${!l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}</button>`).join('')}
-        </div>` : '';
+        <button type="button" class="qbtn hostban" data-host-ban="1" aria-pressed="false">主机播放</button>
+        </div>`;
       res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span><span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span></div>
       <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
       <div class="card tvcard">
@@ -877,14 +878,15 @@ module.exports = function createTv(deps) {
           if(b)warm(b.dataset.host,false);},{passive:true});
         bar.addEventListener('pointerdown',e=>{const b=e.target.closest('.qbtn');
           if(b)warm(b.dataset.host,true);},{passive:true});
+        const showHostBan=()=>{const ln=$('tvlinenow');if(ln)ln.innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路</span>';const pe=$('perr');if(pe){pe.textContent='⛔ 禁止主机播放，只接外部线路';pe.style.color='#f87171';pe.style.fontWeight='900';}};
         const apply=(id,replay)=>{
           const b=bar.querySelector('[data-line="'+id+'"]');
-          if(!b||b.disabled)return false;
+          if(!b||b.disabled||!b.dataset.host||id==='was'||id==='local'||/本机|华盛顿源站/.test(b.dataset.name||'')){if(replay)showHostBan();return false;}
           if(replay&&id===lineId)return true;
           lineBase=b.dataset.host?'https://'+b.dataset.host:'';lineId=id;
           window.__lineBase=lineBase;window.__lineId=id;
           lineName=b.dataset.name||id;
-          bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
+          bar.querySelectorAll('.qbtn[data-line]').forEach(x=>{const on=x===b;
             x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
             x.classList.toggle('switching',on&&!!replay);
             x.innerHTML=(on?(replay?'⏳ ':'✓ '):'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':x.dataset.health==='0'?' ⚠️连不上':'');});
@@ -907,8 +909,9 @@ module.exports = function createTv(deps) {
         if(!saved||!apply(saved,false)){
           const first=bar.querySelector('[data-line]:not([disabled])');
           if(first)apply(first.dataset.line,false);}
-        bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');
-          if(b&&!b.disabled)apply(b.dataset.line,true);});
+        bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');if(!b)return;
+          if(b.dataset.hostBan){showHostBan();return;}
+          if(!b.disabled)apply(b.dataset.line,true);});
       })();
       load();
       </script>`));

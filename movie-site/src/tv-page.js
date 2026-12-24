@@ -61,6 +61,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 @keyframes regionaurora{from{opacity:.3;transform:translate3d(-4%,0,0) scale(1)}to{opacity:1;transform:translate3d(4%,0,0) scale(1.1)}}
 @keyframes regionborder{0%,100%{box-shadow:0 0 0 1px rgba(56,189,248,.35),0 10px 28px rgba(2,132,199,.42),inset 0 1px 0 rgba(186,230,253,.5)}50%{box-shadow:0 0 0 1px rgba(125,211,252,.85),0 12px 40px rgba(14,165,233,.75),0 0 24px rgba(139,92,246,.45),inset 0 1px 0 rgba(255,255,255,.8)}}
 #lineBar .chip,#linenow{flex:0 0 auto;display:inline-flex;align-items:center;gap:5px}
+.chip.hostban{color:#fff;background:#dc2626;border-color:#fca5a5;font-weight:900}.hostban-msg{color:#f87171;font-weight:900}
 .flagimg{width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px}
 .latdot{width:12px;height:12px;border-radius:50%;background:#94a3b8;box-shadow:0 0 10px #94a3b8;display:inline-block;flex:0 0 auto;animation:latpulse 1.2s ease-in-out infinite}
 @keyframes latpulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.35);opacity:.65}}
@@ -269,8 +270,10 @@ function scheduleBadRetest(l){
     });
   },120000);
 }
+function isHostLine(l){return !l||/本机|华盛顿源站/.test(l.name||'');}
+function showHostBan(){var ln=$('linenow');if(ln)ln.innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路</span>';showLineToast('⛔ 禁止主机播放，只接外部线路');}
 function manualSwitchLine(i,doSwitch){
-  var l=LINES[i]; if(!l||i===lineIdx)return;
+  var l=LINES[i]; if(isHostLine(l)){showHostBan();return;} if(i===lineIdx)return;
   // 用户手动选线优先（2026-12-19）：立即切换并锁定，探活只做后台提示，
   // 不阻塞、不跳回、不被自动选线/卡顿自救抢走（真失败多次才自救）。
   manualLine=true; manualLockAt=Date.now(); lastSwitchAt=Date.now();
@@ -294,7 +297,7 @@ function renderLineBar(){if(renderTimer)return;renderTimer=setTimeout(function()
 function renderLineBarNow(){
   var bar=$('lineScroll'); if(!bar)return;
   var keepScroll=bar.scrollLeft;
-  var _oldChips=bar.querySelectorAll('.chip');
+  var _oldChips=bar.querySelectorAll('.chip:not(.hostban)');
   LINES.forEach(function(l,i){
     var ms=lineMs(l),col=latColor(ms);
     var b=_oldChips[i]||document.createElement('button');b.className='chip'+(i===lineIdx?' on':'')+(lineBad(l)?' bad':'')+(probingLine===l.name?' probing':'');
@@ -308,8 +311,12 @@ function renderLineBarNow(){
       renderLineBar(); pingLine(); prewarmLine(bestUntriedLine()); if(current&&curMode==='proxy')play(current,'proxy');});};
     bar.appendChild(b);
   });
+  var _ban=bar.querySelector('.chip.hostban')||document.createElement('button');
+  _ban.className='chip hostban';_ban.type='button';_ban.textContent='主机播放';
+  _ban.onclick=function(){showHostBan();};bar.appendChild(_ban);
   bar.scrollLeft=keepScroll;
-  var cur=LINES[lineIdx]; if(!cur)return;
+  var cur=LINES[lineIdx];
+  if(!cur){var _ln=$('linenow');if(_ln)_ln.innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路（无外部线路）</span>';return;}
   var cms=lineMs(cur),ccol=latColor(cms);
   $('linenow').innerHTML='当前线路：'+flagHtml(cur)+escH(lineLabel(cur))
     +' <span class="latdot" style="background:'+ccol+';box-shadow:0 0 8px '+ccol+'"></span> '

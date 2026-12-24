@@ -528,6 +528,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chip.bad .latms{color:#fca5a5;font-weight:800}
 .chip.probing{opacity:.72;cursor:wait}
 .chip.qbad{opacity:.45;filter:grayscale(.8);border-style:dashed;box-shadow:none;animation:none;cursor:not-allowed}
+.chip.hostban{color:#fff;background:#dc2626;border-color:#fca5a5;font-weight:900}.hostban-msg{color:#f87171;font-weight:900}
 #linetoast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(14px);z-index:9999;max-width:88vw;padding:11px 18px;border-radius:999px;background:rgba(8,26,56,.96);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:14px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .25s ease,transform .25s ease;text-align:center}
 #linetoast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #lineBar{overflow:hidden!important}
@@ -585,7 +586,7 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <header class="topbar"><a class="brand" href="/"><img src="${LOGO}" alt=""><span>${BRAND}</span></a>
 <a href="/" style="margin-left:auto">🎬 影视站</a><a href="/logout">退出</a></header>
 <main class="wrap">
-<div class="vwrap fs-fill" id="vwrap"><video id="player" class="video-js vjs-default-skin vjs-big-play-centered" controls playsinline crossorigin="anonymous" preload="auto" poster="/backdrop/${esc(item.code)}?v=2"><source src="${esc(lines[0].base)}/p/${esc(item.code)}${item.autoQuality ? '?q=' + esc(item.autoQuality) : ''}" type="video/mp4"></video><div id="playStatus" role="status" style="display:none;position:absolute;inset:auto 12px 52px 12px;z-index:30;padding:12px 16px;border-radius:14px;background:rgba(8,26,56,.94);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:15px;font-weight:700;text-align:center;line-height:1.6"></div></div>
+<div class="vwrap fs-fill" id="vwrap"><video id="player" class="video-js vjs-default-skin vjs-big-play-centered" controls playsinline crossorigin="anonymous" preload="auto" poster="/backdrop/${esc(item.code)}?v=2">${lines.length ? `<source src="${esc(lines[0].base)}/p/${esc(item.code)}${item.autoQuality ? '?q=' + esc(item.autoQuality) : ''}" type="video/mp4">` : ''}</video><div id="playStatus" role="status" style="display:none;position:absolute;inset:auto 12px 52px 12px;z-index:30;padding:12px 16px;border-radius:14px;background:rgba(8,26,56,.94);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:15px;font-weight:700;text-align:center;line-height:1.6"></div></div>
 <h1>${esc(item.displayTitle || item.title)}${item.episodeLabel ? ' · ' + esc(item.episodeLabel) : ''}</h1>
 <p class="meta">${[item.year, item.quality, item.sizeLabel, item.fileName].filter(Boolean).map(esc).join(' · ')}</p>
 <div class="func-head">
@@ -632,7 +633,9 @@ document.getElementById('vwrap').addEventListener('pointerdown',function(e){
   else lastTapSeek=now;
 },{passive:true});
 player.on('pause',function(){document.body.classList.remove('is-playing');});
-function srcUrl(){var b=LINES[lineIdx].base;return b+'/p/'+CODE+(quality?'?q='+quality:'');}
+function isHostLine(l){return !l||/本机|华盛顿源站/.test(l.name||'');}
+function showHostBan(){var ln=document.getElementById('linenow');if(ln)ln.innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路</span>';showLineToast('⛔ 禁止主机播放，只接外部线路');try{player.pause();}catch(e){}}
+function srcUrl(){if(isHostLine(LINES[lineIdx]))return '';var b=LINES[lineIdx].base;return b+'/p/'+CODE+(quality?'?q='+quality:'');}
 var switchingUntil=0;
 // 切线/切画质保进度（2026-12-20 用户报切外部线路重新播放）：
 // 出错后 currentTime 可能被浏览器清零，切前现取会拿到0从头播。
@@ -777,7 +780,7 @@ function scheduleBadRetest(l){
   },120000);
 }
 function manualSwitchLine(i,doSwitch){
-  var l=LINES[i]; if(!l||i===lineIdx)return;
+  var l=LINES[i]; if(isHostLine(l)){showHostBan();return;} if(i===lineIdx)return;
   // 用户手动选线优先（2026-12-19）：立即切换并锁定，探活只做后台提示，
   // 不阻塞、不跳回、不被自动选线/卡顿自救抢走（真失败多次才自救）。
   manualLine=true; manualLockAt=Date.now(); lastSwitchAt=Date.now();
@@ -802,7 +805,7 @@ function renderLineBar(){
 }
 function renderLineBarNow(){
   var keepScroll=lineBar.scrollLeft;
-  var _oldChips=lineBar.querySelectorAll('.chip');
+  var _oldChips=lineBar.querySelectorAll('.chip:not(.hostban)');
   LINES.forEach(function(l,i){
     var ms=lineMs(l), col=latColor(ms);
     var b=_oldChips[i]||document.createElement('button');b.className='chip'+(i===lineIdx?' on':'')+(lineBad(l)?' bad':'')+(probingLine===l.name?' probing':'');
@@ -816,8 +819,13 @@ function renderLineBarNow(){
       renderLineBar(); applySrc(true); }); };
     lineBar.appendChild(b);
   });
+  var _ban=lineBar.querySelector('.chip.hostban')||document.createElement('button');
+  _ban.className='chip hostban';_ban.type='button';_ban.textContent='主机播放';
+  _ban.onclick=function(){showHostBan();};lineBar.appendChild(_ban);
   lineBar.scrollLeft=keepScroll;
-  var ln=document.getElementById('linenow'), cur=LINES[lineIdx], cms=lineMs(cur), ccol=latColor(cms);
+  var ln=document.getElementById('linenow'), cur=LINES[lineIdx];
+  if(!cur){if(ln)ln.innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路（无外部线路）</span>';return;}
+  var cms=lineMs(cur), ccol=latColor(cms);
   if(ln)ln.innerHTML='当前线路：'+flagHtml(cur)+escH(lineLabel(cur))
     +' <span class="latdot" style="background:'+ccol+';box-shadow:0 0 8px '+ccol+'"></span> '
     +(cms==null?'测速中…':cms+' ms');

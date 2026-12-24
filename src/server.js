@@ -1512,7 +1512,7 @@ video,audio,img.preview{width:100%;max-height:70vh;border-radius:14px;background
 .qnow{align-self:center;font-weight:800;color:#7dd3fc;background:rgba(14,165,233,.14);border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:7px 13px;font-size:14px}
 input[type=range].vol{flex:1 1 160px;width:auto;min-width:140px;margin:0;padding:0;border:none;background:transparent;accent-color:#38bdf8;height:40px}
 .fold-head{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}.fold-head .cnt{margin-left:2px;padding:1px 9px;border-radius:999px;background:rgba(56,189,248,.2);border:1px solid rgba(140,190,255,.4);font-size:12px;font-weight:700}.fold-head .arrow{margin-left:auto;color:#9db8d6;transition:transform .25s;font-size:14px}.fold-head.open .arrow{transform:rotate(180deg)}.fold-body{display:none}.fold-body.open{display:block}
-.vwrap{position:relative}.vwrap video{display:block;margin-bottom:0}.qbtn{touch-action:manipulation;-webkit-tap-highlight-color:transparent}.qbtn.switching{outline:2px solid #f59e0b}
+.vwrap{position:relative}.vwrap video{display:block;margin-bottom:0}.qbtn{touch-action:manipulation;-webkit-tap-highlight-color:transparent}.qbtn.switching{outline:2px solid #f59e0b}.qbtn.hostban,.hostban{color:#fff!important;background:#dc2626!important;border:1px solid #fca5a5!important;font-weight:900}.hostban-msg{color:#f87171;font-weight:900}
 .playui,.playhead{max-height:900px;overflow:hidden;opacity:1;visibility:visible;transition:opacity .45s ease,max-height .45s ease,visibility .45s,padding .45s ease,margin .45s ease}
 body.ui-hidden .playui,body.ui-hidden .playhead{opacity:0;visibility:hidden;pointer-events:none;max-height:0}
 body.ui-hidden .topbar.playhead{padding-top:0;padding-bottom:0;margin-bottom:0;border-width:0}
@@ -1775,7 +1775,7 @@ async function panelHome(req, res) {
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
   const homeLines = await playLinesWithIp();
   const curLine = homeLines[0] || null; // 播放只接外部线，主控本机不在播放线路里
-  const lineCard = curLine ? `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">外部播放线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.health === false ? ' ⚠️连不上' : ''}`).join(' ')}</small></div></div></div>` : '<div class="card"><small>外部播放线路未配置（主机不播放）</small></div>';
+  const lineCard = curLine ? `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">外部播放线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.health === false ? ' ⚠️连不上' : ''}`).join(' ')}</small> <button type="button" class="hostban" onclick="this.textContent='⛔ 禁止主机播放，只接外部线路'">主机播放</button></div></div></div>` : '<div class="card"><span class="hostban-msg">⛔ 禁止主机播放，只接外部线路（外部线路未配置）</span></div>';
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/cinema">🎬 影视站</a><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a>${panelSet() ? '<a href="/lock">🔒 锁定</a>' : ''}<a href="/logout">退出</a></nav></div>
     ${lineCard}
@@ -2465,10 +2465,11 @@ app.get('/s/:code', async (req, res) => {
     <button type="button" data-q="" class="qbtn on" aria-pressed="true">✓ 原画</button>
     ${variants.map(v => `<button type="button" data-q="${v.quality}" class="qbtn" aria-pressed="false" ${v.status === 'done' ? '' : 'disabled'}>${vLabel(v)}</button>`).join('')}
     </div>` : '';
-  const lineBar = playLines.length ? `<div class="btnrow region-panel" id="linebar">
-    <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${esc(playLines[0].country)}${playLines[0].city ? ' · ' + esc(playLines[0].city) : ''} · ${esc(playLines[0].name)}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
+  const lineBar = `<div class="btnrow region-panel" id="linebar">
+    <span class="qnow" id="linenow">${playLines.length ? `当前线路：${flagImg(playLines[0].cc)}${esc(playLines[0].country)}${playLines[0].city ? ' · ' + esc(playLines[0].city) : ''} · ${esc(playLines[0].name)}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}` : '<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路（无外部线路）</span>'}</span>
     ${playLines.map((l, i) => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" data-health="${l.health === false ? '0' : '1'}" class="qbtn${i === 0 ? ' on' : ''}" aria-pressed="${i === 0}" ${!l.host ? 'disabled' : ''}>${i === 0 ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${!l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}</button>`).join('')}
-    </div>` : '';
+    <button type="button" class="qbtn hostban" data-host-ban="1" aria-pressed="false">主机播放</button>
+    </div>`;
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
     <span class="qnow" id="syncnow">音画同步：0.0s</span>
     <button type="button" class="qbtn" data-sync="-0.1">声音提前 0.1s</button>
@@ -2616,6 +2617,8 @@ app.get('/s/:code', async (req, res) => {
       window.__lineBase='';window.__curQ='';window.__lineId='';
       if(!bar||!el)return;
       const code=${JSON.stringify(row.shortCode)};
+      const showHostBan=()=>{const ln=document.getElementById('linenow');if(ln)ln.innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路</span>';try{el.pause();}catch(e){}};
+      window.__showHostBan=showHostBan;
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
       const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
       const warmed=new Map(),preconnected=new Set();
@@ -2668,11 +2671,11 @@ app.get('/s/:code', async (req, res) => {
       el.addEventListener('pause',()=>{if(!el.ended)window.__intendPlaying=false;});
       const apply=(id,reload)=>{
         const b=bar.querySelector('[data-line="'+id+'"]');
-        if(!b||b.disabled)return false;
+        if(!b||b.disabled||!b.dataset.host||id==='was'||id==='local'||/本机|华盛顿源站/.test(b.dataset.name||'')){if(reload)showHostBan();return false;}
         if(reload&&id===window.__lineId&&el.src)return true; // 同线路不重载
         const mySeq=++seq;
         window.__lineBase=b.dataset.host?'https://'+b.dataset.host:'';window.__lineId=id;
-        bar.querySelectorAll('.qbtn').forEach(x=>{const on=x===b;
+        bar.querySelectorAll('.qbtn[data-line]').forEach(x=>{const on=x===b;
           x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false');
           x.classList.toggle('switching',on&&!!reload);
           x.innerHTML=(on?(reload?'⏳ ':'✓ '):'')+flag(x.dataset.cc)+escH(x.dataset.name||x.dataset.line)+(x.disabled?'（待开通）':x.dataset.health==='0'?' ⚠️连不上':'');});
@@ -2713,8 +2716,9 @@ app.get('/s/:code', async (req, res) => {
       else{const first=bar.querySelector('[data-line]:not([disabled])');
         if(first)apply(first.dataset.line,window.__initialLine!==first.dataset.line);
         else syncExt();}
-      bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');
-        if(b&&!b.disabled)apply(b.dataset.line,true);});
+      bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');if(!b)return;
+        if(b.dataset.hostBan){showHostBan();return;}
+        if(!b.disabled)apply(b.dataset.line,true);});
     })();
     // 分辨率切换：保持播放进度和播放状态；未生成好的档位轮询状态，好了自动可点
     const player=document.getElementById('player'),qbar=document.getElementById('qbar');
@@ -2735,6 +2739,7 @@ app.get('/s/:code', async (req, res) => {
       mark('');
       qbar.addEventListener('click',e=>{
         const b=e.target.closest('.qbtn');if(!b||b.disabled)return;
+        if(!window.__lineBase){if(window.__showHostBan)window.__showHostBan();return;}
         const q=b.dataset.q,curT=player.currentTime||0,t=curT>1?curT:(window.__lastPlayTime||0),wasPlaying=!player.paused||window.__intendPlaying;
         if(q===curQ&&player.src)return; // 同档位不重载
         window.__curQ=q;mark(q);
@@ -2751,7 +2756,7 @@ app.get('/s/:code', async (req, res) => {
         player.addEventListener('loadedmetadata',finish,{once:true});
         player.addEventListener('canplay',finish,{once:true});
         setTimeout(finish,6000);
-        player.src=(window.__lineBase||'')+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'was')+(q?'&q='+q:'')+(t>0.5?'#t='+t.toFixed(3):'');
+        player.src=window.__lineBase+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'')+(q?'&q='+q:'')+(t>0.5?'#t='+t.toFixed(3):'');
         player.load();
         if(wasPlaying)player.play().catch(()=>{});
       });
