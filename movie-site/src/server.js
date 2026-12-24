@@ -1414,17 +1414,18 @@ main{max-width:1120px;margin:0 auto;padding:26px 20px 10px;text-align:center;bac
 .hero{position:relative;border-radius:26px;overflow:hidden;padding:56px 28px 46px;margin-bottom:8px;background:#06231a;border:1px solid #6b571f}
 .hero .heroimg{z-index:0;position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%;background:#06231a}
 .hero .herovid{z-index:1;position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%}
-.hero .doves{position:absolute;inset:0;z-index:2;overflow:hidden;pointer-events:none}
-.hero .doves i{position:absolute;left:-70px;display:block;animation:fly 19s linear infinite;opacity:.95;filter:drop-shadow(0 2px 6px rgba(0,0,0,.45))}
-.hero .doves i:nth-child(1){top:9%;animation-delay:0s}
-.hero .doves i:nth-child(2){top:17%;animation-delay:-7s;transform:scale(.68)}
-.hero .doves i:nth-child(3){top:5%;animation-delay:-13s;transform:scale(.5)}
-.hero .doves svg{display:block;animation:bob 1.15s ease-in-out infinite alternate}
-.hero .doves .wing{transform-origin:32px 21px;animation:flap .58s ease-in-out infinite alternate}
-@keyframes fly{0%{left:-70px}100%{left:calc(100% + 30px)}}
-@keyframes bob{from{margin-top:0}to{margin-top:-9px}}
-@keyframes flap{from{transform:rotate(-13deg)}to{transform:rotate(17deg)}}
-@media (prefers-reduced-motion:reduce){.hero .doves i,.hero .doves svg,.hero .doves .wing{animation:none}.hero .doves i{left:12%}}
+.hero .doves{position:absolute!important;inset:0;z-index:6!important;overflow:hidden;pointer-events:none}
+.hero .doves i{position:absolute;left:0;display:block;will-change:transform;animation:fly 9s linear infinite!important;opacity:1;filter:drop-shadow(0 3px 8px rgba(0,0,0,.55))}
+.hero .doves i:nth-child(1){top:7%;animation-delay:-1s!important}
+.hero .doves i:nth-child(2){top:16%;animation-delay:-4s!important}
+.hero .doves i:nth-child(3){top:3%;animation-delay:-7s!important}
+.hero .doves svg{display:block;width:88px;height:55px;animation:bob .9s ease-in-out infinite alternate!important}
+.hero .doves i:nth-child(2) svg{width:64px;height:40px}
+.hero .doves i:nth-child(3) svg{width:50px;height:31px}
+.hero .doves .wing{transform-origin:32px 21px;animation:flap .45s ease-in-out infinite alternate!important}
+@keyframes fly{0%{transform:translateX(-110px)}100%{transform:translateX(calc(100vw + 40px))}}
+@keyframes bob{from{margin-top:0}to{margin-top:-12px}}
+@keyframes flap{from{transform:rotate(-16deg)}to{transform:rotate(20deg)}}
 .hero::before{content:'';position:absolute;inset:0;z-index:2;background:rgba(3,19,12,.42)}
 .hero>*{position:relative;z-index:3}
 .card .ph{height:190px;margin:-26px -24px 20px;background:#0a3527;position:relative;overflow:hidden}
