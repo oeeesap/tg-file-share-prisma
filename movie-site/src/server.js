@@ -31,9 +31,10 @@ const DATABASE_URL = (() => { const raw = cfg('DATABASE_URL').trim().replace(/^[
 const DB_HOST_KIND = /aivencloud\.com[:/]/.test(DATABASE_URL) ? 'aiven' : /supabase\.(co|com)[:/]/.test(DATABASE_URL) ? 'supabase' : /@db\.prisma\.io[:/]/.test(DATABASE_URL) ? 'prisma-direct' : (DATABASE_URL ? 'other-host' : 'empty');
 const SOURCE_BASE = (cfg('SOURCE_BASE')).replace(/\/+$/, '');
 const DATA_DIR = DATA_DIR0;
-const DEMO_DATA = process.env.DEMO_DATA === '1'; // 仅本地验证用假数据，线上绝不开
+const DEMO_DATA = process.env.DEMO_DATA === '1';
+const STANDBY_FILM = process.env.STANDBY_FILM === '1'; // 备用影视站只读模式：不存海报分片/不自定义海报/不电视中继/刷新只清缓存，防双写与流量 // 仅本地验证用假数据，线上绝不开
 const TMDB_API_KEY = cfg('TMDB_API_KEY'); // 用户提供，走 env，绝不写进代码
-const SCAN_INTERVAL_MS = Math.max(60, Number(process.env.SCAN_INTERVAL_MIN || 10) * 60) * 1000; // 主控低频：即时触发为主，10分钟兜底扫描+指纹跳过
+const SCAN_INTERVAL_MS = Math.max(STANDBY_FILM ? 3600 : 60, Number(process.env.SCAN_INTERVAL_MIN || (STANDBY_FILM ? 60 : 10)) * 60) * 1000; // 主控低频：即时触发为主，10分钟兜底扫描+指纹跳过
 const tmdb = automation.createTmdbClient({ apiKey: TMDB_API_KEY });
 let autoState = automation.loadState(DATA_DIR);
 let scanning = null;
@@ -376,6 +377,7 @@ async function ensurePosterShardTable() {
   return posterShardTableReady;
 }
 function queuePosterShard(size, tmdbPath) {
+  if (STANDBY_FILM) return; // 备用站只读已有分片，不跟主站抢转存
   if (!SOURCE_BASE || !cfg('REFRESH_KEY') || !tmdbPath) return;
   const key = posterShardKey(size, tmdbPath);
   if (posterShards.has(key) || posterShardQueued.has(key)) return;
@@ -1460,6 +1462,22 @@ async function tvRelay(req, res, url) {
   }
 }
 
+function disguisePage() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aqua Verde — Protect Our Water</title><meta name="robots" content="noindex,nofollow">
+<style>body{margin:0;font-family:Georgia,serif;background:linear-gradient(160deg,#06281e,#0b4f3a 55%,#0e6e52);color:#eafff5;min-height:100vh}
+main{max-width:760px;margin:0 auto;padding:64px 24px 40px}h1{font-size:42px;margin:0 0 8px}.sub{opacity:.85;font-size:18px}
+.card{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);border-radius:16px;padding:22px;margin:22px 0;line-height:1.7}
+.dots{display:flex;gap:14px;margin:26px 0}.dots i{width:14px;height:14px;border-radius:50%;display:block}
+footer{opacity:.65;font-size:13px;padding:24px;text-align:center}footer a{color:#c9ffe6}</style></head>
+<body><main><h1>Aqua Verde</h1><p class="sub">Protect Our Water · Schützt unser Wasser · Protégeons notre eau</p>
+<div class="dots"><i style="background:#ff4d4d"></i><i style="background:#ff9f2e"></i><i style="background:#2ee66b"></i><i style="background:#b45cff"></i></div>
+<div class="card"><p>Clean water is a shared responsibility. Small choices — saving every drop, keeping rivers free of waste, and planting along the banks — protect the springs our communities depend on.</p>
+<p>Sauberes Wasser ist eine gemeinsame Verantwortung. Jeder gesparte Tropfen zählt.</p>
+<p>L'eau propre est une responsabilité partagée. Chaque goutte compte.</p></div>
+<div class="card"><p>Our volunteers monitor local waterways, restore wetlands, and teach the next generation to care for the sources of life.</p></div>
+</main><footer>Aqua Verde Association · <a href="/login?next=/">Members</a></footer></body></html>`;
+}
 function setupPage() {
   const has = k => fileCfg[k] || process.env[k] ? '（已填，留空不改）' : '';
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1527,7 +1545,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/ping' || p === '/healthz') {
       return send(req, res, 200, 'application/json', JSON.stringify({
         ok: true, db: !!DATABASE_URL, dbHost: DB_HOST_KIND, dbRows: dbDiag.rows, dbErr: dbDiag.errKind || null, dbAt: dbDiag.at,
-        source: !!SOURCE_BASE, lines: playLines().length, demo: DEMO_DATA, refreshConfigured: !!cfg('REFRESH_KEY'),
+        source: !!SOURCE_BASE, lines: playLines().length, demo: DEMO_DATA, standby: STANDBY_FILM, refreshConfigured: !!cfg('REFRESH_KEY'),
         tmdb: tmdb.enabled, tmdbErr: tmdb.lastError || autoState.tmdbErr || null, scanned: Object.keys(autoState.entries).length,
         matched: Object.values(autoState.entries).filter(e => e && e.matched).length, lastScanAt: autoState.lastScanAt || 0,
         tvTokenOk: tvDiag.tokenOk, tvErr: tvDiag.err || null, posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
@@ -1540,6 +1558,7 @@ const server = http.createServer(async (req, res) => {
       if (!want || got.length !== want.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want)))
         return send(req, res, 401, 'application/json', JSON.stringify({ ok: false, error: 'unauthorized' }));
       cache.at = 0;
+      if (STANDBY_FILM) return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, standby: true }));
       const { rows } = await listRows();
       const stats = await runScan(rows); // 立即采集识别匹配，不等定时扫描
       return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, scanned: Object.keys(autoState.entries).length, stats: stats || null, lastScanAt: autoState.lastScanAt || 0 }));
@@ -1616,6 +1635,8 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
     // 以下全部要登录：海报墙/封面/播放页不公开
+    if (STANDBY_FILM && p === '/' && !isAuthed(req))
+      return send(req, res, 200, 'text/html; charset=utf-8', disguisePage());
     if (!isAuthed(req)) {
       res.writeHead(302, { Location: '/login?next=' + encodeURIComponent(p + url.search) });
       return res.end();
@@ -1680,7 +1701,7 @@ const server = http.createServer(async (req, res) => {
       const lines = await lineGeoInfo().catch(() => []);
       return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, lines }), { 'Cache-Control': 'private, no-store' });
     }
-    if (p === '/api/tv/relay') return tvRelay(req, res, url);
+    if (p === '/api/tv/relay') { if (STANDBY_FILM) return send(req, res, 403, 'application/json', JSON.stringify({ ok: false, error: 'standby' })); return tvRelay(req, res, url); }
     if (p === '/api/line-probe') {
       // 线路真实路径探活（2026-12-19 IDX误判）：外部线/ping不带CORS头，浏览器cors测速会被拦下
       // 误判失效（旧版no-cors才稳）；改服务端探活看状态码，503网关页与真通能分辨。只探已配置线路+白名单路径。
@@ -1789,6 +1810,7 @@ const server = http.createServer(async (req, res) => {
         { 'Cache-Control': 'private, no-cache' });
     }
     if (p === '/custom-poster' && req.method === 'POST') {
+      if (STANDBY_FILM) return send(req, res, 403, 'application/json', JSON.stringify({ ok: false, error: '备用站只读，自定义海报去主站' }));
       // 自定义海报：用户上传图片 → 经源站存电报双频道，账本 MoviePosterShard 记 custom:<code> 映射
       const j = JSON.parse(await readBodyBig(req) || '{}');
       const codes = Array.isArray(j.codes) ? j.codes.filter(c => /^[A-Za-z0-9_-]+$/.test(c)).slice(0, 100) : [];
@@ -1830,6 +1852,7 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, 'application/json', JSON.stringify({ ok: true }));
     }
     if (p === '/fix' && req.method === 'POST') {
+      if (STANDBY_FILM) return send(req, res, 403, 'application/json', JSON.stringify({ ok: false, error: '备用站只读' }));
       const j = JSON.parse(await readBody(req) || '{}');
       const codes = Array.isArray(j.codes) ? j.codes.filter(c => /^[A-Za-z0-9_-]+$/.test(c)).slice(0, 100) : [];
       const title = String(j.title || '').trim().slice(0, 80);
