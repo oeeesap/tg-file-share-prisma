@@ -84,7 +84,7 @@ let sharedLines = [];
 try { sharedLines = JSON.parse(fs.readFileSync(path.join(DATA_DIR0, 'play-lines-cache.json'), 'utf8')) || []; } catch {}
 let sharedLinesAt = 0;
 async function refreshSharedLines() {
-  if (!STANDBY_FILM || !SOURCE_BASE || !cfg('REFRESH_KEY')) return;
+  if (!SOURCE_BASE || !cfg('REFRESH_KEY')) return;
   if (Date.now() - sharedLinesAt < 10 * 60000) return;
   sharedLinesAt = Date.now();
   try {
@@ -109,32 +109,21 @@ function normalizeLines(arr) {
         note: String(x.note || d.note || '').slice(0, 60) };
     });
 }
-// 备用站本机播放限制（用户 2026-12-24）：只接外部播放，本机线路直接剔除，
-// 手动/自动都选不到本机，播放流量绝不走备用实例。主站不受影响。
-const isLocalPlayLine = x => /本机/.test(String(x?.name || ''))
+// 影视站主机播放限制（用户 2026-12-24 定死）：主站/备用站主机绝对不播放，
+// 只接外部线路。本机/源站线路直接剔除，手动/自动都选不到，没外部线就空着不回退。
+const isLocalPlayLine = x => /本机|华盛顿源站/.test(String(x?.name || ''))
   || (!!SOURCE_BASE && String(x?.base || '').replace(/\/+$/, '') === String(SOURCE_BASE).replace(/\/+$/, ''));
 function playLines() {
-  if (STANDBY_FILM) {
-    refreshSharedLines().catch(() => {});
-    const shared = normalizeLines(sharedLines).filter(x => !isLocalPlayLine(x));
-    if (shared.length) return shared;
-    return []; // 没拉到外部线路就空着，绝不回退本机/SOURCE_BASE 播放
+  refreshSharedLines().catch(() => {});
+  if (!STANDBY_FILM) {
+    try {
+      const ok = normalizeLines(JSON.parse(cfg('PLAY_LINES') || '[]')).filter(x => !isLocalPlayLine(x));
+      if (ok.length) return ok;
+    } catch {}
   }
-  try {
-    const arr = JSON.parse(cfg('PLAY_LINES') || '[]');
-    const ok = arr.filter(x => x && x.name && /^https:\/\//.test(x.base || '') && !isRetiredPlayLine(x))
-      .map(x => {
-        const name = String(x.name).slice(0, 24);
-        const d = lineGeoDefaults(name);
-        const cc = /^[a-z]{2}$/i.test(String(x.cc || '')) ? String(x.cc).toLowerCase() : (d.cc || '');
-        return { name, base: String(x.base).replace(/\/+$/, ''), cc,
-          country: String(x.country || d.country || '').slice(0, 30),
-          city: String(x.city || d.city || '').slice(0, 30),
-          note: String(x.note || d.note || '').slice(0, 60) };
-      });
-    if (ok.length) return ok;
-  } catch {}
-  return SOURCE_BASE ? [{ name: '华盛顿源站', base: SOURCE_BASE, cc: 'us', country: '美国', city: '华盛顿', note: '' }] : [];
+  const shared = normalizeLines(sharedLines).filter(x => !isLocalPlayLine(x));
+  if (shared.length) return shared;
+  return []; // 没拉到外部线路就空着，绝不回退本机/SOURCE_BASE 播放
 }
 // 线路 IP/地理实测（移植源站）：域名→IP→国家/城市，缓存 6 小时，失败 10 分钟重试
 const dnsPromises = require('dns').promises;
@@ -1446,37 +1435,7 @@ async function tvRelay(req, res, url) {
       const fresh = (d && d.proxyToken) || '';
       if (fresh && fresh !== t) { t = fresh; up = await fetchUp(t); }
     }
-    if (!up.ok && up.status !== 206) {
-      // 线路代理拉不到（令牌/网关/地区）：本站服务端直拉源兜底，分片仍走中继改写
-      try { if (up.body) await up.body.cancel(); } catch {}
-      const direct = await fetch(u, {
-        headers: { 'User-Agent': 'Mozilla/5.0', ...(req.headers.range ? { Range: req.headers.range } : {}) },
-        signal: AbortSignal.timeout(30000), redirect: 'follow',
-      }).catch(() => null);
-      if (direct && (direct.ok || direct.status === 206)) {
-        const dct = String(direct.headers.get('content-type') || '');
-        if (/mpegurl/i.test(dct) || /\.m3u8?(\?|$)/i.test(u)) {
-          const text = await direct.text();
-          return send(req, res, 200, 'application/vnd.apple.mpegurl',
-            relayRewriteDirectM3u8(text, direct.url || u, name), { 'Cache-Control': 'no-cache' });
-        }
-        res.writeHead(direct.status, {
-          'Content-Type': dct || 'application/octet-stream',
-          'Cache-Control': 'public, max-age=120, immutable', 'X-Accel-Buffering': 'no',
-          ...(direct.headers.get('content-length') ? { 'Content-Length': direct.headers.get('content-length') } : {}),
-          ...(direct.headers.get('content-range') ? { 'Content-Range': direct.headers.get('content-range') } : {}),
-        });
-        if (!direct.body) return res.end();
-        const rdr = direct.body.getReader();
-        req.on('close', () => rdr.cancel().catch(() => {}));
-        for (;;) { const { done, value } = await rdr.read(); if (done) break;
-          if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r)); }
-        return res.end();
-      }
-      if (direct) { try { if (direct.body) await direct.body.cancel(); } catch {} }
-      // 兜底也失败：重新经线路取一次把真实状态透传给前端报错
-      up = await fetchUp(t);
-    }
+    // 线路代理失败就如实失败：影视站主机绝不自己直拉直播源兜底播放（用户定死）
     const ct = String(up.headers.get('content-type') || '');
     if (/mpegurl/i.test(ct) || /\.m3u8?(\?|$)/i.test(u)) {
       const text = await up.text();
@@ -1626,7 +1585,7 @@ button{margin-top:20px;width:100%;padding:13px;border:0;border-radius:10px;backg
 <label>源站地址 SOURCE_BASE ${has('SOURCE_BASE')}</label><input id="SOURCE_BASE" placeholder="https://你的源站域名">
 <label>TMDB API Key (v3 auth) ${has('TMDB_API_KEY')}</label><input id="TMDB_API_KEY" type="password">
 <label>即时触发密钥 REFRESH_KEY（与源站 /setup 里的一致） ${has('REFRESH_KEY')}</label><input id="REFRESH_KEY" type="password">
-<label>播放线路 PLAY_LINES（JSON 数组，可留空） ${has('PLAY_LINES')}</label><textarea id="PLAY_LINES" rows="3" placeholder='[{"name":"华盛顿源站","base":"https://..."}]'></textarea>
+<label>播放线路 PLAY_LINES（JSON 数组，可留空） ${has('PLAY_LINES')}</label><textarea id="PLAY_LINES" rows="3" placeholder='[{"name":"外部线路","base":"https://..."}]'></textarea>
 <p class="err" id="err"></p><button onclick="save()">保存并重启</button></div>
 <script>async function save(){var b={};['SITE_PASSWORD','DATABASE_URL','SOURCE_BASE','TMDB_API_KEY','PLAY_LINES','REFRESH_KEY'].forEach(function(k){b[k]=document.getElementById(k).value;});
 var r=await fetch('/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});var j=await r.json();
@@ -1680,7 +1639,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/ping' || p === '/healthz') {
       return send(req, res, 200, 'application/json', JSON.stringify({
         ok: true, db: !!DATABASE_URL, dbHost: DB_HOST_KIND, dbRows: dbDiag.rows, dbErr: dbDiag.errKind || null, dbAt: dbDiag.at,
-        source: !!SOURCE_BASE, lines: playLines().length, linesShared: STANDBY_FILM ? normalizeLines(sharedLines).filter(x => !isLocalPlayLine(x)).length : normalizeLines(sharedLines).length, demo: DEMO_DATA, standby: STANDBY_FILM, refreshConfigured: !!cfg('REFRESH_KEY'),
+        source: !!SOURCE_BASE, lines: playLines().length, linesShared: normalizeLines(sharedLines).filter(x => !isLocalPlayLine(x)).length, demo: DEMO_DATA, standby: STANDBY_FILM, refreshConfigured: !!cfg('REFRESH_KEY'),
         tmdb: tmdb.enabled, tmdbErr: tmdb.lastError || autoState.tmdbErr || null, scanned: Object.keys(autoState.entries).length,
         matched: Object.values(autoState.entries).filter(e => e && e.matched).length, lastScanAt: autoState.lastScanAt || 0,
         tvTokenOk: tvDiag.tokenOk, tvErr: tvDiag.err || null, posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,

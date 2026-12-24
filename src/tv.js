@@ -700,7 +700,7 @@ module.exports = function createTv(deps) {
       const lines = playLinesWithIp ? await playLinesWithIp().catch(() => []) : [];
       const lineBar = lines.length ? `<div class="btnrow region-panel" id="tvlinebar">
         <span class="qnow" id="tvlinenow">当前线路：${flagImg(lines[0].cc)}${esc(lines[0].country)}${lines[0].city ? ' · ' + esc(lines[0].city) : ''} · ${esc(lines[0].name)}${lines[0].ip ? ' · ' + esc(lines[0].ip) : ''}</span>
-        ${lines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" data-health="${l.health === false ? '0' : '1'}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}</button>`).join('')}
+        ${lines.map((l, i) => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" data-health="${l.health === false ? '0' : '1'}" class="qbtn${i === 0 ? ' on' : ''}" aria-pressed="${i === 0}" ${!l.host ? 'disabled' : ''}>${i === 0 ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${!l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}</button>`).join('')}
         </div>` : '';
       res.send(page('电视直播', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span><span class="nowplay" id="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span></div>
       <nav class="nav"><a href="/">回首页</a><a href="/logout">退出</a></nav></div>
@@ -738,8 +738,8 @@ module.exports = function createTv(deps) {
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
       let channels=[],hls=null,current=null;
       const proxyTok=${JSON.stringify(proxyToken())};
-      let lineBase='',lineName='华盛顿',lineId='was';
-      const proxySrc=u=>(lineBase||'')+'/tv/proxy?u='+encodeURIComponent(u)+(proxyTok?'&t='+encodeURIComponent(proxyTok):'')+'&via='+encodeURIComponent(lineId);
+      let lineBase='',lineName='',lineId=''; // 主机不播放：只走外部线路，无线时直连
+      const proxySrc=u=>lineBase+'/tv/proxy?u='+encodeURIComponent(u)+(proxyTok?'&t='+encodeURIComponent(proxyTok):'')+'&via='+encodeURIComponent(lineId);
       async function load(){
         const r=await fetch('/api/tv/channels');const j=await r.json().catch(()=>({}));
         channels=j.channels||[];
@@ -766,7 +766,7 @@ module.exports = function createTv(deps) {
       let playSeq=0;
       function play(c,mode,tried){
         current=c;const seq=++playSeq;
-        if(!mode)mode=preferDirect(c)?'direct':($('useProxy').checked?'proxy':'direct');
+        if(!mode)mode=(preferDirect(c)||!lineBase)?'direct':($('useProxy').checked?'proxy':'direct');
         tried=tried||[];
         $('perr').textContent='';
         $('now').textContent='▶️ '+c.name+'（'+c.group+'）加载中…'+(mode==='direct'?'（直连）':'（'+lineName+'线路代理）');
@@ -903,11 +903,10 @@ module.exports = function createTv(deps) {
           return true;
         };
         const saved=localStorage.getItem('play-line');
-        // 记住的线路已被剔除时回落华盛顿并清掉旧记录
-        if(saved&&saved!=='was'&&!apply(saved,false)){
-          localStorage.setItem('play-line','was');lineId='was';lineBase='';lineName='华盛顿';
-          window.__lineId='was';window.__lineBase='';
-          if(window.__pingLineChanged)window.__pingLineChanged('was');}
+        // 记住的是旧本机/已剔除线路时改选第一条外部线，绝不回退本机播放
+        if(!saved||!apply(saved,false)){
+          const first=bar.querySelector('[data-line]:not([disabled])');
+          if(first)apply(first.dataset.line,false);}
         bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');
           if(b&&!b.disabled)apply(b.dataset.line,true);});
       })();

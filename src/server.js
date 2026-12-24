@@ -289,7 +289,10 @@ function ensureSeedCustomLine() {
   return added;
 }
 ensureSeedCustomLine();
-const playLines = () => [...BUILTIN_LINES, ...customLines()];
+// 影视播放定死规矩（用户 2026-12-24）：主机绝对不播放，只接外部线路。
+// 播放线路只剩自定义外部线路（现 8 条）；华盛顿本机/自带区域线不再进播放栏，
+// 选不到、不回退。自带线仅保留给下载取源/视频解析出口（downloadLines），与播放无关。
+const playLines = () => customLines();
 // 国旗用图片（emoji 国旗用户手机不显示）；自定义线路按域名解析 IP 自动识别国家/城市，查不到才用 🌐 占位不编造
 const flagImg = cc => cc
   ? `<img src="https://flagcdn.com/w40/${cc}.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">`
@@ -350,7 +353,7 @@ async function playLinesWithIp() {
   refreshLineHealth();
   return Promise.all(playLines().map(async l => {
     const health = l.host ? lineHealthCache.get(l.host)?.ok : true;
-    const ip = (l.id === 'was' || l.host) ? await lineIp(l.host) : '';
+    const ip = l.host ? await lineIp(l.host) : '';
     if (!l.custom || !ip || l.cc) return { ...l, ip, health }; // 已标注真实位置的（如隧道线路）不拿边缘 IP 覆盖
     const geo = await lineGeo(ip).catch(() => null);
     return geo ? { ...l, ip, health, cc: geo.cc, country: geo.country || l.country, city: geo.city } : { ...l, ip, health };
@@ -1771,8 +1774,8 @@ async function panelHome(req, res) {
   const needStart = !needSetup && !STORAGE_CHAT_ID;
   const botLink = BOT_USERNAME ? `<a class="btn" href="https://t.me/${esc(BOT_USERNAME)}" target="_blank">打开机器人 @${esc(BOT_USERNAME)}</a>` : '打开你的电报机器人';
   const homeLines = await playLinesWithIp();
-  const curLine = homeLines.find(l => l.host && l.host === hostOf(req)) || homeLines[0];
-  const lineCard = `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">当前线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}`).join(' ')}</small></div></div></div>`;
+  const curLine = homeLines[0] || null; // 播放只接外部线，主控本机不在播放线路里
+  const lineCard = curLine ? `<div class="card region-panel region-oneline"><div class="storage"><span class="dot"></span><div class="region-line">外部播放线路：<b>${flagImg(curLine.cc)}${esc(curLine.country)}${curLine.city ? ' · ' + esc(curLine.city) : ''} · ${esc(curLine.name)}</b>${curLine.ip ? ' · ' + esc(curLine.ip) : ''}<span class="eq"><i></i><i></i><i></i><i></i></span><small>　${homeLines.map(l => `${flagImg(l.cc)}${esc(l.name)}${l.health === false ? ' ⚠️连不上' : ''}`).join(' ')}</small></div></div></div>` : '<div class="card"><small>外部播放线路未配置（主机不播放）</small></div>';
   res.send(page('极速影音中心', `<div class="topbar"><div class="brand"><img class="logo" src="${LOGO}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>
     <nav class="nav"><a href="/cinema">🎬 影视站</a><a href="/tv">📺 电视台</a><a href="/setup">⚙️ 设置</a>${panelSet() ? '<a href="/lock">🔒 锁定</a>' : ''}<a href="/logout">退出</a></nav></div>
     ${lineCard}
@@ -2439,7 +2442,7 @@ app.get('/s/:code', async (req, res) => {
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date()))
     return res.status(404).send(page('不存在', '<div class="card">链接不存在或已过期。<br><a href="/">回首页</a></div>'));
   const kind = mediaKind(row.fileName, row.mimeType);
-  const pUrl = playUrl(row.shortCode, req);
+  let pUrl = ''; // 播放地址只走外部线路，下面拿到线路后定；无外部线不回退本机
   // 打开分享页也触发补生成（已有文件/失败重试），后台排队不挡页面
   if (kind === 'video') transcode.enqueueShare(row, { priority: true }).catch(() => {});
   if (kind === 'video' || kind === 'audio')
@@ -2449,6 +2452,8 @@ app.get('/s/:code', async (req, res) => {
     kind === 'video' ? transcode.variantsFor(row).catch(() => []) : [],
     (kind === 'video' || kind === 'audio') ? playLinesWithIp().catch(() => []) : [],
   ]);
+  if ((kind === 'video' || kind === 'audio') && playLines.length && playLines[0].host)
+    pUrl = `https://${playLines[0].host}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}`;
   const vLabel = v => { const n = v.quality === 1080 ? '兼容档' : `${v.quality}p`;
     return v.status === 'done' ? n
     : v.status === 'skipped' ? (v.quality === 1080 ? '兼容档（原画已兼容）' : `${n}（原画更低）`)
@@ -2462,7 +2467,7 @@ app.get('/s/:code', async (req, res) => {
     </div>` : '';
   const lineBar = playLines.length ? `<div class="btnrow region-panel" id="linebar">
     <span class="qnow" id="linenow">当前线路：${flagImg(playLines[0].cc)}${esc(playLines[0].country)}${playLines[0].city ? ' · ' + esc(playLines[0].city) : ''} · ${esc(playLines[0].name)}${playLines[0].ip ? ' · ' + esc(playLines[0].ip) : ''}</span>
-    ${playLines.map(l => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" data-health="${l.health === false ? '0' : '1'}" class="qbtn${l.id === 'was' ? ' on' : ''}" aria-pressed="${l.id === 'was'}" ${l.id !== 'was' && !l.host ? 'disabled' : ''}>${l.id === 'was' ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${l.id !== 'was' && !l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}</button>`).join('')}
+    ${playLines.map((l, i) => `<button type="button" data-line="${esc(l.id)}" data-name="${esc(l.name)}" data-host="${esc(l.host)}" data-ip="${esc(l.ip)}" data-cc="${l.cc}" data-country="${esc(l.country)}" data-city="${esc(l.city || '')}" data-health="${l.health === false ? '0' : '1'}" class="qbtn${i === 0 ? ' on' : ''}" aria-pressed="${i === 0}" ${!l.host ? 'disabled' : ''}>${i === 0 ? '✓ ' : ''}${flagImg(l.cc)}${esc(l.name)}${!l.host ? '（待开通）' : l.health === false ? ' ⚠️连不上' : ''}</button>`).join('')}
     </div>` : '';
   const syncBar = kind === 'video' ? `<div class="btnrow" id="syncbar">
     <span class="qnow" id="syncnow">音画同步：0.0s</span>
@@ -2476,14 +2481,15 @@ app.get('/s/:code', async (req, res) => {
   // 线路，等于下两遍、首播和切换都慢。内联小脚本在解析到播放器时立刻换源，
   // 浏览器还没来得及拉华盛顿那份；线路表只含 id->host，不含任何凭据。
   const lineHosts = Object.fromEntries(playLines.filter(l => l.host).map(l => [l.id, l.host]));
+  const firstLineHost = playLines.length ? playLines[0].host : '';
   const initLineScript = (kind === 'video' || kind === 'audio') && Object.keys(lineHosts).length
     ? `<script>(function(){try{var id=localStorage.getItem('play-line');var hosts=${JSON.stringify(lineHosts)};
-      if(id&&id!=='was'&&hosts[id]){var el=document.getElementById('player');
+      if(id&&hosts[id]){var el=document.getElementById('player');
         window.__initialLine=id;el.src='https://'+hosts[id]+'/p/${row.shortCode}?via='+encodeURIComponent(id);}}catch(e){}})();</script>` : '';
   const player = kind === 'video'
-    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="auto" src="/p/${row.shortCode}"></video></div>${initLineScript}`
+    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="auto"${firstLineHost ? ` src="https://${esc(firstLineHost)}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}"` : ''}></video></div>${initLineScript}`
     : kind === 'audio'
-    ? `<audio id="player" controls crossorigin="anonymous" preload="auto" src="/p/${row.shortCode}"></audio>${initLineScript}`
+    ? `<audio id="player" controls crossorigin="anonymous" preload="auto"${firstLineHost ? ` src="https://${esc(firstLineHost)}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}"` : ''}></audio>${initLineScript}`
     : kind === 'image'
     ? `<img class="preview" alt="${esc(row.fileName)}" src="/p/${row.shortCode}">`
     : '';
@@ -2607,7 +2613,7 @@ app.get('/s/:code', async (req, res) => {
     // ⑥KMPlayer/VLC/IINA/PotPlayer 与复制地址同步跟随当前线路+画质。
     (function(){
       const bar=document.getElementById('linebar'),el=document.getElementById('player');
-      window.__lineBase='';window.__curQ='';window.__lineId='was';
+      window.__lineBase='';window.__curQ='';window.__lineId='';
       if(!bar||!el)return;
       const code=${JSON.stringify(row.shortCode)};
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -2635,8 +2641,8 @@ app.get('/s/:code', async (req, res) => {
       bar.addEventListener('pointerdown',e=>{const b=e.target.closest('.qbtn');
         if(b)warm(b.dataset.host,true);},{passive:true});
       const extUrl=()=>{
-        const base=window.__lineBase||location.origin;
-        return base+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'was')
+        if(!window.__lineBase)return ''; // 主机不播放：无外部线不回退本机
+        return window.__lineBase+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'')
           +(window.__curQ?'&q='+window.__curQ:'');
       };
       const syncExt=()=>{
@@ -2701,13 +2707,12 @@ app.get('/s/:code', async (req, res) => {
         return true;
       };
       const saved=localStorage.getItem('play-line');
-      // 内联脚本已把记住的线路设为首源时只同步 UI，不再重载一遍
-      // 记住的线路已被剔除时回落华盛顿并清掉旧记录，不卡死
-      if(saved&&saved!=='was'&&apply(saved,window.__initialLine!==saved)){}
-      else{if(saved&&saved!=='was'){localStorage.setItem('play-line','was');
-        window.__lineId='was';window.__lineBase='';
-        if(window.__pingLineChanged)window.__pingLineChanged('was');}
-        syncExt();}
+      // 内联脚本已把记住的外部线路设为首源时只同步 UI，不再重载一遍；
+      // 记住的是旧本机/已剔除线路时改选第一条外部线，绝不回退本机播放
+      if(saved&&apply(saved,window.__initialLine!==saved)){}
+      else{const first=bar.querySelector('[data-line]:not([disabled])');
+        if(first)apply(first.dataset.line,window.__initialLine!==first.dataset.line);
+        else syncExt();}
       bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');
         if(b&&!b.disabled)apply(b.dataset.line,true);});
     })();
@@ -3325,14 +3330,11 @@ app.get('/api/poster-file', async (req, res) => {
 });
 
 // ---------- 自定义外部线路：/setup 填名称+反代域名，分享页/电视台可切换 ----------
-// 备用影视站线路共享：x-refresh-key 鉴权（与海报/TV 同密钥），返回本机+自定义线路，
-// 备用站自动拉取不用重复填 PLAY_LINES；线路域名不公开裸奔。
+// 备用影视站线路共享：x-refresh-key 鉴权（与海报/TV 同密钥），只返回外部自定义线路，
+// 备用站自动拉取不用重复填 PLAY_LINES；只给外部线路（主机不播放）；域名不公开裸奔。
 app.get('/api/play-lines-shared', (req, res) => {
   if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
-  const lines = [
-    { name: '本机线路', base: `https://${LINK_HOST}`, cc: 'us', country: '美国', city: '达拉斯', note: '' },
-    ...customLines().map(l => ({ name: l.name, base: `https://${l.host}`, cc: l.cc, country: l.country, city: l.city, note: l.note })),
-  ];
+  const lines = customLines().map(l => ({ name: l.name, base: `https://${l.host}`, cc: l.cc, country: l.country, city: l.city, note: l.note }));
   res.json({ ok: true, lines });
 });
 const lineAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk(req.body?.adminPassword);
