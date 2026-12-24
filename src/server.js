@@ -1406,19 +1406,21 @@ function passwordOk(input) {
 
 const LOGO = require('./logo');
 const page = (title, body) => `<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title === '极速影音中心' ? title : title + ' · 极速影音中心')}</title>
-<style>*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
-body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;line-height:1.55;min-height:100vh;background:radial-gradient(900px 520px at 85% -10%,rgba(29,78,137,.85),transparent 60%),radial-gradient(700px 480px at -10% 30%,rgba(14,116,144,.35),transparent 55%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#050f1d"><meta name="color-scheme" content="dark"><link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title === '极速影音中心' ? title : title + ' · 极速影音中心')}</title>
+<style>*{box-sizing:border-box}html{-webkit-text-size-adjust:100%;background:#050f1d;color-scheme:dark}
+body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;line-height:1.55;min-height:100vh;background-color:#050f1d;background:radial-gradient(900px 520px at 85% -10%,rgba(29,78,137,.85),transparent 60%),radial-gradient(700px 480px at -10% 30%,rgba(14,116,144,.35),transparent 55%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
 /* 面板全宽贴边（用户2026-12-23定）：手机左右延伸到头只留9px防贴字，宽屏>1100限1080居中防太散 */
 .wrap{width:100%;max-width:none;margin:0 auto;padding:12px 9px 44px}
 @media(min-width:1101px){.wrap{max-width:1080px;padding:18px 14px 48px}}
 /* 手机下滑到底修复（2026-12-24 用户报刚开始滑不到底）：队列几百行时每行闪烁动画+毛玻璃把安卓滚动拖死。
    横向溢出锁死、离屏行跳过渲染、手机关毛玻璃与排队/失败闪烁（颜色保留）、底部留安全区 */
-html,body{overflow-x:hidden;max-width:100%}
-body{overscroll-behavior-y:auto}
-.row{content-visibility:auto;contain-intrinsic-size:auto 96px}
+html,body{overflow-x:hidden;max-width:100%;background-color:#050f1d}
+body{overscroll-behavior-y:none}
+/* 2026-12-24 白屏修复：content-visibility 在安卓上滚动时整屏露白，已撤；改靠限量渲染（排队先80条）+深色底 */
 .page-end{text-align:center;color:#7d97b5;font-size:12px;padding:18px 0 6px;letter-spacing:.2em}
-@media(max-width:560px){.topbar,.card{backdrop-filter:none;-webkit-backdrop-filter:none}
+@media(max-width:560px){*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+body{background:#050f1d}
+.topbar{background:#0a1f38}.card{background:#0a1e36;box-shadow:none}.row{box-shadow:none}
 .stbadge.queued,.pfill.queued,.pfill.failed,.totalspeed,.tcard::after,.region-panel::before{animation:none!important}
 .wrap{padding-bottom:calc(72px + env(safe-area-inset-bottom,0px))}}
 .topbar{position:sticky;top:10px;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:16px;border-radius:16px;background:rgba(8,25,47,.72);border:1px solid rgba(140,190,255,.28);backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
@@ -1862,7 +1864,8 @@ async function panelHome(req, res) {
       const apply=open=>{head.classList.toggle('open',open);body.classList.toggle('open',open);};
       apply(localStorage.getItem(key)==='1');
       head.addEventListener('click',()=>{const open=!body.classList.contains('open');apply(open);
-        try{localStorage.setItem(key,open?'1':'0');}catch{}});};
+        try{localStorage.setItem(key,open?'1':'0');}catch{}
+        if(open&&bodyId==='odone'&&typeof loadTasks==='function')loadTasks();});};
     initFold('fold-odone','odoneHead','odone');
     initFold('fold-recent','recentHead','recentList');
     // 今日各线路流量折叠：otraffic 每轮轮询重渲染，用事件委托绑一次，展开状态记 localStorage
@@ -2006,11 +2009,19 @@ async function panelHome(req, res) {
       if(rb){rb.textContent='▶️ 一键全部下载（'+rn+'）';rb.disabled=!rn;}
       if(pb){pb.textContent='⏸️ 一键全部暂停后自动入队（'+pn+'）';pb.disabled=!pn;}}
       const __sy=window.scrollY; // 30秒刷新重绘几百行时保住滚动位置，不把人弹回去滑不到底
-      otasks.innerHTML=active.map(taskRow).join('')
+      // 白屏修复：排队几百条全渲染安卓滚动整屏露白。非排队全显，排队先80条，按钮展开全部（计数不藏）
+      const __queued=active.filter(t=>t.status==='queued');
+      const __shown=window.__showAllQueued?active:active.filter(t=>t.status!=='queued').concat(__queued.slice(0,80));
+      // 保持原排序：按 active 原顺序过滤
+      const __shownSet=new Set(__shown.map(t=>t.id));
+      otasks.innerHTML=(active.filter(t=>__shownSet.has(t.id)).map(taskRow).join('')
+      +(__queued.length>80?'<button type="button" id="queueMore" style="width:100%;margin-top:8px">'+(window.__showAllQueued?'收起排队，只看前 80 条':'显示全部排队 '+__queued.length+' 条（当前显示前 80 条）')+'</button>':''))
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
+      const __qm=$('queueMore');if(__qm)__qm.onclick=()=>{window.__showAllQueued=!window.__showAllQueued;loadTasks();};
       $('odoneWrap').style.display=done.length?'':'none';
       $('odoneCnt').textContent=done.length;
-      $('odone').innerHTML=done.map(taskRow).join('');
+      // 已完成折叠时不渲染几百行 DOM，展开才渲染
+      $('odone').innerHTML=$('odone').classList.contains('open')?done.map(taskRow).join(''):'<p><small>点上面标题展开 '+done.length+' 条已完成</small></p>';
       if(__sy>0&&Math.abs(window.scrollY-__sy)>2)window.scrollTo(0,__sy);
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
     const taskOps=async e=>{const sel=e.target.closest('[data-ops]');if(!sel||!sel.value)return;

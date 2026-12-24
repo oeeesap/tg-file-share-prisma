@@ -87,8 +87,10 @@ assert.ok(src.includes('@media(max-width:560px){.wrap{padding:10px 8px calc(72px
 assert.ok(!src.includes('.wrap{max-width:820px'), '旧820限宽已去掉');
 assert.ok(src.includes('overflow-x:hidden'), '防横向滚动');
 // 手机下滑到底（2026-12-24）：离屏行跳过渲染、手机关毛玻璃/闪烁、刷新保滚动、到底标记
-assert.ok(src.includes('content-visibility:auto'), '离屏任务行跳过渲染');
-assert.ok(src.includes('.topbar,.card{backdrop-filter:none'), '手机关毛玻璃防滚动拖死');
+assert.ok(!src.includes('content-visibility:auto'), 'content-visibility 安卓白屏已撤');
+assert.ok(src.includes('background:#050f1d') && src.includes('overscroll-behavior-y:none'), '深色底防白闪');
+assert.ok(src.includes('__showAllQueued') && src.includes('显示全部排队'), '排队限量渲染可展开');
+assert.ok(src.includes('*{backdrop-filter:none!important'), '手机关毛玻璃防滚动拖死');
 assert.ok(src.includes('.stbadge.queued,.pfill.queued,.pfill.failed'), '手机关排队闪烁动画');
 assert.ok(src.includes('— 到底了 —'), '底部标记');
 assert.ok(src.includes('const __sy=window.scrollY'), '刷新保滚动位置');
