@@ -1412,9 +1412,21 @@ html{background:#03130c;color-scheme:dark;overscroll-behavior-y:none}
 body{margin:0;font-family:Georgia,'Times New Roman',serif;color:#f3ead8;min-height:100vh;background:#03130c;overscroll-behavior-y:none;-webkit-tap-highlight-color:transparent}
 main{max-width:1120px;margin:0 auto;padding:26px 20px 10px;text-align:center;background:#03130c}
 .hero{position:relative;border-radius:26px;overflow:hidden;padding:56px 28px 46px;margin-bottom:8px;background:#06231a;border:1px solid #6b571f}
-.hero .herovid{z-index:0;position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%}.hero .heroimg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%;background:#06231a}
-.hero::before{content:'';position:absolute;inset:0;z-index:1;background:rgba(3,19,12,.62)}
-.hero>*{position:relative;z-index:2}
+.hero .heroimg{z-index:0;position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%;background:#06231a}
+.hero .herovid{z-index:1;position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%}
+.hero .doves{position:absolute;inset:0;z-index:2;overflow:hidden;pointer-events:none}
+.hero .doves i{position:absolute;left:-70px;display:block;animation:fly 19s linear infinite;opacity:.95;filter:drop-shadow(0 2px 6px rgba(0,0,0,.45))}
+.hero .doves i:nth-child(1){top:9%;animation-delay:0s}
+.hero .doves i:nth-child(2){top:17%;animation-delay:-7s;transform:scale(.68)}
+.hero .doves i:nth-child(3){top:5%;animation-delay:-13s;transform:scale(.5)}
+.hero .doves svg{display:block;animation:bob 1.15s ease-in-out infinite alternate}
+.hero .doves .wing{transform-origin:32px 21px;animation:flap .58s ease-in-out infinite alternate}
+@keyframes fly{0%{left:-70px}100%{left:calc(100% + 30px)}}
+@keyframes bob{from{margin-top:0}to{margin-top:-9px}}
+@keyframes flap{from{transform:rotate(-13deg)}to{transform:rotate(17deg)}}
+@media (prefers-reduced-motion:reduce){.hero .doves i,.hero .doves svg,.hero .doves .wing{animation:none}.hero .doves i{left:12%}}
+.hero::before{content:'';position:absolute;inset:0;z-index:2;background:rgba(3,19,12,.42)}
+.hero>*{position:relative;z-index:3}
 .card .ph{height:190px;margin:-26px -24px 20px;background:#0a3527;position:relative;overflow:hidden}
 .card .ph img{width:100%;height:100%;display:block;object-fit:cover;background:#0a3527}
 .card{overflow:hidden}
@@ -1460,7 +1472,7 @@ font-size:15px;font-weight:700;letter-spacing:.06em;text-decoration:none;
 border:1px solid #f7e7b8}
 </style></head><body><main>
 <nav class="pills">${pills}</nav>
-<section class="hero"><img class="heroimg" src="https://images.unsplash.com/photo-1511895426328-dc8714191300?w=1200&q=70&auto=format&fit=crop" width="1200" height="800" decoding="async" fetchpriority="high" alt=""><video class="herovid" autoplay muted loop playsinline preload="metadata" onerror="this.remove()" src="https://videos.pexels.com/video-files/8817060/8817060-hd_1280_720_25fps.mp4"></video><div class="kicker" data-i="kicker"></div><div class="dove">🕊️</div>
+<section class="hero"><img class="heroimg" src="https://images.unsplash.com/photo-1511895426328-dc8714191300?w=1200&q=70&auto=format&fit=crop" width="1200" height="800" decoding="async" fetchpriority="high" alt=""><video class="herovid" autoplay muted loop playsinline preload="auto" onerror="this.remove()" src="https://videos.pexels.com/video-files/8817060/8817060-hd_1280_720_25fps.mp4"></video><div class="doves" aria-hidden="true"><i><svg width="58" height="38" viewBox="0 0 64 40" aria-hidden="true"><path d="M3 25 L17 20 L15 29 Z" fill="#f7f3e8"/><ellipse cx="34" cy="23" rx="16" ry="7" transform="rotate(-8 34 23)" fill="#ffffff"/><circle cx="49" cy="17" r="5" fill="#ffffff"/><path d="M53 16 L61 18 L53 20 Z" fill="#d9a441"/><path class="wing" d="M31 21 Q23 3 7 1 Q17 13 24 23 Q28 25 31 21Z" fill="#ffffff" opacity=".94"/><circle cx="50.5" cy="16" r="1" fill="#234"/></svg></i><i><svg width="58" height="38" viewBox="0 0 64 40" aria-hidden="true"><path d="M3 25 L17 20 L15 29 Z" fill="#f7f3e8"/><ellipse cx="34" cy="23" rx="16" ry="7" transform="rotate(-8 34 23)" fill="#ffffff"/><circle cx="49" cy="17" r="5" fill="#ffffff"/><path d="M53 16 L61 18 L53 20 Z" fill="#d9a441"/><path class="wing" d="M31 21 Q23 3 7 1 Q17 13 24 23 Q28 25 31 21Z" fill="#ffffff" opacity=".94"/><circle cx="50.5" cy="16" r="1" fill="#234"/></svg></i><i><svg width="58" height="38" viewBox="0 0 64 40" aria-hidden="true"><path d="M3 25 L17 20 L15 29 Z" fill="#f7f3e8"/><ellipse cx="34" cy="23" rx="16" ry="7" transform="rotate(-8 34 23)" fill="#ffffff"/><circle cx="49" cy="17" r="5" fill="#ffffff"/><path d="M53 16 L61 18 L53 20 Z" fill="#d9a441"/><path class="wing" d="M31 21 Q23 3 7 1 Q17 13 24 23 Q28 25 31 21Z" fill="#ffffff" opacity=".94"/><circle cx="50.5" cy="16" r="1" fill="#234"/></svg></i></div><div class="kicker" data-i="kicker"></div><div class="dove">🕊️</div>
 <h1 data-i="title"></h1>
 <div class="rule"><i></i><b>◆</b><i></i></div>
 <div class="sub" data-i="sub"></div>
