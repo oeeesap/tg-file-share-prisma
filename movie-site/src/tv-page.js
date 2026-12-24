@@ -11,8 +11,8 @@ const { fsCss, fsBarHtml, fsScript } = require('./fullscreen');
 const { fxCss, fxBarHtml, fxScript } = require('./effects');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0 }) {
-  const data = JSON.stringify({ channels, proxyToken, lines, syncedAt }).replace(/</g, '\\u003c');
+function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0, standby = false }) {
+  const data = JSON.stringify({ channels, proxyToken, lines, syncedAt, standby: !!standby }).replace(/</g, '\\u003c');
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/webp" href="${logo}"><title>电视直播 · 影视站</title>
@@ -651,7 +651,7 @@ function play(c,mode,tried,useRelay){
   $('nowplaytxt').textContent='正在播放 · '+c.name;
   if(openGroups.indexOf(catOf(c))<0){openGroups.push(catOf(c));saveOpen();}
   renderChannels();
-  var src=mode==='proxy'?(useRelay===false?proxySrc(c.url):relaySrc(c.url)):c.url;
+  var src=mode==='proxy'?((useRelay===false||TV.standby)?proxySrc(c.url):relaySrc(c.url)):c.url; // 备用站不中继，直播直走外部线路
   var v=tech();
   if(hls){try{hls.destroy();}catch(e){}hls=null;}
   v.muted=true; // 先静音起播绕自动播放限制，出画面恢复声音（同旧版）
@@ -667,7 +667,7 @@ function play(c,mode,tried,useRelay){
     // 照旧版逻辑：代理失败自动互切直连一次（手动锁的是线路，不锁取流方式）；
     // 代理先走同源中继（服务端经所选线路拉，绕CORS），中继失败再试浏览器直拉线路代理，
     // 令牌问题先刷新令牌同线重试。直连失败同样自动改代理。两种都保住。
-    if(mode==='proxy'&&useRelay!==false&&tried.indexOf('lineproxy')<0){
+    if(mode==='proxy'&&!TV.standby&&useRelay!==false&&tried.indexOf('lineproxy')<0){
       $('perr').textContent='⚠️ 中继拉不到，改浏览器直拉所选线路代理…';
       play(c,'proxy',tried.concat(['lineproxy']),false);return;
     }
