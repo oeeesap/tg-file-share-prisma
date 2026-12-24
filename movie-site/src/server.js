@@ -78,7 +78,43 @@ function lineGeoDefaults(name) {
 // 已剔除线路（2026-12-19 ProductEcho 工作区被停用，用户要求剔除）：
 // PLAY_LINES 环境变量里就算还留着也不显示，重启/热更新不会复活。
 const isRetiredPlayLine = x => /productecho/i.test(String(x?.name || '') + ' ' + String(x?.base || ''));
+// 备用站线路自动对接：从主控 /api/play-lines-shared 拉本机+外部线路（REFRESH_KEY 鉴权），
+// 缓存内存+持久卷，10 分钟刷新；不用在备用站重复填 PLAY_LINES。播放流量走外部线路。
+let sharedLines = [];
+try { sharedLines = JSON.parse(fs.readFileSync(path.join(DATA_DIR0, 'play-lines-cache.json'), 'utf8')) || []; } catch {}
+let sharedLinesAt = 0;
+async function refreshSharedLines() {
+  if (!STANDBY_FILM || !SOURCE_BASE || !cfg('REFRESH_KEY')) return;
+  if (Date.now() - sharedLinesAt < 10 * 60000) return;
+  sharedLinesAt = Date.now();
+  try {
+    const r = await fetch(SOURCE_BASE + '/api/play-lines-shared',
+      { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(8000) });
+    const j = r.ok ? await r.json().catch(() => null) : null;
+    if (j?.ok && Array.isArray(j.lines) && j.lines.length) {
+      sharedLines = j.lines;
+      try { fs.mkdirSync(DATA_DIR0, { recursive: true }); fs.writeFileSync(path.join(DATA_DIR0, 'play-lines-cache.json'), JSON.stringify(sharedLines)); } catch {}
+    }
+  } catch {}
+}
+function normalizeLines(arr) {
+  return (Array.isArray(arr) ? arr : []).filter(x => x && x.name && /^https:\/\//.test(x.base || '') && !isRetiredPlayLine(x))
+    .map(x => {
+      const name = String(x.name).slice(0, 24);
+      const d = lineGeoDefaults(name);
+      const cc = /^[a-z]{2}$/i.test(String(x.cc || '')) ? String(x.cc).toLowerCase() : (d.cc || '');
+      return { name, base: String(x.base).replace(/\/+$/, ''), cc,
+        country: String(x.country || d.country || '').slice(0, 30),
+        city: String(x.city || d.city || '').slice(0, 30),
+        note: String(x.note || d.note || '').slice(0, 60) };
+    });
+}
 function playLines() {
+  if (STANDBY_FILM) {
+    refreshSharedLines().catch(() => {});
+    const shared = normalizeLines(sharedLines);
+    if (shared.length) return shared;
+  }
   try {
     const arr = JSON.parse(cfg('PLAY_LINES') || '[]');
     const ok = arr.filter(x => x && x.name && /^https:\/\//.test(x.base || '') && !isRetiredPlayLine(x))
@@ -1503,8 +1539,14 @@ border-radius:18px;padding:26px 24px;backdrop-filter:blur(6px)}
 .quote{font-size:clamp(19px,3.6vw,26px);line-height:1.7;color:#f5e9cd;margin:38px auto 6px;max-width:820px}
 .qk{letter-spacing:.5em;text-indent:.5em;font-size:11px;color:#cdb271;margin-bottom:30px}
 .wave{display:block;width:100%;height:70px;margin-top:10px}
-footer{opacity:.6;font-size:13px;padding:6px 24px 30px;text-align:center;background:#04180f}
-footer a{color:#e8dcc0;text-decoration:none}footer a:hover{text-decoration:underline}
+footer{opacity:.85;font-size:14px;padding:6px 24px 96px;text-align:center;background:#04180f}
+footer a{color:#e8dcc0;text-decoration:underline;text-underline-offset:3px}
+.members-entry{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:50;
+display:inline-flex;align-items:center;gap:6px;padding:12px 20px;border-radius:999px;
+background:linear-gradient(180deg,rgba(230,197,106,.95),rgba(201,161,59,.95));color:#231a05;
+font-size:15px;font-weight:700;letter-spacing:.06em;text-decoration:none;
+box-shadow:0 10px 28px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.6);border:1px solid rgba(247,231,184,.8)}
+.members-entry:active{transform:scale(.97)}
 </style></head><body><main>
 <nav class="pills">${pills}</nav>
 <section class="hero"><div class="kicker" data-i="kicker"></div><div class="dove">🕊️</div>
@@ -1523,6 +1565,7 @@ footer a{color:#e8dcc0;text-decoration:none}footer a:hover{text-decoration:under
 </main>
 <svg class="wave" viewBox="0 0 1440 90" preserveAspectRatio="none"><path d="M0,55 C240,95 480,15 720,50 C960,85 1200,20 1440,55 L1440,90 L0,90 Z" fill="#04180f"/></svg>
 <footer><span data-i="foot"></span> · <a href="/login?next=/">Members</a></footer>
+<a class="members-entry" href="/login?next=/" rel="nofollow">Members →</a>
 <script>
 var LANGS=${JSON.stringify(LANGS)};
 function setLang(k){var d=LANGS[k]||LANGS.en;document.documentElement.lang=k;
@@ -1600,7 +1643,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/ping' || p === '/healthz') {
       return send(req, res, 200, 'application/json', JSON.stringify({
         ok: true, db: !!DATABASE_URL, dbHost: DB_HOST_KIND, dbRows: dbDiag.rows, dbErr: dbDiag.errKind || null, dbAt: dbDiag.at,
-        source: !!SOURCE_BASE, lines: playLines().length, demo: DEMO_DATA, standby: STANDBY_FILM, refreshConfigured: !!cfg('REFRESH_KEY'),
+        source: !!SOURCE_BASE, lines: playLines().length, linesShared: normalizeLines(sharedLines).length, demo: DEMO_DATA, standby: STANDBY_FILM, refreshConfigured: !!cfg('REFRESH_KEY'),
         tmdb: tmdb.enabled, tmdbErr: tmdb.lastError || autoState.tmdbErr || null, scanned: Object.keys(autoState.entries).length,
         matched: Object.values(autoState.entries).filter(e => e && e.matched).length, lastScanAt: autoState.lastScanAt || 0,
         tvTokenOk: tvDiag.tokenOk, tvErr: tvDiag.err || null, posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
@@ -1939,6 +1982,8 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   server.listen(PORT, '0.0.0.0', async () => {
     console.log(`movie-site listening ${PORT} db=${!!DATABASE_URL} source=${!!SOURCE_BASE} demo=${DEMO_DATA} tmdb=${tmdb.enabled}`);
+    refreshSharedLines().catch(() => {});
+    setInterval(() => refreshSharedLines().catch(() => {}), 10 * 60000).unref();
     ensurePosterShardTable().catch(() => {});
     const { rows } = await listRows();
     runScan(rows); // 启动先采集一轮（海报分片队列随扫描后异步转存）

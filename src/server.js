@@ -3277,6 +3277,16 @@ app.get('/api/poster-file', async (req, res) => {
 });
 
 // ---------- 自定义外部线路：/setup 填名称+反代域名，分享页/电视台可切换 ----------
+// 备用影视站线路共享：x-refresh-key 鉴权（与海报/TV 同密钥），返回本机+自定义线路，
+// 备用站自动拉取不用重复填 PLAY_LINES；线路域名不公开裸奔。
+app.get('/api/play-lines-shared', (req, res) => {
+  if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
+  const lines = [
+    { name: '本机线路', base: `https://${LINK_HOST}`, cc: 'us', country: '美国', city: '达拉斯', note: '' },
+    ...customLines().map(l => ({ name: l.name, base: `https://${l.host}`, cc: l.cc, country: l.country, city: l.city, note: l.note })),
+  ];
+  res.json({ ok: true, lines });
+});
 const lineAdminOk = req => (isAuthed(req) && isUnlockedReq(req)) || passwordOk(req.body?.adminPassword);
 app.get('/api/lines', async (req, res) => {
   if (!lineAdminOk(req)) return res.status(401).json({ error: '需要先登录或填管理密码' });
