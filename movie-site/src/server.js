@@ -1471,7 +1471,13 @@ function disguisePage() {
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:Georgia,'Times New Roman',serif;color:#f3ead8;min-height:100vh;
 background:radial-gradient(900px 500px at 50% -80px,rgba(212,175,55,.16),transparent 60%),linear-gradient(165deg,#03130c,#06231a 45%,#0a3527 100%)}
-main{max-width:1080px;margin:0 auto;padding:34px 22px 10px;text-align:center}
+main{max-width:1120px;margin:0 auto;padding:26px 20px 10px;text-align:center}
+.hero{position:relative;border-radius:26px;overflow:hidden;padding:56px 28px 46px;margin-bottom:8px;background:#06231a url('https://images.unsplash.com/photo-1511895426328-dc8714191300?w=1600&q=75&auto=format&fit=crop') center 38%/cover no-repeat;box-shadow:0 24px 60px rgba(0,0,0,.45),inset 0 0 0 1px rgba(212,175,55,.35)}
+.hero::before{content:'';position:absolute;inset:0;background:linear-gradient(180deg,rgba(3,19,12,.72),rgba(3,19,12,.45) 45%,rgba(3,19,12,.86))}
+.hero>*{position:relative;z-index:1}
+.card .ph{height:190px;margin:-26px -24px 20px;background:#0a3527 center/cover no-repeat;position:relative}
+.card .ph::after{content:'';position:absolute;inset:0;background:linear-gradient(180deg,rgba(3,19,12,.05),rgba(6,35,26,.55))}
+.card{overflow:hidden}
 .pills{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:44px}
 .pill{font-family:inherit;font-size:13px;letter-spacing:.04em;color:#e8dcc0;background:rgba(255,255,255,.05);
 border:1px solid rgba(212,175,55,.35);border-radius:999px;padding:7px 16px;cursor:pointer;transition:.25s}
@@ -1498,16 +1504,16 @@ footer{opacity:.6;font-size:13px;padding:6px 24px 30px;text-align:center;backgro
 footer a{color:#e8dcc0;text-decoration:none}footer a:hover{text-decoration:underline}
 </style></head><body><main>
 <nav class="pills">${pills}</nav>
-<div class="kicker" data-i="kicker"></div><div class="dove">🕊️</div>
+<section class="hero"><div class="kicker" data-i="kicker"></div><div class="dove">🕊️</div>
 <h1 data-i="title"></h1>
 <div class="rule"><i></i><b>◆</b><i></i></div>
 <div class="sub" data-i="sub"></div>
 <p class="lead" data-i="lead"></p>
-<div class="dots"><i style="background:#ff4d4d;color:#ff4d4d"></i><i style="background:#ff9f2e;color:#ff9f2e"></i><i style="background:#2ee66b;color:#2ee66b"></i><i style="background:#b45cff;color:#b45cff"></i></div>
+<div class="dots"><i style="background:#ff4d4d;color:#ff4d4d"></i><i style="background:#ff9f2e;color:#ff9f2e"></i><i style="background:#2ee66b;color:#2ee66b"></i><i style="background:#b45cff;color:#b45cff"></i></div></section>
 <section class="cards">
-<div class="card"><div class="no">01</div><div class="ic">🌱</div><h2 data-i="c1t"></h2><p data-i="c1"></p></div>
-<div class="card"><div class="no">02</div><div class="ic">💚</div><h2 data-i="c2t"></h2><p data-i="c2"></p></div>
-<div class="card"><div class="no">03</div><div class="ic">🕊️</div><h2 data-i="c3t"></h2><p data-i="c3"></p></div>
+<div class="card"><div class="ph" style="background-image:url('https://images.unsplash.com/photo-1488521787991-ed7bbaae773c?w=900&q=75&auto=format&fit=crop')"></div><div class="no">01</div><h2 data-i="c1t"></h2><p data-i="c1"></p></div>
+<div class="card"><div class="ph" style="background-image:url('https://images.unsplash.com/photo-1566616213894-2d4e1baee5d8?w=900&q=75&auto=format&fit=crop')"></div><div class="no">02</div><h2 data-i="c2t"></h2><p data-i="c2"></p></div>
+<div class="card"><div class="ph" style="background-image:url('https://images.unsplash.com/photo-1543342384-1f1350e27861?w=900&q=75&auto=format&fit=crop')"></div><div class="no">03</div><h2 data-i="c3t"></h2><p data-i="c3"></p></div>
 </section>
 <div class="rule"><i></i><b>◆</b><i></i></div>
 <p class="quote" data-i="quote"></p><div class="qk">DIGNITY · CARE · SAFETY</div>
