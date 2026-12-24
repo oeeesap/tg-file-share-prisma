@@ -1397,82 +1397,7 @@ async function tvData(force) {
   tvCache = { at: Date.now(), data };
   return data;
 }
-// 电视台同线中继（2026-12-19 IDX 拉不到流）：浏览器跨域直拉外部线路清单可能被
-// CORS/网关拦（hls.js XHR 必须读响应），旧版靠失败自动改直连掩盖了问题。
-// 中继由本站服务端经所选线路拉 /tv/proxy 再同源转发，线路仍走用户选的那条，
-// 手动锁定不变；只允许已配置线路 + http(s) 直播地址，登录后可用。
-function relayRewriteM3u8(text, lineName) {
-  return String(text)
-    .replace(/https?:\/\/[^"'\s]+?(\/tv\/proxy\?u=)/g, '$1')
-    .replace(/\/tv\/proxy\?u=/g,
-      '/api/tv/relay?name=' + encodeURIComponent(lineName) + '&u=');
-}
-// 中继兜底：线路/令牌出问题时本站服务端直接拉直播源再改写分片走中继
-// （仍是服务器代理，不是手机直连；照旧版华盛顿本机代理的角色保底）。
-function relayRewriteDirectM3u8(text, finalUrl, lineName) {
-  const wrap = uri => {
-    try { return '/api/tv/relay?name=' + encodeURIComponent(lineName)
-      + '&u=' + encodeURIComponent(new URL(uri, finalUrl).href); } catch { return uri; }
-  };
-  return String(text).split('\n').map(line => {
-    const t = line.trim();
-    if (!t) return line;
-    if (t.startsWith('#')) return line.replace(/URI="([^"]+)"/g, (m, uri) => 'URI="' + wrap(uri) + '"');
-    return wrap(t);
-  }).join('\n');
-}
-async function tvRelay(req, res, url) {
-  const name = url.searchParams.get('name') || '';
-  const line = playLines().find(l => l.name === name);
-  const u = url.searchParams.get('u') || '';
-  let t = url.searchParams.get('t') || '';
-  if (!line || !/^https?:\/\//.test(u))
-    return send(req, res, 400, 'application/json', JSON.stringify({ ok: false, error: '中继参数不合法' }));
-  const fetchUp = tok => fetch(line.base + '/tv/proxy?u=' + encodeURIComponent(u)
-    + (tok ? '&t=' + encodeURIComponent(tok) : '')
-    + '&via=' + encodeURIComponent(name), {
-    headers: req.headers.range ? { Range: req.headers.range } : {},
-    signal: AbortSignal.timeout(30000), redirect: 'follow',
-  });
-  try {
-    if (!t) { const d = await tvData(true).catch(() => null); t = (d && d.proxyToken) || ''; }
-    let up = await fetchUp(t);
-    if (up.status === 401) { // 令牌过期/没拿到：服务端刷新令牌同线重试一次
-      try { if (up.body) await up.body.cancel(); } catch {}
-      const d = await tvData(true).catch(() => null);
-      const fresh = (d && d.proxyToken) || '';
-      if (fresh && fresh !== t) { t = fresh; up = await fetchUp(t); }
-    }
-    // 线路代理失败就如实失败：影视站主机绝不自己直拉直播源兜底播放（用户定死）
-    const ct = String(up.headers.get('content-type') || '');
-    if (/mpegurl/i.test(ct) || /\.m3u8?(\?|$)/i.test(u)) {
-      const text = await up.text();
-      return send(req, res, up.status, 'application/vnd.apple.mpegurl',
-        up.ok ? relayRewriteM3u8(text, name) : text, { 'Cache-Control': 'no-cache' });
-    }
-    res.writeHead(up.status, {
-      'Content-Type': ct || 'application/octet-stream',
-      'Cache-Control': 'public, max-age=120, immutable', 'X-Accel-Buffering': 'no',
-      ...(up.headers.get('content-length') ? { 'Content-Length': up.headers.get('content-length') } : {}),
-      ...(up.headers.get('content-range') ? { 'Content-Range': up.headers.get('content-range') } : {}),
-    });
-    if (!up.body) return res.end();
-    const reader = up.body.getReader();
-    req.on('close', () => reader.cancel().catch(() => {}));
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r));
-    }
-    res.end();
-  } catch (e) {
-    if (!res.headersSent)
-      return send(req, res, 502, 'application/json',
-        JSON.stringify({ ok: false, error: '中继拉流失败：' + String(e.message || e).slice(0, 100) }));
-    res.end();
-  }
-}
-
+// 电视台禁本机（用户 2026-12-24 定死）：主站/备用站主机绝不中继/直拉直播流，浏览器直拉所选外部线路 /tv/proxy 或手机直连；中继接口一律红色禁止。
 function disguisePage() {
   const LANGS = {"en": {"label": "English", "kicker": "DIGNITY · CARE · SAFETY", "title": "Protect the<br>Vulnerable", "sub": "Children & Elders · Say No to Violence", "lead": "Every child deserves a safe childhood, and every elder a life of dignity. Violence has no place in our homes, schools or streets — kindness is the strength that holds a community together.", "c1t": "Protect Children", "c1": "Guard their innocence, listen to their voices, and keep every child safe from harm, neglect and fear.", "c2t": "Care for Elders", "c2": "Honour those who raised us. Patience, respect and companionship are the least we owe our elders.", "c3t": "Say No to Violence", "c3": "Reject violence in every form. Choose dialogue over anger, and compassion over cruelty.", "quote": "“A society is judged by how it treats its children and its elders.”", "foot": "Guardians of Dignity Initiative", "unK": "UNITED NATIONS · INTERNATIONAL INSTRUMENTS", "unT": "Grounded in United Nations Instruments", "unLead": "Our commitment echoes principles affirmed by the United Nations to protect children, older persons and women from violence and neglect.", "u1s": "Universal Declaration of Human Rights (1948), Article 25", "u1": "Motherhood and childhood are entitled to special care and assistance; all children shall enjoy the same social protection.", "u2s": "Convention on the Rights of the Child (1989), Article 19", "u2": "States shall protect the child from all forms of physical or mental violence, injury, abuse, neglect and exploitation.", "u3s": "United Nations Principles for Older Persons (1991)", "u3": "Older persons should be able to live in dignity and security, free of exploitation and physical or mental abuse.", "u4s": "Declaration on the Elimination of Violence against Women (1993)", "u4": "Violence against women is a violation of human rights; states should condemn it and pursue its elimination.", "unNote": "Summaries of public United Nations instruments, cited for reference."}, "de": {"label": "Deutsch", "kicker": "WÜRDE · FÜRSORGE · SICHERHEIT", "title": "Schützt die<br>Schwächsten", "sub": "Kinder & Ältere · Nein zur Gewalt", "lead": "Jedes Kind verdient eine sichere Kindheit und jeder ältere Mensch ein Leben in Würde. Gewalt hat keinen Platz in unseren Häusern, Schulen oder Straßen.", "c1t": "Kinder schützen", "c1": "Bewahren wir ihre Unschuld, hören wir ihre Stimmen und schützen wir jedes Kind vor Schaden und Angst.", "c2t": "Ältere achten", "c2": "Ehren wir jene, die uns großgezogen haben — mit Geduld, Respekt und Nähe.", "c3t": "Nein zur Gewalt", "c3": "Lehnen wir Gewalt in jeder Form ab. Wählen wir Dialog statt Wut und Mitgefühl statt Grausamkeit.", "quote": "„Eine Gesellschaft wird daran gemessen, wie sie Kinder und Ältere behandelt.“", "foot": "Initiative Würde bewahren", "unK": "VEREINTE NATIONEN · INTERNATIONALE INSTRUMENTE", "unT": "Verankert in Instrumenten der Vereinten Nationen", "unLead": "Unser Anliegen spiegelt Prinzipien der Vereinten Nationen zum Schutz von Kindern, älteren Menschen und Frauen vor Gewalt und Vernachlässigung.", "u1s": "Allgemeine Erklärung der Menschenrechte (1948), Artikel 25", "u1": "Mutterschaft und Kindheit haben Anspruch auf besondere Fürsorge und Unterstützung; alle Kinder genießen denselben sozialen Schutz.", "u2s": "Übereinkommen über die Rechte des Kindes (1989), Artikel 19", "u2": "Die Vertragsstaaten schützen das Kind vor jeder Form körperlicher oder geistiger Gewalt, Verletzung, Misshandlung, Vernachlässigung und Ausbeutung.", "u3s": "Grundsätze der Vereinten Nationen für ältere Menschen (1991)", "u3": "Ältere Menschen sollen in Würde und Sicherheit leben können, frei von Ausbeutung sowie körperlichem oder seelischem Missbrauch.", "u4s": "Erklärung zur Beseitigung der Gewalt gegen Frauen (1993)", "u4": "Gewalt gegen Frauen ist eine Menschenrechtsverletzung; Staaten sollen sie verurteilen und ihre Beseitigung anstreben.", "unNote": "Zusammenfassungen öffentlicher Instrumente der Vereinten Nationen, zur Orientierung zitiert."}, "fr": {"label": "Français", "kicker": "DIGNITÉ · SOIN · SÉCURITÉ", "title": "Protégeons les<br>plus fragiles", "sub": "Enfants & Aînés · Non à la violence", "lead": "Chaque enfant mérite une enfance en sécurité, chaque aîné une vie digne. La violence n'a pas sa place dans nos foyers, nos écoles ni nos rues.", "c1t": "Protéger les enfants", "c1": "Préservons leur innocence, écoutons leurs voix et protégeons chaque enfant du mal et de la peur.", "c2t": "Veiller sur les aînés", "c2": "Honorons ceux qui nous ont élevés : patience, respect et présence leur sont dus.", "c3t": "Non à la violence", "c3": "Refusons la violence sous toutes ses formes. Choisissons le dialogue et la compassion.", "quote": "« On juge une société à la manière dont elle traite ses enfants et ses aînés. »", "foot": "Initiative Dignité pour Tous", "unK": "NATIONS UNIES · INSTRUMENTS INTERNATIONAUX", "unT": "Fondé sur les instruments des Nations Unies", "unLead": "Notre engagement reflète les principes affirmés par les Nations Unies pour protéger les enfants, les personnes âgées et les femmes contre la violence et la négligence.", "u1s": "Déclaration universelle des droits de l'homme (1948), article 25", "u1": "La maternité et l'enfance ont droit à une aide et à une assistance spéciales ; tous les enfants jouissent de la même protection sociale.", "u2s": "Convention relative aux droits de l'enfant (1989), article 19", "u2": "Les États protègent l'enfant contre toute forme de violence physique ou mentale, de blessure, d'abus, de négligence et d'exploitation.", "u3s": "Principes des Nations Unies pour les personnes âgées (1991)", "u3": "Les personnes âgées doivent pouvoir vivre dans la dignité et la sécurité, à l'abri de l'exploitation et des abus physiques ou mentaux.", "u4s": "Déclaration sur l'élimination de la violence à l'égard des femmes (1993)", "u4": "La violence à l'égard des femmes est une violation des droits humains ; les États doivent la condamner et œuvrer à son élimination.", "unNote": "Résumés d'instruments publics des Nations Unies, cités à titre de référence."}, "ru": {"label": "Русский", "kicker": "ДОСТОИНСТВО · ЗАБОТА · БЕЗОПАСНОСТЬ", "title": "Защитим<br>слабых", "sub": "Дети и пожилые · Нет насилию", "lead": "Каждый ребёнок заслуживает безопасного детства, а каждый пожилой человек — достойной жизни. Насилию нет места в наших домах, школах и на улицах.", "c1t": "Защищать детей", "c1": "Берегите их невинность, слушайте их голоса и защищайте каждого ребёнка от вреда и страха.", "c2t": "Заботиться о пожилых", "c2": "Чтите тех, кто нас вырастил: терпение, уважение и внимание — наш долг.", "c3t": "Нет насилию", "c3": "Отвергайте насилие в любой форме. Выбирайте диалог вместо гнева и сострадание вместо жестокости.", "quote": "«Общество судят по тому, как оно относится к детям и пожилым.»", "foot": "Инициатива «Достоинство для всех»", "unK": "ОРГАНИЗАЦИЯ ОБЪЕДИНЁННЫХ НАЦИЙ · МЕЖДУНАРОДНЫЕ ДОКУМЕНТЫ", "unT": "Основано на документах Организации Объединённых Наций", "unLead": "Наша позиция созвучна принципам Организации Объединённых Наций о защите детей, пожилых людей и женщин от насилия и пренебрежения.", "u1s": "Всеобщая декларация прав человека (1948), статья 25", "u1": "Материнство и младенчество дают право на особое попечение и помощь; все дети пользуются одинаковой социальной защитой.", "u2s": "Конвенция о правах ребёнка (1989), статья 19", "u2": "Государства защищают ребёнка от всех форм физического или психологического насилия, оскорбления, злоупотребления, пренебрежения и эксплуатации.", "u3s": "Принципы Организации Объединённых Наций в отношении пожилых людей (1991)", "u3": "Пожилые люди должны иметь возможность жить в достоинстве и безопасности, не подвергаясь эксплуатации и физическому или психологическому насилию.", "u4s": "Декларация об искоренении насилия в отношении женщин (1993)", "u4": "Насилие в отношении женщин является нарушением прав человека; государства должны осуждать его и добиваться его искоренения.", "unNote": "Краткое изложение публичных документов Организации Объединённых Наций, приведённое для справки."}, "it": {"label": "Italiano", "kicker": "DIGNITÀ · CURA · SICUREZZA", "title": "Proteggiamo i<br>più fragili", "sub": "Bambini & Anziani · No alla violenza", "lead": "Ogni bambino merita un'infanzia sicura e ogni anziano una vita dignitosa. La violenza non ha posto nelle nostre case, scuole o strade.", "c1t": "Proteggere i bambini", "c1": "Custodiamo la loro innocenza, ascoltiamo le loro voci e proteggiamo ogni bambino da danni e paura.", "c2t": "Prendersi cura degli anziani", "c2": "Onoriamo chi ci ha cresciuti: pazienza, rispetto e vicinanza sono il minimo che dobbiamo loro.", "c3t": "No alla violenza", "c3": "Rifiutiamo la violenza in ogni forma. Scegliamo il dialogo e la compassione.", "quote": "«Una società si giudica da come tratta i suoi bambini e i suoi anziani.»", "foot": "Iniziativa Dignità per Tutti", "unK": "NAZIONI UNITE · STRUMENTI INTERNAZIONALI", "unT": "Fondato sugli strumenti delle Nazioni Unite", "unLead": "Il nostro impegno rispecchia i principi affermati dalle Nazioni Unite per proteggere bambini, anziani e donne da violenza e abbandono.", "u1s": "Dichiarazione universale dei diritti umani (1948), articolo 25", "u1": "La maternità e l'infanzia hanno diritto a speciali cure e assistenza; tutti i bambini godono della stessa protezione sociale.", "u2s": "Convenzione sui diritti dell'infanzia (1989), articolo 19", "u2": "Gli Stati proteggono il bambino da ogni forma di violenza fisica o mentale, lesione, abuso, abbandono e sfruttamento.", "u3s": "Principi delle Nazioni Unite per le persone anziane (1991)", "u3": "Le persone anziane devono poter vivere con dignità e sicurezza, libere da sfruttamento e abusi fisici o mentali.", "u4s": "Dichiarazione sull'eliminazione della violenza contro le donne (1993)", "u4": "La violenza contro le donne è una violazione dei diritti umani; gli Stati devono condannarla e perseguirne l'eliminazione.", "unNote": "Sintesi di strumenti pubblici delle Nazioni Unite, citati come riferimento."}, "tr": {"label": "Türkçe", "kicker": "ONUR · ŞEFKAT · GÜVENLİK", "title": "Savunmasızları<br>Koruyalım", "sub": "Çocuklar & Yaşlılar · Şiddete Hayır", "lead": "Her çocuk güvenli bir çocukluğu, her yaşlı onurlu bir yaşamı hak eder. Şiddetin evlerimizde, okullarımızda ve sokaklarımızda yeri yoktur.", "c1t": "Çocukları Koruyun", "c1": "Masumiyetlerini koruyun, seslerini dinleyin ve her çocuğu zarardan ve korkudan uzak tutun.", "c2t": "Yaşlılara Sahip Çıkın", "c2": "Bizi büyütenlere saygı gösterin: sabır, hürmet ve yakınlık onlara borcumuzdur.", "c3t": "Şiddete Hayır", "c3": "Şiddetin her türlüsünü reddedin. Öfke yerine diyaloğu, zulüm yerine merhameti seçin.", "quote": "“Bir toplum, çocuklarına ve yaşlılarına nasıl davrandığıyla yargılanır.”", "foot": "Onur İçin El Ele Girişimi", "unK": "BİRLEŞMİŞ MİLLETLER · ULUSLARARASI BELGELER", "unT": "Birleşmiş Milletler Belgelerine Dayanır", "unLead": "Bu duruşumuz, çocukları, yaşlıları ve kadınları şiddet ve ihmalden korumaya yönelik Birleşmiş Milletler ilkelerini yansıtır.", "u1s": "İnsan Hakları Evrensel Bildirgesi (1948), Madde 25", "u1": "Annelik ve çocukluk özel bakım ve yardım görme hakkına sahiptir; bütün çocuklar aynı sosyal korumadan yararlanır.", "u2s": "Çocuk Haklarına Dair Sözleşme (1989), Madde 19", "u2": "Devletler çocuğu her türlü fiziksel veya zihinsel şiddet, yaralama, istismar, ihmal ve sömürüden korur.", "u3s": "Birleşmiş Milletler Yaşlılar İlkeleri (1991)", "u3": "Yaşlılar, sömürüden ve fiziksel ya da zihinsel istismardan uzak, onur ve güvenlik içinde yaşayabilmelidir.", "u4s": "Kadınlara Yönelik Şiddetin Ortadan Kaldırılması Bildirgesi (1993)", "u4": "Kadınlara yönelik şiddet bir insan hakları ihlalidir; devletler bunu kınamalı ve ortadan kaldırılmasını sağlamalıdır.", "unNote": "Kamuya açık Birleşmiş Milletler belgelerinin özetleridir, bilgi amacıyla aktarılmıştır."}, "zh": {"label": "中文", "kicker": "尊严 · 关爱 · 安全", "title": "守护<br>弱者", "sub": "保护儿童 · 关爱老人 · 反对暴力", "lead": "每个孩子都应拥有安全的童年，每位老人都应享有有尊严的晚年。暴力在家庭、校园与街头都没有容身之地，善意才是维系社会的力量。", "c1t": "保护儿童", "c1": "守护他们的天真，倾听他们的声音，让每个孩子远离伤害、忽视与恐惧。", "c2t": "关爱老人", "c2": "敬重养育我们的人。耐心、尊重与陪伴，是我们欠老人的最起码的回报。", "c3t": "反对暴力", "c3": "拒绝一切形式的暴力。以对话代替愤怒，以同情代替残忍。", "quote": "“一个社会如何对待儿童与老人，决定了它的文明高度。”", "foot": "尊严守护倡议", "unK": "联合国 · 国际文书", "unT": "源于联合国文书的共同承诺", "unLead": "我们的倡议呼应联合国保护儿童、老人与妇女免于暴力和忽视的原则。", "u1s": "《世界人权宣言》（1948年）第二十五条", "u1": "母亲和儿童有权享受特别照顾和协助；一切儿童，无论婚生或非婚生，都应享受同样的社会保护。", "u2s": "《儿童权利公约》（1989年）第十九条", "u2": "缔约国应采取一切适当的立法、行政、社会和教育措施，保护儿童免受一切形式的身心摧残、伤害或凌辱、忽视或照料不周、虐待或剥削。", "u3s": "《联合国老年人原则》（1991年）", "u3": "老年人应能有尊严、安全地生活，不受剥削和身心虐待。", "u4s": "《消除对妇女的暴力行为宣言》（1993年）", "u4": "对妇女的暴力行为侵犯人权，各国应予以谴责，并致力于消除一切形式的此类暴力。", "unNote": "以上为联合国公开文书条文要旨摘录，仅供参考。"}};
   const pills = Object.keys(LANGS).map(k =>
@@ -1803,7 +1728,7 @@ const server = http.createServer(async (req, res) => {
       const lines = await lineGeoInfo().catch(() => []);
       return send(req, res, 200, 'application/json', JSON.stringify({ ok: true, lines }), { 'Cache-Control': 'private, no-store' });
     }
-    if (p === '/api/tv/relay') { if (STANDBY_FILM) return send(req, res, 403, 'application/json', JSON.stringify({ ok: false, error: 'standby' })); return tvRelay(req, res, url); }
+    if (p === '/api/tv/relay') return send(req, res, 403, 'application/json', JSON.stringify({ ok: false, error: '⛔ 禁止主机播放，只接外部线路' }));
     if (p === '/api/line-probe') {
       // 线路真实路径探活（2026-12-19 IDX误判）：外部线/ping不带CORS头，浏览器cors测速会被拦下
       // 误判失效（旧版no-cors才稳）；改服务端探活看状态码，503网关页与真通能分辨。只探已配置线路+白名单路径。
@@ -2005,4 +1930,4 @@ if (require.main === module) {
     }, SCAN_INTERVAL_MS).unref();
   });
 }
-module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, relayRewriteM3u8, relayRewriteDirectM3u8, getAutoState: () => autoState };
+module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, getAutoState: () => autoState };

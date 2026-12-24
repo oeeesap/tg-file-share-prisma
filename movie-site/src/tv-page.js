@@ -633,10 +633,7 @@ function proxySrc(u){
     +(PROXY_TOK?'&t='+encodeURIComponent(PROXY_TOK):'')
     +'&via='+encodeURIComponent(LINES[lineIdx]?LINES[lineIdx].name:'tv');
 }
-function relaySrc(u){ // 同线中继：本站服务端经所选线路拉流同源转发，绕跨域/网关拦截，锁定不变
-  return '/api/tv/relay?name='+encodeURIComponent(LINES[lineIdx]?LINES[lineIdx].name:'')
-    +'&u='+encodeURIComponent(u)+(PROXY_TOK?'&t='+encodeURIComponent(PROXY_TOK):'');
-}
+// 电视台禁本机（用户 2026-12-24）：绝不走本站中继/主机拉流，只浏览器直拉外部线路代理或手机直连
 function refreshProxyToken(){
   return fetch('/api/tv/channels',{cache:'no-store'}).then(function(r){return r.json();})
     .then(function(j){if(j&&j.proxyToken)PROXY_TOK=j.proxyToken;return !!PROXY_TOK;})
@@ -645,6 +642,7 @@ function refreshProxyToken(){
 function play(c,mode,tried,useRelay){
   current=c;var seq=++playSeq;playStartedAt=Date.now();
   if(!mode)mode=modeExplicit?userMode:(preferDirect(c)?'direct':userMode);
+  if(mode==='proxy'&&!(LINES[lineIdx]&&LINES[lineIdx].base)){showHostBan();mode='direct';} // 无外部线绝不落回主机代理
   curMode=mode;tried=tried||[];
   // 令牌没拿到时外部线路代理必 401：先刷新令牌再播，不白拉（2026-12-19 IDX 拉不到流）
   if(mode==='proxy'&&!PROXY_TOK&&tried.indexOf('tok')<0){
@@ -658,7 +656,7 @@ function play(c,mode,tried,useRelay){
   $('nowplaytxt').textContent='正在播放 · '+c.name;
   if(openGroups.indexOf(catOf(c))<0){openGroups.push(catOf(c));saveOpen();}
   renderChannels();
-  var src=mode==='proxy'?((useRelay===false||TV.standby)?proxySrc(c.url):relaySrc(c.url)):c.url; // 备用站不中继，直播直走外部线路
+  var src=mode==='proxy'?proxySrc(c.url):c.url; // 主站/备用站都不中继，直播直走外部线路
   var v=tech();
   if(hls){try{hls.destroy();}catch(e){}hls=null;}
   v.muted=true; // 先静音起播绕自动播放限制，出画面恢复声音（同旧版）
@@ -674,10 +672,6 @@ function play(c,mode,tried,useRelay){
     // 照旧版逻辑：代理失败自动互切直连一次（手动锁的是线路，不锁取流方式）；
     // 代理先走同源中继（服务端经所选线路拉，绕CORS），中继失败再试浏览器直拉线路代理，
     // 令牌问题先刷新令牌同线重试。直连失败同样自动改代理。两种都保住。
-    if(mode==='proxy'&&!TV.standby&&useRelay!==false&&tried.indexOf('lineproxy')<0){
-      $('perr').textContent='⚠️ 中继拉不到，改浏览器直拉所选线路代理…';
-      play(c,'proxy',tried.concat(['lineproxy']),false);return;
-    }
     if(mode==='proxy'&&tried.indexOf('tok2')<0&&!PROXY_TOK){
       refreshProxyToken().then(function(){if(seq===playSeq)play(c,'proxy',tried.concat(['tok2']),useRelay);});
       return;

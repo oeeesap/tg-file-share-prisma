@@ -768,6 +768,7 @@ module.exports = function createTv(deps) {
       function play(c,mode,tried){
         current=c;const seq=++playSeq;
         if(!mode)mode=(preferDirect(c)||!lineBase)?'direct':($('useProxy').checked?'proxy':'direct');
+        if(mode==='proxy'&&!lineBase){const pe=$('perr');if(pe){pe.textContent='⛔ 禁止主机播放，只接外部线路';pe.style.color='#f87171';pe.style.fontWeight='900';}mode='direct';} // 无外部线绝不落回主机 /tv/proxy
         tried=tried||[];
         $('perr').textContent='';
         $('now').textContent='▶️ '+c.name+'（'+c.group+'）加载中…'+(mode==='direct'?'（直连）':'（'+lineName+'线路代理）');
@@ -788,6 +789,7 @@ module.exports = function createTv(deps) {
         const fallback=why=>{
           if(seq!==playSeq||started)return;
           const other=mode==='proxy'?'direct':'proxy';
+          if(other==='proxy'&&!lineBase){$('perr').innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路</span>';return;}
           if(!tried.includes(other)){
             $('perr').textContent='⚠️ '+(mode==='proxy'?'服务器代理拉不到这个源（可能地区限制），自动改直连…':'直连拉不到，自动改服务器代理…');
             play(c,other,[...tried,mode]);

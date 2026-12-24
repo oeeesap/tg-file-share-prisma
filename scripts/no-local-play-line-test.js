@@ -18,3 +18,10 @@ for (const [n, s] of [['主控', server], ['主控电视', tv], ['影视站', mo
 assert.ok(server.includes('data-host-ban') && tv.includes('data-host-ban'), '主控/电视有主机播放红色按钮');
 assert.ok(!server.includes("window.__lineId||'was'"), '画质切换无本机回退');
 console.log('HOST_PLAY_BAN_TEST_PASS');
+// 电视台同步禁本机（用户 2026-12-24 16:27）：三处电视绝不主机中继/直拉
+assert.ok(!movie.includes('tvRelay') && !movie.includes('relayRewrite'), '影视站无电视中继函数');
+assert.ok(movie.includes("p === '/api/tv/relay') return send(req, res, 403"), '主站/备用站中继接口一律403');
+assert.ok(!tvPage.includes('relaySrc') && !tvPage.includes('/api/tv/relay'), '影视电视页不走本站中继');
+assert.ok(tvPage.includes('无外部线绝不落回主机代理'), '影视电视无外部线不落回主机');
+assert.ok(tv.includes('无外部线绝不落回主机 /tv/proxy'), '主控电视无外部线不落回主机');
+console.log('TV_HOST_BAN_TEST_PASS');
