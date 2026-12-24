@@ -279,7 +279,6 @@ function ensureSeedCustomLine() {
       if (changed) { try { saveCfg(); } catch {} added = true; }
       continue;
     }
-    if (list.length >= 10) continue;
     const extra = {};
     for (const k of ['cc', 'country', 'city', 'note']) if (spec[k]) extra[k] = String(spec[k]).slice(0, 80);
     cfg.customLines = [...list, { id: 'custom-seed-' + crypto.createHash('sha256').update(seed.host).digest('hex').slice(0, 8), ...seed, ...extra }];
@@ -3354,7 +3353,6 @@ app.post('/api/lines', async (req, res) => {
     const { name, host } = normalizeCustomLine(req.body?.name, req.body?.host);
     if (isRetiredLine({ name })) return res.status(400).json({ error: '这条线路已剔除，不再添加' });
     const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
-    if (list.length >= 10) return res.status(400).json({ error: '自定义线路最多 10 条，先删一条再加' });
     if (list.some(l => String(l.host).toLowerCase() === host.toLowerCase()))
       return res.status(400).json({ error: '这个域名已经加过了' });
     if (playLines().some(l => l.host && l.host.toLowerCase() === host.toLowerCase()))
@@ -4357,7 +4355,7 @@ async function syncConfigWithDb() {
         const cur = Array.isArray(cfg.customLines) ? cfg.customLines : [];
         const hosts = new Set(cur.map(l => String(l.host).toLowerCase()));
         const deletedHosts = new Set((cfg.deletedSeedCustomLineHosts || []).map(h => String(h).toLowerCase()));
-        cfg.customLines = [...cur, ...saved.customLines.filter(l => !isRetiredLine(l) && !hosts.has(String(l.host).toLowerCase()) && !deletedHosts.has(String(l.host).toLowerCase()))].slice(0, 10);
+        cfg.customLines = [...cur, ...saved.customLines.filter(l => !isRetiredLine(l) && !hosts.has(String(l.host).toLowerCase()) && !deletedHosts.has(String(l.host).toLowerCase()))] ; // 无限制（用户 2026-12-25）
         try { saveCfg(); } catch {}
       }
       // 影视站即时触发/cf-http 密钥也从账本恢复（2026-12-23：以前没进配置备份，实例重建就丢，海报只剩定时扫描）
