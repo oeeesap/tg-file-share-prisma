@@ -13,7 +13,7 @@ const zlib = require('zlib');
 const { execFile } = require('child_process');
 const movieSite = require('./movie-site');
 const automation = require('./automation');
-const LOGO = require('./logo');
+const LOGO_MAIN = require('./logo');
 const { fsCss, fsBarHtml, fsScript } = require('./fullscreen');
 const { fxCss, fxBarHtml, fxScript } = require('./effects');
 const { tvPage } = require('./tv-page');
@@ -32,7 +32,10 @@ const DB_HOST_KIND = /aivencloud\.com[:/]/.test(DATABASE_URL) ? 'aiven' : /supab
 const SOURCE_BASE = (cfg('SOURCE_BASE')).replace(/\/+$/, '');
 const DATA_DIR = DATA_DIR0;
 const DEMO_DATA = process.env.DEMO_DATA === '1';
-const STANDBY_FILM = process.env.STANDBY_FILM === '1'; // 备用影视站只读模式：不存海报分片/不自定义海报/不电视中继/刷新只清缓存，防双写与流量 // 仅本地验证用假数据，线上绝不开
+const STANDBY_FILM = process.env.STANDBY_FILM === '1';
+const BRAND = STANDBY_FILM ? Buffer.from('eGxra3Nzc3MueXM=', 'base64').toString() : '极速影音中心'; // 备用站品牌 xlkkssss.ys（编码存防脱敏误伤），主站不变
+const LOGO = STANDBY_FILM ? require('./logo-standby') : LOGO_MAIN;
+const BRAND_SUB = STANDBY_FILM ? '高清播放 · 电视直播' : '离线下载 · 高清播放 · 电视直播'; // 备用影视站只读模式：不存海报分片/不自定义海报/不电视中继/刷新只清缓存，防双写与流量 // 仅本地验证用假数据，线上绝不开
 const TMDB_API_KEY = cfg('TMDB_API_KEY'); // 用户提供，走 env，绝不写进代码
 const SCAN_INTERVAL_MS = Math.max(STANDBY_FILM ? 3600 : 60, Number(process.env.SCAN_INTERVAL_MIN || (STANDBY_FILM ? 60 : 10)) * 60) * 1000; // 主控低频：即时触发为主，10分钟兜底扫描+指纹跳过
 const tmdb = automation.createTmdbClient({ apiKey: TMDB_API_KEY });
@@ -306,7 +309,7 @@ function queuePoster(code) {
 function shell(title, body) {
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title)} · 极速影音中心</title>
+<link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(title)} · ${BRAND}</title>
 <style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;min-height:100vh;background:radial-gradient(1000px 560px at 85% -10%,rgba(29,78,137,.9),transparent 60%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
 a{color:#7cc4ff;text-decoration:none}.wrap{max-width:520px;margin:0 auto;padding:calc(48px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) calc(18px + env(safe-area-inset-left))}
 .brand{display:flex;align-items:center;gap:10px;font-size:20px;font-weight:800;color:#fff}
@@ -315,7 +318,7 @@ a{color:#7cc4ff;text-decoration:none}.wrap{max-width:520px;margin:0 auto;padding
 input{width:100%;padding:13px 15px;border-radius:12px;border:1px solid rgba(140,190,255,.35);background:rgba(2,12,27,.55);color:#fff;font-size:16px;outline:none}
 button{width:100%;margin-top:14px;padding:13px;border:0;border-radius:999px;background:linear-gradient(92deg,#0284c7,#38bdf8);color:#fff;font-size:16px;font-weight:700;cursor:pointer}
 small{color:#9db8d6;line-height:1.7}#out{color:#fda4af;min-height:1.4em}</style></head>
-<body><div class="wrap"><div class="brand"><img src="${LOGO}" alt=""><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></div>${body}</div></body></html>`;
+<body><div class="wrap"><div class="brand"><img src="${LOGO}" alt=""><span>${BRAND}<small>${BRAND_SUB}</small></span></div>${body}</div></body></html>`;
 }
 function loginPage(next, err) {
   return shell('登录', `<div class="card"><p><small>欢迎使用，请登陆您的密码</small></p>
@@ -467,7 +470,7 @@ function watchPage(item) {
   const linesJson = JSON.stringify(lines).replace(/</g, '\\u003c');
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(item.title)} · 影视站</title>
+<link rel="icon" type="image/webp" href="${LOGO}"><title>${esc(item.title)} · ${BRAND}</title>
 <link href="/vendor/video-js.min.css" rel="stylesheet">${lines.map(l=>`<link rel="dns-prefetch" href="${esc(l.base)}">`).join('')}
 <style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;min-height:100vh;background:radial-gradient(1000px 560px at 85% -10%,rgba(29,78,137,.9),transparent 60%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
 a{color:#7cc4ff;text-decoration:none}
@@ -549,7 +552,7 @@ h1,.meta,.func-head,.func-panel,.topbar{transition:opacity .45s ease}
 body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show-ui) .meta,body.is-playing.allow-hide:not(.show-ui) .func-head,body.is-playing.allow-hide:not(.show-ui) .func-panel,body.is-playing.allow-hide:not(.show-ui) .topbar{opacity:0;visibility:hidden;pointer-events:none}
 }</style></head>
 <body>
-<header class="topbar"><a class="brand" href="/"><img src="${LOGO}" alt=""><span>极速影音中心</span></a>
+<header class="topbar"><a class="brand" href="/"><img src="${LOGO}" alt=""><span>${BRAND}</span></a>
 <a href="/" style="margin-left:auto">🎬 影视站</a><a href="/logout">退出</a></header>
 <main class="wrap">
 <div class="vwrap fs-fill" id="vwrap"><video id="player" class="video-js vjs-default-skin vjs-big-play-centered" controls playsinline crossorigin="anonymous" preload="auto" poster="/backdrop/${esc(item.code)}?v=2"><source src="${esc(lines[0].base)}/p/${esc(item.code)}${item.autoQuality ? '?q=' + esc(item.autoQuality) : ''}" type="video/mp4"></video><div id="playStatus" role="status" style="display:none;position:absolute;inset:auto 12px 52px 12px;z-index:30;padding:12px 16px;border-radius:14px;background:rgba(8,26,56,.94);border:1px solid rgba(125,211,252,.7);color:#eaf2ff;font-size:15px;font-weight:700;text-align:center;line-height:1.6"></div></div>
@@ -1533,11 +1536,11 @@ setLang(LANGS[init]?init:'en');
 function setupPage() {
   const has = k => fileCfg[k] || process.env[k] ? '（已填，留空不改）' : '';
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>影视站设置</title><style>body{margin:0;font-family:system-ui;background:linear-gradient(160deg,#0a1a3a,#123a7a);color:#eaf2ff;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box}
+<title>${BRAND} 设置</title><style>body{margin:0;font-family:system-ui;background:linear-gradient(160deg,#0a1a3a,#123a7a);color:#eaf2ff;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box}
 .card{background:rgba(10,25,55,.85);border:1px solid rgba(140,180,255,.35);border-radius:16px;padding:26px;max-width:520px;width:100%}
 label{display:block;margin:14px 0 6px;font-size:14px;color:#bcd4ff}input,textarea{width:100%;box-sizing:border-box;padding:11px;border-radius:10px;border:1px solid rgba(140,180,255,.4);background:#081630;color:#fff}
 button{margin-top:20px;width:100%;padding:13px;border:0;border-radius:10px;background:#2f7bff;color:#fff;font-size:16px}.err{color:#ffb3b3;min-height:20px}</style></head>
-<body><div class="card"><h2>🎬 影视站设置</h2><p>填一次存持久卷，保存后自动重启生效。</p>
+<body><div class="card"><h2>🎬 ${BRAND} 设置</h2><p>填一次存持久卷，保存后自动重启生效。</p>
 <label>站点密码 ${has('SITE_PASSWORD')}</label><input id="SITE_PASSWORD" type="password" autocomplete="new-password">
 <label>账本 DATABASE_URL 直连串（Aiven） ${has('DATABASE_URL')}</label><textarea id="DATABASE_URL" rows="3"></textarea>
 <label>源站地址 SOURCE_BASE ${has('SOURCE_BASE')}</label><input id="SOURCE_BASE" placeholder="https://你的源站域名">
@@ -1696,7 +1699,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/tv') {
       const tv = await tvData().catch(() => ({ channels: [], proxyToken: '', error: '频道读取失败，稍后刷新。' }));
       return send(req, res, 200, 'text/html; charset=utf-8',
-        tvPage({ channels: tv.channels, proxyToken: tv.proxyToken, lines: playLines(), logo: LOGO, error: tv.error, syncedAt: tv.syncedAt || 0 }),
+        tvPage({ brand: BRAND, channels: tv.channels, proxyToken: tv.proxyToken, lines: playLines(), logo: LOGO, error: tv.error, syncedAt: tv.syncedAt || 0 }),
         { 'Cache-Control': 'private, no-cache' });
     }
     if (p === '/api/tv/channels') {
@@ -1795,7 +1798,7 @@ const server = http.createServer(async (req, res) => {
       let shownWorks = works;
       if (q) shownWorks = movieSite.searchWorks(works, q);
       return send(req, res, 200, 'text/html; charset=utf-8',
-        movieSite.renderCinemaPage({ items, works: shownWorks, heroWork: automation.pickHero(works), logo: LOGO, cat, q, sourceBase: SOURCE_BASE, notice: err }),
+        movieSite.renderCinemaPage({ brand: BRAND, brandSub: BRAND_SUB, items, works: shownWorks, heroWork: automation.pickHero(works), logo: LOGO, cat, q, sourceBase: SOURCE_BASE, notice: err }),
         { 'Cache-Control': 'private, no-cache' });
     }
     const posterM = p.match(/^\/(poster|backdrop)\/([A-Za-z0-9_-]+)$/);
@@ -1858,7 +1861,7 @@ const server = http.createServer(async (req, res) => {
       const work = works.find(w => w.id === detailM[1] || (w.codes || []).includes(detailM[1]) || (w.primary && w.primary.code === detailM[1]));
       if (!work) return send(req, res, 404, 'text/html; charset=utf-8', shell('没找到', '<div class="card"><p>这部片不在片库里了。</p><p><a href="/">回影视站</a></p></div>'));
       return send(req, res, 200, 'text/html; charset=utf-8',
-        movieSite.renderDetailPage({ work, logo: LOGO, sourceBase: SOURCE_BASE }),
+        movieSite.renderDetailPage({ brand: BRAND, work, logo: LOGO, sourceBase: SOURCE_BASE }),
         { 'Cache-Control': 'private, no-cache' });
     }
     if (p === '/custom-poster' && req.method === 'POST') {

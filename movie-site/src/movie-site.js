@@ -175,7 +175,7 @@ function searchWorks(workList,q){
 * items: [{code,fileName,title,year,quality,episode,cat,kind,sizeLabel,createdAt}]
 * cat: home|movie|series|library; q: 搜索词
 */
-function renderCinemaPage({ items, works, heroWork, logo, cat = 'home', q = '', sourceBase = '', notice = ''}) {
+function renderCinemaPage({ brand = '极速影音中心', brandSub = '离线下载 · 高清播放 · 电视直播', items, works, heroWork, logo, cat = 'home', q = '', sourceBase = '', notice = ''}) {
 const tvHref = '/tv'; // 新版电视台在本站（用户 2026-12-19），旧版源站 /tv 不动
 const homeHref = sourceBase ? sourceBase.replace(/\/+$/, '') + '/' : '#';
 const videos = items.filter(i => i.kind === 'video');
@@ -261,7 +261,7 @@ const progData = JSON.stringify(Object.fromEntries(workList.map(w => [w.primary.
 
 return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<link rel="icon" type="image/webp" href="${logo}"><title>影视站 · 极速影音中心</title>
+<link rel="icon" type="image/webp" href="${logo}"><title>${esc(brand)}</title>
 <style>*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;min-height:100vh;background:radial-gradient(1000px 560px at 85% -10%,rgba(29,78,137,.9),transparent 60%),radial-gradient(760px 500px at -10% 30%,rgba(14,116,144,.38),transparent 55%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
 a{color:#7cc4ff;text-decoration:none}
@@ -363,7 +363,7 @@ a{color:#7cc4ff;text-decoration:none}
 .nowline h2{font-size:21px}.eq i{width:10px;height:10px}.recent{grid-template-columns:1fr}}
 </style></head><body>
 <header class="topbar">
-<a class="brand" href="/"><img src="${logo}" alt="极速影音中心"><span>极速影音中心<small>离线下载 · 高清播放 · 电视直播</small></span></a>
+<a class="brand" href="/"><img src="${logo}" alt="${esc(brand)}"><span>${esc(brand)}<small>${esc(brandSub)}</small></span></a>
 <nav class="menu">${menu}</nav>
 <form class="search" action="/" method="get"><input name="q" value="${esc(q)}" placeholder="搜索电影、剧集…"></form>
 <a class="homelink" href="${esc(homeHref)}">⚡ 离线下载</a><a class="homelink" href="/logout">退出</a>
@@ -448,7 +448,7 @@ apply();
 
 
 /** 详情页：简介/评分/类型/演员（TMDB 有才显示）、剧集选集、全部版本、手动纠错 */
-function renderDetailPage({ work, logo, sourceBase = '' }) {
+function renderDetailPage({ brand = '极速影音中心', work, logo, sourceBase = '' }) {
   const w = work, meta = w.meta || null, p = w.primary;
   const homeHref = sourceBase ? sourceBase.replace(/\/+$/, '') + '/' : '#';
   const eps = (w.episodeList || []).map(e =>
@@ -494,7 +494,7 @@ h2{font-size:20px;margin:30px 0 14px}
 }
 @media(max-width:560px){h1{font-size:30px}.hero-in{padding:22px 18px}}
 </style></head><body>
-<header class="topbar"><a class="brand" href="/"><img src="${logo}" alt=""><span>极速影音中心</span></a>
+<header class="topbar"><a class="brand" href="/"><img src="${logo}" alt=""><span>${esc(brand)}</span></a>
 <a href="/" style="margin-left:auto">🎬 影视站</a><a href="${esc(homeHref)}">⚡ 离线下载</a><a href="/logout">退出</a></header>
 <main class="wrap">
 <section class="hero">

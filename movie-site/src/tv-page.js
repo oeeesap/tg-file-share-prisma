@@ -11,7 +11,7 @@ const { fsCss, fsBarHtml, fsScript } = require('./fullscreen');
 const { fxCss, fxBarHtml, fxScript } = require('./effects');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-function tvPage({ channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0 }) {
+function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0 }) {
   const data = JSON.stringify({ channels, proxyToken, lines, syncedAt }).replace(/</g, '\\u003c');
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -127,7 +127,7 @@ h1,.meta,.func-head,.func-panel,.topbar{transition:opacity .45s ease}
 body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show-ui) .meta,body.is-playing.allow-hide:not(.show-ui) .func-head,body.is-playing.allow-hide:not(.show-ui) .func-panel,body.is-playing.allow-hide:not(.show-ui) .topbar{opacity:0;visibility:hidden;pointer-events:none}
 }</style></head>
 <body>
-<header class="topbar"><a class="brand" href="/"><img src="${logo}" alt=""><span>极速影音中心</span></a>
+<header class="topbar"><a class="brand" href="/"><img src="${logo}" alt=""><span>${esc(brand)}</span></a>
 <nav class="menu"><a href="/">首页</a><a href="/?cat=movie">电影</a><a href="/?cat=series">剧集</a><a href="/tv" class="on">电视直播</a><a href="/?cat=library">我的片库</a></nav>
 <span class="nowplay"><span id="nowplaytxt">正在播放</span><span class="eq"><i></i><i></i><i></i><i></i></span></span>
 <a href="/logout" style="margin-left:auto">退出</a></header>
