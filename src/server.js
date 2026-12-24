@@ -1414,14 +1414,19 @@ body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei
 @media(min-width:1101px){.wrap{max-width:1080px;padding:18px 14px 48px}}
 /* 手机下滑到底修复（2026-12-24 用户报刚开始滑不到底）：队列几百行时每行闪烁动画+毛玻璃把安卓滚动拖死。
    横向溢出锁死、离屏行跳过渲染、手机关毛玻璃与排队/失败闪烁（颜色保留）、底部留安全区 */
-html,body{overflow-x:hidden;max-width:100%;background-color:#050f1d}
-body{overscroll-behavior-y:none}
+/* 2026-12-24 滑不动修复：html+body 双 overflow-x:hidden 在安卓上造滚动容器锁死原生滚动；
+   改 overflow-x:clip（不造滚动容器）只挂 body，overscroll 放开原生（深色底防露白） */
+html{overflow-y:auto}
+body{overflow-x:clip;max-width:100%;background-color:#050f1d;touch-action:pan-y;-webkit-overflow-scrolling:touch}
 /* 2026-12-24 白屏修复：content-visibility 在安卓上滚动时整屏露白，已撤；改靠限量渲染（排队先80条）+深色底 */
 .page-end{text-align:center;color:#7d97b5;font-size:12px;padding:18px 0 6px;letter-spacing:.2em}
 @media(max-width:560px){*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
 body{background:#050f1d}
-.topbar{background:#0a1f38}.card{background:#0a1e36;box-shadow:none}.row{box-shadow:none}
-.stbadge.queued,.pfill.queued,.pfill.failed,.totalspeed,.tcard::after,.region-panel::before{animation:none!important}
+.topbar{background:#0a1f38;position:static}.card{background:#0a1e36;box-shadow:none}.row{box-shadow:none;background:#0a1e36}
+.stbadge.queued,.pfill.queued,.pfill.failed,.totalspeed,.tcard::after,.region-panel::before,.tcard .tico,.traffic-head .ticon{animation:none!important;filter:none!important}
+.region-panel::before,.region-panel::after,.tcard::after{display:none!important}
+.region-panel,.tcard,.troute{background:#0a2447!important;box-shadow:none!important}
+button,.btn,.stbadge,.workerbadge{box-shadow:none!important}
 .wrap{padding-bottom:calc(72px + env(safe-area-inset-bottom,0px))}}
 .topbar{position:sticky;top:10px;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:16px;border-radius:16px;background:rgba(8,25,47,.72);border:1px solid rgba(140,190,255,.28);backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .brand{display:flex;align-items:center;gap:8px;font-size:19px;font-weight:800;letter-spacing:.02em;white-space:nowrap}.brand .logo{width:28px;height:28px;border-radius:8px;flex:0 0 28px;box-shadow:0 3px 10px rgba(2,132,199,.4)}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
@@ -2009,20 +2014,22 @@ async function panelHome(req, res) {
       if(rb){rb.textContent='▶️ 一键全部下载（'+rn+'）';rb.disabled=!rn;}
       if(pb){pb.textContent='⏸️ 一键全部暂停后自动入队（'+pn+'）';pb.disabled=!pn;}}
       const __sy=window.scrollY; // 30秒刷新重绘几百行时保住滚动位置，不把人弹回去滑不到底
-      // 白屏修复：排队几百条全渲染安卓滚动整屏露白。非排队全显，排队先80条，按钮展开全部（计数不藏）
+      const __qlim=window.innerWidth<=560?30:80; // 手机排队先30条防 DOM 太重滑不动，按钮展开全部
       const __queued=active.filter(t=>t.status==='queued');
-      const __shown=window.__showAllQueued?active:active.filter(t=>t.status!=='queued').concat(__queued.slice(0,80));
+      const __shown=window.__showAllQueued?active:active.filter(t=>t.status!=='queued').concat(__queued.slice(0,__qlim));
+      otasks.style.minHeight=otasks.offsetHeight+'px'; // 重绘期间撑住高度防滚动位置被夹
       // 保持原排序：按 active 原顺序过滤
       const __shownSet=new Set(__shown.map(t=>t.id));
       otasks.innerHTML=(active.filter(t=>__shownSet.has(t.id)).map(taskRow).join('')
-      +(__queued.length>80?'<button type="button" id="queueMore" style="width:100%;margin-top:8px">'+(window.__showAllQueued?'收起排队，只看前 80 条':'显示全部排队 '+__queued.length+' 条（当前显示前 80 条）')+'</button>':''))
+      +(__queued.length>__qlim?'<button type="button" id="queueMore" style="width:100%;margin-top:8px">'+(window.__showAllQueued?'收起排队，只看前 '+__qlim+' 条':'显示全部排队 '+__queued.length+' 条（当前显示前 '+__qlim+' 条）')+'</button>':''))
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
       const __qm=$('queueMore');if(__qm)__qm.onclick=()=>{window.__showAllQueued=!window.__showAllQueued;loadTasks();};
       $('odoneWrap').style.display=done.length?'':'none';
       $('odoneCnt').textContent=done.length;
       // 已完成折叠时不渲染几百行 DOM，展开才渲染
       $('odone').innerHTML=$('odone').classList.contains('open')?done.map(taskRow).join(''):'<p><small>点上面标题展开 '+done.length+' 条已完成</small></p>';
-      if(__sy>0&&Math.abs(window.scrollY-__sy)>2)window.scrollTo(0,__sy);
+      otasks.style.minHeight='';
+      if(__sy>0&&!window.__touching&&Math.abs(window.scrollY-__sy)>2)window.scrollTo(0,__sy);
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
     const taskOps=async e=>{const sel=e.target.closest('[data-ops]');if(!sel||!sel.value)return;
       const act=sel.value,id=sel.dataset.ops,name=sel.dataset.name||'这个任务';sel.value='';
@@ -2161,6 +2168,7 @@ async function panelHome(req, res) {
     if($('testDelete'))$('testDelete').onclick=()=>{if(confirm('确定删除测试线这个地址吗？'))testAct('delete');};
     if($('testPromote'))$('testPromote').onclick=()=>testAct('promote');
     loadTest();setInterval(()=>{if(!document.hidden)loadTest();},5000);
+    addEventListener('touchstart',()=>{window.__touching=true},{passive:true});addEventListener('touchend',()=>{setTimeout(()=>{window.__touching=false},300)},{passive:true});
     loadTasks();loadTotalSpeed();setInterval(loadTotalSpeed,1000);setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 主控低频：面板30秒刷新，后台标签不刷
     loadRecent();setInterval(()=>{if(!document.hidden)loadRecent();},60000); // 最近分享60秒刷新
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
