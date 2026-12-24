@@ -1554,6 +1554,10 @@ footer a{color:#e8dcc0;text-decoration:underline;text-underline-offset:3px}
 .uncard .src{font-size:12.5px;letter-spacing:.06em;color:#e6c56a;margin-bottom:10px;line-height:1.6}
 .uncard p{margin:0;line-height:1.9;font-size:14.5px;color:rgba(243,234,216,.88)}
 .un .unnote{text-align:center;font-size:12px;color:rgba(243,234,216,.55);margin:24px 0 0;letter-spacing:.04em}
+.unemblem{display:flex;justify-content:center;margin-bottom:16px}
+.unemblem svg{width:132px;height:96px;filter:drop-shadow(0 0 14px rgba(212,175,55,.35))}
+.uncard .uic{width:34px;height:34px;margin-bottom:12px;color:#e6c56a}
+.uncard .uic svg{width:100%;height:100%}
 .members-entry{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:50;
 display:inline-flex;align-items:center;gap:6px;padding:12px 20px;border-radius:999px;
 background:linear-gradient(180deg,rgba(230,197,106,.95),rgba(201,161,59,.95));color:#231a05;
@@ -1575,12 +1579,22 @@ box-shadow:0 10px 28px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.6);border:
 </section>
 <div class="rule"><i></i><b>◆</b><i></i></div>
 <p class="quote" data-i="quote"></p><div class="qk">DIGNITY · CARE · SAFETY</div>
-<section class="un"><div class="kicker" data-i="unK"></div><h2 data-i="unT"></h2><p class="unlead" data-i="unLead"></p>
+<section class="un"><div class="unemblem"><svg viewBox="0 0 220 160" fill="none" stroke="#d9b45c" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+<circle cx="110" cy="78" r="46"/><ellipse cx="110" cy="78" rx="46" ry="17"/><ellipse cx="110" cy="78" rx="17" ry="46"/><line x1="64" y1="78" x2="156" y2="78"/><line x1="110" y1="32" x2="110" y2="124"/>
+<path d="M52 132 C30 116 20 88 26 52"/><path d="M168 132 C190 116 200 88 194 52"/>
+<g fill="#d9b45c" stroke="none">
+<ellipse cx="30" cy="62" rx="10" ry="4.5" transform="rotate(-48 30 62)"/><ellipse cx="26" cy="82" rx="10" ry="4.5" transform="rotate(-24 26 82)"/><ellipse cx="30" cy="103" rx="10" ry="4.5" transform="rotate(4 30 103)"/><ellipse cx="40" cy="121" rx="10" ry="4.5" transform="rotate(30 40 121)"/>
+<ellipse cx="190" cy="62" rx="10" ry="4.5" transform="rotate(48 190 62)"/><ellipse cx="194" cy="82" rx="10" ry="4.5" transform="rotate(24 194 82)"/><ellipse cx="190" cy="103" rx="10" ry="4.5" transform="rotate(-4 190 103)"/><ellipse cx="180" cy="121" rx="10" ry="4.5" transform="rotate(-30 180 121)"/>
+</g>
+<path d="M96 22 C104 12 118 12 124 20 C118 20 116 24 118 28 C110 30 100 28 96 22Z" fill="#f3ead8" stroke="none"/>
+<circle cx="121" cy="19" r="1.8" fill="#06231a" stroke="none"/>
+<path d="M124 20 L132 17 L125 24Z" fill="#e6c56a" stroke="none"/>
+</svg></div><div class="kicker" data-i="unK"></div><h2 data-i="unT"></h2><p class="unlead" data-i="unLead"></p>
 <div class="ungrid">
-<div class="uncard"><div class="src" data-i="u1s"></div><p data-i="u1"></p></div>
-<div class="uncard"><div class="src" data-i="u2s"></div><p data-i="u2"></p></div>
-<div class="uncard"><div class="src" data-i="u3s"></div><p data-i="u3"></p></div>
-<div class="uncard"><div class="src" data-i="u4s"></div><p data-i="u4"></p></div>
+<div class="uncard"><div class="uic"><svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="24" cy="15" r="6"/><path d="M10 40 C12 30 36 30 38 40"/><path d="M24 27 C20 24 16 26 17 30 C18 33 22 34 24 31 C26 34 30 33 31 30 C32 26 28 24 24 27Z"/></svg></div><div class="src" data-i="u1s"></div><p data-i="u1"></p></div>
+<div class="uncard"><div class="uic"><svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M24 5 L40 11 V23 C40 34 33 41 24 44 C15 41 8 34 8 23 V11Z"/><path d="M16 24 L22 30 L33 18"/></svg></div><div class="src" data-i="u2s"></div><p data-i="u2"></p></div>
+<div class="uncard"><div class="uic"><svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="24" cy="13" r="5"/><path d="M24 19 V34"/><path d="M13 27 C17 32 31 32 35 27"/><path d="M15 43 C18 38 30 38 33 43"/></svg></div><div class="src" data-i="u3s"></div><p data-i="u3"></p></div>
+<div class="uncard"><div class="uic"><svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 30 C16 16 28 10 40 12 C34 16 33 20 35 24 C27 27 17 28 10 30Z"/><path d="M10 30 L6 40 L16 35"/><circle cx="35" cy="15" r="1.6" fill="currentColor"/></svg></div><div class="src" data-i="u4s"></div><p data-i="u4"></p></div>
 </div><p class="unnote" data-i="unNote"></p></section>
 
 </main>
