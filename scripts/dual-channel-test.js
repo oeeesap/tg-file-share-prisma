@@ -3,7 +3,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord } = require('../src/dual');
+const { decideChannelRole, removalAction, locationsFor, needsMirror, isPermanentMirrorError, mirrorRecord } = require('../src/dual');
 
 (async () => {
   // 角色判定
@@ -80,6 +80,20 @@ const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecor
   assert.ok(src.includes('backupChatId: BACKUP_CHAT_ID'), 'config backup includes backup channel');
   assert.ok(!src.includes('STORAGE_CHAT_ID = String(mcm.chat.id);\n        STORAGE_CHAT_TITLE'),
     'old hijack logic gone');
+
+  // 源消息没了：标死 7 天不反复撞队头；备份侧被踢不标死
+  assert.strictEqual(isPermanentMirrorError('Bad Request: message to copy not found'), true);
+  assert.strictEqual(isPermanentMirrorError('Forbidden: bot was kicked from the channel chat'), false);
+  const rec4 = { fileId: 'A', chatId: '-1001', messageId: 13 };
+  const gone = async () => { throw new Error('message to copy not found；fileId 兜底重发也失败：wrong file identifier'); };
+  assert.strictEqual(await mirrorRecord(rec4, '-1002', gone, { sleep: async () => {} }), false);
+  assert.ok(rec4.backupDeadAt, 'dead marked');
+  assert.strictEqual(needsMirror(rec4, '-1002'), false);
+  rec4.backupDeadAt = new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString();
+  assert.strictEqual(needsMirror(rec4, '-1002'), true); // 7 天后自愈重试
+  assert.ok(src.includes("sendDocument', { chat_id: toChatId, document: rec.fileId"), 'fileId fallback wired');
+  assert.ok(src.includes("app.post('/api/mirror-backfill'"), 'admin mirror trigger wired');
+  assert.ok(src.includes('lastError: mirrorState.lastError'), 'health exposes mirror error');
 
   console.log('DUAL_CHANNEL_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });

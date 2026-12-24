@@ -877,18 +877,35 @@ function warmChunkPaths(chunks, n = 4) {
 }
 
 /** copyMessage 镜像一片到目标频道（电报服务端复制，不占源站流量） */
-async function copyChunkTo(fromChatId, messageId, toChatId) {
+async function copyChunkTo(fromChatId, messageId, toChatId, rec) {
   const j = await tg('copyMessage', { chat_id: toChatId, from_chat_id: fromChatId,
     message_id: messageId, disable_notification: true }).catch(e => ({ ok: false, description: e.message }));
-  if (!j?.ok) {
-    const err = new Error(j?.description || 'copyMessage 失败');
-    err.retryAfter = j?.parameters?.retry_after || 0;
+  if (j?.ok) {
+    // copyMessage 只回 MessageId（无 chat/文件），fileId 留空靠 chatId+messageId 恢复
+    const m = j.result;
+    const f = extractFile(m) || {};
+    return { fileId: f.fileId || null, fileUniqueId: f.fileUniqueId || null,
+      chatId: String(m.chat?.id ?? toChatId), messageId: m.message_id };
+  }
+  const copyErr = j?.description || 'copyMessage 失败';
+  // 兜底：原消息没了（旧频道/私聊片）时用现成 fileId 在备份频道重发一份，
+  // 电报服务端按 fileId 复制、不经本机流量。限流不兜底，等重试节奏。
+  if (rec?.fileId && !j?.parameters?.retry_after) {
+    const j2 = await tg('sendDocument', { chat_id: toChatId, document: rec.fileId,
+      disable_notification: true }).catch(e => ({ ok: false, description: e.message }));
+    if (j2?.ok) {
+      const m = j2.result;
+      const f = extractFile(m) || {};
+      return { fileId: f.fileId || rec.fileId, fileUniqueId: f.fileUniqueId || rec.fileUniqueId || null,
+        chatId: String(m.chat?.id ?? toChatId), messageId: m.message_id };
+    }
+    const err = new Error(`${copyErr}；fileId 兜底重发也失败：${j2?.description || 'sendDocument 失败'}`);
+    err.retryAfter = j2?.parameters?.retry_after || 0;
     throw err;
   }
-  const m = j.result;
-  const f = extractFile(m) || {};
-  return { fileId: f.fileId || null, fileUniqueId: f.fileUniqueId || null,
-    chatId: String(m.chat?.id ?? toChatId), messageId: m.message_id };
+  const err = new Error(copyErr);
+  err.retryAfter = j?.parameters?.retry_after || 0;
+  throw err;
 }
 /** 双频道镜像：主分片存好后镜像一份到第二频道；失败不拖垮下载，后台回填补齐。
  *  单 owner：同一片另一线正在镜像时本线跳过不重复补（回填会识别已补并落库）。 */
@@ -931,11 +948,11 @@ async function sendChunkToTelegram(buffer, name, mimeType) {
 // ---------- 双频道回填镜像：旧分片/镜像失败的分片后台补齐到第二频道 ----------
 // 接上第二频道时跑一轮，之后每 30 分钟扫一轮（补下载间隙/失败的片）；
 // 全部齐了就静默。逐片 copyMessage + 间隔防电报限流，断了重启会接着扫（已镜像的跳过）。
-const mirrorState = { running: false, total: 0, done: 0, failed: 0, startedAt: null, finishedAt: null, lastError: '' };
+const mirrorState = { running: false, total: 0, done: 0, failed: 0, startedAt: null, finishedAt: null, lastError: '', errors: {} };
 async function backfillMirror(reason = '') {
   if (mirrorState.running || !prisma || !BOT_TOKEN || !BACKUP_CHAT_ID) return mirrorState;
   mirrorState.running = true; mirrorState.total = 0; mirrorState.done = 0; mirrorState.failed = 0;
-  mirrorState.startedAt = new Date().toISOString(); mirrorState.lastError = '';
+  mirrorState.startedAt = new Date().toISOString(); mirrorState.lastError = ''; mirrorState.errors = {};
   const pace = () => new Promise(r => setTimeout(r, 700));
   // 单 owner 补一片：抢锁失败=另一线正在补同一片，跳过；补前重读最新记录，
   // 已补好的识别跳过；落库合并最新记录，不冲掉别人补好的（重要指令）。
@@ -961,7 +978,9 @@ async function backfillMirror(reason = '') {
       } catch (e) { r = { skipped: false, result: false }; c.backupError = e.message; }
       if (r.skipped) console.log('回填跳过：另一条线正在补同一片', c.messageId);
       else if (r.result) mirrorState.done++;
-      else { mirrorState.failed++; mirrorState.lastError = c.backupError || ''; }
+      else { mirrorState.failed++; mirrorState.lastError = c.backupError || '';
+        const ek = (c.backupError || '未知错误').slice(0, 120);
+        mirrorState.errors[ek] = (mirrorState.errors[ek] || 0) + 1; }
       await pace();
     }
     const fresh = await readFresh().catch(() => null);
@@ -970,7 +989,7 @@ async function backfillMirror(reason = '') {
   try {
     const rows = await prisma.$queryRawUnsafe(
       `SELECT "shortCode","telegramFileId","chatId","messageId","sizeBytes",chunks FROM "FileShare"
-       WHERE chunks IS NULL OR chunks='' OR chunks NOT LIKE '%"backup"%' LIMIT 30`).catch(() => []);
+       WHERE chunks IS NULL OR chunks='' OR chunks NOT LIKE '%"backup"%' ORDER BY "createdAt" DESC LIMIT 30`).catch(() => []);
     for (const row of rows) {
       if (!BACKUP_CHAT_ID) break; // 中途备份频道被移出就停
       const chunks = parseChunks(row) || (row.messageId && row.chatId
@@ -987,7 +1006,7 @@ async function backfillMirror(reason = '') {
           .catch(e => console.error('回填镜像落库失败', row.shortCode, e.message)));
     }
     const variants = await prisma.$queryRawUnsafe(
-      "SELECT id, chunks_json FROM file_variants WHERE status='done' AND chunks_json <> '' AND chunks_json NOT LIKE '%\"backup\"%' LIMIT 20").catch(() => []);
+      "SELECT id, chunks_json FROM file_variants WHERE status='done' AND chunks_json <> '' AND chunks_json NOT LIKE '%\"backup\"%' ORDER BY id DESC LIMIT 20").catch(() => []);
     for (const v of variants) {
       if (!BACKUP_CHAT_ID) break;
       let chunks = null; try { chunks = JSON.parse(v.chunks_json || 'null'); } catch {}
@@ -3163,7 +3182,8 @@ app.get('/health', async (req, res) => {
     dualChannel: dualChannel(), backupChat: !!BACKUP_CHAT_ID, backupTitle: BACKUP_CHAT_TITLE || null,
     addressChat: addressChannel(), addressTitle: ADDRESS_CHAT_TITLE || null,
     mirror: { running: mirrorState.running, total: mirrorState.total, done: mirrorState.done,
-      failed: mirrorState.failed, finishedAt: mirrorState.finishedAt },
+      failed: mirrorState.failed, startedAt: mirrorState.startedAt, finishedAt: mirrorState.finishedAt,
+      lastError: mirrorState.lastError || null, errors: mirrorState.errors },
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
@@ -3365,6 +3385,7 @@ app.get('/setup', async (req, res) => {
       <label><small>管理密码（已登录可留空）</small></label>
       <input type="password" name="bkPassword" autocomplete="current-password">
       <button type="button" id="bknow">立即备份一份</button>
+      <button type="button" id="mirrorNow">🪞 立即补分片镜像</button>
       <button type="button" id="bkdl">下载最新备份</button>
       <label><small>恢复（不用上传）：从服务器本地备份恢复，选一份点恢复（默认最新）</small></label>
       <select name="bkLocalFile">${localBackups.map((f, i) => `<option value="${esc(f)}">${esc(f)}${i === 0 ? '（最新）' : ''}</option>`).join('') || '<option value="">本地还没有备份</option>'}</select>
@@ -3431,6 +3452,12 @@ app.get('/setup', async (req, res) => {
         bkout.textContent=j.ok?('✅ 已备份 '+j.file+'，文件记录 '+(j.counts&&j.counts.FileShare)+' 条，'+chText)
           :('❌ 备份失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,200)||'服务器没返回原因')+'。刷新页面看上次备份时间，刚更新过就是已备好、只是响应没回来。');
       }catch(e){bkout.textContent='❌ 备份请求中断：'+e.message+'。刷新页面看上次备份时间，刚更新过就是已备好；没更新再点一次。';}};
+    mirrorNow.onclick=async()=>{bkout.textContent='分片镜像回填启动中…';
+      try{
+        const r=await fetch('/api/mirror-backfill',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
+        const j=await r.json().catch(()=>({}));
+        bkout.textContent=j.ok?('✅ '+(j.msg||'镜像回填已在跑，稍后刷新页面看')):('❌ '+(j.error||'启动失败'));
+      }catch(e){bkout.textContent='❌ 请求中断：'+e.message;}};
     bkdl.onclick=async()=>{bkout.textContent='下载中…';
       const r=await fetch('/api/backup-download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:bkPw()})});
       if(!r.ok){const j=await r.json().catch(()=>({}));bkout.textContent='❌ '+(j.error||'下载失败');return;}
@@ -3767,6 +3794,12 @@ app.post('/api/backup-now', async (req, res) => {
     const r = await runLedgerBackup('manual');
     res.status(r.ok ? 200 : 400).json(r);
   } catch (e) { console.error('backup-now error:', e); res.status(500).json({ error: String((e && e.message) || e || '备份失败，未知错误') }); }
+});
+app.post('/api/mirror-backfill', async (req, res) => {
+  if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再操作）' });
+  if (mirrorState.running) return res.json({ ok: true, running: true, mirror: mirrorState });
+  backfillMirror('manual').catch(() => {});
+  res.json({ ok: true, running: true, msg: '分片镜像回填已启动，后台逐片补，稍后刷新看结果' });
 });
 app.post('/api/backup-download', async (req, res) => {
   if (!backupAdminOk(req)) return res.status(401).json({ error: '管理密码不对（或先登录首页再下载）' });
@@ -4386,7 +4419,7 @@ if (require.main === module) {
           TRANSCODE_HERE ? transcode.init().catch(e => console.error('transcode init:', e.message)) : Promise.resolve(),
           // 双频道回填：开机 90 秒后扫一轮，之后每 30 分钟补一轮缺的镜像
           PASSIVE ? Promise.resolve() : Promise.resolve().then(() => {
-            setTimeout(() => backfillMirror('boot').catch(() => {}), 10 * 60000).unref?.(); // 主控低频：开机10分钟后再回填，错峰不抢下载/播放
+            setTimeout(() => backfillMirror('boot').catch(() => {}), 2 * 60000).unref?.(); // 主控低频：开机2分钟后再回填，错峰不抢下载/播放；部署后能尽快验证镜像
             setInterval(() => backfillMirror('periodic').catch(() => {}), 6 * 3600 * 1000).unref?.(); // 镜像回填降频：每轮拉 chunks，30分钟一轮太烧账本流量
             scheduleLedgerBackup(); shadowLedger.init().catch(() => {});
           }),

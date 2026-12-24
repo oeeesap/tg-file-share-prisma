@@ -69,7 +69,19 @@ function needsMirror(chunk, backupId) {
   if (!backupId || !chunk?.messageId || !chunk?.chatId) return false;
   if (String(chunk.chatId) === String(backupId)) return false;
   if (chunk.backup?.messageId && String(chunk.backup.chatId) === String(backupId)) return false;
+  // 源消息已确认没了的片（copy+fileId 兜底都失败）7 天内不反复撞，
+  // 免得同一批死片每轮占满回填名额、后面的活片永远补不上（2026-12-24
+  // 实测 total24 全失败持续多日）。7 天后自动再试，频道/权限恢复能自愈。
+  const deadAt = Date.parse(chunk.backupDeadAt || '');
+  if (deadAt && Date.now() - deadAt < 7 * 24 * 3600 * 1000) return false;
   return true;
+}
+
+/** 源侧永久错误：原消息没了/不可复制。备份频道侧错误（被踢/没权限）
+ *  不算永久——权限恢复后要立刻能补，不能把新片一起标死。 */
+function isPermanentMirrorError(msg) {
+  return /message to copy not found|message not found|message can'?t be copied|message to forward not found|wrong file identifier|file is too big/i
+    .test(String(msg || ''));
 }
 
 /**
@@ -86,11 +98,12 @@ async function mirrorRecord(rec, backupId, copyFn, opts = {}) {
   let lastErr = null;
   for (let a = 0; a < retries; a++) {
     try {
-      const copy = await copyFn(rec.chatId, rec.messageId, backupId);
+      const copy = await copyFn(rec.chatId, rec.messageId, backupId, rec);
       if (!copy?.messageId) throw new Error('电报没返回镜像消息');
       rec.backup = { fileId: copy.fileId || null, fileUniqueId: copy.fileUniqueId || null,
         chatId: String(copy.chatId ?? backupId), messageId: copy.messageId };
       delete rec.backupError;
+      delete rec.backupDeadAt;
       return true;
     } catch (e) {
       lastErr = e;
@@ -100,7 +113,8 @@ async function mirrorRecord(rec, backupId, copyFn, opts = {}) {
       }
     }
   }
-  rec.backupError = String(lastErr?.message || lastErr || '镜像失败').slice(0, 160);
+  rec.backupError = String(lastErr?.message || lastErr || '镜像失败').slice(0, 200);
+  if (isPermanentMirrorError(rec.backupError)) rec.backupDeadAt = new Date().toISOString();
   return false;
 }
 
@@ -155,4 +169,4 @@ function mergeMirrorChunks(localChunks, freshChunks) {
   });
 }
 
-module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, mergeMirrorChunks, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel };
+module.exports = { decideChannelRole, removalAction, locationsFor, needsMirror, isPermanentMirrorError, mirrorRecord, mergeMirrorChunks, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel };
