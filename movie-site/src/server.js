@@ -1512,8 +1512,11 @@ function disguisePage() {
     `<button class="pill" data-lang="${k}" onclick="setLang('${k}')">${LANGS[k].label}</button>`).join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Protect Children &amp; Elders — Say No to Violence</title><meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#03130c"><meta name="color-scheme" content="dark">
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:Georgia,'Times New Roman',serif;color:#f3ead8;min-height:100vh;
+*{box-sizing:border-box}
+html{background:#03130c;color-scheme:dark;overscroll-behavior-y:none}
+body{margin:0;font-family:Georgia,'Times New Roman',serif;color:#f3ead8;min-height:100vh;background-color:#03130c;overscroll-behavior-y:none;
 background:radial-gradient(900px 500px at 50% -80px,rgba(212,175,55,.16),transparent 60%),linear-gradient(165deg,#03130c,#06231a 45%,#0a3527 100%)}
 main{max-width:1120px;margin:0 auto;padding:26px 20px 10px;text-align:center}
 .hero{position:relative;border-radius:26px;overflow:hidden;padding:56px 28px 46px;margin-bottom:8px;background:#06231a url('https://images.unsplash.com/photo-1511895426328-dc8714191300?w=1600&q=75&auto=format&fit=crop') center 38%/cover no-repeat;box-shadow:0 24px 60px rgba(0,0,0,.45),inset 0 0 0 1px rgba(212,175,55,.35)}
@@ -1523,7 +1526,7 @@ main{max-width:1120px;margin:0 auto;padding:26px 20px 10px;text-align:center}
 .card .ph::after{content:'';position:absolute;inset:0;background:linear-gradient(180deg,rgba(3,19,12,.05),rgba(6,35,26,.55))}
 .card{overflow:hidden}
 .pills{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:44px}
-.pill{font-family:inherit;font-size:13px;letter-spacing:.04em;color:#e8dcc0;background:rgba(255,255,255,.05);
+.pill{font-family:inherit;font-size:13px;letter-spacing:.04em;color:#e8dcc0;background:#0a2e21;
 border:1px solid rgba(212,175,55,.35);border-radius:999px;padding:7px 16px;cursor:pointer;transition:.25s}
 .pill:hover{border-color:rgba(212,175,55,.8)}.pill.on{background:linear-gradient(180deg,#e6c56a,#c9a13b);color:#231a05;border-color:transparent;font-weight:bold}
 .kicker{letter-spacing:.55em;font-size:12px;color:#cdb271;text-indent:.55em}
@@ -1536,21 +1539,21 @@ background:linear-gradient(180deg,#f7e7b8,#d9b45c 55%,#a97f2c);-webkit-backgroun
 .lead{max-width:760px;margin:26px auto 8px;line-height:1.95;font-size:16px;color:rgba(243,234,216,.86)}
 .dots{display:flex;gap:16px;justify-content:center;margin:26px 0 6px}.dots i{width:11px;height:11px;border-radius:50%;display:block;box-shadow:0 0 10px currentColor}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px;margin:30px 0;text-align:left}
-.card{background:linear-gradient(170deg,rgba(255,255,255,.07),rgba(255,255,255,.025));border:1px solid rgba(212,175,55,.28);
-border-radius:18px;padding:26px 24px;backdrop-filter:blur(6px)}
+.card{background:linear-gradient(170deg,#0a2e21,#06231a);border:1px solid rgba(212,175,55,.28);
+border-radius:18px;padding:26px 24px}
 .card .no{font-size:12px;letter-spacing:.35em;color:#cdb271}.card .ic{font-size:30px;margin:14px 0 10px}
 .card h2{margin:0 0 10px;font-size:21px;color:#f5e9cd;font-weight:600}
 .card p{margin:0;line-height:1.85;font-size:14.5px;color:rgba(243,234,216,.82)}
 .quote{font-size:clamp(19px,3.6vw,26px);line-height:1.7;color:#f5e9cd;margin:38px auto 6px;max-width:820px}
 .qk{letter-spacing:.5em;text-indent:.5em;font-size:11px;color:#cdb271;margin-bottom:30px}
-.wave{display:block;width:100%;height:70px;margin-top:10px}
+.wave{display:block;width:100%;height:70px;margin-top:10px;background:#06231a}
 footer{opacity:.85;font-size:14px;padding:6px 24px 96px;text-align:center;background:#04180f}
 footer a{color:#e8dcc0;text-decoration:underline;text-underline-offset:3px}
-.un{margin:46px auto 8px;max-width:980px;text-align:left;background:linear-gradient(170deg,rgba(212,175,55,.10),rgba(255,255,255,.03));border:1px solid rgba(212,175,55,.4);border-radius:22px;padding:38px 34px;box-shadow:0 18px 44px rgba(0,0,0,.35)}
+.un{margin:46px auto 8px;max-width:980px;text-align:left;background:linear-gradient(170deg,#0d3527,#06231a);border:1px solid rgba(212,175,55,.4);border-radius:22px;padding:38px 34px;box-shadow:0 18px 44px rgba(0,0,0,.35)}
 .un .kicker{text-align:center}.un h2{text-align:center;font-size:clamp(24px,4.5vw,34px);margin:14px 0 10px;color:#f5e9cd;font-weight:600}
 .un .unlead{text-align:center;max-width:760px;margin:0 auto 26px;line-height:1.9;font-size:15px;color:rgba(243,234,216,.85)}
 .ungrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
-.uncard{background:rgba(3,19,12,.45);border:1px solid rgba(212,175,55,.25);border-left:3px solid #d9b45c;border-radius:14px;padding:20px 22px}
+.uncard{background:#04180f;border:1px solid rgba(212,175,55,.25);border-left:3px solid #d9b45c;border-radius:14px;padding:20px 22px}
 .uncard .src{font-size:12.5px;letter-spacing:.06em;color:#e6c56a;margin-bottom:10px;line-height:1.6}
 .uncard p{margin:0;line-height:1.9;font-size:14.5px;color:rgba(243,234,216,.88)}
 .un .unnote{text-align:center;font-size:12px;color:rgba(243,234,216,.55);margin:24px 0 0;letter-spacing:.04em}
