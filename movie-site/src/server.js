@@ -1412,7 +1412,7 @@ html{background:#03130c;color-scheme:dark;overscroll-behavior-y:none}
 body{margin:0;font-family:Georgia,'Times New Roman',serif;color:#f3ead8;min-height:100vh;background:#03130c;overscroll-behavior-y:none;-webkit-tap-highlight-color:transparent}
 main{max-width:1120px;margin:0 auto;padding:26px 20px 10px;text-align:center;background:#03130c}
 .hero{position:relative;border-radius:26px;overflow:hidden;padding:56px 28px 46px;margin-bottom:8px;background:#06231a;border:1px solid #6b571f}
-.hero .heroimg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%;background:#06231a}
+.hero .herovid{z-index:0;position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%}.hero .heroimg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 38%;background:#06231a}
 .hero::before{content:'';position:absolute;inset:0;z-index:1;background:rgba(3,19,12,.62)}
 .hero>*{position:relative;z-index:2}
 .card .ph{height:190px;margin:-26px -24px 20px;background:#0a3527;position:relative;overflow:hidden}
@@ -1460,7 +1460,7 @@ font-size:15px;font-weight:700;letter-spacing:.06em;text-decoration:none;
 border:1px solid #f7e7b8}
 </style></head><body><main>
 <nav class="pills">${pills}</nav>
-<section class="hero"><img class="heroimg" src="https://images.unsplash.com/photo-1511895426328-dc8714191300?w=1200&q=70&auto=format&fit=crop" width="1200" height="800" decoding="async" fetchpriority="high" alt=""><div class="kicker" data-i="kicker"></div><div class="dove">🕊️</div>
+<section class="hero"><img class="heroimg" src="https://images.unsplash.com/photo-1511895426328-dc8714191300?w=1200&q=70&auto=format&fit=crop" width="1200" height="800" decoding="async" fetchpriority="high" alt=""><video class="herovid" autoplay muted loop playsinline preload="metadata" onerror="this.remove()" src="https://videos.pexels.com/video-files/8817060/8817060-hd_1280_720_25fps.mp4"></video><div class="kicker" data-i="kicker"></div><div class="dove">🕊️</div>
 <h1 data-i="title"></h1>
 <div class="rule"><i></i><b>◆</b><i></i></div>
 <div class="sub" data-i="sub"></div>

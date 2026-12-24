@@ -8,10 +8,11 @@ const disguisePage = () => `<!doctype html><html lang="en"><head><meta charset="
 <style>
 *{box-sizing:border-box}html{scroll-behavior:smooth}
 body{margin:0;font-family:Georgia,'Times New Roman',serif;color:#12352b;background:#f4f8f2;line-height:1.65}
-.hero{min-height:88vh;display:flex;flex-direction:column;justify-content:center;padding:64px 8vw;color:#eef7ee;
+.hero{position:relative;overflow:hidden;min-height:88vh;display:flex;flex-direction:column;justify-content:center;padding:64px 8vw;color:#eef7ee;
 background:radial-gradient(900px 500px at 85% -10%,rgba(94,234,212,.35),transparent 60%),
 radial-gradient(700px 480px at -10% 110%,rgba(74,222,128,.28),transparent 55%),
 linear-gradient(160deg,#06231c,#0b3d2e 55%,#0e5941)}
+.hero video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.55}.hero::after{content:'';position:absolute;inset:0;background:linear-gradient(160deg,rgba(6,35,28,.72),rgba(11,61,46,.45))}.hero>*{position:relative;z-index:1}
 .kicker{letter-spacing:.34em;text-transform:uppercase;font-size:12px;color:#9fd8b4;font-family:system-ui,sans-serif}
 h1{font-size:clamp(42px,7vw,84px);line-height:1.05;margin:18px 0 10px;font-weight:500}
 h1 em{color:#7ee2a8}
@@ -33,7 +34,7 @@ footer{padding:30px 8vw 42px;display:flex;justify-content:space-between;gap:14px
 footer a{color:#8aa695;text-decoration:none}
 footer a:hover{color:#17573f}
 </style></head><body>
-<header class="hero">
+<header class="hero"><video autoplay muted loop playsinline preload="metadata" onerror="this.remove()" src="https://videos.pexels.com/video-files/17039761/17039761-hd_1280_720_24fps.mp4"></video>
 <div class="kicker">Aqua Verde · Est. for tomorrow</div>
 <h1>Every drop<br>is a <em>promise</em>.</h1>
 <p class="lede">Clean water is the quiet foundation of every forest, every field and every future. We protect springs, restore riverbanks and teach the next generation to cherish what flows.</p>
