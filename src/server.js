@@ -1412,6 +1412,15 @@ body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei
 /* 面板全宽贴边（用户2026-12-23定）：手机左右延伸到头只留9px防贴字，宽屏>1100限1080居中防太散 */
 .wrap{width:100%;max-width:none;margin:0 auto;padding:12px 9px 44px}
 @media(min-width:1101px){.wrap{max-width:1080px;padding:18px 14px 48px}}
+/* 手机下滑到底修复（2026-12-24 用户报刚开始滑不到底）：队列几百行时每行闪烁动画+毛玻璃把安卓滚动拖死。
+   横向溢出锁死、离屏行跳过渲染、手机关毛玻璃与排队/失败闪烁（颜色保留）、底部留安全区 */
+html,body{overflow-x:hidden;max-width:100%}
+body{overscroll-behavior-y:auto}
+.row{content-visibility:auto;contain-intrinsic-size:auto 96px}
+.page-end{text-align:center;color:#7d97b5;font-size:12px;padding:18px 0 6px;letter-spacing:.2em}
+@media(max-width:560px){.topbar,.card{backdrop-filter:none;-webkit-backdrop-filter:none}
+.stbadge.queued,.pfill.queued,.pfill.failed,.totalspeed,.tcard::after,.region-panel::before{animation:none!important}
+.wrap{padding-bottom:calc(72px + env(safe-area-inset-bottom,0px))}}
 .topbar{position:sticky;top:10px;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:16px;border-radius:16px;background:rgba(8,25,47,.72);border:1px solid rgba(140,190,255,.28);backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .brand{display:flex;align-items:center;gap:8px;font-size:19px;font-weight:800;letter-spacing:.02em;white-space:nowrap}.brand .logo{width:28px;height:28px;border-radius:8px;flex:0 0 28px;box-shadow:0 3px 10px rgba(2,132,199,.4)}.brand small{display:block;font-size:11px;font-weight:500;color:#9db8d6;letter-spacing:.14em}
 .nav{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
@@ -1570,7 +1579,7 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 .troute .local{color:#38bdf8;text-shadow:0 0 8px rgba(56,189,248,.65)}.troute .builtin{color:#c084fc;text-shadow:0 0 8px rgba(192,132,252,.65)}
 .troute small{display:block;margin-top:6px;line-height:1.55}
 @media(max-width:560px){.traffic-grid{gap:6px}.tcard{padding:8px}.tcard b{font-size:13px}.tcard small{font-size:11px}.troute .rrow{font-size:12px}}
-@media(max-width:560px){.wrap{padding:10px 8px 40px}.card{padding:15px 12px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
+@media(max-width:560px){.wrap{padding:10px 8px calc(72px + env(safe-area-inset-bottom,0px))}.card{padding:15px 12px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
 // ---------- 流媒体电视台 /tv（需登录，用户自己加频道，见 src/tv.js） ----------
@@ -1804,6 +1813,7 @@ async function panelHome(req, res) {
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
     <div class="card" id="odoneWrap" style="display:none"><div class="sec fold-head" id="odoneHead"><span class="chip">✅</span>已下载完成<span class="cnt" id="odoneCnt">0</span><span class="arrow">▾</span></div><div id="odone" class="fold-body"></div></div>
     <div class="card"><div class="sec fold-head" id="recentHead"><span class="chip">🕘</span>最近分享<span class="cnt" id="recentCnt">…</span><span class="arrow">▾</span></div><div id="recentList" class="fold-body">${list}</div></div>
+    <div class="page-end">— 到底了 —</div>
     <script>const CHUNK=${CHUNK_BYTES};
     const $=id=>document.getElementById(id);
     const f=$('f'),out=$('out'),of=$('of'),tf=$('tf'),oout=$('oout'),otasks=$('otasks'),otaskerr=$('otaskerr'),linkInput=$('linkInput');
@@ -1995,11 +2005,13 @@ async function panelHome(req, res) {
       const rb=$('resumeAllBtn'),pb=$('pauseAllBtn');
       if(rb){rb.textContent='▶️ 一键全部下载（'+rn+'）';rb.disabled=!rn;}
       if(pb){pb.textContent='⏸️ 一键全部暂停后自动入队（'+pn+'）';pb.disabled=!pn;}}
+      const __sy=window.scrollY; // 30秒刷新重绘几百行时保住滚动位置，不把人弹回去滑不到底
       otasks.innerHTML=active.map(taskRow).join('')
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
       $('odoneWrap').style.display=done.length?'':'none';
       $('odoneCnt').textContent=done.length;
       $('odone').innerHTML=done.map(taskRow).join('');
+      if(__sy>0&&Math.abs(window.scrollY-__sy)>2)window.scrollTo(0,__sy);
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
     const taskOps=async e=>{const sel=e.target.closest('[data-ops]');if(!sel||!sel.value)return;
       const act=sel.value,id=sel.dataset.ops,name=sel.dataset.name||'这个任务';sel.value='';

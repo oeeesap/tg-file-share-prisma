@@ -83,7 +83,13 @@ assert.ok(src.includes('重启优先恢复') && src.includes('restartPhase'), 'U
 // 面板全宽贴边（用户2026-12-23定）：手机左右到头小内边距，宽屏限宽居中，无横向滚动
 assert.ok(src.includes('.wrap{width:100%;max-width:none;margin:0 auto;padding:12px 9px 44px}'), '面板全宽贴边');
 assert.ok(src.includes('@media(min-width:1101px){.wrap{max-width:1080px'), '宽屏限1080居中');
-assert.ok(src.includes('@media(max-width:560px){.wrap{padding:10px 8px 40px}'), '手机8px内边距');
+assert.ok(src.includes('@media(max-width:560px){.wrap{padding:10px 8px calc(72px'), '手机8px内边距+底部安全区');
 assert.ok(!src.includes('.wrap{max-width:820px'), '旧820限宽已去掉');
 assert.ok(src.includes('overflow-x:hidden'), '防横向滚动');
+// 手机下滑到底（2026-12-24）：离屏行跳过渲染、手机关毛玻璃/闪烁、刷新保滚动、到底标记
+assert.ok(src.includes('content-visibility:auto'), '离屏任务行跳过渲染');
+assert.ok(src.includes('.topbar,.card{backdrop-filter:none'), '手机关毛玻璃防滚动拖死');
+assert.ok(src.includes('.stbadge.queued,.pfill.queued,.pfill.failed'), '手机关排队闪烁动画');
+assert.ok(src.includes('— 到底了 —'), '底部标记');
+assert.ok(src.includes('const __sy=window.scrollY'), '刷新保滚动位置');
 console.log('PANEL_FULLWIDTH_TEST_PASS');
