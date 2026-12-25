@@ -1127,10 +1127,16 @@ const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null
   // 双频道发送实证落 cfg 持久化，重启不清零（2026-12-22 补：以前重启后 health 证明不了发没发）
   lastError: '', channelOk: cfg.ledgerBackupChannelOk ?? null, channels: cfg.ledgerBackupChannels || null };
 // Aiven 影子账本（不切生产）：/setup 填连接串加密存卷，导入快照+只读回放，health 看状态
+let configBackupTimer = null;
+function scheduleConfigBackup() { // 影子 persist 频繁，合并 5 秒后写一次账本
+  if (configBackupTimer) return;
+  configBackupTimer = setTimeout(() => { configBackupTimer = null; backupConfigToDb().catch(() => {}); }, 5000);
+  if (configBackupTimer.unref) configBackupTimer.unref();
+}
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
   getAdminKeyMaterial: () => ADMIN_KEY(), cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
-  getTrafficSnapshot: () => traffic.snapshot() });
+  getTrafficSnapshot: () => traffic.snapshot(), onPersist: scheduleConfigBackup });
 // 一键整合（2026-12-25 用户定）：账本再多也只点一次——先整套备份，再逐个影子同步同一份
 // 完整快照并校验，最后报哪一槽是最新完整版。迁移时拿最新完整版整套切，不逐个账本凑。
 const integrateState = { running: false, stage: '', startedAt: null, finishedAt: null,
@@ -1227,7 +1233,9 @@ async function runLedgerBackup(reason = 'manual') {
       webhookSecret: WEBHOOK_SECRET, adminPasswordHash: ADMIN_PASSWORD_HASH, botUsername: BOT_USERNAME || '',
       botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '',
       customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
-      deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [] },
+      deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [],
+      shadowSlots: cfg.shadowSlots || [], shadowDatabaseUrlEnc: cfg.shadowDatabaseUrlEnc || '',
+      shadowRotateLast: cfg.shadowRotateLast || null, shadowRotateAt: cfg.shadowRotateAt || null },
       traffic: traffic.snapshot() });
     const name = ledgerBackup.backupFileName();
     const buf = ledgerBackup.encryptBackupWithHash(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD_HASH);
@@ -3482,6 +3490,9 @@ app.post('/api/lines', async (req, res) => {
       return res.status(400).json({ error: '这个域名是已有线路，不用重复加' });
     const line = { id: 'custom-' + crypto.randomBytes(4).toString('hex'), name, host };
     cfg.customLines = [...list, line];
+    // 手动重加同 host（改名流程=删旧加新）：清掉已删种子记录，否则恢复合并会把新名过滤掉
+    if (Array.isArray(cfg.deletedSeedCustomLineHosts))
+      cfg.deletedSeedCustomLineHosts = cfg.deletedSeedCustomLineHosts.filter(h => String(h).toLowerCase() !== host.toLowerCase());
     saveCfg(); backupConfigToDb().catch(() => {});
     // 保存后真测一次外部反代 /ping：连不通也保存并如实报告，修好反代不用重加
     let test = { ok: false, error: '没连通' };
@@ -4466,7 +4477,25 @@ function mergeSavedConfigForBackup(current, saved) {
     if (!out[k] && saved?.[k]) out[k] = saved[k];
   if ((!Array.isArray(out.customLines) || !out.customLines.length) && Array.isArray(saved?.customLines))
     out.customLines = saved.customLines;
+  // 影子槽配置此前只存 cfg 文件，无卷重启就丢、账本里没有（2026-12-25 法国主控实证影子0/6）。
+  // 当前为空时保留账本旧值，绝不拿空覆盖已配置影子。
+  if ((!Array.isArray(out.shadowSlots) || !out.shadowSlots.length) && Array.isArray(saved?.shadowSlots))
+    out.shadowSlots = saved.shadowSlots;
+  for (const k of ['shadowDatabaseUrlEnc','shadowRotateLast','shadowRotateAt','ledgerIntegrateLast'])
+    if (!out[k] && saved?.[k]) out[k] = saved[k];
   return out;
+}
+// 恢复合并线路：账本 saved 是用户改名后的权威版，同 host 必须压过种子预置的旧名
+// （2026-12-25 实证：nexaclouds线改名后无卷重启，种子 Abasthan线2 先占 host，
+// saved 同 host 被去重过滤，名称回退）。已删种子 host 且 saved 没有的当前线路剔除。
+function mergeCustomLines(cur, saved, deletedHosts) {
+  const savedList = (Array.isArray(saved) ? saved : []).filter(l => l && l.host && !isRetiredLine(l));
+  const savedHosts = new Set(savedList.map(l => String(l.host).toLowerCase()));
+  const deleted = new Set((deletedHosts || []).map(h => String(h).toLowerCase()));
+  const kept = (Array.isArray(cur) ? cur : []).filter(l => l && l.host && !isRetiredLine(l)
+    && !savedHosts.has(String(l.host).toLowerCase())
+    && !deleted.has(String(l.host).toLowerCase()));
+  return [...kept, ...savedList];
 }
 async function backupConfigToDb() {
   if (PASSIVE || !prisma || !BOT_TOKEN) return; // 第二线/待命不写配置备份，防覆盖华盛顿
@@ -4479,6 +4508,9 @@ async function backupConfigToDb() {
     webhookSecret: WEBHOOK_SECRET, adminPasswordHash: ADMIN_PASSWORD_HASH, botUsername: BOT_USERNAME || '',
     botToken2: BOT_TOKEN_2 || '', bot2Username: BOT2_USERNAME || '', bot2OwnerChatId: BOT2_OWNER_CHAT_ID || '', webhookSecret2: WEBHOOK_SECRET_2 || '', customLines: cfg.customLines || [], downloadLineId: cfg.downloadLineId || 'local', downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '',
+    shadowSlots: cfg.shadowSlots || [], shadowDatabaseUrlEnc: cfg.shadowDatabaseUrlEnc || '',
+    shadowRotateLast: cfg.shadowRotateLast || null, shadowRotateAt: cfg.shadowRotateAt || null,
+    ledgerIntegrateLast: cfg.ledgerIntegrateLast || null,
     movieSiteUrl: cfg.movieSiteUrl || '', movieRefreshKey: cfg.movieRefreshKey || '', cfHttpKey: cfg.cfHttpKey || '' };
   const backup = JSON.stringify(mergeSavedConfigForBackup(current, saved));
   await prisma.$executeRawUnsafe(
@@ -4499,11 +4531,17 @@ async function syncConfigWithDb() {
         cfg.deletedSeedCustomLineHosts = [...new Set([...cur, ...saved.deletedSeedCustomLineHosts])];
       }
       if (Array.isArray(saved?.customLines) && saved.customLines.length) {
-        const cur = Array.isArray(cfg.customLines) ? cfg.customLines : [];
-        const hosts = new Set(cur.map(l => String(l.host).toLowerCase()));
-        const deletedHosts = new Set((cfg.deletedSeedCustomLineHosts || []).map(h => String(h).toLowerCase()));
-        cfg.customLines = [...cur, ...saved.customLines.filter(l => !isRetiredLine(l) && !hosts.has(String(l.host).toLowerCase()) && !deletedHosts.has(String(l.host).toLowerCase()))] ; // 无限制（用户 2026-12-25）
+        cfg.customLines = mergeCustomLines(cfg.customLines, saved.customLines, cfg.deletedSeedCustomLineHosts);
         try { saveCfg(); } catch {}
+      }
+      // 影子槽从账本恢复（enc 为管理密码派生加密串，账本里不落明文连接串）
+      if ((!Array.isArray(cfg.shadowSlots) || !cfg.shadowSlots.length) && Array.isArray(saved?.shadowSlots) && saved.shadowSlots.length) {
+        cfg.shadowSlots = saved.shadowSlots;
+        if (saved.shadowDatabaseUrlEnc) cfg.shadowDatabaseUrlEnc = saved.shadowDatabaseUrlEnc;
+        if (saved.shadowRotateLast) cfg.shadowRotateLast = saved.shadowRotateLast;
+        if (saved.shadowRotateAt) cfg.shadowRotateAt = saved.shadowRotateAt;
+        try { saveCfg(); } catch {}
+        try { shadowLedger.reloadFromCfg(); } catch {}
       }
       // 影视站即时触发/cf-http 密钥也从账本恢复（2026-12-23：以前没进配置备份，实例重建就丢，海报只剩定时扫描）
       for (const k of ['movieSiteUrl', 'movieRefreshKey', 'cfHttpKey'])
@@ -4588,6 +4626,7 @@ async function syncConfigWithDb() {
         Object.assign(cfg, saved);
         PANEL_PASSWORD_HASH = panelLock.isPanelHash(cfg.panelPasswordHash) ? cfg.panelPasswordHash : '';
         ensureSeedCustomLine(); try { saveCfg(); } catch {}
+        try { shadowLedger.reloadFromCfg(); } catch {}
         if (!PASSIVE) backupConfigToDb().catch(() => {}); // 清理后的配置写回 Prisma（第二线不写）
         console.log('已从 Prisma 恢复机器人配置');
       }
@@ -4653,4 +4692,4 @@ if (require.main === module) {
       if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
     });
 }
-module.exports = { app, normalizeDatabaseUrl, DB_POOL_LIMIT, mergeSavedConfigForBackup, webhookTargetHost, webhookHostAllowed, maybeHealWebhooks, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
+module.exports = { app, normalizeDatabaseUrl, DB_POOL_LIMIT, mergeSavedConfigForBackup, mergeCustomLines, webhookTargetHost, webhookHostAllowed, maybeHealWebhooks, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };

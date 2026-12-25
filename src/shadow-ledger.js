@@ -220,7 +220,7 @@ async function fetchAivenUri({ project, service, token }, fetchImpl = fetch) {
 }
 
 function createShadowLedger(deps) {
-  const { getProductionPrisma, getProductionUrl, getAdminKeyMaterial, cfg, saveCfg, backupDir, passive, getTrafficSnapshot } = deps;
+  const { getProductionPrisma, getProductionUrl, getAdminKeyMaterial, cfg, saveCfg, backupDir, passive, getTrafficSnapshot, onPersist } = deps;
   // cfg.shadowSlots: [{id,label,accountHint,enc,lastSyncAt,counts,verifyOk,source,lastError,trafficAt}]
   // 旧 cfg.shadowDatabaseUrlEnc 自动迁为 slot1；连接串只加密存，不回显。
   if (!Array.isArray(cfg.shadowSlots)) cfg.shadowSlots = [];
@@ -253,6 +253,8 @@ function createShadowLedger(deps) {
     cfg.shadowLastSyncAt = s1.lastSyncAt; cfg.shadowCounts = s1.counts; cfg.shadowSource = s1.source;
     cfg.shadowLastError = s1.lastError; cfg.shadowTrafficAt = s1.trafficAt;
     try { saveCfg(); } catch {}
+    // 影子配置实时同步账本 app_config：无卷实例重启丢 cfg 时靠账本恢复（2026-12-25）
+    try { onPersist && onPersist(); } catch {}
   }
   async function connect(slot, raw) {
     const checked = assertShadowUrl(raw, getProductionUrl());
@@ -431,6 +433,25 @@ function createShadowLedger(deps) {
       setTimeout(() => rotateOnce().catch(() => {}), 10 * 60 * 1000).unref?.();
     return health();
   }
+  // cfg 在模块创建后才从账本恢复影子槽时，把 cfg.shadowSlots 灌回内存槽位
+  function reloadFromCfg() {
+    let changed = false;
+    for (const slot of slots) {
+      const saved = (Array.isArray(cfg.shadowSlots) ? cfg.shadowSlots : []).find(x => x.id === slot.id);
+      if (!saved || !saved.enc || slot.enc) continue;
+      Object.assign(slot, { label: saved.label || slot.label, accountHint: saved.accountHint || '',
+        enc: saved.enc, configured: true, state: 'configured',
+        lastSyncAt: saved.lastSyncAt || null, counts: saved.counts || null,
+        verify: saved.verifyOk == null ? null : { ok: !!saved.verifyOk },
+        source: saved.source || null, lastError: saved.lastError || '', trafficAt: saved.trafficAt || null,
+        trafficInShadow: !!saved.trafficAt });
+      changed = true;
+    }
+    if (cfg.shadowRotateLast) rotation.lastSlotId = cfg.shadowRotateLast;
+    if (cfg.shadowRotateAt) rotation.lastRotateAt = cfg.shadowRotateAt;
+    if (changed) startTimers();
+    return health();
+  }
   function promotionUrl(slotId) {
     const slot = byId(slotId);
     if (slot.url) return slot.url;
@@ -462,7 +483,7 @@ function createShadowLedger(deps) {
     importSnapshot(slot.id).catch(() => {});
     return health();
   }
-  return { init, save, saveFromAiven, clear, importSnapshot, startImport, replayCheck, rotateOnce, health, promotionUrl };
+  return { init, save, saveFromAiven, clear, importSnapshot, startImport, replayCheck, rotateOnce, health, promotionUrl, reloadFromCfg };
 }
 
 module.exports = { POOL_LIMIT, normalizeUrl, assertShadowUrl, sameDatabaseUrl, countsDiff, withPoolLimit, encryptUrl, decryptUrl,
