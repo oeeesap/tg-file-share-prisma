@@ -25,3 +25,20 @@ assert.ok(!tvPage.includes('relaySrc') && !tvPage.includes('/api/tv/relay'), '�
 assert.ok(tvPage.includes('无外部线绝不落回主机代理'), '影视电视无外部线不落回主机');
 assert.ok(tv.includes('无外部线绝不落回主机 /tv/proxy'), '主控电视无外部线不落回主机');
 console.log('TV_HOST_BAN_TEST_PASS');
+// 主影视站线路合并（2026-12-25）：cfg 旧 8 条不能盖住 shared 新增 2 条
+process.env.SOURCE_BASE = process.env.SOURCE_BASE || 'https://source.example.com';
+const { mergePlayLines, normalizeLines } = require('../movie-site/src/server.js');
+const mk = (n, i) => ({ name: n, base: 'https://line' + i + '.example.com' });
+const cfg8 = Array.from({ length: 8 }, (_, i) => mk('旧线' + (i + 1), i + 1));
+const shared10 = [...cfg8.map((l, i) => mk('主控名' + (i + 1), i + 1)), mk('Abasthan线', 9), mk('nexaclouds线', 10)];
+const merged = mergePlayLines(normalizeLines(shared10), normalizeLines(cfg8));
+assert.strictEqual(merged.length, 10, 'cfg8+shared10 合并出 10 条');
+assert.strictEqual(merged[0].name, '主控名1', 'shared 名字优先');
+assert.ok(merged.some(l => l.name === 'Abasthan线') && merged.some(l => l.name === 'nexaclouds线'), '新增两条出现');
+// shared 改名后名字更新（同 base 新名）
+const renamed = mergePlayLines(normalizeLines([mk('nexaclouds线', 10)]), normalizeLines([mk('Abasthan线2', 10)]));
+assert.strictEqual(renamed.length, 1); assert.strictEqual(renamed[0].name, 'nexaclouds线', '改名跟上');
+// cfg 独有保留在后面
+const extra = mergePlayLines(normalizeLines([mk('A线', 1)]), normalizeLines([mk('B线', 2)]));
+assert.deepStrictEqual(extra.map(l => l.name), ['A线', 'B线'], 'cfg 独有保留');
+console.log('PLAY_LINES_MERGE_TEST_PASS');

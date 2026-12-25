@@ -113,17 +113,25 @@ function normalizeLines(arr) {
 // 只接外部线路。本机/源站线路直接剔除，手动/自动都选不到，没外部线就空着不回退。
 const isLocalPlayLine = x => /本机|华盛顿源站/.test(String(x?.name || ''))
   || (!!SOURCE_BASE && String(x?.base || '').replace(/\/+$/, '') === String(SOURCE_BASE).replace(/\/+$/, ''));
+// 主站合并 shared（主控最新线路）与 cfg PLAY_LINES（旧配置）：按 base 去重，
+// shared 优先（名字以主控为准，改名自动跟上），cfg 独有的保留在后面。
+// 旧逻辑 cfg 非空就只返回 cfg，主控新增的线路（如 Abasthan/nexaclouds）被盖住不显示。
+function mergePlayLines(shared, cfgLines) {
+  const seen = new Set(), out = [];
+  for (const l of [...shared, ...cfgLines]) {
+    const key = String(l.base || '').replace(/\/+$/, '');
+    if (!key || seen.has(key)) continue;
+    seen.add(key); out.push(l);
+  }
+  return out;
+}
 function playLines() {
   refreshSharedLines().catch(() => {});
-  if (!STANDBY_FILM) {
-    try {
-      const ok = normalizeLines(JSON.parse(cfg('PLAY_LINES') || '[]')).filter(x => !isLocalPlayLine(x));
-      if (ok.length) return ok;
-    } catch {}
-  }
   const shared = normalizeLines(sharedLines).filter(x => !isLocalPlayLine(x));
-  if (shared.length) return shared;
-  return []; // 没拉到外部线路就空着，绝不回退本机/SOURCE_BASE 播放
+  if (STANDBY_FILM) return shared; // 备用站只认 shared
+  let cfgLines = [];
+  try { cfgLines = normalizeLines(JSON.parse(cfg('PLAY_LINES') || '[]')).filter(x => !isLocalPlayLine(x)); } catch {}
+  return mergePlayLines(shared, cfgLines); // 都没有就空着，绝不回退本机/SOURCE_BASE 播放
 }
 // 线路 IP/地理实测（移植源站）：域名→IP→国家/城市，缓存 6 小时，失败 10 分钟重试
 const dnsPromises = require('dns').promises;
@@ -1943,4 +1951,4 @@ if (require.main === module) {
     }, SCAN_INTERVAL_MS).unref();
   });
 }
-module.exports = { server, playLines, mediaKind, fmtSize, runScan, watchPage, tvData, getAutoState: () => autoState };
+module.exports = { server, playLines, mergePlayLines, normalizeLines, mediaKind, fmtSize, runScan, watchPage, tvData, getAutoState: () => autoState };
