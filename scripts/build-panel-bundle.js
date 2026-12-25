@@ -239,15 +239,24 @@ export PORT="\${PORT:-3000}" RESTART_ON_SETUP=1 ALLOW_AIVEN_PRODUCTION=1 STANDBY
 # 无卷实例（DATA_DIR 在临时盘）重启丢配置：启动前从旧主控拉 cfg。
 # 已有 cfg 不覆盖；拉取失败不阻塞启动（/setup 仍可手动填）。
 CFG_FILE="$DATA_DIR/tg-file-share-config.json"
-if [ -n "\${BOOTSTRAP_URL:-}" ] && [ -n "\${BOOTSTRAP_TOKEN:-}" ] && [ ! -s "$CFG_FILE" ]; then
+if [ -n "\${BOOTSTRAP_TOKEN:-}" ] && [ ! -s "$CFG_FILE" ]; then
+  # 主地址可能指向自己（生产重启时域名后端就是本机，拉不到），
+  # 每轮依次试 BOOTSTRAP_URL 与 BOOTSTRAP_FALLBACK_URL（备用主控直连）。
+  # POST 必须带请求体：部分网关对无体 POST 回 411。
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -fsS -m 20 -X POST -H "x-bootstrap-token: $BOOTSTRAP_TOKEN" "$BOOTSTRAP_URL" -o "$CFG_FILE.tmp" \
-      && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "$CFG_FILE.tmp" 2>/dev/null; then
-      chmod 600 "$CFG_FILE.tmp" && mv "$CFG_FILE.tmp" "$CFG_FILE"
-      echo "bootstrap cfg pulled"
-      break
-    fi
-    rm -f "$CFG_FILE.tmp"
+    pulled=""
+    for BURL in "\${BOOTSTRAP_URL:-}" "\${BOOTSTRAP_FALLBACK_URL:-}"; do
+      [ -n "$BURL" ] || continue
+      if curl -fsS -m 20 -X POST -H "x-bootstrap-token: $BOOTSTRAP_TOKEN" -H 'Content-Type: application/json' -d '{}' "$BURL" -o "$CFG_FILE.tmp" \
+        && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "$CFG_FILE.tmp" 2>/dev/null; then
+        chmod 600 "$CFG_FILE.tmp" && mv "$CFG_FILE.tmp" "$CFG_FILE"
+        echo "bootstrap cfg pulled"
+        pulled=1
+        break
+      fi
+      rm -f "$CFG_FILE.tmp"
+    done
+    [ -n "$pulled" ] && break
     echo "bootstrap cfg pull failed ($i/10), retry in 15s" >&2
     sleep 15
   done
