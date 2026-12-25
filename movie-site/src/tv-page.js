@@ -112,6 +112,9 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .empty{padding:28px;text-align:center;color:#9db8d6}
 .favbtn{flex:0 0 auto;margin-left:auto;font-size:15px;line-height:1;padding:6px 4px;color:#64748b;cursor:pointer}
 .favbtn.on{color:#fbbf24;text-shadow:0 0 10px rgba(251,191,36,.7)}
+.extbtn{flex:0 0 auto;font-size:12px;font-weight:700;line-height:1;padding:7px 9px;border-radius:999px;border:1px solid rgba(125,211,252,.55);background:rgba(2,64,120,.55);color:#bae6fd;cursor:pointer;white-space:nowrap}
+.extbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 2px 0}
+.extbar .chip:disabled{opacity:.45;cursor:not-allowed}
 #syncState{color:#7dd3fc;font-size:12.5px;white-space:nowrap}
 @media(orientation:landscape) and (max-height:620px){
 body{overflow-x:hidden}.topbar{display:none}
@@ -138,6 +141,7 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <h1 id="nowTitle">选一个频道</h1>
 <p class="meta" id="nowMeta">选一个频道开始播放 · 直播源官方/授权频道，画质优选高清</p>
 <p id="perr">${esc(error)}</p>
+<div class="extbar"><button type="button" class="chip" id="extPlay" disabled>▶ 第三方播放器</button><button type="button" class="chip" id="extCopy" disabled>复制源地址</button><span class="lab" style="color:#9db8d6;font-size:13px">选台后可用外部播放器直连官方源播放，不经本站中转</span></div>
 <div class="func-head">
 <button type="button" class="func-toggle" id="funcToggle" aria-expanded="false" aria-controls="funcPanel" title="展开/折叠播放功能：线路、画面、音画">⚙️ 播放功能<span id="funcState">已折叠 · 线路/画面/音画</span><span id="funcChevron">▾</span></button>
 <span id="latbadge"><span class="latdot"></span><span id="latbadgeTxt">延迟测速中…</span><small>自动监测</small></span>
@@ -538,6 +542,7 @@ function renderChannels(){
         return '<button type="button" class="chcard'+(current&&current.id===c.id?' on':'')+'" data-id="'+escH(c.id)+'">'
           +logoHtml(c)
           +'<span class="chtext"><span>'+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span>'
+          +'<span class="extbtn" data-ext="'+escH(c.id)+'" title="用第三方播放器播放这个台">第三方▶</span>'
           +'<span class="favbtn'+(c.favorite?' on':'')+'" data-fav="'+escH(c.id)+'" title="收藏（与旧版电视台同步）">'+(c.favorite?'★':'☆')+'</span></button>';
       }).join(''):'')
       +'</div></div></section>';
@@ -557,6 +562,7 @@ function renderChannels(){
       var c=CHANNELS.find(function(x){return x.id===el.dataset.id;});
       if(!c)return;
       if(favEl){ev.stopPropagation();toggleFav(c);return;}
+      if(ev.target.closest('[data-ext]')){ev.stopPropagation();openExternal(c);return;}
       play(c);
     };
   });
@@ -564,6 +570,43 @@ function renderChannels(){
 $('q').addEventListener('input',renderChannels);
 $('favOnly').addEventListener('change',renderChannels);
 renderChannels();
+// ---- 第三方播放器（用户 2026-12-25）：每台按钮，Android 通用 intent 选择器
+// 直连官方 m3u8 源（签名源用同步到的当前有效地址），不经影视站主机中转；
+// 非安卓/无播放器时复制源地址兜底。
+function extIntentUrl(c){
+  var u=String(c.url||'');
+  var m=u.match(/^(https?):\/\/(.+)$/i);
+  if(!m)return u;
+  return 'intent://'+m[2]+'#Intent;scheme='+m[1].toLowerCase()
+    +';action=android.intent.action.VIEW;type=application/x-mpegURL'
+    +';S.title='+encodeURIComponent(c.name||'电视直播')+';end';
+}
+function copySource(c){
+  var u=String(c.url||'');
+  function done(){showLineToast('已复制「'+c.name+'」源地址，粘贴到播放器即可');}
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(u).then(done).catch(function(){copyFallback(u);done();});
+  }else{copyFallback(u);done();}
+}
+function copyFallback(text){
+  var ta=document.createElement('textarea');ta.value=text;
+  ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);
+  ta.select();try{document.execCommand('copy');}catch(e){}ta.remove();
+}
+function openExternal(c){
+  if(!c||!c.url)return;
+  current=c;
+  var eb=$('extPlay'),cb=$('extCopy');
+  if(eb)eb.disabled=false; if(cb)cb.disabled=false;
+  if(/android/i.test(navigator.userAgent)){
+    showLineToast('正在打开第三方播放器：'+c.name);
+    window.location.href=extIntentUrl(c);
+  }else{
+    copySource(c);
+  }
+}
+$('extPlay').onclick=function(){if(current)openExternal(current);};
+$('extCopy').onclick=function(){if(current)copySource(current);};
 // ---- 实时同步（用户 2026-12-19：电视台必须实时同步）----
 // 打开页面服务端已实时拉最新；开着时每 60 秒后台对一次，有变化才更新列表，
 // 不打断播放、不动搜索词/折叠状态/滚动位置；收藏写回源站与旧版一致。
@@ -654,6 +697,7 @@ function play(c,mode,tried,useRelay){
   $('nowTitle').textContent='📡 '+c.name;
   $('nowMeta').textContent=c.group+' · 电视直播 · '+(mode==='direct'?'手机直连':((LINES[lineIdx]?LINES[lineIdx].name:'')+'线路代理'))+' · 加载中…';
   $('nowplaytxt').textContent='正在播放 · '+c.name;
+  var _eb=$('extPlay'),_cb=$('extCopy');if(_eb)_eb.disabled=false;if(_cb)_cb.disabled=false;
   if(openGroups.indexOf(catOf(c))<0){openGroups.push(catOf(c));saveOpen();}
   renderChannels();
   var src=mode==='proxy'?proxySrc(c.url):c.url; // 主站/备用站都不中继，直播直走外部线路
