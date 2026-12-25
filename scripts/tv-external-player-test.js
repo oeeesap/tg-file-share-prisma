@@ -53,4 +53,5 @@ assert.ok(src.includes('!PROXY_TOK||!CHANNELS.length'), '令牌/频道空窗立�
 const _inline=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]);
 assert.ok(_inline.length>=1,'有内联脚本');
 _inline.forEach(code=>new Function(code));
+assert.ok(src.includes("typeof EXT_PLAYERS==='undefined'"),'refreshExtButtons 首跑守卫防脚本中断点台无反应');
 console.log('TV_EXTERNAL_PLAYER PASS');

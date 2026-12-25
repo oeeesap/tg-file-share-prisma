@@ -619,6 +619,7 @@ var EXT_PLAYERS={kmp:{label:'KMP',name:'KMPlayer',pkg:'com.kmplayer'},vlc:{label
 function extChoice(){try{var v=localStorage.getItem('tvExtPlayer');return EXT_PLAYERS[v]?v:'kmp';}catch(e){return 'kmp';}}
 function extPlayer(){return EXT_PLAYERS[extChoice()];}
 function refreshExtButtons(){
+  if(typeof EXT_PLAYERS==='undefined'||!EXT_PLAYERS)return; // renderChannels 首跑在 EXT_PLAYERS 赋值前，函数声明提升会先被调用，抛错会中断整段脚本致点台无反应（2026-12-25）
   var pl=extPlayer();
   document.querySelectorAll('[data-extplayer]').forEach(function(b){var on=b.dataset.extplayer===extChoice();b.classList.toggle('on',on);b.setAttribute('aria-pressed',on?'true':'false');});
 }
