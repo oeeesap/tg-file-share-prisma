@@ -415,7 +415,7 @@ const CHUNK_BYTES = CHUNK_MB * 1024 * 1024;
 // （2026-12-22 华盛顿测试线保存时实测 Too many database connections）。
 // 主控保留 2，下载/测试线默认只占 1（查询都是短查询，排队等 pool_timeout 即可）；
 // DB_POOL_LIMIT 环境变量可覆盖，硬上限仍 2。直连 Aiven 也必须限，Prisma 默认池会把槽吃满。
-const DB_POOL_LIMIT = Math.max(1, Math.min(2, Number(process.env.DB_POOL_LIMIT) || (WORKER_MODE ? 1 : 2)));
+const DB_POOL_LIMIT = Math.max(1, Math.min(3, Number(process.env.DB_POOL_LIMIT) || (WORKER_MODE ? 1 : 3))); // 2026-12-26 面板慢:主控2连接被后台定时查询+面板三查挤满,提3(Aiven上限20,各线1/影视1/备用2合计约12)
 function normalizeDatabaseUrl(raw, limitOverride) {
   const limit = Math.max(1, Math.min(DB_POOL_LIMIT, Number(limitOverride) || DB_POOL_LIMIT));
   let u = String(raw || '').trim();
@@ -1408,7 +1408,7 @@ app.use((req, res, next) => {
 // 只压 HTML 页面（/s/ /tv 首页等），视频 /p/ /d/ 绝不碰。
 const zlib = require('zlib');
 app.use((req, res, next) => {
-  const isPage = req.method === 'GET' && /^(\/s\/|\/tv$|\/cinema$|\/$|\/login|\/setup|\/unlock)/.test(req.path);
+  const isPage = req.method === 'GET' && /^(\/s\/|\/tv$|\/cinema$|\/$|\/login|\/setup|\/unlock|\/panel$|\/api\/offline$|\/api\/files$|\/health$)/.test(req.path);
   if (!isPage || !/gzip/.test(String(req.headers['accept-encoding'] || ''))) return next();
   const chunks = [];
   const write = res.write.bind(res), end = res.end.bind(res);
@@ -1417,7 +1417,7 @@ app.use((req, res, next) => {
     if (chunk && typeof chunk !== 'function') chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'));
     const body = Buffer.concat(chunks);
     const ct = String(res.getHeader('Content-Type') || '');
-    if (body.length > 1024 && /text\/html/.test(ct) && !res.getHeader('Content-Encoding')) {
+    if (body.length > 1024 && /(text\/html|application\/json)/.test(ct) && !res.getHeader('Content-Encoding')) {
       const gz = zlib.gzipSync(body, { level: 6 });
       res.removeHeader('Content-Length');
       res.setHeader('Content-Encoding', 'gzip');
@@ -2422,9 +2422,19 @@ async function trafficAll() {
     return trafficAllCache.body;
   if (trafficAllInFlight) return trafficAllCache.body || trafficAllInFlight;
   trafficAllInFlight = (async () => {
-    const rows = await Promise.race([offline.workerTrafficRows().catch(() => []),
-      new Promise(rs => setTimeout(() => rs([]), 4000))]);
+    const rows = await Promise.race([offline.workerTrafficRows().catch(() => null),
+      new Promise(rs => setTimeout(() => rs(null), 6000))]);
+    // 2026-12-26 流量清零根因:查询超时回[]还缓存20秒,面板只剩主控本机。
+    // 超时/查空绝不覆盖上一份好汇总;没好缓存才用本机数兜底且不缓存降级版。
+    if (!rows || !rows.length) {
+      if (trafficAllCache.body) return trafficAllCache.body;
+      return aggregateTraffic(traffic.sample(), [], { localId: WORKER_ID });
+    }
     const body = aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID });
+    // 好汇总只进不退:新汇总今日总量明显小于缓存(某线心跳暂时读不到)时保留旧的
+    if (trafficAllCache.body && body.today.total < trafficAllCache.body.today.total * 0.5
+        && body.lines.length < trafficAllCache.body.lines.length)
+      return trafficAllCache.body;
     trafficAllCache = { at: Date.now(), body };
     return body;
   })().finally(() => { trafficAllInFlight = null; });
@@ -2467,17 +2477,18 @@ async function refreshOfflinePanel() {
   ]);
   // 串行+任务优先(2026-12-25救账本堵):池只有2连接,三查并行+health/totalSpeed
   // 一起抢,超时查询不取消仍占池越堵越死。先任务,成功后再依次查剔除(60秒缓存)/流量(20秒缓存)。
-  const __tasksRaw0 = await withTimeout(offline.listTasks(), 25000, null); // 25秒不放弃：10秒放弃后重试又堆一条同查占池越堵越死，前端12秒先断、后台单飞跑完填缓存
+  // 2026-12-26 提速:任务/流量/剔除三查并行(池已提3),不再串行等账本往返
+  const __dedupeP = (Date.now() - dedupeCountCache.at >= 60000)
+    ? withTimeout(offline.dedupeCount(), 4000, null) : Promise.resolve(null);
+  const [__tasksRaw0, trafficBody0, __dedupeV] = await Promise.all([
+    withTimeout(offline.listTasks(), 25000, null),
+    withTimeout(trafficAll(), 7000, trafficAllCache.body),
+    __dedupeP]);
   const tasksStale = !Array.isArray(__tasksRaw0);
   const tasks = tasksStale ? [] : __tasksRaw0;
   let dedupeCount = dedupeCountCache.body || 0;
-  // 剔除数/流量是轻查询，任务查空时也照查（2026-12-25：任务超时连带
-  // 剔除显示0、流量只剩缓存，用户看着像数据全丢；轻查询各自3秒兜底）
-  if (Date.now() - dedupeCountCache.at >= 60000) {
-    const d = await withTimeout(offline.dedupeCount(), 3000, null);
-    if (d != null) { dedupeCount = d; dedupeCountCache = { at: Date.now(), body: d }; }
-  }
-  const trafficBody = await withTimeout(trafficAll(), 3000, trafficAllCache.body);
+  if (__dedupeV != null) { dedupeCount = __dedupeV; dedupeCountCache = { at: Date.now(), body: __dedupeV }; }
+  const trafficBody = trafficBody0 || trafficAllCache.body;
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
   const KIND_SOURCE = { 'magnet-bt': '🧲 磁力', torrent: '🧲 种子', ed2k: '🐴 电驴', http: '🔗 直链' };
   const autoRetryOf = t => { try { return JSON.parse(t.streamState || '{}').autoRetry || null; } catch { return null; } };
@@ -2531,6 +2542,35 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   }
   res.json(await refreshOfflinePanel());
 });
+// 2026-12-26 提速+流量不清零:主控开机预热面板缓存(首次打开不用等账本),
+// 之后5分钟保温一次;本机流量快照进账本 app_config,无卷重启后按日取大恢复,
+// 绝不清零(用户铁律:所有数据不能随便清除,哪怕流量)。
+let trafficLedgerRestored = false;
+async function trafficLedgerSync() {
+  if (WORKER_MODE || STANDBY || PASSIVE || !prisma || WORKER_ID !== 'panel') return;
+  try {
+    await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
+    if (!trafficLedgerRestored) {
+      const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='traffic-panel'");
+      const snap = rows?.[0]?.value ? JSON.parse(rows[0].value) : null;
+      if (snap && snap.days) {
+        const local = traffic.snapshot();
+        // 强制同源按日取大:本地文件还在(IDX卷)不双计,无卷丢失则补回旧值
+        traffic.mergeSnapshot({ since: local.since || snap.since, days: snap.days }, 'panel-main');
+      }
+      trafficLedgerRestored = true;
+    }
+    const snap = traffic.snapshot();
+    await prisma.$executeRawUnsafe(
+      'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2',
+      'traffic-panel', JSON.stringify(snap));
+  } catch (e) { console.error('流量账本同步失败', String(e.message || e).slice(0, 160)); }
+}
+if (!WORKER_MODE && !STANDBY) {
+  setTimeout(() => { refreshOfflinePanel().catch(() => {}); trafficAll().catch(() => {}); trafficLedgerSync().catch(() => {}); }, 12000).unref?.();
+  setInterval(() => { refreshOfflinePanel().catch(() => {}); }, 5 * 60000).unref?.();
+  setInterval(() => { trafficLedgerSync().catch(() => {}); }, 5 * 60000).unref?.();
+}
 // tracker 碎片清理维护口（2026-12-20 用户批准清理 announce 碎片）：
 // 一次性令牌（只存哈希，1 小时过期），dryRun 默认只列不删；只删严格匹配的碎片。
 app.post('/api/maintenance/tracker-fragments', async (req, res) => {
@@ -3480,7 +3520,7 @@ app.get('/health', async (req, res) => {
       lastError: mirrorState.lastError || null, errors: mirrorState.errors },
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
-    offline: { ...offline.health(), tasks: byStatus, lastTask: last },
+    offline: (() => { const h = offline.health(); delete h.streamTasks; return { ...h, tasks: byStatus, lastTask: last }; })(), // 2026-12-26 health瘦身:streamTasks占56KB里50KB,监控/面板都不需要
     testLine: healthDbCache.body?.testLine || testLine.health(),
     mem: memGuardState,
     traffic: traffic.sample(),
@@ -4558,6 +4598,9 @@ async function ensureTables() {
     await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS app_workers (
       worker_id TEXT PRIMARY KEY, mode TEXT DEFAULT '', active INTEGER DEFAULT 0,
       heartbeat_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
+    // 2026-12-26 面板任务读取慢:状态+时间索引,列表/计数/总速度不再全表扫排序
+    await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS offline_tasks_status_created_idx ON offline_tasks(status, created_at)').catch(() => {});
+    await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS offline_tasks_status_updated_idx ON offline_tasks(status, updated_at)').catch(() => {});
     // 分辨率档位（720/480 转码结果分片记录），重启不丢、生成中状态可恢复排队
     await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS file_variants (
       id TEXT PRIMARY KEY, share_code TEXT NOT NULL, quality INTEGER NOT NULL,

@@ -1235,7 +1235,9 @@ module.exports = function createOffline(deps) {
     }
     if (bytes > sm.lastBytes) {
       const delta = bytes - sm.lastBytes;
-      if (sm.prevAdvanceAt && sm.lastAdvanceAt > sm.prevAdvanceAt)
+      // 2026-12-26 总速度虚高:分片跳变间隔太短(<20秒)算出的瞬时速率不采信,
+      // 否则总速度冲到几十MB/s与任务行对不上;以180秒窗口均速为准
+      if (sm.prevAdvanceAt && sm.lastAdvanceAt - sm.prevAdvanceAt >= 20000)
         sm.lastRate = delta / (sm.lastAdvanceAt - sm.prevAdvanceAt) * 1000 / 1024;
       sm.prevAdvanceAt = sm.lastAdvanceAt;
       sm.lastBytes = bytes; sm.lastAdvanceAt = now;
@@ -1255,8 +1257,10 @@ module.exports = function createOffline(deps) {
     if (spanMs < 8000) return Math.round(Math.min(Math.max(reported, sm.lastRate || 0), 102400));
     const windowRate = Math.max(0, (bytes - base.bytes) / spanMs * 1000 / 1024);
     if (windowRate > 0 && !sm.lastRate) sm.lastRate = windowRate;
-    const rate = Math.max(windowRate, noAdvanceMs <= 240000 ? (sm.lastRate || 0) : 0);
-    if (rate > 0) return Math.round(Math.max(rate, Math.min(reported, rate * 3 + 256)));
+    // 窗口均速封顶间隔速率:间隔速率最多窗口2倍,防跳变尖峰冒充真实速度
+    const cappedLast = windowRate > 0 ? Math.min(sm.lastRate || 0, windowRate * 2 + 256) : (sm.lastRate || 0);
+    const rate = Math.max(windowRate, noAdvanceMs <= 240000 ? cappedLast : 0);
+    if (rate > 0) return Math.round(Math.max(rate, Math.min(reported, rate * 2 + 256)));
     return reported > 4096 ? 0 : reported; // 窗口内没推进：只信低速报速
   }
   const taskStore = {
