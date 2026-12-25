@@ -6,31 +6,14 @@ const src = fs.readFileSync('movie-site/src/tv-page.js', 'utf8');
 assert.ok(!src.includes('data-ext="'), '频道卡不加每台小按钮（回滚原版式）');
 assert.ok(!src.includes('KMP▶'), '无每台 KMP 小按钮挤版式');
 assert.ok(src.includes('KMPlayer 打开')&&src.includes('VLC 打开')&&src.includes('复制播放地址'), '影视页式一排按钮');
-assert.ok(src.includes('data-extplayer="kmp"')&&src.includes('data-extplayer="vlc"'), '一排按钮自选');
-assert.ok(src.includes('复制源地址'), '复制兜底');
-// Android 通用 intent 选择器，不绑死单一 App
-assert.ok(src.includes("'intent://'"), 'intent 协议');
-assert.ok(src.includes('action=android.intent.action.VIEW'), 'VIEW action');
-assert.ok(src.includes('application/x-mpegURL'), '通用选择器 m3u8 MIME');
-assert.ok(!src.includes("type='+(pkg?'video/*'"), 'm3u8统一mpegURL类型');
-assert.ok(src.includes("pkg:'com.kmplayer'"), 'KMP 包名');
-assert.ok(src.includes("pkg:'org.videolan.vlc'"), 'VLC 包名');
-assert.ok(src.includes("pkg:'com.mxtech.videoplayer.ad'"), 'MX 包名');
-assert.ok(src.includes("pkg2:'com.mxtech.videoplayer.pro'"), 'MX pro 兜底');
-assert.ok(src.includes('第三方播放器')&&src.includes('data-extplayer'), '第三方播放器一排按钮');
-assert.ok(src.includes("localStorage.getItem('tvExtPlayer')"), '选择存 localStorage 默认 KMP');
-assert.ok(!src.includes("extChoice()!=='web'"), '点频道不跳外部（平台播放不变，用户2026-12-25纠正）');
+assert.ok(src.includes('id="kmBtn"')&&src.includes('id="vlcBtn"'), '与影视页同 id 普通链接');
+assert.ok(src.includes("document.getElementById('kmBtn').href='intent://'"), '照搬影视页 kmBtn intent 写法');
+assert.ok(src.includes("package=com.kmplayer;type=video/*;end"), 'KMP intent 与影视页一致');
+assert.ok(src.includes("document.getElementById('vlcBtn').href='vlc://'+url"), '照搬影视页 vlc:// 写法');
+assert.ok(!src.includes('extBrowser')&&!src.includes('armExtFallback')&&!src.includes('系统浏览器打开'), '无系统浏览器/兜底绕路（用户2026-12-25）');
+assert.ok(!src.includes('data-extplayer'), '按钮不挂 onclick 拦截');
 assert.ok(src.includes('play(c);'), '点频道恢复网页播放');
-assert.ok(!src.includes('value="web"'), '自选只有KMP/VLC/MX/系统');
 assert.ok(src.includes('点频道仍在网页里播'), '文案说明平台播放不变');
-assert.ok(src.includes('系统浏览器打开'), '内置浏览器拦intent引导系统浏览器');
-assert.ok(!src.includes('stage===1'), '不再自动复制兜底');
-assert.ok(src.includes('内置浏览器拦了唤醒'), '没跳走提示系统浏览器');
-assert.ok(!src.includes('S.browser_fallback_url='), '不带fallback_url防内置浏览器吞唤醒');
-assert.ok(src.includes('armExtFallback'), '兜底计时 pagehide/visibility 取消');
-// 直连官方源不经主机中转，签名源用当前 c.url
-assert.ok(src.includes('extlink')&&src.includes('b.href=extIntentUrl(current'), '真链接intent直接唤醒不走JS跳转');
-assert.ok(!src.includes('openExternal(current)'), '不再JS location跳intent被内置浏览器拦');
 assert.ok(!src.includes('/api/tv/relay'), '不走本站中继');
 // 渲染冒烟：tvPage 能生成含按钮的页面
 const { tvPage } = require('../movie-site/src/tv-page.js');
@@ -55,5 +38,5 @@ assert.ok(src.includes('!PROXY_TOK||!CHANNELS.length'), '令牌/频道空窗立�
 const _inline=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]);
 assert.ok(_inline.length>=1,'有内联脚本');
 _inline.forEach(code=>new Function(code));
-assert.ok(src.includes("typeof EXT_PLAYERS==='undefined'"),'refreshExtButtons 首跑守卫防脚本中断点台无反应');
+assert.ok(src.includes('if(!current||!current.url)return;'),'refreshExtButtons 无当前台直接返回防脚本中断');
 console.log('TV_EXTERNAL_PLAYER PASS');
