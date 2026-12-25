@@ -1130,6 +1130,11 @@ const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
   getAdminKeyMaterial: () => ADMIN_KEY(), cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
   getTrafficSnapshot: () => traffic.snapshot() });
+// 一键整合（2026-12-25 用户定）：账本再多也只点一次——先整套备份，再逐个影子同步同一份
+// 完整快照并校验，最后报哪一槽是最新完整版。迁移时拿最新完整版整套切，不逐个账本凑。
+const integrateState = { running: false, stage: '', startedAt: null, finishedAt: null,
+  file: null, counts: null, results: [], newestComplete: null, lastError: '',
+  ...(cfg.ledgerIntegrateLast || {}) };
 async function sendBackupToChannel(buf, name, caption, onlyKeys) {
   // 主频道+备份频道各发一份，防任一频道被冻结。逐目标顺序错峰发送（间隔3秒，
   // 降低同时撞 Telegram 限流）；单目标遇 429 按 retry_after+1 秒重试、其他错误
@@ -1254,6 +1259,57 @@ function scheduleLedgerBackup() {
   };
   setTimeout(tick, 120000).unref?.(); // 开机 2 分钟后查：从没备份/超期就先备一份
   setInterval(tick, 3600000).unref?.(); // 主控低频：备份到期检查1小时（备份本身12小时不变）
+}
+async function consolidateLedgers() {
+  if (integrateState.running) return { ok: false, error: '一键整合正在跑，等它跑完' };
+  const slots = shadowLedger.health().slots.filter(x => x.configured && !x.sameAsProduction);
+  if (!slots.length) return { ok: false, error: '还没有已配置的影子槽，先填一个影子再整合' };
+  integrateState.running = true; integrateState.stage = 'backup';
+  integrateState.startedAt = new Date().toISOString(); integrateState.finishedAt = null;
+  integrateState.results = []; integrateState.newestComplete = null; integrateState.lastError = '';
+  try {
+    // 1) 先整套备份：全部表+配置+流量一份完整版，双频道都发
+    const bk = await runLedgerBackup('integrate');
+    if (!bk.ok) throw new Error('整套备份失败，已停下不往影子写：' + (bk.error || '未知错误'));
+    integrateState.file = bk.file; integrateState.counts = bk.counts;
+    // 2) 每个影子逐个同步同一份完整快照（本地最新备份），一个失败不拖垮其他
+    for (const s of slots) {
+      integrateState.stage = 'sync:' + s.id;
+      let lastErr = '';
+      for (let attempt = 0; attempt < 40; attempt++) {
+        try { await shadowLedger.importSnapshot(s.id); lastErr = ''; break; }
+        catch (e) {
+          lastErr = String(e.message || e);
+          if (!/正在跑/.test(lastErr)) break; // 轮换同步占用时等它结束再接
+          await new Promise(r => setTimeout(r, 15000));
+        }
+      }
+      const after = shadowLedger.health().slots.find(x => x.id === s.id) || {};
+      const complete = !lastErr && after.verifyOk
+        && JSON.stringify(after.counts) === JSON.stringify(bk.counts);
+      integrateState.results.push({ slot: s.id, label: s.label, accountHint: s.accountHint || '',
+        ok: !!complete, counts: after.counts || null, lastSyncAt: after.lastSyncAt || null,
+        error: complete ? '' : (lastErr || after.lastError || '校验计数与整套备份不一致') });
+    }
+    const done = integrateState.results.filter(x => x.ok)
+      .sort((a, b) => String(b.lastSyncAt).localeCompare(String(a.lastSyncAt)));
+    integrateState.newestComplete = done[0] || null;
+    integrateState.stage = 'done'; integrateState.finishedAt = new Date().toISOString();
+    cfg.ledgerIntegrateLast = { finishedAt: integrateState.finishedAt, file: integrateState.file,
+      counts: integrateState.counts, results: integrateState.results,
+      newestComplete: integrateState.newestComplete };
+    try { saveCfg(); } catch {}
+    const okN = done.length, failN = integrateState.results.length - okN;
+    return { ok: okN > 0, file: bk.file, counts: bk.counts, results: integrateState.results,
+      newestComplete: integrateState.newestComplete,
+      msg: `一键整合完成：整套备份 ${bk.file}（文件 ${bk.counts.FileShare} 条），${okN} 个影子同步校验通过`
+        + (failN ? `，${failN} 个失败看下面原因` : '')
+        + (done[0] ? `。最新完整版是${done[0].label}${done[0].accountHint ? '（' + done[0].accountHint + '）' : ''}，迁移就整套切它，不用逐个账本凑。` : '。没有一个影子校验通过，先看失败原因。') };
+  } catch (e) {
+    integrateState.stage = 'error'; integrateState.finishedAt = new Date().toISOString();
+    integrateState.lastError = String(e.message || e);
+    return { ok: false, error: integrateState.lastError, results: integrateState.results };
+  } finally { integrateState.running = false; }
 }
 
 // ---------- Web ----------
@@ -3251,6 +3307,10 @@ app.get('/health', async (req, res) => {
     dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''), dbPoolLimit: DB_POOL_LIMIT, configSync: configSyncState,
     ledgerPromote: { available: true, allowAivenProduction: aivenProductionAllowed(), hasRollback: !!cfg.prevDatabaseUrlEnc },
     shadowLedger: shadowLedger.health(),
+    ledgerIntegrate: { running: integrateState.running, stage: integrateState.stage,
+      startedAt: integrateState.startedAt, finishedAt: integrateState.finishedAt,
+      file: integrateState.file, counts: integrateState.counts, results: integrateState.results,
+      newestComplete: integrateState.newestComplete, lastError: integrateState.lastError || null },
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
       running: backupState.running, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
@@ -3458,8 +3518,10 @@ app.get('/setup', async (req, res) => {
       <button type="button" id="bkrestore">上传并恢复账本</button>
     </form><p id="bkout"></p></div>
     <div class="card"><div class="sec"><span class="chip">🪞</span>Aiven 多影子轮换（分摊各账号）</div>
-    <p><small>四个影子槽，主控每 ${shHealth.rotation.intervalHours} 小时轮换同步一个（只用本地账本备份，不拉生产），各 Aiven 账号分摊。槽1旧影子若就是生产库会自动跳过；新账号填空槽（槽1/槽4）。连接串加密存、不回显。填法二选一：①展开「自动填入」填项目名+服务名+Aiven API token，主控自己取连接串（token 不保存）；②浏览器接管时由助手从 Aiven 控制台复制 Service URI 粘进本槽，你不用手填长串。切生产：先同步校验本槽，计数与生产一致才准切，不一致拒绝；切后各下载线/影视站要逐个换同一串。</small></p>
-    <form id="shf"><label><small>管理密码（保存/同步已登录可留空；切生产必须填）</small></label><input type="password" name="shPassword" autocomplete="current-password">
+    <p><small>六个影子槽，主控每 ${shHealth.rotation.intervalHours} 小时轮换同步一个（只用本地账本备份，不拉生产），各 Aiven 账号分摊。每个影子都是整套完整副本，不是各存一点。槽1旧影子若就是生产库会自动跳过；新账号填空槽。连接串加密存、不回显。填法二选一：①展开「自动填入」填项目名+服务名+Aiven API token，主控自己取连接串（token 不保存）；②浏览器接管时由助手从 Aiven 控制台复制 Service URI 粘进本槽，你不用手填长串。切生产：先同步校验本槽，计数与生产一致才准切，不一致拒绝；切后各下载线/影视站要逐个换同一串。</small></p>
+    <p><small><b>🧩 一键整合全部账本</b>：点一次，先整套备份（全部表+配置+流量，双频道），再把同一份完整版逐个同步进每个影子并校验，最后告诉你哪一槽是最新完整版。账本建再多也不用逐个备份凑，迁移时整套切最新完整版就行。</small></p>
+    <form id="shf"><label><small>管理密码（保存/同步/整合已登录可留空；切生产必须填）</small></label><input type="password" name="shPassword" autocomplete="current-password">
+    <button type="button" data-shact="integrate">🧩 一键整合全部账本</button>
     ${shadowSlotsHtml}
     <button type="button" data-shact="rotate">立即轮换同步下一个</button>${cfg.prevDatabaseUrlEnc ? '<button type="button" id="shrollback">切回旧生产（回滚）</button>' : ''}</form><p id="shout"></p></div>
     <div class="card"><div class="sec"><span class="chip">🌐</span>自定义外部线路</div>
@@ -3486,10 +3548,14 @@ app.get('/setup', async (req, res) => {
         const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
         if(!j.ok){shout.textContent='❌ 影子账本失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因');return;}
         if(j.msg)shout.textContent='✅ '+j.msg; else shShow(j.shadow);
-        if(action==='import'||action==='rotate'){for(let i=0;i<200;i++){await new Promise(r2=>setTimeout(r2,3000));
+        if(action==='import'||action==='rotate'||action==='integrate'){for(let i=0;i<400;i++){await new Promise(r2=>setTimeout(r2,3000));
           const r3=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'status',adminPassword:shVal('shPassword')})});
           j=await r3.json().catch(()=>j);if(j.shadow)shShow(j.shadow);
-          if(!j.shadow||!j.shadow.rotation||!j.shadow.rotation.busySlotId)break;}}
+          if(action==='integrate'&&j.integrate){const ig=j.integrate;
+            if(ig.running){shout.textContent='🧩 一键整合进行中：'+ig.stage+'，已完成 '+(ig.results||[]).filter(x=>x.ok).length+' 个影子，别重复点';continue;}
+            if(ig.finishedAt){const ok=(ig.results||[]).filter(x=>x.ok),bad=(ig.results||[]).filter(x=>!x.ok);
+              shout.textContent='🧩 一键整合完成：整套备份 '+(ig.file||'')+'，'+ok.length+' 个影子校验通过'+(bad.length?'，失败：'+bad.map(x=>x.label+'（'+x.error+'）').join('；'):'')+(ig.newestComplete?'。最新完整版是'+ig.newestComplete.label+(ig.newestComplete.accountHint?'（'+ig.newestComplete.accountHint+'）':'')+'，迁移整套切它。':'。')+(ig.lastError?' ❌'+ig.lastError:'');break;}}
+          if(action!=='integrate'&&(!j.shadow||!j.shadow.rotation||!j.shadow.rotation.busySlotId))break;}}
       }catch(e){shout.textContent='❌ 影子账本请求中断：'+e.message+'。后台可能还在跑，刷新页面看影子状态，别重复点。';}};
     const shSwitch=async(action,slot,label)=>{
       const pw=shVal('shPassword')||prompt('输入管理密码（切换账本需要）')||'';
@@ -3845,10 +3911,15 @@ app.post('/api/shadow-ledger', async (req, res) => {
         project: req.body?.project, service: req.body?.service, token: req.body?.aivenToken, accountHint: req.body?.accountHint });
     else if (action === 'import') shadow = shadowLedger.startImport(slot);
     else if (action === 'rotate') { shadowLedger.rotateOnce().catch(() => {}); shadow = shadowLedger.health(); }
+    else if (action === 'integrate') {
+      if (integrateState.running) return res.json({ ok: true, msg: '一键整合正在跑，等它跑完', shadow: shadowLedger.health(), integrate: integrateState });
+      consolidateLedgers().catch(() => {});
+      return res.json({ ok: true, msg: '一键整合已启动：先整套备份，再逐个影子同步校验', shadow: shadowLedger.health(), integrate: integrateState });
+    }
     else if (action === 'status') shadow = shadowLedger.health();
     else if (action === 'check') shadow = await shadowLedger.replayCheck(slot);
     else return res.status(400).json({ error: '动作不对' });
-    res.json({ ok: true, shadow });
+    res.json({ ok: true, shadow, integrate: integrateState });
   } catch (e) { res.status(400).json({ error: sanitizeDbError(e.message, req.body?.shadowDatabaseUrl) }); }
 });
 app.post('/api/backup-now', async (req, res) => {

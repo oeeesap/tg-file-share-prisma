@@ -48,5 +48,9 @@ const sh = require('../src/shadow-ledger');
       return {ok:true,json:async()=>({service:{service_uri:'postgres://avnadmin:p@h.aivencloud.com:1/defaultdb?sslmode=require'}})};});
   assert(uri.includes('aivencloud'));
   for(const n of ['shadowSlotsHtml','aiven-fetch','rotateOnce','data-shact']) assert(server.includes(n),'缺 '+n);
+  // 一键整合：整套备份→逐槽同步同一份→报最新完整版；六槽齐
+  assert.deepStrictEqual(sh.SLOT_DEFS.map(x=>x.id),['slot1','slot2','slot3','slot4','slot5','slot6']);
+  for(const n of ['consolidateLedgers','一键整合全部账本',"action === 'integrate'",'newestComplete','ledgerIntegrate'])
+    assert(server.includes(n),'缺一键整合 '+n);
   console.log('SHADOW_LEDGER_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });
