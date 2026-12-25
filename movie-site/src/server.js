@@ -1936,6 +1936,8 @@ if (require.main === module) {
     console.log(`movie-site listening ${PORT} db=${!!DATABASE_URL} source=${!!SOURCE_BASE} demo=${DEMO_DATA} tmdb=${tmdb.enabled}`);
     refreshSharedLines().catch(() => {});
     setInterval(() => refreshSharedLines().catch(() => {}), 10 * 60000).unref();
+    tvData(true).catch(() => {}); // 启动预热电视台频道+代理令牌，用户打开即有令牌可播
+    setInterval(() => tvData(true).catch(() => {}), 10 * 60000).unref();
     ensurePosterShardTable().catch(() => {});
     const { rows } = await listRows();
     runScan(rows); // 启动先采集一轮（海报分片队列随扫描后异步转存）
