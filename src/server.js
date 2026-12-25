@@ -1983,8 +1983,18 @@ async function panelHome(req, res) {
     async function loadTotalSpeed(){if(document.hidden)return;
       try{const r=await fetch('/api/offline/total-speed?t='+Date.now(),{cache:'no-store'});const j=await r.json().catch(()=>null);
         if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);}catch{}}
-    async function loadTasks(){if(window.__touching||Date.now()-(window.__lastScroll||0)<1200){clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(loadTasks,1600);return;}
-      try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>null);
+    async function loadTasks(force){if(window.__ltBusy)return;
+      // 首载/强制刷新绝不因滚动手势被无限推迟（2026-12-25 卡「任务加载中」：
+      // touchcancel 没复位 __touching 时旧逻辑每1.6秒自推迟，永远不发请求）；
+      // 只有已有内容后的定时刷新才在滚动中短暂让路，且最多让路约5秒。
+      const __loaded=!!window.__ltLoaded;
+      if(__loaded&&!force&&(window.__touching||Date.now()-(window.__lastScroll||0)<1200)
+        &&Date.now()-(window.__ltDeferSince||(window.__ltDeferSince=Date.now()))<5000){
+        clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(loadTasks,1600);return;}
+      window.__ltDeferSince=0;window.__ltBusy=true;
+      try{const __ctl=new AbortController();const __tm=setTimeout(()=>__ctl.abort(),12000);
+      const r=await fetch('/api/offline?t='+Date.now(),{cache:'no-store',signal:__ctl.signal});
+      clearTimeout(__tm);const j=await r.json().catch(()=>null);
       if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
       otaskerr.innerHTML='';
       $('odedupe').textContent='⏭️ 已剔除 '+(Number(j.dedupeCount)||0).toLocaleString()+' 条';
@@ -2117,7 +2127,10 @@ async function panelHome(req, res) {
       $('odone').innerHTML=$('odone').classList.contains('open')?done.map(taskRow).join(''):'<p><small>点上面标题展开 '+done.length+' 条已完成</small></p>';
       otasks.style.minHeight='';
       if(__sy>0&&!window.__touching&&Math.abs(window.scrollY-__sy)>2)window.scrollTo(0,__sy);
-      }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.message)+'），已显示的任务先保留，稍后自动重试。</small>';}}
+      window.__ltLoaded=true;
+      }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.name==='AbortError'?'等太久没回应':e.message)+'），已显示的任务先保留，3秒后自动重试。</small>';
+        clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(()=>loadTasks(true),3000);}
+      finally{window.__ltBusy=false;}}
     const taskOps=async e=>{const sel=e.target.closest('[data-ops]');if(!sel||!sel.value)return;
       const act=sel.value,id=sel.dataset.ops,name=sel.dataset.name||'这个任务';sel.value='';
       if(act==='copy'){const link=sel.dataset.link;
@@ -2272,7 +2285,12 @@ async function panelHome(req, res) {
     if($('testDelete'))$('testDelete').onclick=()=>{if(confirm('确定删除测试线这个地址吗？删了不可恢复（不影响正常下载队列）。'))testAct('delete');};
     if($('testPromote'))$('testPromote').onclick=()=>testAct('promote');
     loadTest();setInterval(()=>{if(!document.hidden)loadTest();},5000);
-    addEventListener('scroll',()=>{window.__lastScroll=Date.now()},{passive:true});addEventListener('touchstart',()=>{window.__touching=true},{passive:true});addEventListener('touchend',()=>{setTimeout(()=>{window.__touching=false},300)},{passive:true});
+    addEventListener('scroll',()=>{window.__lastScroll=Date.now()},{passive:true});
+    const __touchOff=()=>{setTimeout(()=>{window.__touching=false},300)};
+    addEventListener('touchstart',()=>{window.__touching=true;clearTimeout(window.__touchTimer);
+      window.__touchTimer=setTimeout(()=>{window.__touching=false},4000);},{passive:true}); // 手势被系统接管时touchend可能不来，4秒自动复位防卡死
+    addEventListener('touchend',__touchOff,{passive:true});
+    addEventListener('touchcancel',__touchOff,{passive:true});
     loadTasks();loadTotalSpeed();setInterval(loadTotalSpeed,1000);setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 主控低频：面板30秒刷新，后台标签不刷
     loadRecent();setInterval(()=>{if(!document.hidden)loadRecent();},60000); // 最近分享60秒刷新
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
@@ -2400,8 +2418,17 @@ app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
   res.json(body);
 });
 app.get('/api/offline', requireAuthApi, async (req, res) => {
-  const tasks = await offline.listTasks().catch(() => []);
-  const dedupeCount = await offline.dedupeCount().catch(() => 0);
+  // 三查并行+各自超时兜底（2026-12-25 面板卡「任务加载中/统计中」）：
+  // 旧版串行等账本，任一查询被连接池/影子同步拖住整口无回应、前端无超时干等。
+  const withTimeout = (p, ms, fb) => Promise.race([
+    Promise.resolve(p).catch(() => fb),
+    new Promise(r => setTimeout(() => r(fb), ms)),
+  ]);
+  const [tasks, dedupeCount, trafficBody] = await Promise.all([
+    withTimeout(offline.listTasks(), 10000, []),
+    withTimeout(offline.dedupeCount(), 4000, 0),
+    withTimeout(trafficAll(), 4000, null),
+  ]);
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
   const KIND_SOURCE = { 'magnet-bt': '🧲 磁力', torrent: '🧲 种子', ed2k: '🐴 电驴', http: '🔗 直链' };
   const autoRetryOf = t => { try { return JSON.parse(t.streamState || '{}').autoRetry || null; } catch { return null; } };
@@ -2409,7 +2436,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   const queueDemotionOf = t => { try { return JSON.parse(t.streamState || '{}').queueDemotion || null; } catch { return null; } };
   const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
-  res.json({ ok: true, mem: memGuardState, engine: offline.health(), traffic: await trafficAll().catch(() => traffic.sample()), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
+  res.json({ ok: true, mem: memGuardState, engine: offline.health(), traffic: trafficBody || traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
@@ -2421,7 +2448,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
-    link: t.link && !t.link.startsWith('torrent-file:') ? t.link : '',
+    link: t.status !== 'done' && t.link && !t.link.startsWith('torrent-file:') ? t.link : '', // done不外发长磁力链减负，复制地址只对进行中任务
     speedKBs: (() => { if (!['downloading','uploading'].includes(t.status)) return 0;
       if (Number(t.speedKbs) > 0) return Math.round(Number(t.speedKbs)); // 校正速度按字节推进算，updatedAt 旧也不清零
       const fresh = t.updatedAt && Date.now() - new Date(t.updatedAt).getTime() < 30000;
