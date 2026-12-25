@@ -45,6 +45,25 @@ h2{font-size:32px;font-weight:500;margin:0 0 8px;color:#f0d48a;text-align:center
 .orgs{margin-top:44px;text-align:center}.orgs h3{color:#f0d48a;font-weight:500;letter-spacing:.18em;text-transform:uppercase;font-size:14px;font-family:system-ui,sans-serif}.badges{display:flex;gap:16px;flex-wrap:wrap;justify-content:center;margin-top:20px}.badge{width:150px;padding:20px 12px;border:1px solid rgba(240,212,138,.4);border-radius:18px;background:rgba(255,248,230,.05);color:#eaf6ec;font-family:system-ui,sans-serif;font-size:13px}.badge svg{width:72px;height:72px}.badge b{display:block;color:#fff8e6;margin-top:10px;font-size:14px}.orgnote{color:#8fb8a2;font-size:12px;font-family:system-ui,sans-serif;margin-top:14px}.quote{font-size:clamp(20px,3vw,27px);font-style:italic;text-align:center;color:#f0d48a;padding:38px 16px}
 footer{padding:26px 8vw 90px;text-align:center;color:#8fb8a2;font-size:13.5px;font-family:system-ui,sans-serif}
 .members{position:fixed;right:18px;bottom:18px;z-index:20;background:#d9b45b;color:#17352b;text-decoration:none;font-family:system-ui,sans-serif;font-weight:700;padding:11px 20px;border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+/* Portrait phones: widescreen stage — 16:9 video frame centred at top,
+   blurred deep-green extension below, copy gathered under the frame
+   instead of stretched over a full-height vertical hero. */
+@media (max-aspect-ratio:1/1){
+.hero{min-height:0;justify-content:flex-start;padding:0 0 38px;background:linear-gradient(180deg,#06362b,#04231d 72%)}
+.hero::before{content:'';position:absolute;inset:0;z-index:0;background:url("https://images.unsplash.com/photo-1432405972618-c60b0225b8f9?w=1080&q=70&auto=format&fit=crop") center/cover;filter:blur(30px) brightness(.5) saturate(1.1);transform:scale(1.25)}
+.hero video{position:relative;inset:auto;width:100%;height:auto;aspect-ratio:16/9;object-fit:cover;z-index:1;box-shadow:0 18px 44px rgba(0,0,0,.5);border-bottom:1px solid rgba(240,212,138,.45)}
+.hero::after{inset:0 0 auto 0;height:56.25vw;background:linear-gradient(180deg,rgba(4,35,29,.32),rgba(4,35,29,0) 42%,rgba(4,35,29,.5))}
+.birds{height:56.25vw;bottom:auto}
+.birds svg{width:64px;height:40px}.birds i:nth-child(2) svg{width:48px;height:30px}.birds i:nth-child(3) svg{width:38px;height:24px}
+.splash{top:calc(56.25vw - 180px);bottom:auto}
+.wave{top:calc(56.25vw - 73px);bottom:auto}
+.kicker{margin-top:30px}
+h1{font-size:clamp(36px,10.5vw,54px);margin:14px 0 10px;padding:0 18px}
+.lede{padding:0 26px;font-size:16.5px}
+.dots{margin:22px 0 2px}
+.langs{margin-top:20px;padding:0 14px;gap:8px}
+.langs button{padding:7px 13px;font-size:13.5px}
+}
 </style></head><body>
 <header class="hero">
 <video autoplay muted loop playsinline preload="auto" poster="https://images.unsplash.com/photo-1432405972618-c60b0225b8f9?w=1920&q=80&auto=format&fit=crop" onerror="this.remove()" src="https://videos.pexels.com/video-files/5025941/5025941-hd_1920_1080_25fps.mp4"></video>
