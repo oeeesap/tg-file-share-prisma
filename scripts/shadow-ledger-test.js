@@ -52,5 +52,10 @@ const sh = require('../src/shadow-ledger');
   assert.deepStrictEqual(sh.SLOT_DEFS.map(x=>x.id),['slot1','slot2','slot3','slot4','slot5','slot6']);
   for(const n of ['consolidateLedgers','一键整合全部账本',"action === 'integrate'",'newestComplete','ledgerIntegrate'])
     assert(server.includes(n),'缺一键整合 '+n);
+  // 整合被重启打断自愈（2026-12-25 影子5卡40分钟）：状态落cfg、开机自动续跑、未校验槽自动整合
+  for(const n of ['integrateInterrupted','persistIntegrate','开机自动续跑一键整合','verifyOk === null'])
+    assert(server.includes(n),'缺整合自愈 '+n);
+  const shadowSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'shadow-ledger.js'), 'utf8');
+  assert(shadowSrc.includes('SHADOW_IMPORT_TIMEOUT_MS') && shadowSrc.includes('影子同步超时断开'), '缺同步超时看门狗');
   console.log('SHADOW_LEDGER_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });

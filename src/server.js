@@ -1136,6 +1136,21 @@ const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
 const integrateState = { running: false, stage: '', startedAt: null, finishedAt: null,
   file: null, counts: null, results: [], newestComplete: null, lastError: '',
   ...(cfg.ledgerIntegrateLast || {}) };
+// 整合状态落 cfg：主控重启（部署/达拉斯抽风）不能让正在跑的整合无声消失。
+// 上一进程留下的 running=true 说明被重启打断，开机自动续跑（2026-12-25 影子5卡40分钟实证：
+// 整合被两次部署重启打断，状态只在内存，重启后 running=false 无结果，影子5永远没人同步）。
+const integrateInterrupted = !!integrateState.running;
+if (integrateInterrupted) {
+  integrateState.running = false; integrateState.stage = 'interrupted';
+  integrateState.lastError = '上次一键整合被主控重启打断，开机后自动续跑';
+}
+function persistIntegrate() {
+  cfg.ledgerIntegrateLast = { running: integrateState.running, stage: integrateState.stage,
+    startedAt: integrateState.startedAt, finishedAt: integrateState.finishedAt,
+    file: integrateState.file, counts: integrateState.counts, results: integrateState.results,
+    newestComplete: integrateState.newestComplete, lastError: integrateState.lastError || '' };
+  try { saveCfg(); } catch {}
+}
 async function sendBackupToChannel(buf, name, caption, onlyKeys) {
   // 主频道+备份频道各发一份，防任一频道被冻结。逐目标顺序错峰发送（间隔3秒，
   // 降低同时撞 Telegram 限流）；单目标遇 429 按 retry_after+1 秒重试、其他错误
@@ -1268,14 +1283,17 @@ async function consolidateLedgers() {
   integrateState.running = true; integrateState.stage = 'backup';
   integrateState.startedAt = new Date().toISOString(); integrateState.finishedAt = null;
   integrateState.results = []; integrateState.newestComplete = null; integrateState.lastError = '';
+  persistIntegrate();
   try {
+    // 自动备份正在跑就等它跑完（最多10分钟），别直接判整合失败
+    for (let i = 0; backupState.running && i < 40; i++) await new Promise(r => setTimeout(r, 15000));
     // 1) 先整套备份：全部表+配置+流量一份完整版，双频道都发
     const bk = await runLedgerBackup('integrate');
     if (!bk.ok) throw new Error('整套备份失败，已停下不往影子写：' + (bk.error || '未知错误'));
     integrateState.file = bk.file; integrateState.counts = bk.counts;
     // 2) 每个影子逐个同步同一份完整快照（本地最新备份），一个失败不拖垮其他
     for (const s of slots) {
-      integrateState.stage = 'sync:' + s.id;
+      integrateState.stage = 'sync:' + s.id; persistIntegrate();
       let lastErr = '';
       for (let attempt = 0; attempt < 40; attempt++) {
         try { await shadowLedger.importSnapshot(s.id); lastErr = ''; break; }
@@ -1296,10 +1314,7 @@ async function consolidateLedgers() {
       .sort((a, b) => String(b.lastSyncAt).localeCompare(String(a.lastSyncAt)));
     integrateState.newestComplete = done[0] || null;
     integrateState.stage = 'done'; integrateState.finishedAt = new Date().toISOString();
-    cfg.ledgerIntegrateLast = { finishedAt: integrateState.finishedAt, file: integrateState.file,
-      counts: integrateState.counts, results: integrateState.results,
-      newestComplete: integrateState.newestComplete };
-    try { saveCfg(); } catch {}
+    integrateState.running = false; persistIntegrate();
     const okN = done.length, failN = integrateState.results.length - okN;
     return { ok: okN > 0, file: bk.file, counts: bk.counts, results: integrateState.results,
       newestComplete: integrateState.newestComplete,
@@ -1309,6 +1324,7 @@ async function consolidateLedgers() {
   } catch (e) {
     integrateState.stage = 'error'; integrateState.finishedAt = new Date().toISOString();
     integrateState.lastError = String(e.message || e);
+    integrateState.running = false; persistIntegrate();
     return { ok: false, error: integrateState.lastError, results: integrateState.results };
   } finally { integrateState.running = false; }
 }
@@ -4579,7 +4595,19 @@ if (require.main === module) {
           PASSIVE ? Promise.resolve() : Promise.resolve().then(() => {
             setTimeout(() => backfillMirror('boot').catch(() => {}), 2 * 60000).unref?.(); // 主控低频：开机2分钟后再回填，错峰不抢下载/播放；部署后能尽快验证镜像
             setInterval(() => backfillMirror('periodic').catch(() => {}), 6 * 3600 * 1000).unref?.(); // 镜像回填降频：每轮拉 chunks，30分钟一轮太烧账本流量
-            scheduleLedgerBackup(); shadowLedger.init().catch(() => {});
+            scheduleLedgerBackup();
+            shadowLedger.init().then(() => {
+              // 开机自愈：整合被重启打断、或有已配置但从未校验通过的影子（新槽填了没同步），
+              // 延迟3分钟自动一键整合，不等6小时轮换、不靠人再点（2026-12-25 影子5卡住实证）
+              const unverified = shadowLedger.health().slots
+                .some(x => x.configured && !x.sameAsProduction && x.verifyOk === null);
+              if (integrateInterrupted || unverified) {
+                console.log('开机自动续跑一键整合 interrupted=' + integrateInterrupted + ' unverified=' + unverified);
+                setTimeout(() => consolidateLedgers()
+                  .then(r => console.log('开机自动整合结果 ok=' + r.ok + ' ' + (r.msg || r.error || '')))
+                  .catch(e => console.error('开机自动整合失败:', e.message)), 3 * 60000).unref?.();
+              }
+            }).catch(() => {});
           }),
         ]))
     .finally(() => {

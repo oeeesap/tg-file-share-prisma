@@ -320,6 +320,15 @@ function createShadowLedger(deps) {
     busySlotId = slot.id; slot.state = 'syncing'; slot.lastError = '';
     slot.progress = { stage: 'snapshot', doneRows: 0, totalRows: null };
     slot.importStartedAt = new Date().toISOString(); const t0 = Date.now();
+    // 同步超时看门狗：跨区查询无超时曾让 busy 锁无限占用、其他槽全等（整合每槽等10分钟）。
+    // 超时断开该槽连接让查询报错退出，下次 ensureConnected 自动重连。默认25分钟。
+    const importTimeoutMs = Math.max(60000, Number(process.env.SHADOW_IMPORT_TIMEOUT_MS || 25 * 60000));
+    const watchdog = setTimeout(() => {
+      console.error('影子同步超时断开', slot.id, Math.round(importTimeoutMs / 60000) + '分钟');
+      const db = slot.db; slot.db = null;
+      if (db) db.$disconnect().catch(() => {});
+    }, importTimeoutMs);
+    watchdog.unref?.();
     try {
       let snap = await snapshotFromLocalBackup();
       if (snap?.error) throw new Error(snap.error + '（不自动改拉生产，防烧流量）');
@@ -356,7 +365,7 @@ function createShadowLedger(deps) {
       slot.state = 'error'; slot.failures++; slot.importElapsedS = Math.round((Date.now() - t0) / 1000);
       slot.lastError = sanitize(e.message, slot.url); persist();
       console.error('影子账本导入失败', slot.id, slot.lastError); throw new Error(slot.lastError);
-    } finally { busySlotId = null; }
+    } finally { clearTimeout(watchdog); busySlotId = null; }
   }
   async function replayCheck(slotId) {
     const slot = slotId ? byId(slotId) : pickNextSlot(slots, rotation.lastSlotId) || slots[0];
