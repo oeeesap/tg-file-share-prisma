@@ -3,8 +3,8 @@ const fs = require('fs');
 const assert = require('assert');
 const src = fs.readFileSync('movie-site/src/tv-page.js', 'utf8');
 // 每台卡片有第三方按钮 + 播放区当前台按钮 + 复制兜底
-assert.ok(src.includes('data-ext="'), '频道卡第三方按钮');
-assert.ok(src.includes('KMP▶'), '卡片按钮文案');
+assert.ok(!src.includes('data-ext="'), '频道卡不加每台小按钮（回滚原版式）');
+assert.ok(!src.includes('KMP▶'), '无每台 KMP 小按钮挤版式');
 assert.ok(src.includes('KMPlayer 打开')&&src.includes('VLC 打开')&&src.includes('复制播放地址'), '影视页式一排按钮');
 assert.ok(src.includes('data-extplayer="kmp"')&&src.includes('data-extplayer="vlc"'), '一排按钮自选');
 assert.ok(src.includes('复制源地址'), '复制兜底');
@@ -12,7 +12,7 @@ assert.ok(src.includes('复制源地址'), '复制兜底');
 assert.ok(src.includes("'intent://'"), 'intent 协议');
 assert.ok(src.includes('action=android.intent.action.VIEW'), 'VIEW action');
 assert.ok(src.includes('application/x-mpegURL'), '通用选择器 m3u8 MIME');
-assert.ok(src.includes('type=video/*'), 'KMPlayer 宽类型 video/*');
+assert.ok(src.includes("video/*"), 'KMPlayer 宽类型 video/*');
 assert.ok(src.includes("pkg:'com.kmplayer'"), 'KMP 包名');
 assert.ok(src.includes("pkg:'org.videolan.vlc'"), 'VLC 包名');
 assert.ok(src.includes("pkg:'com.mxtech.videoplayer.ad'"), 'MX 包名');
@@ -37,9 +37,9 @@ assert.ok(html.includes('KMPlayer 打开') && html.includes('VLC 打开'), '页�
 assert.ok(html.includes('sig=abc'), '签名源地址进页面数据');
 // 服务端先渲染频道列表：JS 没跑时频道卡+KMP按钮已在 HTML 里
 assert.ok(html.includes('id="chSecs"><section class="grpsec open"'), 'SSR 频道分组');
-assert.ok(html.includes('data-ext="kbs"'), 'SSR 每台 KMP 按钮');
-assert.ok(html.includes('href="intent://example.com/live.m3u8?sig=abc#Intent;scheme=https;action=android.intent.action.VIEW;type=video/*;package=com.kmplayer;'), 'SSR KMP 真链接 intent 格式');
-assert.ok(!html.includes('<button type="button" class="chcard"'), '频道卡不再是 button 套链接');
+assert.ok(!html.includes('data-ext="kbs"'), 'SSR 频道卡无每台小按钮');
+assert.ok(html.includes('<button type="button" class="chcard"'), '频道卡回滚原版 button 结构');
+assert.ok(html.includes('KBS News 24（720p）')&&html.includes('data-fav="kbs"'), 'SSR 卡含台名+收藏星');
 assert.ok(html.includes('2 个频道'), 'SSR 频道计数');
 // SSR 台标（2026-12-25 用户截图台标没了）：真实台标 img + 无台标首字徽章，台名不截断
 assert.ok(html.includes('class="chlogo"><img src="https://example.com/kbs.png"'), 'SSR 真实台标 img');

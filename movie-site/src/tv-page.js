@@ -10,21 +10,6 @@
 const { fsCss, fsBarHtml, fsScript } = require('./fullscreen');
 const { fxCss, fxBarHtml, fxScript } = require('./effects');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-// KMP intent（2026-12-25 用户点 KMP 没打开修复）：真 <a href=intent://…> 用户手势
-// 直达，WebView/内置浏览器比 JS location.href 更容易放行；type 用 video/*
-// （KMPlayer 的 intent-filter 认宽类型，application/x-mpegURL 可能匹配不到它）；
-// 源地址里的 ; # 空格编码，防截断 intent 参数段，查询串 & = 原样保留。
-function extIntent(c, pkg) {
-  const u = String(c?.url || '');
-  const m = u.match(/^(https?):\/\/(.+)$/i);
-  if (!m) return u;
-  const rest = m[2].replace(/;/g, '%3B').replace(/#/g, '%23').replace(/ /g, '%20');
-  return 'intent://' + rest + '#Intent;scheme=' + m[1].toLowerCase()
-    + ';action=android.intent.action.VIEW;type=video/*'
-    + (pkg ? ';package=' + pkg : '')
-    + ';S.title=' + encodeURIComponent(c.name || '电视直播') + ';end';
-}
-
 // 服务端台标（与前端 logoHtml 同口径）：真实台标优先，失败/没有首字徽章兜底。
 // 2026-12-25 用户截图 SSR 列表无台标只剩截断台名，补齐。
 function ssrBadgeText(c){
@@ -56,11 +41,10 @@ function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', 
       + '<button type="button" class="grphead" aria-expanded="true"><span>' + esc(g) + '</span>'
       + '<span class="cnt">' + rows.length + ' 个频道</span><span class="chev">▾</span></button>'
       + '<div class="grpbody"><div class="chgrid">'
-      + rows.map(c => '<div class="chcard" role="button" tabindex="0" data-id="' + esc(c.id) + '" title="' + esc(c.name) + '">'
+      + rows.map(c => '<button type="button" class="chcard" data-id="' + esc(c.id) + '" title="' + esc(c.name) + '">'
         + ssrLogoHtml(c)
         + '<span class="chtext"><span>' + esc(c.name) + '</span><small>' + esc(c.group || '') + '</small></span>'
-        + '<a class="extbtn" data-ext="' + esc(c.id) + '" href="' + esc(extIntent(c, 'com.kmplayer')) + '" title="用 KMPlayer 播放这个台">KMP▶</a>'
-        + '<span class="favbtn' + (c.favorite ? ' on' : '') + '" data-fav="' + esc(c.id) + '">' + (c.favorite ? '★' : '☆') + '</span></div>').join('')
+        + '<span class="favbtn' + (c.favorite ? ' on' : '') + '" data-fav="' + esc(c.id) + '">' + (c.favorite ? '★' : '☆') + '</span></button>').join('')
       + '</div></div></section>';
   }).join('') || '<div class="empty">没有频道。频道在旧版电视台维护，维护完刷新这里就有。</div>';
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
@@ -162,7 +146,6 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .empty{padding:28px;text-align:center;color:#9db8d6}
 .favbtn{flex:0 0 auto;margin-left:auto;font-size:15px;line-height:1;padding:6px 4px;color:#64748b;cursor:pointer}
 .favbtn.on{color:#fbbf24;text-shadow:0 0 10px rgba(251,191,36,.7)}
-.extbtn{text-decoration:none;flex:0 0 auto;font-size:12px;font-weight:700;line-height:1;padding:7px 9px;border-radius:999px;border:1px solid rgba(125,211,252,.55);background:rgba(2,64,120,.55);color:#bae6fd;cursor:pointer;white-space:nowrap}
 .extbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 2px 0}
 .extbar .chip:disabled{opacity:.45;cursor:not-allowed}
 .extbar .chip.on{outline:2px solid #4da3ff;outline-offset:1px}
@@ -590,11 +573,10 @@ function renderChannels(){
       +'<span class="chev">▾</span></button>'
       +'<div class="grpbody"><div class="chgrid">'
       +(open?rows.map(function(c){
-        return '<div class="chcard'+(current&&current.id===c.id?' on':'')+'" role="button" tabindex="0" data-id="'+escH(c.id)+'" title="'+escH(c.name)+'">'
+        return '<button type="button" class="chcard'+(current&&current.id===c.id?' on':'')+'" data-id="'+escH(c.id)+'" title="'+escH(c.name)+'">'
           +logoHtml(c)
           +'<span class="chtext"><span>'+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span>'
-          +'<a class="extbtn" data-ext="'+escH(c.id)+'" href="'+escH(extIntentUrl(c,'com.kmplayer'))+'" title="用 KMPlayer 播放这个台">KMP▶</a>'
-          +'<span class="favbtn'+(c.favorite?' on':'')+'" data-fav="'+escH(c.id)+'" title="收藏（与旧版电视台同步）">'+(c.favorite?'★':'☆')+'</span></div>';
+          +'<span class="favbtn'+(c.favorite?' on':'')+'" data-fav="'+escH(c.id)+'" title="收藏（与旧版电视台同步）">'+(c.favorite?'★':'☆')+'</span></button>';
       }).join(''):'')
       +'</div></div></section>';
   });
@@ -614,7 +596,6 @@ function renderChannels(){
       var c=CHANNELS.find(function(x){return x.id===el.dataset.id;});
       if(!c)return;
       if(favEl){ev.stopPropagation();toggleFav(c);return;}
-      if(ev.target.closest('[data-ext]')){ev.stopPropagation();current=c;var _cb=$('extCopy');if(_cb)_cb.disabled=false;if(/android/i.test(navigator.userAgent)){showLineToast('正在打开 '+extPlayer().name+'：'+c.name);armExtFallback(c);}else{ev.preventDefault();copySource(c);}return;}
       play(c);
     };
   });
@@ -622,7 +603,8 @@ function renderChannels(){
 $('q').addEventListener('input',renderChannels);
 $('favOnly').addEventListener('change',renderChannels);
 renderChannels();
-// ---- 第三方播放器（用户 2026-12-25）：每台按钮，Android 通用 intent 选择器
+// ---- 第三方播放器（用户 2026-12-25 回滚定版）：只播放区一排按钮，抓当前台源地址；
+// 频道卡原样不加小按钮。Android intent
 // 直连官方 m3u8 源（签名源用同步到的当前有效地址），不经影视站主机中转；
 // 非安卓/无播放器时复制源地址兜底。
 var EXT_PLAYERS={kmp:{label:'KMP',name:'KMPlayer',pkg:'com.kmplayer'},vlc:{label:'VLC',name:'VLC',pkg:'org.videolan.vlc'},mx:{label:'MX',name:'MX Player',pkg:'com.mxtech.videoplayer.ad',pkg2:'com.mxtech.videoplayer.pro'},system:{label:'外▶',name:'系统播放器',pkg:''}};
@@ -631,12 +613,6 @@ function extPlayer(){return EXT_PLAYERS[extChoice()];}
 function refreshExtButtons(){
   var pl=extPlayer();
   document.querySelectorAll('[data-extplayer]').forEach(function(b){var on=b.dataset.extplayer===extChoice();b.classList.toggle('on',on);b.setAttribute('aria-pressed',on?'true':'false');});
-  document.querySelectorAll('[data-ext]').forEach(function(a){
-    var c=CHANNELS.find(function(x){return x.id===a.dataset.ext;});
-    a.textContent=pl.label==='外▶'?'外▶':pl.label+'▶';
-    a.title='用 '+pl.name+' 播放这个台';
-    if(c)a.href=extIntentUrl(c,pl.pkg);
-  });
 }
 function extIntentUrl(c,pkg){
   var u=String(c.url||'');
