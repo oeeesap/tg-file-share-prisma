@@ -10,9 +10,13 @@ assert.ok(src.includes('复制源地址'), '复制兜底');
 // Android 通用 intent 选择器，不绑死单一 App
 assert.ok(src.includes("'intent://'"), 'intent 协议');
 assert.ok(src.includes('action=android.intent.action.VIEW'), 'VIEW action');
-assert.ok(src.includes('type=application/x-mpegURL'), 'm3u8 MIME');
+assert.ok(src.includes('application/x-mpegURL'), '通用选择器 m3u8 MIME');
+assert.ok(src.includes('type=video/*'), 'KMPlayer 宽类型 video/*');
 assert.ok(src.includes("extIntentUrl(c,'com.kmplayer')"), '优先 KMPlayer 包名');
-assert.ok(src.includes('没检测到 KMPlayer，改用通用播放器选择'), '没装 KMP 兜底通用选择器');
+assert.ok(src.includes('没打开 KMPlayer，改用通用播放器选择'), '没装 KMP 兜底通用选择器');
+assert.ok(src.includes('粘贴到 KMPlayer 打开'), '没跳走明确提示复制源地址');
+assert.ok(src.includes('S.browser_fallback_url'), '无播放器不跳错误页');
+assert.ok(src.includes('armExtFallback'), '兜底计时 pagehide/visibility 取消');
 // 直连官方源不经主机中转，签名源用当前 c.url
 assert.ok(src.includes('openExternal(c)'), '卡片点击打开外部播放器');
 assert.ok(!src.includes('/api/tv/relay'), '不走本站中继');
@@ -24,6 +28,8 @@ assert.ok(html.includes('sig=abc'), '签名源地址进页面数据');
 // 服务端先渲染频道列表：JS 没跑时频道卡+KMP按钮已在 HTML 里
 assert.ok(html.includes('id="chSecs"><section class="grpsec open"'), 'SSR 频道分组');
 assert.ok(html.includes('data-ext="kbs"'), 'SSR 每台 KMP 按钮');
+assert.ok(html.includes('href="intent://example.com/live.m3u8?sig=abc#Intent;scheme=https;action=android.intent.action.VIEW;type=video/*;package=com.kmplayer;'), 'SSR KMP 真链接 intent 格式');
+assert.ok(!html.includes('<button type="button" class="chcard"'), '频道卡不再是 button 套链接');
 assert.ok(html.includes('1 个频道'), 'SSR 频道计数');
 assert.ok(src.includes('!PROXY_TOK||!CHANNELS.length'), '令牌/频道空窗立刻同步重试');
 console.log('TV_EXTERNAL_PLAYER PASS');

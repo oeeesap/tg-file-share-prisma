@@ -10,6 +10,20 @@
 const { fsCss, fsBarHtml, fsScript } = require('./fullscreen');
 const { fxCss, fxBarHtml, fxScript } = require('./effects');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// KMP intent（2026-12-25 用户点 KMP 没打开修复）：真 <a href=intent://…> 用户手势
+// 直达，WebView/内置浏览器比 JS location.href 更容易放行；type 用 video/*
+// （KMPlayer 的 intent-filter 认宽类型，application/x-mpegURL 可能匹配不到它）；
+// 源地址里的 ; # 空格编码，防截断 intent 参数段，查询串 & = 原样保留。
+function extIntent(c, pkg) {
+  const u = String(c?.url || '');
+  const m = u.match(/^(https?):\/\/(.+)$/i);
+  if (!m) return u;
+  const rest = m[2].replace(/;/g, '%3B').replace(/#/g, '%23').replace(/ /g, '%20');
+  return 'intent://' + rest + '#Intent;scheme=' + m[1].toLowerCase()
+    + ';action=android.intent.action.VIEW;type=video/*'
+    + (pkg ? ';package=' + pkg : '')
+    + ';S.title=' + encodeURIComponent(c.name || '电视直播') + ';end';
+}
 
 function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0, standby = false }) {
   const data = JSON.stringify({ channels, proxyToken, lines, syncedAt, standby: !!standby }).replace(/</g, '\\u003c');
@@ -23,10 +37,10 @@ function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', 
       + '<button type="button" class="grphead" aria-expanded="true"><span>' + esc(g) + '</span>'
       + '<span class="cnt">' + rows.length + ' 个频道</span><span class="chev">▾</span></button>'
       + '<div class="grpbody"><div class="chgrid">'
-      + rows.map(c => '<button type="button" class="chcard" data-id="' + esc(c.id) + '">'
+      + rows.map(c => '<div class="chcard" role="button" tabindex="0" data-id="' + esc(c.id) + '">'
         + '<span class="chtext"><span>' + esc(c.name) + '</span><small>' + esc(c.group || '') + '</small></span>'
-        + '<span class="extbtn" data-ext="' + esc(c.id) + '" title="用 KMPlayer 播放这个台">KMP▶</span>'
-        + '<span class="favbtn' + (c.favorite ? ' on' : '') + '" data-fav="' + esc(c.id) + '">' + (c.favorite ? '★' : '☆') + '</span></button>').join('')
+        + '<a class="extbtn" data-ext="' + esc(c.id) + '" href="' + esc(extIntent(c, 'com.kmplayer')) + '" title="用 KMPlayer 播放这个台">KMP▶</a>'
+        + '<span class="favbtn' + (c.favorite ? ' on' : '') + '" data-fav="' + esc(c.id) + '">' + (c.favorite ? '★' : '☆') + '</span></div>').join('')
       + '</div></div></section>';
   }).join('') || '<div class="empty">没有频道。频道在旧版电视台维护，维护完刷新这里就有。</div>';
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
@@ -128,7 +142,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .empty{padding:28px;text-align:center;color:#9db8d6}
 .favbtn{flex:0 0 auto;margin-left:auto;font-size:15px;line-height:1;padding:6px 4px;color:#64748b;cursor:pointer}
 .favbtn.on{color:#fbbf24;text-shadow:0 0 10px rgba(251,191,36,.7)}
-.extbtn{flex:0 0 auto;font-size:12px;font-weight:700;line-height:1;padding:7px 9px;border-radius:999px;border:1px solid rgba(125,211,252,.55);background:rgba(2,64,120,.55);color:#bae6fd;cursor:pointer;white-space:nowrap}
+.extbtn{text-decoration:none;flex:0 0 auto;font-size:12px;font-weight:700;line-height:1;padding:7px 9px;border-radius:999px;border:1px solid rgba(125,211,252,.55);background:rgba(2,64,120,.55);color:#bae6fd;cursor:pointer;white-space:nowrap}
 .extbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 2px 0}
 .extbar .chip:disabled{opacity:.45;cursor:not-allowed}
 #syncState{color:#7dd3fc;font-size:12.5px;white-space:nowrap}
@@ -555,11 +569,11 @@ function renderChannels(){
       +'<span class="chev">▾</span></button>'
       +'<div class="grpbody"><div class="chgrid">'
       +(open?rows.map(function(c){
-        return '<button type="button" class="chcard'+(current&&current.id===c.id?' on':'')+'" data-id="'+escH(c.id)+'">'
+        return '<div class="chcard'+(current&&current.id===c.id?' on':'')+'" role="button" tabindex="0" data-id="'+escH(c.id)+'">'
           +logoHtml(c)
           +'<span class="chtext"><span>'+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span>'
-          +'<span class="extbtn" data-ext="'+escH(c.id)+'" title="用 KMPlayer 播放这个台">KMP▶</span>'
-          +'<span class="favbtn'+(c.favorite?' on':'')+'" data-fav="'+escH(c.id)+'" title="收藏（与旧版电视台同步）">'+(c.favorite?'★':'☆')+'</span></button>';
+          +'<a class="extbtn" data-ext="'+escH(c.id)+'" href="'+escH(extIntentUrl(c,'com.kmplayer'))+'" title="用 KMPlayer 播放这个台">KMP▶</a>'
+          +'<span class="favbtn'+(c.favorite?' on':'')+'" data-fav="'+escH(c.id)+'" title="收藏（与旧版电视台同步）">'+(c.favorite?'★':'☆')+'</span></div>';
       }).join(''):'')
       +'</div></div></section>';
   });
@@ -578,7 +592,7 @@ function renderChannels(){
       var c=CHANNELS.find(function(x){return x.id===el.dataset.id;});
       if(!c)return;
       if(favEl){ev.stopPropagation();toggleFav(c);return;}
-      if(ev.target.closest('[data-ext]')){ev.stopPropagation();openExternal(c);return;}
+      if(ev.target.closest('[data-ext]')){ev.stopPropagation();current=c;var _eb=$('extPlay'),_cb=$('extCopy');if(_eb)_eb.disabled=false;if(_cb)_cb.disabled=false;if(/android/i.test(navigator.userAgent)){showLineToast('正在打开 KMPlayer：'+c.name);armExtFallback(c);}else{ev.preventDefault();copySource(c);}return;}
       play(c);
     };
   });
@@ -593,10 +607,12 @@ function extIntentUrl(c,pkg){
   var u=String(c.url||'');
   var m=u.match(/^(https?):\/\/(.+)$/i);
   if(!m)return u;
-  return 'intent://'+m[2]+'#Intent;scheme='+m[1].toLowerCase()
-    +';action=android.intent.action.VIEW;type=application/x-mpegURL'
+  var rest=m[2].replace(/;/g,'%3B').replace(/#/g,'%23').replace(/ /g,'%20');
+  return 'intent://'+rest+'#Intent;scheme='+m[1].toLowerCase()
+    +';action=android.intent.action.VIEW;type='+(pkg?'video/*':'application/x-mpegURL')
     +(pkg?';package='+pkg:'')
-    +';S.title='+encodeURIComponent(c.name||'电视直播')+';end';
+    +';S.title='+encodeURIComponent(c.name||'电视直播')
+    +';S.browser_fallback_url='+encodeURIComponent(location.href)+';end';
 }
 function copySource(c){
   var u=String(c.url||'');
@@ -610,6 +626,20 @@ function copyFallback(text){
   ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);
   ta.select();try{document.execCommand('copy');}catch(e){}ta.remove();
 }
+var extLeft=false;
+addEventListener('pagehide',function(){extLeft=true;});
+document.addEventListener('visibilitychange',function(){if(document.hidden)extLeft=true;});
+function armExtFallback(c){
+  extLeft=false;
+  setTimeout(function(){
+    if(extLeft||document.hidden)return;
+    // 没跳走：多半没装 KMPlayer 或内置浏览器拦了 intent。先试通用选择器，
+    // 再不行明确提示复制源地址到 KMPlayer 打开，并自动复制好。
+    showLineToast('没打开 KMPlayer，改用通用播放器选择；还不行就点「复制源地址」粘贴到 KMPlayer 打开');
+    copySource(c);
+    window.location.href=extIntentUrl(c);
+  },2200);
+}
 function openExternal(c){
   if(!c||!c.url)return;
   current=c;
@@ -617,13 +647,8 @@ function openExternal(c){
   if(eb)eb.disabled=false; if(cb)cb.disabled=false;
   if(/android/i.test(navigator.userAgent)){
     showLineToast('正在打开 KMPlayer：'+c.name);
+    armExtFallback(c);
     window.location.href=extIntentUrl(c,'com.kmplayer');
-    setTimeout(function(){
-      if(!document.hidden){
-        showLineToast('没检测到 KMPlayer，改用通用播放器选择');
-        window.location.href=extIntentUrl(c);
-      }
-    },1600);
   }else{
     copySource(c);
   }
