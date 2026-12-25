@@ -1980,7 +1980,7 @@ async function panelHome(req, res) {
       if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
       otaskerr.innerHTML='';
       $('odedupe').textContent='⏭️ 已剔除 '+(Number(j.dedupeCount)||0).toLocaleString()+' 条';
-      if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。';
+      if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。'+(j.mem?' 内存 '+j.mem.rssMB+'MB（堆 '+j.mem.heapMB+'MB'+(j.mem.level==='high'?'，已自动清缓存保命':j.mem.level==='warn'?'，偏高看护中':'，正常')+'）':'');
       if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
         const card=(ico,label,x)=>'<div class="tcard"><span class="tico">'+ico+'</span><b>'+label+' '+fm(x.total)+'</b><small><span class="dn">⬇ 下载 '+fm(x.rx)+'</span><br><span class="up">⬆ 上传 '+fm(x.tx)+'</span></small></div>';
         const pct=n=>j.traffic.today.total?Math.round((Number(n)||0)/j.traffic.today.total*100)+'%':'—';
@@ -2383,7 +2383,7 @@ async function trafficAll() {
 // 总速度轻量口：每秒刷新只查一行聚合（400ms 缓存护主控），不拉任务列表/账本大字段。
 let totalSpeedCache = { at: 0, body: null };
 app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
-  if (totalSpeedCache.body && Date.now() - totalSpeedCache.at < 400)
+  if (totalSpeedCache.body && Date.now() - totalSpeedCache.at < (globalThis.__memDegraded ? 2000 : 400))
     return res.json(totalSpeedCache.body);
   const r = await offline.totalSpeed().catch(() => null);
   const body = r ? { ok: true, totalKBs: r.totalKBs, active: r.active, byWorker: r.byWorker || {} }
@@ -2401,7 +2401,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   const queueDemotionOf = t => { try { return JSON.parse(t.streamState || '{}').queueDemotion || null; } catch { return null; } };
   const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
-  res.json({ ok: true, engine: offline.health(), traffic: await trafficAll().catch(() => traffic.sample()), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
+  res.json({ ok: true, mem: memGuardState, engine: offline.health(), traffic: await trafficAll().catch(() => traffic.sample()), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
@@ -2995,6 +2995,37 @@ async function playRow(code) {
   return row;
 }
 const variantCache = new Map(); // code:q -> {vs, exp}
+// 内存看护（2026-12-25 用户要求自动清缓存保不崩）：只清可丢缓存，
+// 任务/分享/计数/状态数据绝不清除（mem 兜底存储、cfg、账本都不碰）。
+const memGuardState = { rssMB: 0, heapMB: 0, level: 'normal', cleans: 0, lastCleanAt: null, lastCheckAt: null };
+function memGuardTick() {
+  try {
+    const m = process.memoryUsage();
+    memGuardState.rssMB = Math.round(m.rss / 1048576);
+    memGuardState.heapMB = Math.round(m.heapUsed / 1048576);
+    memGuardState.lastCheckAt = new Date().toISOString();
+    const now = Date.now();
+    for (const [k, v] of filePathCache) if (!v || v.exp <= now) filePathCache.delete(k);
+    for (const [k, v] of playRowCache) if (!v || v.exp <= now) playRowCache.delete(k);
+    for (const [k, v] of variantCache) if (!v || v.exp <= now) variantCache.delete(k);
+    for (const [k, v] of loginFails) if (!v || (v.until && v.until <= now)) loginFails.delete(k);
+    for (const [k, v] of unlockFails) if (!v || (v.until && v.until <= now)) unlockFails.delete(k);
+    const high = memGuardState.heapMB > 420 || memGuardState.rssMB > 700;
+    const warn = memGuardState.heapMB > 320 || memGuardState.rssMB > 580;
+    memGuardState.level = high ? 'high' : warn ? 'warn' : 'normal';
+    globalThis.__memDegraded = high; // 高水位降级：总速度等轮询缓存拉长，少打账本
+    if (high) {
+      byCodeCache.clear(); listCache.clear(); playRowCache.clear(); variantCache.clear();
+      lineIpCache.clear(); lineGeoCache.clear(); lineHealthCache.clear();
+      if (filePathCache.size > 500) filePathCache.clear();
+      trafficAllCache = { at: 0, body: null }; totalSpeedCache = { at: 0, body: null };
+      if (typeof global.gc === 'function') { try { global.gc(); } catch {} }
+      memGuardState.cleans++; memGuardState.lastCleanAt = new Date().toISOString();
+    }
+  } catch {}
+}
+setInterval(memGuardTick, 60000).unref?.(); memGuardTick();
+
 /** ?q=720/480 时换成该档位的分片/大小；没生成好返回 {error}。原画返回 null 用原记录。 */
 async function variantSource(row, req) {
   const q = Number(req.query.q || 0);
@@ -3333,6 +3364,7 @@ app.get('/health', async (req, res) => {
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
     testLine: await Promise.race([testLine.healthAsync(),
       new Promise(r => setTimeout(() => r(testLine.health()), 3000))]),
+    mem: memGuardState,
     traffic: traffic.sample(),
     trafficAll: await trafficAll().catch(() => null),
     dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''), dbPoolLimit: DB_POOL_LIMIT, configSync: configSyncState,
