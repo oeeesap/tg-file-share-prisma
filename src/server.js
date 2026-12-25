@@ -434,6 +434,10 @@ function normalizeDatabaseUrl(raw, limitOverride) {
     url.searchParams.set('connection_limit', String(asked > 0 ? Math.min(limit, asked) : limit));
     if (!url.searchParams.has('pool_timeout'))
       url.searchParams.set('pool_timeout', WORKER_ID === 'panel' || !WORKER_MODE ? '10' : '15'); // 2026-12-25:30秒排队越堆越堵，10秒快失败靠缓存/重试
+    // 2026-12-26 池堵死:慢查询占着连接不放,心跳/领任务全排队停摆。
+    // socket_timeout 让卡死查询25秒自动断开释放池,connect_timeout防建连挂死。
+    if (!url.searchParams.has('socket_timeout')) url.searchParams.set('socket_timeout', '25');
+    if (!url.searchParams.has('connect_timeout')) url.searchParams.set('connect_timeout', '10');
     u = url.toString();
   } catch {}
   return u;

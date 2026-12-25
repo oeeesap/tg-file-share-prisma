@@ -47,6 +47,8 @@ function withPoolLimit(raw, limit = POOL_LIMIT) {
   const u = new URL(normalizeUrl(raw));
   u.searchParams.set('connection_limit', String(Math.max(1, Math.min(2, Number(limit) || POOL_LIMIT))));
   u.searchParams.set('pool_timeout', '10');
+  if (!u.searchParams.has('socket_timeout')) u.searchParams.set('socket_timeout', '60'); // 影子同步整表拷贝慢,给60秒但防挂死占池
+  if (!u.searchParams.has('connect_timeout')) u.searchParams.set('connect_timeout', '10');
   if (!u.searchParams.get('sslmode')) u.searchParams.set('sslmode', 'require');
   return u.toString();
 }
