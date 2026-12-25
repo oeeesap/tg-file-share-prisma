@@ -236,10 +236,26 @@ if [ ! -d node_modules/.prisma/client ] || [ "$(cat .prisma-hash 2>/dev/null)" !
 fi
 rm -rf "$DATA_DIR/node/include" "$DATA_DIR/node/share" "$DATA_DIR/node/lib/node_modules/corepack" 2>/dev/null || true
 export PORT="\${PORT:-3000}" RESTART_ON_SETUP=1 ALLOW_AIVEN_PRODUCTION=1 STANDBY="\${STANDBY:-1}" WORKER_ID="\${WORKER_ID:-panel}"
+# 无卷实例（DATA_DIR 在临时盘）重启丢配置：启动前从旧主控拉 cfg。
+# 已有 cfg 不覆盖；拉取失败不阻塞启动（/setup 仍可手动填）。
+CFG_FILE="$DATA_DIR/tg-file-share-config.json"
+if [ -n "\${BOOTSTRAP_URL:-}" ] && [ -n "\${BOOTSTRAP_TOKEN:-}" ] && [ ! -s "$CFG_FILE" ]; then
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS -m 20 -X POST -H "x-bootstrap-token: $BOOTSTRAP_TOKEN" "$BOOTSTRAP_URL" -o "$CFG_FILE.tmp" \
+      && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "$CFG_FILE.tmp" 2>/dev/null; then
+      chmod 600 "$CFG_FILE.tmp" && mv "$CFG_FILE.tmp" "$CFG_FILE"
+      echo "bootstrap cfg pulled"
+      break
+    fi
+    rm -f "$CFG_FILE.tmp"
+    echo "bootstrap cfg pull failed ($i/10), retry in 15s" >&2
+    sleep 15
+  done
+fi
 while true; do
   # Never run prisma db push here: bundled schema is a subset and db push
   # prompts to drop production tables, hanging the boot.
-  node --max-old-space-size=192 app/main.js
+  node --max-old-space-size=640 app/main.js
   code=$?
   if [ "$code" = "42" ]; then continue; fi
   sleep 5
