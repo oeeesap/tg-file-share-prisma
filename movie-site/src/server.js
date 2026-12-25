@@ -1403,7 +1403,7 @@ async function tvData(force) {
   if (!data) data = { channels: [], proxyToken: '',
     error: '频道没取到：确认源站地址和即时触发密钥已填（/setup），或稍后刷新。', syncedAt: 0 };
   data.channels = await mergeCctv(data.channels);
-  if (data && data.proxyToken) tvDiag = { tokenOk: true, err: '', at: Date.now() };
+  if (data && data.proxyToken) tvDiag = { tokenOk: true, err: '', at: Date.now(), src: tvCachedToken && data.proxyToken===tvCachedToken ? 'cache' : 'shared' };
   tvCache = { at: Date.now(), data };
   return data;
 }
@@ -1598,7 +1598,7 @@ const server = http.createServer(async (req, res) => {
         source: !!SOURCE_BASE, lines: playLines().length, linesShared: normalizeLines(sharedLines).filter(x => !isLocalPlayLine(x)).length, demo: DEMO_DATA, standby: STANDBY_FILM, refreshConfigured: !!cfg('REFRESH_KEY'),
         tmdb: tmdb.enabled, tmdbErr: tmdb.lastError || autoState.tmdbErr || null, scanned: Object.keys(autoState.entries).length,
         matched: Object.values(autoState.entries).filter(e => e && e.matched).length, lastScanAt: autoState.lastScanAt || 0,
-        tvTokenOk: tvDiag.tokenOk, tvErr: tvDiag.err || null, posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
+        tvTokenOk: tvDiag.tokenOk, tvErr: tvDiag.err || null, tvSrc: tvDiag.src || null, posterShards: posterShards.size, posterShardQueue: posterShardQueue.length, posterShardErr: posterShardErr || null,
         posterShardWanted: (() => { const want = new Set(); for (const e of Object.values(autoState.entries)) { if (!e || !e.matched || !e.meta) continue; if (e.meta.posterPath) { want.add('w500' + e.meta.posterPath); want.add('w780' + e.meta.posterPath); } if (e.meta.backdropPath) want.add('w1280' + e.meta.backdropPath); } return want.size; })(),
       }), { 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
     }
@@ -1698,7 +1698,7 @@ const server = http.createServer(async (req, res) => {
         { 'Cache-Control': 'private, no-store, max-age=0, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0' });
     }
     if (p === '/api/tv/channels') {
-      const tv = await tvData().catch(() => ({ channels: [], proxyToken: '', error: '频道读取失败', syncedAt: 0 }));
+      const tv = await tvData(url.searchParams.get('force')==='1').catch(() => ({ channels: [], proxyToken: '', error: '频道读取失败', syncedAt: 0 }));
       return send(req, res, 200, 'application/json',
         JSON.stringify({ ok: !tv.error, channels: tv.channels, proxyToken: tv.proxyToken, error: tv.error, syncedAt: tv.syncedAt || 0 }),
         { 'Cache-Control': 'private, no-store' });

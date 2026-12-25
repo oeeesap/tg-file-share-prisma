@@ -212,6 +212,14 @@ player.on('playing',function(){document.body.classList.add('is-playing');});
 player.on('pause',function(){document.body.classList.remove('is-playing');});
 function escH(t){return String(t==null?'':t).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 function $(id){return document.getElementById(id);}
+// 取流切换提前绑定（2026-12-25 用户报手机直连选不了）：后段脚本任一出错也不影响点选
+var userMode='proxy', modeExplicit=false;
+try{var _m0=localStorage.getItem('tv-mode'); if(_m0){userMode=_m0;modeExplicit=true;}}catch(e){}
+function setModeUi(){var a=$('modeProxy'),b=$('modeDirect');if(a)a.classList.toggle('on',userMode==='proxy');if(b)b.classList.toggle('on',userMode==='direct');}
+function setTvMode(m){userMode=m;modeExplicit=true;try{localStorage.setItem('tv-mode',m);}catch(e){}setModeUi();if(typeof current!=='undefined'&&current&&typeof play==='function')play(current,m);}
+if($('modeProxy'))$('modeProxy').onclick=function(){setTvMode('proxy');};
+if($('modeDirect'))$('modeDirect').onclick=function(){setTvMode('direct');};
+setModeUi();
 // ---- 线路栏（同影视播放页：国旗图/国家城市/IP/延迟徽章/波浪闪烁）----
 var pingCache={};
 function flagHtml(l){return l.cc?'<img class="flagimg" src="https://flagcdn.com/w40/'+l.cc+'.png" alt="">':'<span>🌐</span>';}
@@ -593,7 +601,7 @@ function renderChannels(){
   $('chSecs').querySelectorAll('.chcard').forEach(function(el){
     el.onclick=function(ev){
       var favEl=ev.target.closest('[data-fav]');
-      var c=CHANNELS.find(function(x){return x.id===el.dataset.id;});
+      var c=CHANNELS.find(function(x){return String(x.id)===String(el.dataset.id);});
       if(!c)return;
       if(favEl){ev.stopPropagation();toggleFav(c);return;}
       play(c);
@@ -721,14 +729,6 @@ function toggleFav(c){
     });
 }
 // ---- 取流方式（同旧版：preferDirect 默认直连，其余代理；失败自动互切一次）----
-var userMode='proxy', modeExplicit=false;
-try{var _m=localStorage.getItem('tv-mode'); if(_m){userMode=_m;modeExplicit=true;}}catch(e){}
-function setModeUi(){
-  $('modeProxy').classList.toggle('on',userMode==='proxy');
-  $('modeDirect').classList.toggle('on',userMode==='direct');
-}
-$('modeProxy').onclick=function(){userMode='proxy';modeExplicit=true;try{localStorage.setItem('tv-mode',userMode);}catch(e){}setModeUi();if(current)play(current,'proxy');};
-$('modeDirect').onclick=function(){userMode='direct';modeExplicit=true;try{localStorage.setItem('tv-mode',userMode);}catch(e){}setModeUi();if(current)play(current,'direct');};
 setModeUi();
 var preferDirect=function(c){return /myalicdn\\.com|myqcloud\\.com|hebtv\\.com/i.test(c.url);};
 function proxySrc(u){
@@ -739,7 +739,7 @@ function proxySrc(u){
 }
 // 电视台禁本机（用户 2026-12-24）：绝不走本站中继/主机拉流，只浏览器直拉外部线路代理或手机直连
 function refreshProxyToken(){
-  return fetch('/api/tv/channels',{cache:'no-store'}).then(function(r){return r.json();})
+  return fetch('/api/tv/channels?force=1',{cache:'no-store'}).then(function(r){return r.json();})
     .then(function(j){if(j&&j.proxyToken)PROXY_TOK=j.proxyToken;return !!PROXY_TOK;})
     .catch(function(){return false;});
 }
@@ -777,7 +777,7 @@ function play(c,mode,tried,useRelay){
     // 照旧版逻辑：代理失败自动互切直连一次（手动锁的是线路，不锁取流方式）；
     // 代理先走同源中继（服务端经所选线路拉，绕CORS），中继失败再试浏览器直拉线路代理，
     // 令牌问题先刷新令牌同线重试。直连失败同样自动改代理。两种都保住。
-    if(mode==='proxy'&&tried.indexOf('tok2')<0&&!PROXY_TOK){
+    if(mode==='proxy'&&tried.indexOf('tok2')<0){
       refreshProxyToken().then(function(){if(seq===playSeq)play(c,'proxy',tried.concat(['tok2']),useRelay);});
       return;
     }
@@ -798,7 +798,7 @@ function play(c,mode,tried,useRelay){
       manifestLoadingTimeOut:10000,levelLoadingTimeOut:10000,fragLoadingTimeOut:15000,
       manifestLoadingMaxRetry:1,levelLoadingMaxRetry:1,fragLoadingMaxRetry:3});
     hls.loadSource(src);hls.attachMedia(v);
-    hls.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){});});
+    hls.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){$('perr').textContent='▶ 已加载，点画面播放';});});
     hls.on(Hls.Events.ERROR,function(e,d){
       if(!d.fatal)return;
       if(d.type===Hls.ErrorTypes.NETWORK_ERROR)fallback('拉不到直播流（'+(d.details||'网络错误')
