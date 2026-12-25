@@ -4789,6 +4789,12 @@ if (require.main === module) {
   // 旧域名实例只做跳转；还没配置的实例（旧实例无卷、配置已丢）也别装离线引擎/绑 webhook 抢机器人，
   // 配置好保存重启后 hasConfig 为真，引擎和 webhook 才正常启动。
   const hasConfig = !!(cfg.databaseUrl || process.env.DATABASE_URL || BOT_TOKEN);
+  // LISTEN_FIRST（2026-12-25 保存账本串后404实证）：先开端口再后台初始化。
+  // 旧版 listen 在 boot 链 finally，ensureTables/配置恢复/offline.init（补发通知、
+  // 装引擎、恢复任务）没跑完端口不开，Unikraft 网关直接 404「Service not found」，
+  // 用户每次填完保存都像崩了。先监听：/ping /setup /health 立刻可达，初始化后台跑。
+  const server = app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY} lineProxy=${!!LINE_PROXY_SECRET}`));
+  if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
   const boot = REDIRECT_ONLY ? Promise.resolve()
     : ensureTables().then(syncConfigWithDb)
       .then(() => PASSIVE ? null : bindWebhook(webhookTargetHost())) // 启动主动重绑 LINK_HOST 当前 secret 自愈；第二线绝不绑
@@ -4823,11 +4829,7 @@ if (require.main === module) {
             }).catch(() => {});
           }),
         ]))
-    .finally(() => {
-      const server = app.listen(PORT, () => console.log(`tg-file-share on :${PORT} prisma=${!!prisma} bot=${!!BOT_TOKEN} redirectOnly=${REDIRECT_ONLY} lineProxy=${!!LINE_PROXY_SECRET}`));
-      // 旧金山线路实例跑的是这份全量代码：挂带鉴权 CONNECT 转发，
-      // 源站 yt-dlp 经它换 IP 解析公开视频（没配密钥不开转发）
-      if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
-    });
+    .then(() => console.log('boot 初始化完成（端口已先开）'))
+    .catch(e => console.error('boot 初始化失败（端口保持开，可进 /setup）:', e.message));
 }
 module.exports = { app, normalizeDatabaseUrl, DB_POOL_LIMIT, mergeSavedConfigForBackup, mergeShadowSlots, mergeCustomLines, webhookTargetHost, webhookHostAllowed, maybeHealWebhooks, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
