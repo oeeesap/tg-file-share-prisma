@@ -1377,7 +1377,7 @@ async function tvData(force) {
   if (!force && tvCache.data && Date.now() - tvCache.at < ttl) return tvCache.data;
   let data = null;
   if (SOURCE_BASE && cfg('REFRESH_KEY')) {
-    for (let attempt = 0; attempt < 2 && !data; attempt++) {
+    for (let attempt = 0; attempt < 3 && !data; attempt++) {
       try {
         const r = await fetch(SOURCE_BASE + '/api/tv/channels-shared',
           { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(8000) });
@@ -1386,7 +1386,7 @@ async function tvData(force) {
           data = { channels: j.channels, proxyToken: j.proxyToken || '', error: '', syncedAt: Date.now() };
         else tvDiag = { tokenOk: false, err: 'channels-shared HTTP ' + r.status, at: Date.now() };
       } catch (e) { tvDiag = { tokenOk: false, err: String(e.message || e).slice(0, 80), at: Date.now() }; }
-      if (!data && attempt === 0) await new Promise(r => setTimeout(r, 600));
+      if (!data && attempt < 2) await new Promise(r => setTimeout(r, 800 * (attempt + 1))); // 主控重启空窗多试一次
     }
   }
   if (!data && DATABASE_URL) {

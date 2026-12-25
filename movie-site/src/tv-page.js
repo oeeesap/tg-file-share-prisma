@@ -13,6 +13,22 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 
 function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0, standby = false }) {
   const data = JSON.stringify({ channels, proxyToken, lines, syncedAt, standby: !!standby }).replace(/</g, '\\u003c');
+  // 服务端先渲染频道列表（2026-12-25 备用站截图列表空白）：CDN/JS 没跑完时
+  // 频道也先出来，JS 启动后 renderChannels 再接管同结构列表。
+  const ssrGroups = [];
+  for (const c of channels) { const g = c.group || '未分组'; if (!ssrGroups.includes(g)) ssrGroups.push(g); }
+  const ssrList = ssrGroups.map(g => {
+    const rows = channels.filter(c => (c.group || '未分组') === g);
+    return '<section class="grpsec open" data-group="' + esc(g) + '">'
+      + '<button type="button" class="grphead" aria-expanded="true"><span>' + esc(g) + '</span>'
+      + '<span class="cnt">' + rows.length + ' 个频道</span><span class="chev">▾</span></button>'
+      + '<div class="grpbody"><div class="chgrid">'
+      + rows.map(c => '<button type="button" class="chcard" data-id="' + esc(c.id) + '">'
+        + '<span class="chtext"><span>' + esc(c.name) + '</span><small>' + esc(c.group || '') + '</small></span>'
+        + '<span class="extbtn" data-ext="' + esc(c.id) + '" title="用 KMPlayer 播放这个台">KMP▶</span>'
+        + '<span class="favbtn' + (c.favorite ? ' on' : '') + '" data-fav="' + esc(c.id) + '">' + (c.favorite ? '★' : '☆') + '</span></button>').join('')
+      + '</div></div></section>';
+  }).join('') || '<div class="empty">没有频道。频道在旧版电视台维护，维护完刷新这里就有。</div>';
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/webp" href="${logo}"><title>电视直播 · 影视站</title>
@@ -158,10 +174,10 @@ ${fxBarHtml}
 <div class="tv-tools">
 <input type="search" id="q" placeholder="搜索频道">
 <label><input type="checkbox" id="favOnly"> 只看收藏</label>
-<span class="lab" id="chCount" style="color:#9db8d6;font-size:13px"></span>
+<span class="lab" id="chCount" style="color:#9db8d6;font-size:13px">${channels.length} 个频道</span>
 <span id="syncState" title="与旧版电视台实时同步：旧版加台/删台/收藏，这里自动更新">同步中…</span>
 </div>
-<div id="chSecs"></div>
+<div id="chSecs">${ssrList}</div>
 <p class="meta" style="margin-top:18px">频道与旧版电视台实时同步（加台/删台/改名/收藏两边一致，每 60 秒自动对一次）；这里是新版播放器，切台、切线路不刷新页面。</p>
 </main>
 <script src="/vendor/video.min.js"></script>
@@ -649,7 +665,7 @@ function syncNow(){
 }
 setInterval(syncNow,120000); // 主控低频：收藏同步2分钟
 document.addEventListener('visibilitychange',function(){if(!document.hidden)syncNow();});
-if(!TV.syncedAt)syncNow();
+if(!TV.syncedAt||!PROXY_TOK||!CHANNELS.length)syncNow(); // 令牌/频道空窗立刻重试，不等2分钟
 function toggleFav(c){
   var want=!c.favorite;
   c.favorite=want;lastSig=syncSig(CHANNELS);renderChannels();

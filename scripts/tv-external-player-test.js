@@ -21,4 +21,9 @@ const { tvPage } = require('../movie-site/src/tv-page.js');
 const html = tvPage({ channels: [{ id: 'kbs', name: 'KBS News 24（720p）', url: 'https://example.com/live.m3u8?sig=abc', group: '韩国频道' }], lines: [] });
 assert.ok(html.includes('extPlay') && html.includes('KMP播放'), '页面含 KMP 入口');
 assert.ok(html.includes('sig=abc'), '签名源地址进页面数据');
+// 服务端先渲染频道列表：JS 没跑时频道卡+KMP按钮已在 HTML 里
+assert.ok(html.includes('id="chSecs"><section class="grpsec open"'), 'SSR 频道分组');
+assert.ok(html.includes('data-ext="kbs"'), 'SSR 每台 KMP 按钮');
+assert.ok(html.includes('1 个频道'), 'SSR 频道计数');
+assert.ok(src.includes('!PROXY_TOK||!CHANNELS.length'), '令牌/频道空窗立刻同步重试');
 console.log('TV_EXTERNAL_PLAYER PASS');
