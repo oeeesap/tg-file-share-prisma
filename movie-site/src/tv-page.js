@@ -616,7 +616,7 @@ function refreshExtButtons(){
 }
 function extIntentUrl(c,pkg){
   var u=String(c.url||'');
-  var m=u.match(/^(https?):\/\/(.+)$/i);
+  var m=u.match(/^(https?):\\/\\/(.+)$/i);
   if(!m)return u;
   var rest=m[2].replace(/;/g,'%3B').replace(/#/g,'%23').replace(/ /g,'%20');
   return 'intent://'+rest+'#Intent;scheme='+m[1].toLowerCase()

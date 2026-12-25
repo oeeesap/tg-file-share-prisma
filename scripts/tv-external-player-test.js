@@ -49,4 +49,8 @@ assert.ok(src.includes('-webkit-line-clamp:2'), '台名两行显示不截断');
 assert.ok(html.includes('Cache-Control" content="no-store"'), 'tv 页防缓存 meta');
 assert.ok(!html.includes('第三方播放器自选'), '旧下拉版已移除');
 assert.ok(src.includes('!PROXY_TOK||!CHANNELS.length'), '令牌/频道空窗立刻同步重试');
+// 内联脚本必须语法正确（2026-12-25 正则转义少一层致整段脚本死、线路/同步/播放全停）
+const _inline=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]);
+assert.ok(_inline.length>=1,'有内联脚本');
+_inline.forEach(code=>new Function(code));
 console.log('TV_EXTERNAL_PLAYER PASS');
