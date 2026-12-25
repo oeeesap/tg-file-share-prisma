@@ -141,7 +141,7 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <h1 id="nowTitle">选一个频道</h1>
 <p class="meta" id="nowMeta">选一个频道开始播放 · 直播源官方/授权频道，画质优选高清</p>
 <p id="perr">${esc(error)}</p>
-<div class="extbar"><button type="button" class="chip" id="extPlay" disabled>▶ 第三方播放器</button><button type="button" class="chip" id="extCopy" disabled>复制源地址</button><span class="lab" style="color:#9db8d6;font-size:13px">选台后可用外部播放器直连官方源播放，不经本站中转</span></div>
+<div class="extbar"><button type="button" class="chip" id="extPlay" disabled>▶ KMP播放</button><button type="button" class="chip" id="extCopy" disabled>复制源地址</button><span class="lab" style="color:#9db8d6;font-size:13px">选台后可用外部播放器直连官方源播放，不经本站中转</span></div>
 <div class="func-head">
 <button type="button" class="func-toggle" id="funcToggle" aria-expanded="false" aria-controls="funcPanel" title="展开/折叠播放功能：线路、画面、音画">⚙️ 播放功能<span id="funcState">已折叠 · 线路/画面/音画</span><span id="funcChevron">▾</span></button>
 <span id="latbadge"><span class="latdot"></span><span id="latbadgeTxt">延迟测速中…</span><small>自动监测</small></span>
@@ -542,7 +542,7 @@ function renderChannels(){
         return '<button type="button" class="chcard'+(current&&current.id===c.id?' on':'')+'" data-id="'+escH(c.id)+'">'
           +logoHtml(c)
           +'<span class="chtext"><span>'+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span>'
-          +'<span class="extbtn" data-ext="'+escH(c.id)+'" title="用第三方播放器播放这个台">第三方▶</span>'
+          +'<span class="extbtn" data-ext="'+escH(c.id)+'" title="用 KMPlayer 播放这个台">KMP▶</span>'
           +'<span class="favbtn'+(c.favorite?' on':'')+'" data-fav="'+escH(c.id)+'" title="收藏（与旧版电视台同步）">'+(c.favorite?'★':'☆')+'</span></button>';
       }).join(''):'')
       +'</div></div></section>';
@@ -573,12 +573,13 @@ renderChannels();
 // ---- 第三方播放器（用户 2026-12-25）：每台按钮，Android 通用 intent 选择器
 // 直连官方 m3u8 源（签名源用同步到的当前有效地址），不经影视站主机中转；
 // 非安卓/无播放器时复制源地址兜底。
-function extIntentUrl(c){
+function extIntentUrl(c,pkg){
   var u=String(c.url||'');
   var m=u.match(/^(https?):\/\/(.+)$/i);
   if(!m)return u;
   return 'intent://'+m[2]+'#Intent;scheme='+m[1].toLowerCase()
     +';action=android.intent.action.VIEW;type=application/x-mpegURL'
+    +(pkg?';package='+pkg:'')
     +';S.title='+encodeURIComponent(c.name||'电视直播')+';end';
 }
 function copySource(c){
@@ -599,8 +600,14 @@ function openExternal(c){
   var eb=$('extPlay'),cb=$('extCopy');
   if(eb)eb.disabled=false; if(cb)cb.disabled=false;
   if(/android/i.test(navigator.userAgent)){
-    showLineToast('正在打开第三方播放器：'+c.name);
-    window.location.href=extIntentUrl(c);
+    showLineToast('正在打开 KMPlayer：'+c.name);
+    window.location.href=extIntentUrl(c,'com.kmplayer');
+    setTimeout(function(){
+      if(!document.hidden){
+        showLineToast('没检测到 KMPlayer，改用通用播放器选择');
+        window.location.href=extIntentUrl(c);
+      }
+    },1600);
   }else{
     copySource(c);
   }
