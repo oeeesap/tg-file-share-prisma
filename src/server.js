@@ -295,7 +295,7 @@ ensureSeedCustomLine();
 const playLines = () => customLines();
 // 国旗用图片（emoji 国旗用户手机不显示）；自定义线路按域名解析 IP 自动识别国家/城市，查不到才用 🌐 占位不编造
 const flagImg = cc => cc
-  ? `<img src="https://flagcdn.com/w40/${cc}.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">`
+  ? `<img loading="lazy" decoding="async" src="https://flagcdn.com/w40/${cc}.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">`
   : '<span style="margin-right:4px">🌐</span>';
 const dns = require('dns').promises;
 const lineIpCache = new Map();
@@ -1618,7 +1618,7 @@ body.ui-hidden .topbar.playhead{padding-top:0;padding-bottom:0;margin-bottom:0;b
 .region-panel .eq i{width:7px;height:7px}
 #linebar .qbtn{padding:6px 10px;min-height:34px;font-size:13px}
 #linebar .qnow{padding:5px 10px;font-size:13px}
-.region-oneline .region-line,#linebar.region-panel{white-space:nowrap;overflow-x:auto;scrollbar-width:none}
+.region-oneline .region-line,#linebar.region-panel{white-space:nowrap;overflow-x:auto;scrollbar-width:none;touch-action:pan-x pan-y;overscroll-behavior-x:contain}
 .region-oneline .region-line::-webkit-scrollbar,#linebar.region-panel::-webkit-scrollbar{display:none}
 #linebar.region-panel{flex-wrap:nowrap}
 #linebar .qbtn,#linebar .qnow{flex:0 0 auto}
@@ -1890,7 +1890,7 @@ async function panelHome(req, res) {
     <small>全部暂停都会自动加入排队（含手动暂停，断点保留）；全部下载 = 已取消/失败的重新排队。自动分流同时下多条（旧金山1/影视VPS3/IDX三线9/美国VPS2/cf-http2），其余紫色排队。</small></div>
     <div class="dedupelog" id="odedupe">⏭️ 已剔除 … 条</div>
     <div id="ofailedCleanup" style="display:none;margin:8px 0"></div>
-    <div id="otasks"></div>
+    <div id="otasks"><p><small>⏳ 任务加载中…</small></p></div>
     <form id="tf" style="margin-top:12px"><input type="file" name="torrent" accept=".torrent" required>
     <button>上传种子文件离线下载</button> <small>.torrent 种子也可以直接发给机器人。</small></form></div>
     <div class="card" id="odoneWrap" style="display:none"><div class="sec fold-head" id="odoneHead"><span class="chip">✅</span>已下载完成<span class="cnt" id="odoneCnt">0</span><span class="arrow">▾</span></div><div id="odone" class="fold-body"></div></div>
@@ -1942,7 +1942,7 @@ async function panelHome(req, res) {
     // 折叠区：默认收起只显示条数不占地方，点标题展开/收起，状态记 localStorage
     const initFold=(key,headId,bodyId)=>{const head=$(headId),body=$(bodyId);if(!head||!body)return;
       const apply=open=>{head.classList.toggle('open',open);body.classList.toggle('open',open);};
-      apply(localStorage.getItem(key)==='1');
+      apply((()=>{try{return localStorage.getItem(key)==='1';}catch{return false;}})()); // 折叠状态读不到也不能拖死整段脚本（任务/路线不显示）
       head.addEventListener('click',()=>{const open=!body.classList.contains('open');apply(open);
         try{localStorage.setItem(key,open?'1':'0');}catch{}
         if(open&&bodyId==='odone'&&typeof loadTasks==='function')loadTasks();});};
@@ -1957,7 +1957,7 @@ async function panelHome(req, res) {
     const stTxt={downloading:'⬇️ 下载中',queued:'⏳ 排队',uploading:'📤 转存电报中',done:'✅ 完成',failed:'XXX 出错',cancelled:'🚫 已取消',paused:'⏸️ 已暂停'};
     let recentRows=[],recentShowAll=false;
     function renderRecent(){const rows=recentRows;
-      const dwb=w=>w==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':w==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':w==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':w==='idx-fr'?'<span class="workerbadge idxfr"><img src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':w==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线下</span>':w==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线下</span>':w==='uk-test'?'<span class="workerbadge uksfo"><img src="https://flagcdn.com/w40/us.png" alt="">旧金山线下</span>':w==='idx'?'<span class="workerbadge idx">IDX线下</span>':w==='was'?'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
+      const dwb=w=>w==='sin'?'<span class="workerbadge sin"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/sg.png" alt="">新加坡线下</span>':w==='vps-us'?'<span class="workerbadge vps"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">美国VPS线下</span>':w==='idx-tw'?'<span class="workerbadge idxtw"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':w==='idx-fr'?'<span class="workerbadge idxfr"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':w==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线下</span>':w==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线下</span>':w==='uk-test'?'<span class="workerbadge uksfo"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">旧金山线下</span>':w==='idx'?'<span class="workerbadge idx">IDX线下</span>':w==='was'?'<span class="workerbadge was"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">华盛顿线下</span>':'';
       const shown=recentShowAll?rows:rows.slice(0,30);
       $('recentList').innerHTML=(shown.map(x=>'<div class="row"><div>'+dwb(x.downloadWorker)+'<a href="/s/'+x.code+'">'+escH(x.name)+'</a><br><small>'
         +(x.size?(Number(x.size)/1048576).toFixed(2)+' MB':'-')+' · 下载 '+x.downloads
@@ -1975,7 +1975,8 @@ async function panelHome(req, res) {
     async function loadTotalSpeed(){if(document.hidden)return;
       try{const r=await fetch('/api/offline/total-speed?t='+Date.now(),{cache:'no-store'});const j=await r.json().catch(()=>null);
         if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);}catch{}}
-    async function loadTasks(){try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>null);
+    async function loadTasks(){if(window.__touching||Date.now()-(window.__lastScroll||0)<1200){clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(loadTasks,1600);return;}
+      try{const r=await fetch('/api/offline');const j=await r.json().catch(()=>null);
       if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
       otaskerr.innerHTML='';
       $('odedupe').textContent='⏭️ 已剔除 '+(Number(j.dedupeCount)||0).toLocaleString()+' 条';
@@ -1991,12 +1992,13 @@ async function panelHome(req, res) {
             +'<div class="rrow"><span><small>⬇ 下载 '+fm(l.today.rx)+'　⬆ 上传 '+fm(l.today.tx)+'　本周 '+fm(l.week.total)+'　本月 '+fm(l.month.total)+'</small></span></div>';
         }).join('');
         const tOpen=(()=>{try{return localStorage.getItem('fold-traffic-lines')==='1';}catch{return false;}})();
-        $('otraffic').innerHTML='<div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<span class="eq"><i></i><i></i><i></i><i></i></span><small>各线网卡实测 · 心跳上报汇总</small></div><div class="traffic-grid">'
+        const __thtml='<div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<span class="eq"><i></i><i></i><i></i><i></i></span><small>各线网卡实测 · 心跳上报汇总</small></div><div class="traffic-grid">'
           +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>'
           +'<div class="troute"><div class="rhead fold-head'+(tOpen?' open':'')+'" id="trafficLinesHead" role="button" tabindex="0" aria-expanded="'+tOpen+'">🔎 今日各线路流量<span class="cnt">'+(j.traffic.lines||[]).length+' 条线</span><span class="arrow">▾</span></div>'
           +'<div class="fold-body'+(tOpen?' open':'')+'" id="trafficLinesBody">'
           +(tlines||'<div class="rrow"><span>各线流量待上报，拉新代码后自动汇总</span></div>')
-          +'<small>口径：⬇下载=下文件，⬆上传=分片上传电报，两者都计，同一文件经一条线下载+上传约2倍；每条线只算自己网卡，主控汇总不重复加。旧金山日封顶5GB按它本机网卡不变。</small></div></div>';}
+          +'<small>口径：⬇下载=下文件，⬆上传=分片上传电报，两者都计，同一文件经一条线下载+上传约2倍；每条线只算自己网卡，主控汇总不重复加。旧金山日封顶5GB按它本机网卡不变。</small></div></div>';
+        if(window.__thtml!==__thtml){window.__thtml=__thtml;$('otraffic').innerHTML=__thtml;}}
       // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
@@ -2058,7 +2060,7 @@ async function panelHome(req, res) {
         +(restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
           :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
       const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
-      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
+      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
       return '<div class="row task-'+stCls+'"><div style="flex:1;min-width:0">'+stBadge+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
       +(restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
         :restartActive?'⬇️ 重启优先恢复 · 断点续传中'
@@ -2091,12 +2093,14 @@ async function panelHome(req, res) {
       const __sy=window.scrollY; // 30秒刷新重绘几百行时保住滚动位置，不把人弹回去滑不到底
       const __qlim=window.innerWidth<=560?30:80; // 手机排队先30条防 DOM 太重滑不动，按钮展开全部
       const __queued=active.filter(t=>t.status==='queued');
-      const __shown=window.__showAllQueued?active:active.filter(t=>t.status!=='queued').concat(__queued.slice(0,__qlim));
+      const __live=active.filter(t=>['downloading','uploading'].includes(t.status));
+      const __rest=active.filter(t=>!['downloading','uploading','queued'].includes(t.status)); // 失败/暂停/取消也限量，否则几百行 DOM 滑到路线区就卡死
+      const __shown=window.__showAllQueued?active:__live.concat(__queued.slice(0,__qlim),__rest.slice(0,__qlim));
       otasks.style.minHeight=otasks.offsetHeight+'px'; // 重绘期间撑住高度防滚动位置被夹
       // 保持原排序：按 active 原顺序过滤
       const __shownSet=new Set(__shown.map(t=>t.id));
       otasks.innerHTML=(active.filter(t=>__shownSet.has(t.id)).map(taskRow).join('')
-      +(__queued.length>__qlim?'<button type="button" id="queueMore" style="width:100%;margin-top:8px">'+(window.__showAllQueued?'收起排队，只看前 '+__qlim+' 条':'显示全部排队 '+__queued.length+' 条（当前显示前 '+__qlim+' 条）')+'</button>':''))
+      +((__queued.length>__qlim||__rest.length>__qlim)?'<button type="button" id="queueMore" style="width:100%;margin-top:8px">'+(window.__showAllQueued?'收起，只看前 '+__qlim+' 条':'显示全部（排队 '+__queued.length+' · 失败/暂停/取消 '+__rest.length+'，当前各显示前 '+__qlim+' 条）')+'</button>':''))
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
       const __qm=$('queueMore');if(__qm)__qm.onclick=()=>{window.__showAllQueued=!window.__showAllQueued;loadTasks();};
       $('odoneWrap').style.display=done.length?'':'none';
@@ -2260,7 +2264,7 @@ async function panelHome(req, res) {
     if($('testDelete'))$('testDelete').onclick=()=>{if(confirm('确定删除测试线这个地址吗？删了不可恢复（不影响正常下载队列）。'))testAct('delete');};
     if($('testPromote'))$('testPromote').onclick=()=>testAct('promote');
     loadTest();setInterval(()=>{if(!document.hidden)loadTest();},5000);
-    addEventListener('touchstart',()=>{window.__touching=true},{passive:true});addEventListener('touchend',()=>{setTimeout(()=>{window.__touching=false},300)},{passive:true});
+    addEventListener('scroll',()=>{window.__lastScroll=Date.now()},{passive:true});addEventListener('touchstart',()=>{window.__touching=true},{passive:true});addEventListener('touchend',()=>{setTimeout(()=>{window.__touching=false},300)},{passive:true});
     loadTasks();loadTotalSpeed();setInterval(loadTotalSpeed,1000);setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 主控低频：面板30秒刷新，后台标签不刷
     loadRecent();setInterval(()=>{if(!document.hidden)loadRecent();},60000); // 最近分享60秒刷新
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
@@ -2692,7 +2696,7 @@ app.get('/s/:code', async (req, res) => {
       const showHostBan=()=>{const ln=document.getElementById('linenow');if(ln)ln.innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路</span>';try{el.pause();}catch(e){}};
       window.__showHostBan=showHostBan;
       const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-      const flag=cc=>cc?'<img src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
+      const flag=cc=>cc?'<img loading="lazy" decoding="async" src="https://flagcdn.com/w40/'+cc+'.png" alt="" style="width:20px;height:14px;object-fit:cover;border-radius:3px;vertical-align:-2px;margin-right:4px">':'<span style="margin-right:4px">🌐</span>';
       const warmed=new Map(),preconnected=new Set();
       const warm=(host,pingIt)=>{
         if(!host)return;
