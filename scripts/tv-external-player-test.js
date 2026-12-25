@@ -24,11 +24,13 @@ assert.ok(src.includes('play(c);'), '点频道恢复网页播放');
 assert.ok(!src.includes('value="web"'), '自选只有KMP/VLC/MX/系统');
 assert.ok(src.includes('点频道仍在网页里播'), '文案说明平台播放不变');
 assert.ok(src.includes('改用系统播放器选择'), '没装所选播放器兜底系统选择器');
+assert.ok(src.includes('stage===1'), '复制只作最后兜底');
 assert.ok(src.includes('复制源地址')&&src.includes('pl.name'), '没跳走明确提示复制源地址');
 assert.ok(src.includes('S.browser_fallback_url'), '无播放器不跳错误页');
 assert.ok(src.includes('armExtFallback'), '兜底计时 pagehide/visibility 取消');
 // 直连官方源不经主机中转，签名源用当前 c.url
-assert.ok(src.includes('openExternal(current)'), '一排按钮打开外部播放器');
+assert.ok(src.includes('extlink')&&src.includes('b.href=extIntentUrl(current'), '真链接intent直接唤醒不走JS跳转');
+assert.ok(!src.includes('openExternal(current)'), '不再JS location跳intent被内置浏览器拦');
 assert.ok(!src.includes('/api/tv/relay'), '不走本站中继');
 // 渲染冒烟：tvPage 能生成含按钮的页面
 const { tvPage } = require('../movie-site/src/tv-page.js');

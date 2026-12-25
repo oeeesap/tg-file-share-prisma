@@ -149,6 +149,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .favbtn.on{color:#fbbf24;text-shadow:0 0 10px rgba(251,191,36,.7)}
 .extbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 2px 0}
 .extbar .chip:disabled{opacity:.45;cursor:not-allowed}
+.extbar a.chip{text-decoration:none;display:inline-flex;align-items:center}
 .extbar .chip.on{outline:2px solid #4da3ff;outline-offset:1px}
 #syncState{color:#7dd3fc;font-size:12.5px;white-space:nowrap}
 @media(orientation:landscape) and (max-height:620px){
@@ -185,7 +186,7 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <h1 id="nowTitle">选一个频道</h1>
 <p class="meta" id="nowMeta">选一个频道开始播放 · 直播源官方/授权频道，画质优选高清</p>
 <p id="perr">${esc(error)}</p>
-<div class="extbar"><span class="lab" style="color:#9db8d6;font-size:13px">第三方播放器</span><button type="button" class="chip" data-extplayer="kmp">KMPlayer 打开</button><button type="button" class="chip" data-extplayer="vlc">VLC 打开</button><button type="button" class="chip" data-extplayer="mx">MX 打开</button><button type="button" class="chip" data-extplayer="system">系统播放器</button><button type="button" class="chip" id="extCopy" disabled>复制播放地址</button><span class="lab" style="color:#9db8d6;font-size:13px">点频道仍在网页里播；选好台后点上面按钮用第三方播放器播，直连官方源</span></div>
+<div class="extbar"><span class="lab" style="color:#9db8d6;font-size:13px">第三方播放器</span><a class="chip extlink" data-extplayer="kmp" href="#">KMPlayer 打开</a><a class="chip extlink" data-extplayer="vlc" href="#">VLC 打开</a><a class="chip extlink" data-extplayer="mx" href="#">MX 打开</a><a class="chip extlink" data-extplayer="system" href="#">系统播放器</a><button type="button" class="chip" id="extCopy" disabled>复制播放地址</button><span class="lab" style="color:#9db8d6;font-size:13px">点频道仍在网页里播；选好台后点上面按钮用第三方播放器播，直连官方源</span></div>
 <div class="func-head">
 <button type="button" class="func-toggle" id="funcToggle" aria-expanded="true" aria-controls="funcPanel" title="展开/折叠播放功能：线路、画面、音画">⚙️ 播放功能<span id="funcState">已展开 · 线路/画面/音画</span><span id="funcChevron">▴</span></button>
 <span id="latbadge"><span class="latdot"></span><span id="latbadgeTxt">延迟测速中…</span><small>自动监测</small></span>
@@ -636,8 +637,11 @@ function extChoice(){try{var v=localStorage.getItem('tvExtPlayer');return EXT_PL
 function extPlayer(){return EXT_PLAYERS[extChoice()];}
 function refreshExtButtons(){
   if(typeof EXT_PLAYERS==='undefined'||!EXT_PLAYERS)return; // renderChannels 首跑在 EXT_PLAYERS 赋值前，函数声明提升会先被调用，抛错会中断整段脚本致点台无反应（2026-12-25）
-  var pl=extPlayer();
-  document.querySelectorAll('[data-extplayer]').forEach(function(b){var on=b.dataset.extplayer===extChoice();b.classList.toggle('on',on);b.setAttribute('aria-pressed',on?'true':'false');});
+  document.querySelectorAll('[data-extplayer]').forEach(function(b){var on=b.dataset.extplayer===extChoice();b.classList.toggle('on',on);b.setAttribute('aria-pressed',on?'true':'false');
+    // 真链接 intent（2026-12-25）：Telegram 内置浏览器拦 JS location 跳 intent 只剩复制兜底；
+    // 预先把 intent 写进 href，用户点 <a> 直接唤醒播放器，复制只作失败兜底
+    var pp=EXT_PLAYERS[b.dataset.extplayer];
+    b.href=(current&&pp&&/android/i.test(navigator.userAgent))?extIntentUrl(current,pp.pkg):'#';});
 }
 function extIntentUrl(c,pkg){
   var u=String(c.url||'');
@@ -671,12 +675,11 @@ function armExtFallback(c,stage){
     if(extLeft||document.hidden)return;
     var pl=extPlayer();
     if(pl.pkg2&&!stage){showLineToast('没打开 '+pl.name+' 免费版，试专业版');armExtFallback(c,1);window.location.href=extIntentUrl(c,pl.pkg2);return;}
-    // 没跳走：多半没装所选播放器或内置浏览器拦了 intent。兜底系统选择器，
-    // 并自动复制源地址，明确提示可粘贴到播放器打开。
-    showLineToast('没打开 '+pl.name+'，改用系统播放器选择；还不行就点「复制源地址」粘贴到 '+pl.name+' 打开');
-    copySource(c);
+    if(stage===1){copySource(c);return;} // 系统选择器也没跳走，最后才复制兜底
+    showLineToast('没打开 '+pl.name+'，改用系统播放器选择');
+    armExtFallback(c,1);
     window.location.href=extIntentUrl(c,'');
-  },2200);
+  },3500);
 }
 function openExternal(c){
   if(!c||!c.url)return;
@@ -690,7 +693,10 @@ function openExternal(c){
     copySource(c);
   }
 }
-document.querySelectorAll('[data-extplayer]').forEach(function(b){b.onclick=function(){try{localStorage.setItem('tvExtPlayer',b.dataset.extplayer);}catch(e){}refreshExtButtons();if(current)openExternal(current);else showLineToast('已选 '+extPlayer().name+'，先点一个频道在网页里播，再点这个按钮切过去');};});
+document.querySelectorAll('[data-extplayer]').forEach(function(b){b.onclick=function(ev){try{localStorage.setItem('tvExtPlayer',b.dataset.extplayer);}catch(e){}
+  if(!current){ev.preventDefault();refreshExtButtons();showLineToast('已选 '+extPlayer().name+'，先点一个频道在网页里播，再点这个按钮切过去');return;}
+  if(/android/i.test(navigator.userAgent)){refreshExtButtons();b.href=extIntentUrl(current,EXT_PLAYERS[b.dataset.extplayer].pkg);showLineToast('正在打开 '+EXT_PLAYERS[b.dataset.extplayer].name+'：'+current.name);armExtFallback(current);return;} // 不 preventDefault，真链接直接唤醒
+  ev.preventDefault();copySource(current);};});
 $('extCopy').onclick=function(){if(current)copySource(current);};
 refreshExtButtons();
 // ---- 实时同步（用户 2026-12-19：电视台必须实时同步）----
