@@ -438,7 +438,9 @@ function createShadowLedger(deps) {
     let changed = false;
     for (const slot of slots) {
       const saved = (Array.isArray(cfg.shadowSlots) ? cfg.shadowSlots : []).find(x => x.id === slot.id);
-      if (!saved || !saved.enc || slot.enc) continue;
+      if (!saved || !saved.enc) continue;
+      if (slot.enc === saved.enc && slot.state !== 'error') continue;
+      if (slot.enc && slot.state === 'connected' && (Date.parse(saved.lastSyncAt||'')||0) < (Date.parse(slot.lastSyncAt||'')||0)) continue;
       Object.assign(slot, { label: saved.label || slot.label, accountHint: saved.accountHint || '',
         enc: saved.enc, configured: true, state: 'configured',
         lastSyncAt: saved.lastSyncAt || null, counts: saved.counts || null,
@@ -449,7 +451,7 @@ function createShadowLedger(deps) {
     }
     if (cfg.shadowRotateLast) rotation.lastSlotId = cfg.shadowRotateLast;
     if (cfg.shadowRotateAt) rotation.lastRotateAt = cfg.shadowRotateAt;
-    if (changed) startTimers();
+    if (changed) { startTimers(); init().catch(() => {}); } // 灌回后真连接，不只标 configured
     return health();
   }
   function promotionUrl(slotId) {

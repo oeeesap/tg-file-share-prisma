@@ -3,7 +3,7 @@ process.env.DATA_DIR = '/tmp/tgfs-config-restore-test';
 process.env.ADMIN_PASSWORD = 'testpass123';
 const fs = require('fs'); fs.rmSync('/tmp/tgfs-config-restore-test', { recursive: true, force: true });
 const assert = require('assert');
-const { mergeCustomLines, mergeSavedConfigForBackup } = require('../src/server');
+const { mergeCustomLines, mergeSavedConfigForBackup, mergeShadowSlots } = require('../src/server');
 // 种子先占 host 旧名，账本 saved 是改名后 nexaclouds线 -> saved 胜
 let merged = mergeCustomLines(
   [{ id: 'seed1', name: 'Abasthan线2', host: 'tuba-quick-hamster.abasthan.app' },
@@ -31,4 +31,8 @@ assert.ok(server.includes('shadowSlots: cfg.shadowSlots'));
 assert.ok(server.includes('shadowLedger.reloadFromCfg()'));
 assert.ok(server.includes('onPersist: scheduleConfigBackup'));
 assert.ok(shadow.includes('reloadFromCfg') && shadow.includes('onPersist && onPersist()'));
+// 旧主控只有旧slot1，账本有5槽 -> 并集保留5槽不被覆盖
+const five=[1,2,3,4,5].map(i=>({id:'slot'+i,enc:'e'+i,accountHint:'a'+i,lastSyncAt:'2026-12-25T12:00:00Z'}));
+assert.strictEqual(mergeShadowSlots([{id:'slot1',enc:'old',lastSyncAt:'2026-12-21T00:00:00Z'}],five).length,5);
+assert.strictEqual(mergeSavedConfigForBackup({shadowSlots:[{id:'slot1',enc:'old'}]},{shadowSlots:five}).shadowSlots.length,5);
 console.log('CONFIG_RESTORE_PASS');

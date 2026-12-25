@@ -1128,9 +1128,13 @@ const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null
   lastError: '', channelOk: cfg.ledgerBackupChannelOk ?? null, channels: cfg.ledgerBackupChannels || null };
 // Aiven 影子账本（不切生产）：/setup 填连接串加密存卷，导入快照+只读回放，health 看状态
 let configBackupTimer = null;
-function scheduleConfigBackup() { // 影子 persist 频繁，合并 5 秒后写一次账本
+let configBackupTries = 0;
+function scheduleConfigBackup() { // 影子 persist 频繁，合并 5 秒后写账本；失败重试，绝不静默丢影子配置
   if (configBackupTimer) return;
-  configBackupTimer = setTimeout(() => { configBackupTimer = null; backupConfigToDb().catch(() => {}); }, 5000);
+  configBackupTimer = setTimeout(async () => { configBackupTimer = null;
+    try { await backupConfigToDb(); configBackupTries = 0; }
+    catch (e) { if (++configBackupTries <= 20) { console.error('配置备份账本失败重试', configBackupTries, e.message); scheduleConfigBackup(); } }
+  }, configBackupTries ? 15000 : 5000);
   if (configBackupTimer.unref) configBackupTimer.unref();
 }
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
@@ -2417,7 +2421,11 @@ app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
   if (r) totalSpeedCache = { at: Date.now(), body };
   res.json(body);
 });
+let offlinePanelCache = { at: 0, body: null };
 app.get('/api/offline', requireAuthApi, async (req, res) => {
+  // 面板下滑卡死根因：账本慢时每刷都等满超时、内容塌陷滑不动。15秒内直接回上次好数据。
+  if (offlinePanelCache.body && Date.now() - offlinePanelCache.at < 15000)
+    return res.json(offlinePanelCache.body);
   // 三查并行+各自超时兜底（2026-12-25 面板卡「任务加载中/统计中」）：
   // 旧版串行等账本，任一查询被连接池/影子同步拖住整口无回应、前端无超时干等。
   const withTimeout = (p, ms, fb) => Promise.race([
@@ -2436,7 +2444,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   const queueDemotionOf = t => { try { return JSON.parse(t.streamState || '{}').queueDemotion || null; } catch { return null; } };
   const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
-  res.json({ ok: true, mem: memGuardState, engine: offline.health(), traffic: trafficBody || traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
+  const __body = { ok: true, mem: memGuardState, engine: offline.health(), traffic: trafficBody || traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
@@ -2466,7 +2474,10 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     demotionReason: queueDemotionOf(t)?.reason || '', demotionCount: queueDemotionOf(t)?.count || 0,
     sourceProbePhase: sourceProbeOf(t)?.phase || '', sourceProbeTried: sourceProbeOf(t)?.tried || [],
     sourceProbeQueuedAt: sourceProbeOf(t)?.queuedAt || null,
-  }); }) });
+  }); }) };
+  if (__body.tasks.length) offlinePanelCache = { at: Date.now(), body: __body };
+  else if (offlinePanelCache.body) return res.json(offlinePanelCache.body); // 查空/超时不塌陷
+  res.json(__body);
 });
 // tracker 碎片清理维护口（2026-12-20 用户批准清理 announce 碎片）：
 // 一次性令牌（只存哈希，1 小时过期），dryRun 默认只列不删；只删严格匹配的碎片。
@@ -4496,6 +4507,19 @@ async function ensureTables() {
 // 配置备份进 Prisma：实例没挂卷、config.json 丢了时，重填 DATABASE_URL 即可恢复机器人配置。
 // 新面板先填了机器人、频道还没恢复时，绝不能把账本里已有的频道配置覆盖成空；
 // 当前为空的频道/会话字段一律保留账本旧值（用户明确改频道时当前非空，正常覆盖）。
+// 影子槽并集合并：旧主控/旧 cfg 绝不能用更少更旧的槽覆盖新填的 5 槽（2026-12-25 实证）
+function mergeShadowSlots(cur, saved) {
+  const byId = new Map();
+  for (const x of [...(Array.isArray(saved) ? saved : []), ...(Array.isArray(cur) ? cur : [])]) {
+    if (!x?.id) continue;
+    const old = byId.get(x.id);
+    if (!old) { byId.set(x.id, x); continue; }
+    const score = v => (v.enc ? 2 : 0) + (v.accountHint ? 1 : 0);
+    const t = v => Date.parse(v.lastSyncAt || '') || 0;
+    if (score(x) > score(old) || (score(x) === score(old) && t(x) >= t(old))) byId.set(x.id, x);
+  }
+  return [...byId.values()].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+}
 function mergeSavedConfigForBackup(current, saved) {
   const out = { ...(current || {}) };
   for (const k of ['storageChatId','storageChatTitle','storageChatType','backupChatId','backupChatTitle','backupChatType',
@@ -4506,9 +4530,10 @@ function mergeSavedConfigForBackup(current, saved) {
     out.customLines = saved.customLines;
   // 影子槽配置此前只存 cfg 文件，无卷重启就丢、账本里没有（2026-12-25 法国主控实证影子0/6）。
   // 当前为空时保留账本旧值，绝不拿空覆盖已配置影子。
-  if ((!Array.isArray(out.shadowSlots) || !out.shadowSlots.length) && Array.isArray(saved?.shadowSlots))
-    out.shadowSlots = saved.shadowSlots;
-  for (const k of ['shadowDatabaseUrlEnc','shadowRotateLast','shadowRotateAt','ledgerIntegrateLast'])
+  out.shadowSlots = mergeShadowSlots(out.shadowSlots, saved?.shadowSlots);
+  const s1 = out.shadowSlots.find(x => x.id === 'slot1');
+  if (s1?.enc) out.shadowDatabaseUrlEnc = s1.enc;
+  for (const k of ['shadowRotateLast','shadowRotateAt','ledgerIntegrateLast'])
     if (!out[k] && saved?.[k]) out[k] = saved[k];
   return out;
 }
@@ -4562,9 +4587,10 @@ async function syncConfigWithDb() {
         try { saveCfg(); } catch {}
       }
       // 影子槽从账本恢复（enc 为管理密码派生加密串，账本里不落明文连接串）
-      if ((!Array.isArray(cfg.shadowSlots) || !cfg.shadowSlots.length) && Array.isArray(saved?.shadowSlots) && saved.shadowSlots.length) {
-        cfg.shadowSlots = saved.shadowSlots;
-        if (saved.shadowDatabaseUrlEnc) cfg.shadowDatabaseUrlEnc = saved.shadowDatabaseUrlEnc;
+      if (Array.isArray(saved?.shadowSlots) && saved.shadowSlots.length) {
+        cfg.shadowSlots = mergeShadowSlots(cfg.shadowSlots, saved.shadowSlots);
+        const s1 = cfg.shadowSlots.find(x => x.id === 'slot1');
+        if (s1?.enc) cfg.shadowDatabaseUrlEnc = s1.enc;
         if (saved.shadowRotateLast) cfg.shadowRotateLast = saved.shadowRotateLast;
         if (saved.shadowRotateAt) cfg.shadowRotateAt = saved.shadowRotateAt;
         try { saveCfg(); } catch {}
@@ -4719,4 +4745,4 @@ if (require.main === module) {
       if (LINE_PROXY_SECRET) lineProxyMod.attachConnectProxy(server, LINE_PROXY_SECRET);
     });
 }
-module.exports = { app, normalizeDatabaseUrl, DB_POOL_LIMIT, mergeSavedConfigForBackup, mergeCustomLines, webhookTargetHost, webhookHostAllowed, maybeHealWebhooks, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
+module.exports = { app, normalizeDatabaseUrl, DB_POOL_LIMIT, mergeSavedConfigForBackup, mergeShadowSlots, mergeCustomLines, webhookTargetHost, webhookHostAllowed, maybeHealWebhooks, extractFile, shortCode, fmtSize, parseChunks, CHUNK_BYTES, parseLink: offline.parseLink, OLD_HOST, NEW_HOST, LINK_HOST, baseUrl, shareUrl, downloadUrl, playUrl, normalizeCustomLine, playLines, ensureSeedCustomLine, purgeRetiredCustomLines, parseLineGeo, lineGeo, playLinesWithIp, downloadLine, downloadLines, downloadFetchUrl, dlFetchSig, dlFetchLineSig, getLineProxy };
