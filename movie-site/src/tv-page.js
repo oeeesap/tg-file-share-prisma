@@ -186,7 +186,7 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <h1 id="nowTitle">选一个频道</h1>
 <p class="meta" id="nowMeta">选一个频道开始播放 · 直播源官方/授权频道，画质优选高清</p>
 <p id="perr">${esc(error)}</p>
-<div class="extbar"><span class="lab" style="color:#9db8d6;font-size:13px">第三方播放器</span><a class="chip extlink" data-extplayer="kmp" href="#">KMPlayer 打开</a><a class="chip extlink" data-extplayer="vlc" href="#">VLC 打开</a><a class="chip extlink" data-extplayer="mx" href="#">MX 打开</a><a class="chip extlink" data-extplayer="system" href="#">系统播放器</a><button type="button" class="chip" id="extCopy" disabled>复制播放地址</button><span class="lab" style="color:#9db8d6;font-size:13px">点频道仍在网页里播；选好台后点上面按钮用第三方播放器播，直连官方源</span></div>
+<div class="extbar"><span class="lab" style="color:#9db8d6;font-size:13px">第三方播放器</span><a class="chip extlink" data-extplayer="kmp" href="#">KMPlayer 打开</a><a class="chip extlink" data-extplayer="vlc" href="#">VLC 打开</a><a class="chip extlink" data-extplayer="mx" href="#">MX 打开</a><a class="chip extlink" data-extplayer="system" href="#">系统播放器</a><a class="chip extlink" id="extBrowser" href="#">系统浏览器打开</a><button type="button" class="chip" id="extCopy" disabled>复制播放地址</button><span class="lab" style="color:#9db8d6;font-size:13px">点频道仍在网页里播；选好台后点上面按钮用第三方播放器播，直连官方源</span></div>
 <div class="func-head">
 <button type="button" class="func-toggle" id="funcToggle" aria-expanded="true" aria-controls="funcPanel" title="展开/折叠播放功能：线路、画面、音画">⚙️ 播放功能<span id="funcState">已展开 · 线路/画面/音画</span><span id="funcChevron">▴</span></button>
 <span id="latbadge"><span class="latdot"></span><span id="latbadgeTxt">延迟测速中…</span><small>自动监测</small></span>
@@ -642,6 +642,7 @@ function refreshExtButtons(){
     // 预先把 intent 写进 href，用户点 <a> 直接唤醒播放器，复制只作失败兜底
     var pp=EXT_PLAYERS[b.dataset.extplayer];
     b.href=(current&&pp&&/android/i.test(navigator.userAgent))?extIntentUrl(current,pp.pkg):'#';});
+  var bb=$('extBrowser'); if(bb&&/android/i.test(navigator.userAgent))bb.href='intent://'+location.host+location.pathname+location.search+'#Intent;scheme='+location.protocol.replace(':','')+';action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;package=com.android.chrome;end';
 }
 function extIntentUrl(c,pkg){
   var u=String(c.url||'');
@@ -649,10 +650,9 @@ function extIntentUrl(c,pkg){
   if(!m)return u;
   var rest=m[2].replace(/;/g,'%3B').replace(/#/g,'%23').replace(/ /g,'%20');
   return 'intent://'+rest+'#Intent;scheme='+m[1].toLowerCase()
-    +';action=android.intent.action.VIEW;type='+(pkg?'video/*':'application/x-mpegURL')
+    +';action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;type=application/x-mpegURL'
     +(pkg?';package='+pkg:'')
-    +';S.title='+encodeURIComponent(c.name||'电视直播')
-    +';S.browser_fallback_url='+encodeURIComponent(location.href)+';end';
+    +';S.title='+encodeURIComponent(c.name||'电视直播')+';end'; // 不带 browser_fallback_url：Telegram内置浏览器会把 fallback 当页内跳转重载本页，唤醒被吞只剩复制（2026-12-25实测）
 }
 function copySource(c){
   var u=String(c.url||'');
@@ -669,17 +669,15 @@ function copyFallback(text){
 var extLeft=false;
 addEventListener('pagehide',function(){extLeft=true;});
 document.addEventListener('visibilitychange',function(){if(document.hidden)extLeft=true;});
-function armExtFallback(c,stage){
+function armExtFallback(c){
   extLeft=false;
   setTimeout(function(){
     if(extLeft||document.hidden)return;
-    var pl=extPlayer();
-    if(pl.pkg2&&!stage){showLineToast('没打开 '+pl.name+' 免费版，试专业版');armExtFallback(c,1);window.location.href=extIntentUrl(c,pl.pkg2);return;}
-    if(stage===1){copySource(c);return;} // 系统选择器也没跳走，最后才复制兜底
-    showLineToast('没打开 '+pl.name+'，改用系统播放器选择');
-    armExtFallback(c,1);
-    window.location.href=extIntentUrl(c,'');
-  },3500);
+    // Telegram等内置浏览器拦 intent://，JS再跳也一样拦；不自动复制（用户2026-12-25：只显示复制没关联），
+    // 引导用系统浏览器打开本页，在系统浏览器里点播放器即可直接唤醒
+    showLineToast('内置浏览器拦了唤醒：点「系统浏览器打开」，在浏览器里再点播放器');
+    var bb=$('extBrowser'); if(bb){bb.classList.add('on');}
+  },2500);
 }
 function openExternal(c){
   if(!c||!c.url)return;
