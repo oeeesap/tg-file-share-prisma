@@ -36,3 +36,11 @@ const five=[1,2,3,4,5].map(i=>({id:'slot'+i,enc:'e'+i,accountHint:'a'+i,lastSync
 assert.strictEqual(mergeShadowSlots([{id:'slot1',enc:'old',lastSyncAt:'2026-12-21T00:00:00Z'}],five).length,5);
 assert.strictEqual(mergeSavedConfigForBackup({shadowSlots:[{id:'slot1',enc:'old'}]},{shadowSlots:five}).shadowSlots.length,5);
 console.log('CONFIG_RESTORE_PASS');
+// 2026-12-25 影子5槽丢失回归：读旧配置失败不覆盖、保存同步落账本、旧slot1不压新槽
+assert.ok(!server.includes(`SELECT value FROM app_config WHERE key='config'").catch(() => [])`));
+assert.ok(server.includes('configPersisted'));
+assert.ok(server.includes('backupConfigInFlight'));
+const merged2=mergeShadowSlots([{id:'slot1',label:'影子1（旧）',enc:'oldenc',lastSyncAt:'2026-12-25T13:00:00Z'}],
+  [{id:'slot1',label:'影子1',enc:'newenc',accountHint:'66666cnn@gmail.com',lastSyncAt:'2026-12-25T12:00:00Z'}]);
+assert.strictEqual(merged2[0].enc,'newenc');
+console.log('SHADOW_PERSIST_PASS');

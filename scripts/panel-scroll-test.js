@@ -4,3 +4,11 @@ const must=['__rest.slice(0,__qlim)','失败/暂停/取消','window.__lastScroll
 for(const m of must) if(!s.includes(m)) throw new Error('missing '+m);
 if(s.includes('content-visibility:')) throw new Error('content-visibility banned');
 console.log('PANEL_SCROLL PASS');
+for(const m of ['memGuardTick','memGuardState','__memDegraded','内存 ']) if(!s.includes(m)) throw new Error('missing '+m);
+if(/mem\.clear\(\)/.test(s)) throw new Error('fallback store must never be cleared');
+console.log('MEM_GUARD PASS');
+// 2026-12-25 电报内置浏览器滑不动+账本慢塌陷回归
+for(const m of ['touch-action:pan-x pan-y','overscroll-behavior-y:auto','j.tasksStale&&window.__ltLoaded','window.__tsBusy','window.__lrBusy','refreshOfflinePanel','offlinePanelInFlight','tasksStale, mem:']) if(!s.includes(m)) throw new Error('missing '+m);
+if(/^html\{overflow-y:auto\}/m.test(s)) throw new Error('html nested scroller banned');
+if(s.includes('window.scrollTo(0,__sy)')) throw new Error('scrollTo yank banned');
+console.log('PANEL_SCROLL_TELEGRAM_PASS');

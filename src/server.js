@@ -1503,8 +1503,11 @@ body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei
    横向溢出锁死、离屏行跳过渲染、手机关毛玻璃与排队/失败闪烁（颜色保留）、底部留安全区 */
 /* 2026-12-24 滑不动修复：html+body 双 overflow-x:hidden 在安卓上造滚动容器锁死原生滚动；
    改 overflow-x:clip（不造滚动容器）只挂 body，overscroll 放开原生（深色底防露白） */
-html{overflow-y:auto}
-body{overflow-x:clip;max-width:100%;background-color:#050f1d;touch-action:pan-y;-webkit-overflow-scrolling:touch}
+/* 2026-12-25 电报内置浏览器直接滑不动：html{overflow-y:auto} 在安卓 WebView 造嵌套滚动容器，
+   body touch-action:pan-y 又限制手势方向，合起来锁死原生纵滑。只留 body overflow-x:clip 防横溢，
+   纵滑完全交原生（touch-action pan-x pan-y=不限制），overscroll 放开 */
+html,body{height:auto}
+body{overflow-x:clip;max-width:100%;background-color:#050f1d;touch-action:pan-x pan-y;overscroll-behavior-y:auto}
 /* 2026-12-24 白屏修复：content-visibility 在安卓上滚动时整屏露白，已撤；改靠限量渲染（排队先80条）+深色底 */
 .page-end{text-align:center;color:#7d97b5;font-size:12px;padding:18px 0 6px;letter-spacing:.2em}
 @media(max-width:560px){*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
@@ -1978,15 +1981,18 @@ async function panelHome(req, res) {
         +(rows.length>30?'<button type="button" id="recentMore" style="width:100%;margin-top:8px">'+(recentShowAll?'收起，只看最近 30 条':'显示全部 '+rows.length+' 条')+'</button>':''))
         ||'<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
       const more=$('recentMore');if(more)more.onclick=()=>{recentShowAll=!recentShowAll;renderRecent();};}
-    async function loadRecent(){try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
+    async function loadRecent(){if(window.__lrBusy)return;window.__lrBusy=true;try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
       if(!Array.isArray(rows))return;
       recentRows=rows;$('recentCnt').textContent=rows.length;renderRecent();
-      }catch{}}
+      }catch{}finally{window.__lrBusy=false;}}
     const fmtTotalSpeed=n=>{n=Math.max(0,Math.round(Number(n)||0));
       return '⚡ 总速度 '+n.toLocaleString()+' KB/s'+(n>=1024?' ('+(n/1024).toFixed(1)+' MB/s)':'');};
-    async function loadTotalSpeed(){if(document.hidden)return;
-      try{const r=await fetch('/api/offline/total-speed?t='+Date.now(),{cache:'no-store'});const j=await r.json().catch(()=>null);
-        if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);}catch{}}
+    async function loadTotalSpeed(){if(document.hidden||window.__tsBusy)return;window.__tsBusy=true;
+      // 单飞：账本慢时每秒新请求会在连接池排队越堵越死（2026-12-25 health 30秒超时实证）
+      try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),4000);
+        const r=await fetch('/api/offline/total-speed?t='+Date.now(),{cache:'no-store',signal:ctl.signal});clearTimeout(tm);
+        const j=await r.json().catch(()=>null);
+        if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);}catch{}finally{window.__tsBusy=false;}}
     async function loadTasks(force){if(window.__ltBusy)return;
       // 首载/强制刷新绝不因滚动手势被无限推迟（2026-12-25 卡「任务加载中」：
       // touchcancel 没复位 __touching 时旧逻辑每1.6秒自推迟，永远不发请求）；
@@ -2000,6 +2006,10 @@ async function panelHome(req, res) {
       const r=await fetch('/api/offline?t='+Date.now(),{cache:'no-store',signal:__ctl.signal});
       clearTimeout(__tm);const j=await r.json().catch(()=>null);
       if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
+      if(j.tasksStale&&window.__ltLoaded){ // 账本慢查空：保留已显示任务，绝不塌陷成空页滑不动
+        otaskerr.innerHTML='<small>⚠️ 账本暂时慢，任务列表先显示上次的，自动重试中…</small>';
+        clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(()=>loadTasks(true),10000);return;}
+      window.__ltRetry=0;
       otaskerr.innerHTML='';
       $('odedupe').textContent='⏭️ 已剔除 '+(Number(j.dedupeCount)||0).toLocaleString()+' 条';
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。'+(j.mem?' 内存 '+j.mem.rssMB+'MB（堆 '+j.mem.heapMB+'MB'+(j.mem.level==='high'?'，已自动清缓存保命':j.mem.level==='warn'?'，偏高看护中':'，正常')+'）':'');
@@ -2129,11 +2139,12 @@ async function panelHome(req, res) {
       $('odoneCnt').textContent=done.length;
       // 已完成折叠时不渲染几百行 DOM，展开才渲染
       $('odone').innerHTML=$('odone').classList.contains('open')?done.map(taskRow).join(''):'<p><small>点上面标题展开 '+done.length+' 条已完成</small></p>';
-      otasks.style.minHeight='';
-      if(__sy>0&&!window.__touching&&Math.abs(window.scrollY-__sy)>2)window.scrollTo(0,__sy);
+      // 不 scrollTo 抢滚动：电报 WebView 里程序滚动会杀惯性、像滑不动；minHeight 撑过一帧防塌陷夹位
+      requestAnimationFrame(()=>{otasks.style.minHeight='';});
       window.__ltLoaded=true;
       }catch(e){otaskerr.innerHTML='<small>⚠️ 任务列表暂时读不到（'+escH(e.name==='AbortError'?'等太久没回应':e.message)+'），已显示的任务先保留，3秒后自动重试。</small>';
-        clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(()=>loadTasks(true),3000);}
+        window.__ltRetry=Math.min(4,(window.__ltRetry||0)+1);
+        clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(()=>loadTasks(true),Math.min(30000,3000*Math.pow(2,window.__ltRetry-1)));}
       finally{window.__ltBusy=false;}}
     const taskOps=async e=>{const sel=e.target.closest('[data-ops]');if(!sel||!sel.value)return;
       const act=sel.value,id=sel.dataset.ops,name=sel.dataset.name||'这个任务';sel.value='';
@@ -2271,10 +2282,10 @@ async function panelHome(req, res) {
         +' · 峰值 '+Math.round(t.peakKBs||0).toLocaleString()+' KB/s · 已下 '+(t.downloaded/1048576).toFixed(1)+'MB/50MB'
         +' · 已跑 '+Math.floor(t.elapsedS/60)+'分'+(t.elapsedS%60)+'秒/5分钟'
         +(t.verdict?' · '+escH(t.verdict):'')+(t.error?' · '+escH(t.error):'');};
-    async function loadTest(){try{const r=await fetch('/api/test-line');const j=await r.json().catch(()=>null);
+    async function loadTest(){if(window.__ltstBusy)return;window.__ltstBusy=true;try{const r=await fetch('/api/test-line');const j=await r.json().catch(()=>null);
       if(j&&j.ok){testOut.textContent=fmtTest(j.test);
         if(j.test&&j.test.route&&document.activeElement!==$('testRoute'))$('testRoute').value=j.test.route;
-        if(j.test&&document.activeElement!==$('testLink')&&!$('testLink').value)$('testLink').value=j.test.link||'';}}catch{}}
+        if(j.test&&document.activeElement!==$('testLink')&&!$('testLink').value)$('testLink').value=j.test.link||'';}}catch{}finally{window.__ltstBusy=false;}}
     const testAct=async(act,body)=>{testOut.textContent='⏳ 处理中…';
       try{const r=await fetch('/api/test-line/'+act,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
       const j=await r.json().catch(()=>({}));
@@ -2402,41 +2413,59 @@ app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent')
 });
 // 全线路流量汇总（2026-12-23）：本机网卡 + 各线心跳上报，20 秒缓存护主控/账本。
 let trafficAllCache = { at: 0, body: null };
+let trafficAllInFlight = null;
 async function trafficAll() {
   if (trafficAllCache.body && Date.now() - trafficAllCache.at < 20000)
     return trafficAllCache.body;
-  const rows = await offline.workerTrafficRows().catch(() => []);
-  const body = aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID });
-  trafficAllCache = { at: Date.now(), body };
-  return body;
+  if (trafficAllInFlight) return trafficAllCache.body || trafficAllInFlight;
+  trafficAllInFlight = (async () => {
+    const rows = await Promise.race([offline.workerTrafficRows().catch(() => []),
+      new Promise(rs => setTimeout(() => rs([]), 4000))]);
+    const body = aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID });
+    trafficAllCache = { at: Date.now(), body };
+    return body;
+  })().finally(() => { trafficAllInFlight = null; });
+  return trafficAllCache.body || trafficAllInFlight;
 }
 // 总速度轻量口：每秒刷新只查一行聚合（400ms 缓存护主控），不拉任务列表/账本大字段。
 let totalSpeedCache = { at: 0, body: null };
+let totalSpeedInFlight = null;
 app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
   if (totalSpeedCache.body && Date.now() - totalSpeedCache.at < (globalThis.__memDegraded ? 2000 : 400))
     return res.json(totalSpeedCache.body);
-  const r = await offline.totalSpeed().catch(() => null);
+  if (totalSpeedInFlight) { // 单飞+回旧值：慢查询期间不往连接池堆新查询
+    if (totalSpeedCache.body) return res.json(totalSpeedCache.body);
+    return res.json(await totalSpeedInFlight.catch(() => ({ ok: false, totalKBs: 0, active: 0 })));
+  }
+  totalSpeedInFlight = (async () => {
+  const r = await Promise.race([offline.totalSpeed().catch(() => null),
+    new Promise(rs => setTimeout(() => rs(null), 3000))]);
   const body = r ? { ok: true, totalKBs: r.totalKBs, active: r.active, byWorker: r.byWorker || {} }
     : { ok: false, totalKBs: 0, active: 0 };
   if (r) totalSpeedCache = { at: Date.now(), body };
-  res.json(body);
+  return totalSpeedCache.body || body;
+  })().finally(() => { totalSpeedInFlight = null; });
+  res.json(await totalSpeedInFlight);
 });
 let offlinePanelCache = { at: 0, body: null };
-app.get('/api/offline', requireAuthApi, async (req, res) => {
-  // 面板下滑卡死根因：账本慢时每刷都等满超时、内容塌陷滑不动。15秒内直接回上次好数据。
-  if (offlinePanelCache.body && Date.now() - offlinePanelCache.at < 15000)
-    return res.json(offlinePanelCache.body);
+let offlinePanelInFlight = null;
+async function refreshOfflinePanel() {
+  if (offlinePanelInFlight) return offlinePanelInFlight;
+  offlinePanelInFlight = (async () => {
   // 三查并行+各自超时兜底（2026-12-25 面板卡「任务加载中/统计中」）：
   // 旧版串行等账本，任一查询被连接池/影子同步拖住整口无回应、前端无超时干等。
   const withTimeout = (p, ms, fb) => Promise.race([
     Promise.resolve(p).catch(() => fb),
     new Promise(r => setTimeout(() => r(fb), ms)),
   ]);
-  const [tasks, dedupeCount, trafficBody] = await Promise.all([
-    withTimeout(offline.listTasks(), 10000, []),
+  const __tasksRaw = await Promise.all([
+    withTimeout(offline.listTasks(), 10000, null),
     withTimeout(offline.dedupeCount(), 4000, 0),
     withTimeout(trafficAll(), 4000, null),
   ]);
+  const tasksStale = !Array.isArray(__tasksRaw[0]);
+  const tasks = tasksStale ? [] : __tasksRaw[0];
+  const dedupeCount = __tasksRaw[1]; const trafficBody = __tasksRaw[2];
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
   const KIND_SOURCE = { 'magnet-bt': '🧲 磁力', torrent: '🧲 种子', ed2k: '🐴 电驴', http: '🔗 直链' };
   const autoRetryOf = t => { try { return JSON.parse(t.streamState || '{}').autoRetry || null; } catch { return null; } };
@@ -2444,7 +2473,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
   const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   const queueDemotionOf = t => { try { return JSON.parse(t.streamState || '{}').queueDemotion || null; } catch { return null; } };
   const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
-  const __body = { ok: true, mem: memGuardState, engine: offline.health(), traffic: trafficBody || traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
+  const __body = { ok: true, tasksStale, mem: memGuardState, engine: offline.health(), traffic: trafficBody || traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
@@ -2475,9 +2504,20 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     sourceProbePhase: sourceProbeOf(t)?.phase || '', sourceProbeTried: sourceProbeOf(t)?.tried || [],
     sourceProbeQueuedAt: sourceProbeOf(t)?.queuedAt || null,
   }); }) };
-  if (__body.tasks.length) offlinePanelCache = { at: Date.now(), body: __body };
-  else if (offlinePanelCache.body) return res.json(offlinePanelCache.body); // 查空/超时不塌陷
-  res.json(__body);
+  if (__body.tasks.length && !tasksStale) offlinePanelCache = { at: Date.now(), body: __body };
+  else if (offlinePanelCache.body) return offlinePanelCache.body; // 查空/超时不塌陷
+  return __body;
+  })().finally(() => { offlinePanelInFlight = null; });
+  return offlinePanelInFlight;
+}
+app.get('/api/offline', requireAuthApi, async (req, res) => {
+  // 面板下滑卡死根因：账本慢时每刷都等满超时、内容塌陷滑不动。
+  // 有好缓存永远先回缓存（哪怕旧），后台单飞刷新；没缓存才等一次。
+  if (offlinePanelCache.body) {
+    if (Date.now() - offlinePanelCache.at >= 15000) refreshOfflinePanel().catch(() => {});
+    return res.json(offlinePanelCache.body);
+  }
+  res.json(await refreshOfflinePanel());
 });
 // tracker 碎片清理维护口（2026-12-20 用户批准清理 announce 碎片）：
 // 一次性令牌（只存哈希，1 小时过期），dryRun 默认只列不删；只删严格匹配的碎片。
@@ -3393,7 +3433,9 @@ app.get('/health', async (req, res) => {
   maybeHealWebhooks(); // host 不对/401 就限频重绑当前 secret
   // 只报离线任务计数/状态，不暴露地址和文件名，方便远程判断“提交到底建没建上任务”
   // health 被监控每分钟打：只查聚合计数+最新一条，不拉 list(200)（账本流量）
-  const counts = await offline.taskCounts().catch(() => ({ byStatus: {}, last: null }));
+  const __withTo = (p, ms, fb) => Promise.race([Promise.resolve(p).catch(() => fb),
+    new Promise(rs => setTimeout(() => rs(fb), ms))]);
+  const counts = await __withTo(offline.taskCounts(), 3000, { byStatus: {}, last: null });
   const byStatus = counts.byStatus || {};
   const last = counts.last || null;
   res.json({
@@ -3412,7 +3454,7 @@ app.get('/health', async (req, res) => {
       new Promise(r => setTimeout(() => r(testLine.health()), 3000))]),
     mem: memGuardState,
     traffic: traffic.sample(),
-    trafficAll: await trafficAll().catch(() => null),
+    trafficAll: await __withTo(trafficAll(), 3000, trafficAllCache.body),
     dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''), dbPoolLimit: DB_POOL_LIMIT, configSync: configSyncState,
     ledgerPromote: { available: true, allowAivenProduction: aivenProductionAllowed(), hasRollback: !!cfg.prevDatabaseUrlEnc },
     shadowLedger: shadowLedger.health(),
@@ -3423,7 +3465,7 @@ app.get('/health', async (req, res) => {
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
       running: backupState.running, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
-    transcode: transcode.health(), shareDup: await store.dupStats().catch(() => null),
+    transcode: transcode.health(), shareDup: await __withTo(store.dupStats(), 2000, null),
     webhookHost: webhookBoundHost || cfg.publicHost || null, linkHost: LINK_HOST,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
@@ -4044,7 +4086,13 @@ app.post('/api/shadow-ledger', async (req, res) => {
     else if (action === 'status') shadow = shadowLedger.health();
     else if (action === 'check') shadow = await shadowLedger.replayCheck(slot);
     else return res.status(400).json({ error: '动作不对' });
-    res.json({ ok: true, shadow, integrate: integrateState });
+    // 影子保存必须同步落账本再报成功：只靠5秒防抖+重试时重启会丢（2026-12-25 填好5槽重启没了）
+    let configPersisted = null;
+    if (action === 'save' || action === 'aiven-fetch') {
+      try { await backupConfigToDb(); configPersisted = true; }
+      catch (e) { configPersisted = false; console.error('影子配置同步落账本失败，将重试:', e.message); scheduleConfigBackup(); }
+    }
+    res.json({ ok: true, shadow, integrate: integrateState, configPersisted });
   } catch (e) { res.status(400).json({ error: sanitizeDbError(e.message, req.body?.shadowDatabaseUrl) }); }
 });
 app.post('/api/backup-now', async (req, res) => {
@@ -4514,7 +4562,8 @@ function mergeShadowSlots(cur, saved) {
     if (!x?.id) continue;
     const old = byId.get(x.id);
     if (!old) { byId.set(x.id, x); continue; }
-    const score = v => (v.enc ? 2 : 0) + (v.accountHint ? 1 : 0);
+    const score = v => (v.enc ? 4 : 0) + (v.accountHint ? 2 : 0)
+      + (v.label && !String(v.label).includes('（旧）') ? 1 : 0);
     const t = v => Date.parse(v.lastSyncAt || '') || 0;
     if (score(x) > score(old) || (score(x) === score(old) && t(x) >= t(old))) byId.set(x.id, x);
   }
@@ -4549,10 +4598,14 @@ function mergeCustomLines(cur, saved, deletedHosts) {
     && !deleted.has(String(l.host).toLowerCase()));
   return [...kept, ...savedList];
 }
+let backupConfigInFlight = null;
 async function backupConfigToDb() {
   if (PASSIVE || !prisma || !BOT_TOKEN) return; // 第二线/待命不写配置备份，防覆盖华盛顿
+  if (backupConfigInFlight) return backupConfigInFlight; // 单飞，防并发写互相覆盖/堵池
+  backupConfigInFlight = (async () => {
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
-  const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'").catch(() => []);
+  // 读旧配置失败绝不能当空配置写回：账本慢/池满时读失败曾把已填影子5槽覆盖没（2026-12-25）
+  const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'");
   let saved = null; try { saved = rows?.[0]?.value ? JSON.parse(rows[0].value) : null; } catch {}
   const current = { botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID, storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
     backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
@@ -4567,6 +4620,8 @@ async function backupConfigToDb() {
   const backup = JSON.stringify(mergeSavedConfigForBackup(current, saved));
   await prisma.$executeRawUnsafe(
     'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2', 'config', backup);
+  })().finally(() => { backupConfigInFlight = null; });
+  return backupConfigInFlight;
 }
 let configSyncState = { ok: false, attempts: 0, lastError: null, restoredChannels: false };
 async function syncConfigWithDb() {
@@ -4576,7 +4631,7 @@ async function syncConfigWithDb() {
     await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
     if (BOT_TOKEN) {
       // 卷丢了但 token 在环境变量时，先把 Prisma 备份里的自定义线路合并回来再备份，别覆盖没了
-      const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'").catch(() => []);
+      const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='config'"); // 读失败抛错整轮重试，绝不当空配置
       const saved = rows?.[0]?.value ? JSON.parse(rows[0].value) : null;
       if (Array.isArray(saved?.deletedSeedCustomLineHosts)) {
         const cur = Array.isArray(cfg.deletedSeedCustomLineHosts) ? cfg.deletedSeedCustomLineHosts : [];
