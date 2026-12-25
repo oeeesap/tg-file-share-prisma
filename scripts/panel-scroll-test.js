@@ -8,7 +8,7 @@ for(const m of ['memGuardTick','memGuardState','__memDegraded','内存 ']) if(!s
 if(/mem\.clear\(\)/.test(s)) throw new Error('fallback store must never be cleared');
 console.log('MEM_GUARD PASS');
 // 2026-12-25 电报内置浏览器滑不动+账本慢塌陷回归
-for(const m of ['touch-action:pan-x pan-y','overscroll-behavior-y:auto','j.tasksStale&&window.__ltLoaded','window.__tsBusy','window.__lrBusy','refreshOfflinePanel','offlinePanelInFlight','tasksStale, mem:']) if(!s.includes(m)) throw new Error('missing '+m);
+for(const m of ['touch-action:pan-x pan-y','overscroll-behavior-y:auto','window.__tsBusy','window.__lrBusy','refreshOfflinePanel','offlinePanelInFlight','tasksStale, mem:']) if(!s.includes(m)) throw new Error('missing '+m);
 if(/^html\{overflow-y:auto\}/m.test(s)) throw new Error('html nested scroller banned');
 if(s.includes('window.scrollTo(0,__sy)')) throw new Error('scrollTo yank banned');
 console.log('PANEL_SCROLL_TELEGRAM_PASS');
@@ -16,3 +16,10 @@ console.log('PANEL_SCROLL_TELEGRAM_PASS');
 for(const m of ['串行+任务优先','healthDbCache','healthDbInFlight','dedupeCountCache','setInterval(loadTotalSpeed,3000)','setTimeout(loadRecent,3500)','任务查询优先,总速度让路']) if(!s.includes(m)) throw new Error('missing '+m);
 if(s.includes('withTimeout(offline.listTasks(), 10000, null),\n    withTimeout(offline.dedupeCount()')) throw new Error('parallel panel queries banned');
 console.log('LEDGER_POOL_YIELD_PASS');
+// 2026-12-25 任务0/剔除0/最近分享0:查空不装空、不锁死
+const off=require('fs').readFileSync('src/offline.js','utf8');
+for(const m of ['FROM (SELECT ${p}stream_state::jsonb AS j) _ss','listForPanel 查询失败']) if(!off.includes(m)) throw new Error('missing '+m);
+const cols=off.slice(off.indexOf('const taskListCols'),off.indexOf('const TASK_LIST_COLS'));
+if(cols.includes("stream_state::jsonb->'")) throw new Error('per-key jsonb cast banned in list cols');
+for(const m of ['if(j.tasksStale){','账本暂时慢，任务列表自动重试中','不装空，最近分享不显示0','查空重试，不渲染成0']) if(!s.includes(m)) throw new Error('missing '+m);
+console.log('PANEL_EMPTY_NOT_LOCKED_PASS');

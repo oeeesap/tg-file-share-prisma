@@ -485,8 +485,9 @@ function triggerMovieRefresh() {
   if (movieRefreshTimer.unref) movieRefreshTimer.unref();
 }
 const SHARE_LIST_SELECT = { id: true, shortCode: true, fileName: true, mimeType: true, sizeBytes: true,
-  telegramFileId: true, telegramFileUniqueId: true, chatId: true, messageId: true, uploaderId: true,
-  caption: true, downloads: true, isPublic: true, expiresAt: true, createdAt: true, updatedAt: true, downloadWorker: true }; // 不含 chunks 分片JSON（流量大头）
+  downloads: true, expiresAt: true, createdAt: true, downloadWorker: true };
+  // 列表轻投影（2026-12-25 最近分享0）：不含 chunks/caption/电报id等大字段，
+  // 2000行全字段拉取在2连接池下超时被吞成空；播放/详情走 byCode 全行不受影响
 const mem = new Map();
 // 账本流量优化（2026-12-20 egress 超额）：播放 Range 请求每次 byCode 都拉
 // chunks JSON（几十KB），面板/首页 list 反复拉 200-2000 行。内存缓存 2 分钟/
@@ -520,6 +521,7 @@ const store = {
     // 同名同大小只显示最早一条；账本行/分享地址不删，byCode 直达不受影响
     const rows = prisma
       ? await prisma.fileShare.findMany({ orderBy: { createdAt: 'asc' }, take: Math.min(limit * 10, 2000), select: SHARE_LIST_SELECT })
+          .catch(e => { if (hit) return hit.rows; throw e; }) // 查失败回旧缓存，绝不装空（最近分享0）
       : [...mem.values()].sort((a, b) => a.createdAt - b.createdAt);
     const seen = new Set(); const out = [];
     for (const r of rows) {
@@ -1982,7 +1984,7 @@ async function panelHome(req, res) {
         ||'<p><small>还没有文件，上传一个或给机器人发文件。</small></p>';
       const more=$('recentMore');if(more)more.onclick=()=>{recentShowAll=!recentShowAll;renderRecent();};}
     async function loadRecent(){if(window.__lrBusy)return;window.__lrBusy=true;try{const r=await fetch('/api/files');const rows=await r.json().catch(()=>null);
-      if(!Array.isArray(rows))return;
+      if(!Array.isArray(rows)){setTimeout(loadRecent,10000);return;} // 查空重试，不渲染成0
       recentRows=rows;$('recentCnt').textContent=rows.length;renderRecent();
       }catch{}finally{window.__lrBusy=false;}}
     const fmtTotalSpeed=n=>{n=Math.max(0,Math.round(Number(n)||0));
@@ -2006,12 +2008,10 @@ async function panelHome(req, res) {
       const r=await fetch('/api/offline?t='+Date.now(),{cache:'no-store',signal:__ctl.signal});
       clearTimeout(__tm);const j=await r.json().catch(()=>null);
       if(!j||!Array.isArray(j.tasks))throw new Error('服务器返回异常 '+r.status);
-      if(j.tasksStale&&window.__ltLoaded){ // 账本慢查空：保留已显示任务，绝不塌陷成空页滑不动
-        otaskerr.innerHTML='<small>⚠️ 账本暂时慢，任务列表先显示上次的，自动重试中…</small>';
-        clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(()=>loadTasks(true),10000);return;}
       window.__ltRetry=0;
       otaskerr.innerHTML='';
-      $('odedupe').textContent='⏭️ 已剔除 '+(Number(j.dedupeCount)||0).toLocaleString()+' 条';
+      if(!j.tasksStale||Number(j.dedupeCount)>0)
+        $('odedupe').textContent='⏭️ 已剔除 '+(Number(j.dedupeCount)||0).toLocaleString()+' 条';
       if(j.engine&&j.engine.disk)$('odisk').textContent='服务器可用空间 '+j.engine.disk.freeMB+'MB（持久卷共 '+j.engine.disk.totalMB+'MB）；大文件自动边下边转存，不占满空间。'+(j.mem?' 内存 '+j.mem.rssMB+'MB（堆 '+j.mem.heapMB+'MB'+(j.mem.level==='high'?'，已自动清缓存保命':j.mem.level==='warn'?'，偏高看护中':'，正常')+'）':'');
       if(j.traffic){const fm=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+'GB':n>=1048576?(n/1048576).toFixed(1)+'MB':n>=1024?(n/1024).toFixed(1)+'KB':n+'B'};
         const card=(ico,label,x)=>'<div class="tcard"><span class="tico">'+ico+'</span><b>'+label+' '+fm(x.total)+'</b><small><span class="dn">⬇ 下载 '+fm(x.rx)+'</span><br><span class="up">⬆ 上传 '+fm(x.tx)+'</span></small></div>';
@@ -2031,6 +2031,9 @@ async function panelHome(req, res) {
           +(tlines||'<div class="rrow"><span>各线流量待上报，拉新代码后自动汇总</span></div>')
           +'<small>口径：⬇下载=下文件，⬆上传=分片上传电报，两者都计，同一文件经一条线下载+上传约2倍；每条线只算自己网卡，主控汇总不重复加。旧金山日封顶5GB按它本机网卡不变。</small></div></div>';
         if(window.__thtml!==__thtml){window.__thtml=__thtml;$('otraffic').innerHTML=__thtml;}}
+      if(j.tasksStale){ // 账本慢查空：流量/剔除已更新，任务保留已显示（首载保留「加载中」），绝不渲染成0锁死（2026-12-25）
+        otaskerr.innerHTML='<small>⚠️ 账本暂时慢，任务列表自动重试中，数据没丢…</small>';
+        clearTimeout(window.__ltTimer);window.__ltTimer=setTimeout(()=>loadTasks(true),5000);return;}
       // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
@@ -2468,11 +2471,13 @@ async function refreshOfflinePanel() {
   const tasksStale = !Array.isArray(__tasksRaw0);
   const tasks = tasksStale ? [] : __tasksRaw0;
   let dedupeCount = dedupeCountCache.body || 0;
-  if (!tasksStale && Date.now() - dedupeCountCache.at >= 60000) {
+  // 剔除数/流量是轻查询，任务查空时也照查（2026-12-25：任务超时连带
+  // 剔除显示0、流量只剩缓存，用户看着像数据全丢；轻查询各自3秒兜底）
+  if (Date.now() - dedupeCountCache.at >= 60000) {
     const d = await withTimeout(offline.dedupeCount(), 3000, null);
     if (d != null) { dedupeCount = d; dedupeCountCache = { at: Date.now(), body: d }; }
   }
-  const trafficBody = tasksStale ? trafficAllCache.body : await withTimeout(trafficAll(), 3000, trafficAllCache.body);
+  const trafficBody = await withTimeout(trafficAll(), 3000, trafficAllCache.body);
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
   const KIND_SOURCE = { 'magnet-bt': '🧲 磁力', torrent: '🧲 种子', ed2k: '🐴 电驴', http: '🔗 直链' };
   const autoRetryOf = t => { try { return JSON.parse(t.streamState || '{}').autoRetry || null; } catch { return null; } };
@@ -3304,7 +3309,8 @@ app.all('/p/:code', async (req, res) => {
 });
 
 app.get('/api/files', requireAuthApi, async (req, res) => {
-  const rows = await store.list(200).catch(() => []);
+  const rows = await store.list(200).catch(() => null);
+  if (!rows) return res.status(503).json({ error: '账本暂时慢，自动重试' }); // 不装空，最近分享不显示0
   res.json(rows.map(r => ({ code: r.shortCode, name: r.fileName, size: r.sizeBytes?.toString() ?? null, downloads: r.downloads, url: shareUrl(r.shortCode, req), createdAt: r.createdAt, downloadWorker: r.downloadWorker || null })));
 });
 

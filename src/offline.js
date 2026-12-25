@@ -1166,9 +1166,13 @@ module.exports = function createOffline(deps) {
     ${p}uploaded_bytes,${p}chunk_count,${p}assigned_worker,${p}worker_id,${p}lease_until,${p}created_at,${p}updated_at,${p}speed_kbs,
     CASE WHEN COALESCE(${p}hash,'')<>'' THEN ''
          WHEN ${p}link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(${p}link) ELSE ${p}link END AS link,
-    CASE WHEN ${p}stream_state LIKE '{%' THEN jsonb_build_object(
-      ${TASK_STATE_KEYS.map(k => `'${k}', ${p}stream_state::jsonb->'${k}'`).join(',')})::text
+    CASE WHEN COALESCE(${p}stream_state,'') LIKE '{%' THEN (SELECT jsonb_build_object(
+      ${TASK_STATE_KEYS.map(k => `'${k}', j->'${k}'`).join(',')})::text
+      FROM (SELECT ${p}stream_state::jsonb AS j) _ss)
     ELSE '{}' END AS stream_state`;
+  // stream_state 只 cast 一次（2026-12-25 任务区0根因之一：旧版每个小键都
+  // stream_state::jsonb 重解析整段，含大 torrentB64 的行 ×12 键 ×800 行，
+  // 列表查询超10秒被超时/吞错成空，面板任务0、数据其实没丢）
   const TASK_LIST_COLS = taskListCols();
   const mapTaskRow = r => ({ id: r.id, link: r.link || '', kind: r.kind, name: r.name,
     size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
@@ -1284,7 +1288,12 @@ module.exports = function createOffline(deps) {
            UNION ALL
            (SELECT ${TASK_LIST_COLS} FROM offline_tasks WHERE status = 'done'
              ORDER BY (COALESCE(share_code,'') <> '') DESC, updated_at DESC LIMIT $2)`,
-          activeLimit, doneLimit).catch(() => []);
+          activeLimit, doneLimit).catch(e => {
+            // 绝不吞错成 []（2026-12-25）：空数组会被面板当真任务0并锁死，
+            // 抛错让上层标 tasksStale 保留旧显示+重试，数据没丢不装丢。
+            console.error('listForPanel 查询失败', String(e.message || e).slice(0, 200));
+            throw e;
+          });
         return rows.map(mapTaskRow);
       }
       const rank = { downloading: 0, uploading: 0, queued: 1, paused: 2, failed: 3, cancelled: 4 };
