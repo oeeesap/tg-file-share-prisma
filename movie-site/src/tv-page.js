@@ -177,10 +177,10 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <p id="perr">${esc(error)}</p>
 <div class="extbar"><span class="lab" style="color:#9db8d6;font-size:13px">第三方播放器</span><button type="button" class="chip" data-extplayer="kmp">KMPlayer 打开</button><button type="button" class="chip" data-extplayer="vlc">VLC 打开</button><button type="button" class="chip" data-extplayer="mx">MX 打开</button><button type="button" class="chip" data-extplayer="system">系统播放器</button><button type="button" class="chip" id="extCopy" disabled>复制播放地址</button><span class="lab" style="color:#9db8d6;font-size:13px">点频道仍在网页里播；选好台后点上面按钮用第三方播放器播，直连官方源</span></div>
 <div class="func-head">
-<button type="button" class="func-toggle" id="funcToggle" aria-expanded="false" aria-controls="funcPanel" title="展开/折叠播放功能：线路、画面、音画">⚙️ 播放功能<span id="funcState">已折叠 · 线路/画面/音画</span><span id="funcChevron">▾</span></button>
+<button type="button" class="func-toggle" id="funcToggle" aria-expanded="true" aria-controls="funcPanel" title="展开/折叠播放功能：线路、画面、音画">⚙️ 播放功能<span id="funcState">已展开 · 线路/画面/音画</span><span id="funcChevron">▴</span></button>
 <span id="latbadge"><span class="latdot"></span><span id="latbadgeTxt">延迟测速中…</span><small>自动监测</small></span>
 </div>
-<div class="func-panel" id="funcPanel" aria-hidden="true"><div class="func-inner">
+<div class="func-panel open" id="funcPanel" aria-hidden="false"><div class="func-inner">
 <div class="bar region-panel" id="lineBar" data-wave="v4-fine"><div class="line-scroll" id="lineScroll"><span class="lab">线路</span><span id="linenow">当前线路：测速中…</span></div></div>
 <div class="bar"><span class="lab">取流</span>
 <button type="button" class="chip on" id="modeProxy">服务器代理</button>

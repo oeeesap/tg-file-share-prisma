@@ -85,11 +85,11 @@ try { sharedLines = JSON.parse(fs.readFileSync(path.join(DATA_DIR0, 'play-lines-
 let sharedLinesAt = 0;
 async function refreshSharedLines() {
   if (!SOURCE_BASE || !cfg('REFRESH_KEY')) return;
-  if (Date.now() - sharedLinesAt < 10 * 60000) return;
+  if (Date.now() - sharedLinesAt < (sharedLines.length ? 10 * 60000 : 30000)) return;
   sharedLinesAt = Date.now();
   try {
     const r = await fetch(SOURCE_BASE + '/api/play-lines-shared',
-      { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(8000) });
+      { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(20000) });
     const j = r.ok ? await r.json().catch(() => null) : null;
     if (j?.ok && Array.isArray(j.lines) && j.lines.length) {
       sharedLines = j.lines;
@@ -1375,27 +1375,29 @@ async function tvData(force) {
   // （令牌为空时外部线路 /tv/proxy 必 401，电视台拉不到流，2026-12-19 IDX 实测）。
   const ttl = tvCache.data && tvCache.data.proxyToken ? 30000 : 5000;
   if (!force && tvCache.data && Date.now() - tvCache.at < ttl) return tvCache.data;
-  let data = null;
+  let data = null, tvCachedToken = '';
   if (SOURCE_BASE && cfg('REFRESH_KEY')) {
-    for (let attempt = 0; attempt < 3 && !data; attempt++) {
+    for (let attempt = 0; attempt < 4 && !data; attempt++) {
       try {
         const r = await fetch(SOURCE_BASE + '/api/tv/channels-shared',
-          { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(8000) });
+          { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(25000) });
         const j = r.ok ? await r.json().catch(() => null) : null;
         if (j && j.ok && Array.isArray(j.channels))
           data = { channels: j.channels, proxyToken: j.proxyToken || '', error: '', syncedAt: Date.now() };
         else tvDiag = { tokenOk: false, err: 'channels-shared HTTP ' + r.status, at: Date.now() };
       } catch (e) { tvDiag = { tokenOk: false, err: String(e.message || e).slice(0, 80), at: Date.now() }; }
-      if (!data && attempt < 2) await new Promise(r => setTimeout(r, 800 * (attempt + 1))); // 主控重启空窗多试一次
+      if (!data && attempt < 3) await new Promise(r => setTimeout(r, 1500 * (attempt + 1))); // 主控重启空窗多试一次
     }
   }
+  if (data && data.proxyToken) { try { fs.mkdirSync(DATA_DIR0, { recursive: true }); fs.writeFileSync(path.join(DATA_DIR0, 'tv-token-cache.json'), JSON.stringify({ proxyToken: data.proxyToken, at: Date.now() })); } catch {} }
+  if (!data) { try { const c = JSON.parse(fs.readFileSync(path.join(DATA_DIR0, 'tv-token-cache.json'), 'utf8')); const exp = Number(String(c.proxyToken || '').split('.')[0]); if (exp > Date.now() + 60000) tvCachedToken = c.proxyToken; } catch {} }
   if (!data && DATABASE_URL) {
     try {
       const { rows } = await getPool().query(
         'SELECT id,name,url,logo,group_name,favorite FROM tv_channels ORDER BY favorite DESC, group_name, sort, created_at');
       data = { channels: rows.map(r => ({ id: r.id, name: r.name, url: r.url, logo: r.logo || '',
-        group: r.group_name || '未分组', favorite: !!r.favorite })), proxyToken: '',
-        error: '源站频道接口没通，先用账本列表；代理令牌没拿到，默认直连，代理可能要先登录旧版电视台。', syncedAt: Date.now() };
+        group: r.group_name || '未分组', favorite: !!r.favorite })), proxyToken: tvCachedToken,
+        error: tvCachedToken ? '' : '源站频道接口没通，先用账本列表；代理令牌没拿到，默认直连，代理可能要先登录旧版电视台。', syncedAt: Date.now() };
     } catch {}
   }
   if (!data) data = { channels: [], proxyToken: '',
