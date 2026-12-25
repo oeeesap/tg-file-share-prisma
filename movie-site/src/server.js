@@ -1693,7 +1693,7 @@ const server = http.createServer(async (req, res) => {
       const tv = await tvData().catch(() => ({ channels: [], proxyToken: '', error: '频道读取失败，稍后刷新。' }));
       return send(req, res, 200, 'text/html; charset=utf-8',
         tvPage({ brand: BRAND, channels: tv.channels, proxyToken: tv.proxyToken, lines: playLines(), logo: LOGO, error: tv.error, syncedAt: tv.syncedAt || 0, standby: STANDBY_FILM }),
-        { 'Cache-Control': 'private, no-cache' });
+        { 'Cache-Control': 'private, no-store, max-age=0, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0' });
     }
     if (p === '/api/tv/channels') {
       const tv = await tvData().catch(() => ({ channels: [], proxyToken: '', error: '频道读取失败', syncedAt: 0 }));

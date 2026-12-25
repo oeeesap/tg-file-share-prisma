@@ -25,6 +25,25 @@ function extIntent(c, pkg) {
     + ';S.title=' + encodeURIComponent(c.name || '电视直播') + ';end';
 }
 
+// 服务端台标（与前端 logoHtml 同口径）：真实台标优先，失败/没有首字徽章兜底。
+// 2026-12-25 用户截图 SSR 列表无台标只剩截断台名，补齐。
+function ssrBadgeText(c){
+  const n=String(c.name||'?').replace(/^(CGTN|BBC|DW|NHK|CNA|AMC|Sony|Vevo|Stingray|Trace|Qello|Qwest|Hallmark|Reuters|Bloomberg|France|Kartoon|Moonbug|MagellanTV|History|Tennis|FUEL|LiveNOW|NBC|GB|CBC|Scripps|beIN|Runtime|FilmRise|GREAT|Maverick|MyTime|Popcorn|Scares|ScreamIN|Cine|Now|China|Discovering|Close-Up|TV)\b.*/i,'$1');
+  const zh=n.match(/[\u4e00-\u9fff]{1,2}/);
+  if(zh&&!/^[A-Za-z]/.test(n))return zh[0];
+  const words=n.replace(/[^A-Za-z0-9 ]/g,' ').split(/\s+/).filter(Boolean);
+  if(words.length===1)return words[0].slice(0,3).toUpperCase();
+  return ((words[0]||'?')[0]+(words[1]||'')[0]).toUpperCase();
+}
+function ssrLogoHtml(c){
+  let h=0;const t=String(c.name||'');for(let i=0;i<t.length;i++)h=(h*31+t.charCodeAt(i))%1000;
+  const hue=195+(h%95);
+  const badge='<span class="chlogo badge" style="background:linear-gradient(140deg,hsl('+hue+',72%,42%),hsl('+((hue+45)%360)+',78%,30%))">'+esc(ssrBadgeText(c))+'</span>';
+  if(!c.logo)return badge;
+  const dark=/stingray|qello|screamin|6ba705_7aaaf|moviesphere-large|LogoGo/i.test(c.logo);
+  return '<span class="chlogo'+(dark?' dark':'')+'"><img src="'+esc(c.logo)+'" alt="" loading="lazy" onerror="this.parentNode.outerHTML=this.dataset.badge" data-badge="'+esc(badge)+'"></span>';
+}
+
 function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0, standby = false }) {
   const data = JSON.stringify({ channels, proxyToken, lines, syncedAt, standby: !!standby }).replace(/</g, '\\u003c');
   // 服务端先渲染频道列表（2026-12-25 备用站截图列表空白）：CDN/JS 没跑完时
@@ -37,14 +56,15 @@ function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', 
       + '<button type="button" class="grphead" aria-expanded="true"><span>' + esc(g) + '</span>'
       + '<span class="cnt">' + rows.length + ' 个频道</span><span class="chev">▾</span></button>'
       + '<div class="grpbody"><div class="chgrid">'
-      + rows.map(c => '<div class="chcard" role="button" tabindex="0" data-id="' + esc(c.id) + '">'
+      + rows.map(c => '<div class="chcard" role="button" tabindex="0" data-id="' + esc(c.id) + '" title="' + esc(c.name) + '">'
+        + ssrLogoHtml(c)
         + '<span class="chtext"><span>' + esc(c.name) + '</span><small>' + esc(c.group || '') + '</small></span>'
         + '<a class="extbtn" data-ext="' + esc(c.id) + '" href="' + esc(extIntent(c, 'com.kmplayer')) + '" title="用 KMPlayer 播放这个台">KMP▶</a>'
         + '<span class="favbtn' + (c.favorite ? ' on' : '') + '" data-fav="' + esc(c.id) + '">' + (c.favorite ? '★' : '☆') + '</span></div>').join('')
       + '</div></div></section>';
   }).join('') || '<div class="empty">没有频道。频道在旧版电视台维护，维护完刷新这里就有。</div>';
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Cache-Control" content="no-store"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/webp" href="${logo}"><title>电视直播 · 影视站</title>
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="preconnect" href="https://flagcdn.com" crossorigin><link href="/vendor/video-js.min.css" rel="stylesheet">${lines.map(l => `<link rel="dns-prefetch" href="${esc(l.base)}">`).join('')}
 <style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#eaf2ff;min-height:100vh;background:radial-gradient(1000px 560px at 85% -10%,rgba(29,78,137,.9),transparent 60%),linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
@@ -124,7 +144,7 @@ h1{font-size:24px;margin:14px 2px 4px}.meta{color:#9db8d6;font-size:13.5px;margi
 .chlogo.dark{background:linear-gradient(160deg,#132c5e,#081a3d);border-color:rgba(125,211,252,.5)}
 .chlogo.badge{color:#fff;font-weight:800;font-size:15px;letter-spacing:.04em;text-shadow:0 1px 3px rgba(0,0,0,.45);border-color:rgba(186,230,253,.6);box-shadow:0 4px 14px rgba(2,24,60,.5),inset 0 1px 0 rgba(255,255,255,.35)}
 .chtext{display:flex;flex-direction:column;gap:3px;min-width:0}
-.chtext span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chtext{flex:1}.chtext span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal;word-break:break-word;line-height:1.25}
 .grpsec{margin:0 0 12px;border:1px solid rgba(140,190,255,.25);border-radius:16px;background:rgba(2,16,36,.45);overflow:hidden}
 .grphead{width:100%;display:flex;align-items:center;gap:10px;padding:14px 16px;background:linear-gradient(92deg,rgba(10,31,68,.9),rgba(8,74,140,.55));border:0;color:#fff;font-size:16.5px;font-weight:800;cursor:pointer;text-align:left}
 .grphead .cnt{font-size:12.5px;font-weight:600;color:#bcd4ff;background:rgba(56,189,248,.18);border:1px solid rgba(125,211,252,.45);padding:2px 9px;border-radius:999px}
@@ -570,7 +590,7 @@ function renderChannels(){
       +'<span class="chev">▾</span></button>'
       +'<div class="grpbody"><div class="chgrid">'
       +(open?rows.map(function(c){
-        return '<div class="chcard'+(current&&current.id===c.id?' on':'')+'" role="button" tabindex="0" data-id="'+escH(c.id)+'">'
+        return '<div class="chcard'+(current&&current.id===c.id?' on':'')+'" role="button" tabindex="0" data-id="'+escH(c.id)+'" title="'+escH(c.name)+'">'
           +logoHtml(c)
           +'<span class="chtext"><span>'+escH(c.name)+'</span><small>'+escH(c.group)+(hdScore(c)>=3?' · HD':'')+'</small></span>'
           +'<a class="extbtn" data-ext="'+escH(c.id)+'" href="'+escH(extIntentUrl(c,'com.kmplayer'))+'" title="用 KMPlayer 播放这个台">KMP▶</a>'
