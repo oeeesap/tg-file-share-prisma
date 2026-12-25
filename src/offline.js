@@ -1162,18 +1162,34 @@ module.exports = function createOffline(deps) {
   const TASK_STATE_KEYS = ['notifyChatId','notifyState','notifiedDone','notifyTargets',
     'notifyResend20261220StartedAt','notifyResend20261220At','autoRetry','queueDemotion',
     'sourceProbe','restartPriority','pausedAutoQueue','sharePage'];
-  const taskListCols = (p = '') => `${p}id,${p}kind,${p}name,${p}size,${p}hash,${p}status,${p}progress,${p}error,${p}share_code,${p}mode,
+  // 小键单独存 state_small 列（2026-12-25 任务列表仍超时深查）：stream_state
+  // 含 torrentB64 等大值被 TOAST 压缩，列表每刷对 658 行 detoast+::jsonb 解析
+  // 整段，在 Aiven 免费小 CPU 上超 10 秒；超时放弃后前端重试又堆一条同查
+  // 占 2 连接池，越堆越堵（流量/剔除/最近分享轻查询已回、唯任务 stale 实证）。
+  // 写 stream_state 时同步写 state_small（只含 TASK_STATE_KEYS+_smallV 标记），
+  // 列表只读 state_small，绝不碰大 stream_state；老行未回填时仅当整段
+  // <16KB 才现场提取（pg_column_size 对 TOAST 只看指针不 detoast），大行先
+  // 回已有 state_small/空，面板开机分批回填后徽章自动齐，任务本身先出来。
+  const smallStateOf = raw => {
+    let st = {}; try { st = JSON.parse(raw || '{}') || {}; } catch { st = {}; }
+    const out = { _smallV: 1 };
+    for (const k of TASK_STATE_KEYS) if (st[k] !== undefined) out[k] = st[k];
+    return JSON.stringify(out);
+  };
+  const smallStateSql = (p = '') => `(SELECT jsonb_build_object(
+      ${TASK_STATE_KEYS.map(k => `'${k}', j->'${k}'`).join(',')},'_smallV',1)::text
+      FROM (SELECT ${p}stream_state::jsonb AS j) _ss)`;
+  const taskListCols = (p = '', panel = false) => `${p}id,${p}kind,${p}name,${p}size,${p}hash,${p}status,${p}progress,${p}error,${p}share_code,${p}mode,
     ${p}uploaded_bytes,${p}chunk_count,${p}assigned_worker,${p}worker_id,${p}lease_until,${p}created_at,${p}updated_at,${p}speed_kbs,
-    CASE WHEN COALESCE(${p}hash,'')<>'' THEN ''
+    CASE WHEN ${panel ? `${p}status='done' OR ` : ''}COALESCE(${p}hash,'')<>'' THEN ''
          WHEN ${p}link LIKE 'torrent-file:%' THEN 'torrent-file:md5:' || md5(${p}link) ELSE ${p}link END AS link,
-    CASE WHEN COALESCE(${p}stream_state,'') LIKE '{%' THEN (SELECT jsonb_build_object(
-      ${TASK_STATE_KEYS.map(k => `'${k}', j->'${k}'`).join(',')})::text
-      FROM (SELECT ${p}stream_state::jsonb AS j) _ss)
+    CASE WHEN COALESCE(${p}state_small,'') LIKE '%"_smallV"%' THEN ${p}state_small
+         WHEN COALESCE(${p}stream_state,'') LIKE '{%' AND ${p}stream_state LIKE '%}'
+              AND pg_column_size(${p}stream_state) < 16384 THEN ${smallStateSql(p)}
+         WHEN COALESCE(${p}state_small,'') LIKE '{%' THEN ${p}state_small
     ELSE '{}' END AS stream_state`;
-  // stream_state 只 cast 一次（2026-12-25 任务区0根因之一：旧版每个小键都
-  // stream_state::jsonb 重解析整段，含大 torrentB64 的行 ×12 键 ×800 行，
-  // 列表查询超10秒被超时/吞错成空，面板任务0、数据其实没丢）
   const TASK_LIST_COLS = taskListCols();
+  const PANEL_LIST_COLS = taskListCols('', true); // 面板 done 不回 link，少 detoast 长磁力/种子串
   const mapTaskRow = r => ({ id: r.id, link: r.link || '', kind: r.kind, name: r.name,
     size: r.size != null ? Number(r.size) : null, hash: r.hash, status: r.status,
     progress: Number(r.progress || 0), error: r.error || '', shareCode: r.share_code || '',
@@ -1248,9 +1264,9 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         await prisma.$executeRawUnsafe(
-          `INSERT INTO offline_tasks (id,link,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,chunks_json,stream_state,assigned_worker,created_at,updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','',$8,0,0,'',$10,$9,NOW(),NOW())`,
-          t.id, t.link, t.kind, t.name, t.size != null ? BigInt(t.size) : null, t.hash || '', t.status, t.mode || '', t.assignedWorker || WORKER_ID, t.streamState || '');
+          `INSERT INTO offline_tasks (id,link,kind,name,size,hash,status,progress,error,share_code,mode,uploaded_bytes,chunk_count,chunks_json,stream_state,state_small,assigned_worker,created_at,updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,0,'','',$8,0,0,'',$10,$11,$9,NOW(),NOW())`,
+          t.id, t.link, t.kind, t.name, t.size != null ? BigInt(t.size) : null, t.hash || '', t.status, t.mode || '', t.assignedWorker || WORKER_ID, t.streamState || '', smallStateOf(t.streamState || ''));
       } else memTasks.set(t.id, { ...t, progress: 0, error: '', shareCode: '', mode: t.mode || '',
         uploadedBytes: 0, chunkCount: 0, chunksJson: '', streamState: t.streamState || '', createdAt: new Date() });
       return t;
@@ -1279,14 +1295,14 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         const rows = await prisma.$queryRawUnsafe(
-          `(SELECT ${TASK_LIST_COLS} FROM offline_tasks WHERE status <> 'done'
+          `(SELECT ${PANEL_LIST_COLS} FROM offline_tasks WHERE status <> 'done'
              ORDER BY CASE status WHEN 'downloading' THEN 0 WHEN 'uploading' THEN 0
                         WHEN 'queued' THEN 1 WHEN 'paused' THEN 2
                         WHEN 'failed' THEN 3 WHEN 'cancelled' THEN 4 ELSE 5 END,
                       CASE WHEN status IN ('queued','paused') THEN created_at END ASC,
                       created_at DESC LIMIT $1)
            UNION ALL
-           (SELECT ${TASK_LIST_COLS} FROM offline_tasks WHERE status = 'done'
+           (SELECT ${PANEL_LIST_COLS} FROM offline_tasks WHERE status = 'done'
              ORDER BY (COALESCE(share_code,'') <> '') DESC, updated_at DESC LIMIT $2)`,
           activeLimit, doneLimit).catch(e => {
             // 绝不吞错成 []（2026-12-25）：空数组会被面板当真任务0并锁死，
@@ -1510,8 +1526,8 @@ module.exports = function createOffline(deps) {
       const prisma = getPrisma();
       if (prisma) {
         const n = await prisma.$executeRawUnsafe(
-          "UPDATE offline_tasks SET stream_state=$1, updated_at=NOW() WHERE id=$2 AND COALESCE(stream_state,'')=$3",
-          newState, id, oldState || '').catch(e => { console.error('casStreamState 失败:', e.message); return 0; });
+          "UPDATE offline_tasks SET stream_state=$1, state_small=$4, updated_at=NOW() WHERE id=$2 AND COALESCE(stream_state,'')=$3",
+          newState, id, oldState || '', smallStateOf(newState)).catch(e => { console.error('casStreamState 失败:', e.message); return 0; });
         return Number(n) > 0;
       }
       const t = memTasks.get(id);
@@ -1530,8 +1546,9 @@ module.exports = function createOffline(deps) {
         // uploaded_bytes 先落、chunks_json 没落，续传偏移比实际分片记录多一片，
         // 最后分片数对不上（2026-12-16 实测 332/333 片卡 99%）
         const entries = Object.entries(patch).filter(([k]) => cols[k]);
+        if (patch.streamState !== undefined) entries.push(['stateSmall', smallStateOf(patch.streamState)]);
         if (entries.length) {
-          const sets = entries.map(([k], i) => `${cols[k]}=$${i + 1}`).join(',');
+          const sets = entries.map(([k], i) => `${k === 'stateSmall' ? 'state_small' : cols[k]}=$${i + 1}`).join(',');
           const vals = entries.map(([k, v]) =>
             (k === 'size' || k === 'uploadedBytes') && v != null ? BigInt(Math.round(v)) : v);
           const n = await prisma.$executeRawUnsafe(
@@ -2373,6 +2390,10 @@ module.exports = function createOffline(deps) {
                    THEN stream_state::jsonb ELSE '{}'::jsonb END
                    || jsonb_build_object('pausedAutoQueue',
                         jsonb_build_object('at',$5::bigint,'queuedAt',$5::bigint)))::text,
+                 state_small=(CASE WHEN COALESCE(state_small,'') LIKE '{%'
+                   THEN state_small::jsonb ELSE '{}'::jsonb END
+                   || jsonb_build_object('pausedAutoQueue',
+                        jsonb_build_object('at',$5::bigint,'queuedAt',$5::bigint)))::text,
                  updated_at=NOW()
                WHERE o.id=$1 AND o.status='paused'
                  AND (o.worker_id IS NULL OR o.worker_id='' OR o.worker_id=$4
@@ -2453,6 +2474,11 @@ module.exports = function createOffline(deps) {
              lease_until=NULL, heartbeat_at=NULL, speed_kbs=0, error=$3,
              stream_state=(CASE WHEN COALESCE(stream_state,'') LIKE '{%'
                THEN stream_state::jsonb ELSE '{}'::jsonb END
+               || jsonb_build_object('restartPriority',
+                    jsonb_build_object('phase','restart-queued','at',$4::bigint,
+                      'queuedAt',$4::bigint,'worker',$2)))::text,
+             state_small=(CASE WHEN COALESCE(state_small,'') LIKE '{%'
+               THEN state_small::jsonb ELSE '{}'::jsonb END
                || jsonb_build_object('restartPriority',
                     jsonb_build_object('phase','restart-queued','at',$4::bigint,
                       'queuedAt',$4::bigint,'worker',$2)))::text,
@@ -4646,6 +4672,19 @@ module.exports = function createOffline(deps) {
                             (EXTRACT(EPOCH FROM NOW())*1000)::bigint)
                           ELSE (EXTRACT(EPOCH FROM NOW())*1000)::bigint END,
                         'worker',$2)))::text,
+               state_small=(CASE WHEN COALESCE(o.state_small,'') LIKE '{%'
+                 THEN o.state_small::jsonb ELSE '{}'::jsonb END
+                 || jsonb_build_object('restartPriority',
+                      jsonb_build_object(
+                        'phase', CASE WHEN COALESCE(o.stream_state,'') LIKE '{%'
+                          AND (o.stream_state::jsonb->'restartPriority'->>'phase')='restart-queued'
+                          THEN 'restart-active' ELSE 'active' END,
+                        'at',(EXTRACT(EPOCH FROM NOW())*1000)::bigint,
+                        'queuedAt', CASE WHEN COALESCE(o.stream_state,'') LIKE '{%'
+                          THEN COALESCE((o.stream_state::jsonb->'restartPriority'->>'queuedAt')::bigint,
+                            (EXTRACT(EPOCH FROM NOW())*1000)::bigint)
+                          ELSE (EXTRACT(EPOCH FROM NOW())*1000)::bigint END,
+                        'worker',$2)))::text,
                updated_at=NOW()
              WHERE o.id=$1 AND o.status='queued'
                AND (o.lease_until IS NULL OR o.lease_until < NOW() OR o.worker_id=$2)
@@ -5364,6 +5403,29 @@ module.exports = function createOffline(deps) {
     }
   }
 
+  // 老行 state_small 分批回填（只主控跑，低频小批不抢池）：每批 40 行
+  // detoast 提取小键，批间歇 800ms；回填完列表查询永不再碰大 stream_state。
+  async function backfillStateSmall() {
+    const prisma = getPrisma();
+    if (!prisma || WORKER_MODE) return 0;
+    let total = 0;
+    for (let batch = 0; batch < 40; batch++) {
+      const n = await prisma.$executeRawUnsafe(
+        `UPDATE offline_tasks SET state_small=CASE
+           WHEN COALESCE(stream_state,'') LIKE '{%' AND stream_state LIKE '%}'
+             THEN ${smallStateSql('')}
+           ELSE '{"_smallV":1}' END
+         WHERE id IN (SELECT id FROM offline_tasks
+           WHERE COALESCE(state_small,'') NOT LIKE '%"_smallV"%'
+           ORDER BY updated_at DESC LIMIT 40)`).catch(e => {
+             console.error('state_small 回填失败:', String(e.message || e).slice(0, 160)); return 0; });
+      total += Number(n) || 0;
+      if (!Number(n)) break;
+      await new Promise(r => setTimeout(r, 800));
+    }
+    if (total) console.log('state_small 回填完成 rows=' + total);
+    return total;
+  }
   async function init() {
     setTimeout(() => installEngines().catch(() => {}), WORKER_MODE ? 5000 : 60000); // 第二线专职下载，引擎尽快装；华盛顿推迟防抢内存
     state.amule = !!njBin();
@@ -5449,6 +5511,7 @@ module.exports = function createOffline(deps) {
       if (n) scheduleQueue().catch(() => {});
     }, 30000).unref?.();
     poll().catch(() => {});
+    if (!WORKER_MODE) setTimeout(() => backfillStateSmall().catch(() => {}), 15000).unref?.();
   }
 
   async function createTorrentTask(buffer, fileName, req, chatId) {
@@ -5858,7 +5921,7 @@ module.exports = function createOffline(deps) {
       shouldStream, aria2KeepDownloadOf, BT_PORT, ARIA2_PORT, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
-      taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
+      smallStateOf, backfillStateSmall, taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, ukSfoCapWatchdog, UK_SFO_DAILY_CAP_BYTES, UK_SFO_CLAIM_BYTES, UK_SFO_STOP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       classifyFailedCleanup, isRescueTask, isRescuableError, isSharePageBadError, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };

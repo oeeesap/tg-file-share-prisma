@@ -23,3 +23,10 @@ const cols=off.slice(off.indexOf('const taskListCols'),off.indexOf('const TASK_L
 if(cols.includes("stream_state::jsonb->'")) throw new Error('per-key jsonb cast banned in list cols');
 for(const m of ['if(j.tasksStale){','账本暂时慢，任务列表自动重试中','不装空，最近分享不显示0','查空重试，不渲染成0']) if(!s.includes(m)) throw new Error('missing '+m);
 console.log('PANEL_EMPTY_NOT_LOCKED_PASS');
+// 2026-12-25 任务列表仍超时:state_small小键列,列表不detoast大stream_state
+for(const m of ['state_small','pg_column_size(${p}stream_state) < 16384','PANEL_LIST_COLS','backfillStateSmall','smallStateOf']) if(!off.includes(m)) throw new Error('missing '+m);
+if(!s.includes('withTimeout(offline.listTasks(), 25000, null)')) throw new Error('panel task timeout must not abandon at 10s and pile up');
+if(!s.includes('state_small TEXT')) throw new Error('ensureTables must add state_small');
+const sh=require('fs').readFileSync('src/shadow-ledger.js','utf8');
+if(!sh.includes('state_small')) throw new Error('shadow schema must carry state_small');
+console.log('PANEL_STATE_SMALL_PASS');

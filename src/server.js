@@ -2467,7 +2467,7 @@ async function refreshOfflinePanel() {
   ]);
   // 串行+任务优先(2026-12-25救账本堵):池只有2连接,三查并行+health/totalSpeed
   // 一起抢,超时查询不取消仍占池越堵越死。先任务,成功后再依次查剔除(60秒缓存)/流量(20秒缓存)。
-  const __tasksRaw0 = await withTimeout(offline.listTasks(), 10000, null);
+  const __tasksRaw0 = await withTimeout(offline.listTasks(), 25000, null); // 25秒不放弃：10秒放弃后重试又堆一条同查占池越堵越死，前端12秒先断、后台单飞跑完填缓存
   const tasksStale = !Array.isArray(__tasksRaw0);
   const tasks = tasksStale ? [] : __tasksRaw0;
   let dedupeCount = dedupeCountCache.body || 0;
@@ -4549,7 +4549,7 @@ async function ensureTables() {
     for (const col of ['mode TEXT DEFAULT \'\'', 'uploaded_bytes BIGINT DEFAULT 0',
       'chunk_count INTEGER DEFAULT 0', 'chunks_json TEXT DEFAULT \'\'', 'stream_state TEXT DEFAULT \'\'',
       'assigned_worker TEXT DEFAULT \'\'', 'worker_id TEXT DEFAULT \'\'', 'speed_kbs DOUBLE PRECISION DEFAULT 0',
-      'lease_until TIMESTAMP(3)', 'heartbeat_at TIMESTAMP(3)'])
+      'lease_until TIMESTAMP(3)', 'heartbeat_at TIMESTAMP(3)', "state_small TEXT DEFAULT ''"])
       await prisma.$executeRawUnsafe(`ALTER TABLE offline_tasks ADD COLUMN IF NOT EXISTS ${col}`);
     // 旧文件回填下载线路标记：按已完成任务的 share_code 对应 worker
     await prisma.$executeRawUnsafe(`UPDATE "FileShare" f SET "downloadWorker" = COALESCE(NULLIF(t.worker_id,''), NULLIF(t.assigned_worker,''))
