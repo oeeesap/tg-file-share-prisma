@@ -2241,7 +2241,7 @@ async function panelHome(req, res) {
     if($('testRoute'))$('testRoute').onchange=()=>testAct('route',{route:$('testRoute').value});
     if($('testPause'))$('testPause').onclick=()=>testAct('pause');
     if($('testResume'))$('testResume').onclick=()=>testAct('resume');
-    if($('testDelete'))$('testDelete').onclick=()=>{if(confirm('确定删除测试线这个地址吗？'))testAct('delete');};
+    if($('testDelete'))$('testDelete').onclick=()=>{if(confirm('确定删除测试线这个地址吗？删了不可恢复（不影响正常下载队列）。'))testAct('delete');};
     if($('testPromote'))$('testPromote').onclick=()=>testAct('promote');
     loadTest();setInterval(()=>{if(!document.hidden)loadTest();},5000);
     addEventListener('touchstart',()=>{window.__touching=true},{passive:true});addEventListener('touchend',()=>{setTimeout(()=>{window.__touching=false},300)},{passive:true});
@@ -3472,12 +3472,12 @@ app.get('/setup', async (req, res) => {
   const shadowSlotsHtml = shHealth.slots.map(x => `<details class="foldslot"><summary><b>${esc(x.label)}</b> <small>${esc(x.accountHint || '')} 状态 ${esc(x.state)}${x.sameAsProduction ? '（就是生产库，轮换自动跳过）' : ''} 校验 ${x.verifyOk ? '通过' : '未通过/未导入'} 文件 ${(x.counts && x.counts.FileShare) ?? '-'} 上次同步 ${x.lastSyncAt ? esc(x.lastSyncAt.slice(0,16).replace('T',' ')) : '无'}${x.lastError ? ' ❌' + esc(x.lastError) : ''}</small></summary>
     <label><small>账号备注（如 xch666000@gmail.com，只记账号不记密码）</small></label><input name="shHint_${x.id}" value="${esc(x.accountHint || '')}" autocomplete="off">
     <label><small>连接串（留空=不改；填 clear=清除本槽）</small></label><input type="password" name="shUrl_${x.id}" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
-    <button type="button" data-shact="save" data-slot="${x.id}">保存本槽</button><button type="button" data-shact="import" data-slot="${x.id}">同步校验本槽</button><button type="button" data-shact="check" data-slot="${x.id}">回放检查</button><button type="button" data-shact="promote" data-slot="${x.id}">切本槽为生产</button>
+    <button type="button" data-shact="save" data-slot="${x.id}" data-slotlabel="${esc(x.label)}">保存本槽</button><button type="button" data-shact="import" data-slot="${x.id}">同步校验本槽</button><button type="button" data-shact="check" data-slot="${x.id}">回放检查</button><button type="button" data-shact="promote" data-slot="${x.id}">切本槽为生产</button>
     <details><summary><small>自动填入（不用手填长串）：Aiven API</small></summary>
     <label><small>Aiven 项目名</small></label><input name="shProj_${x.id}" placeholder="如 xch666000-111d" autocomplete="off">
     <label><small>Aiven 服务名</small></label><input name="shSvc_${x.id}" placeholder="如 pg-724b54b" autocomplete="off">
     <label><small>Aiven API token（只用一次取连接串，不保存）</small></label><input type="password" name="shTok_${x.id}" autocomplete="off">
-    <button type="button" data-shact="aiven-fetch" data-slot="${x.id}">API 自动填入本槽</button></details></details>`).join('');
+    <button type="button" data-shact="aiven-fetch" data-slot="${x.id}" data-slotlabel="${esc(x.label)}" data-configured="${x.configured?1:0}">API 自动填入本槽</button></details></details>`).join('');
   const shConfigured = shHealth.slots.filter(x => x.configured).length;
   const shVerified = shHealth.slots.filter(x => x.verifyOk).length;
   const st = (ok, label) => `<div class="row"><span>${label}</span><span>${ok ? '✅ 已配置' : '❌ 未配置'}</span></div>`;
@@ -3540,7 +3540,7 @@ app.get('/setup', async (req, res) => {
     <button type="button" data-shact="rotate">立即轮换同步下一个</button>${cfg.prevDatabaseUrlEnc ? '<button type="button" id="shrollback">切回旧生产（回滚）</button>' : ''}</form><p id="shout"></p></div></details>
     <details class="card foldcard" id="linesCard"><summary><span>🌐 自定义外部线路（外部播放线路）</span><small>线路 ${setupLines.length} 条</small></summary><div class="foldbody">
     <p><small>把外部节点（比如 VPN 服务器上跑的反代）的域名加进来，保存后分享页和电视台的线路列表里就能切换，延迟真实实测。外部节点要先做好 HTTP 反代转发到源站 https://${LINK_HOST}（保留 Range 和路径，/ping、/p/、/tv/proxy 都要能通）；只有 VPN 没有反代是接不进来的。</small></p>
-    <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}${l.note ? ' · ' + esc(l.note) : ''}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
+    <div id="clines">${setupLines.map(l => `<div class="row"><div>${flagImg(l.cc)}<b>${esc(l.name)}</b> <small>${esc(l.country)}${l.city ? ' · ' + esc(l.city) : ''}${l.ip ? ' · ' + esc(l.ip) : ''}</small><br><small>https://${esc(l.host)}${l.note ? ' · ' + esc(l.note) : ''}</small></div><button type="button" data-delline="${esc(l.id)}" data-linename="${esc(l.name)}" data-linehost="${esc(l.host)}">删除</button></div>`).join('') || '<p><small>还没有自定义线路，在下面添加。</small></p>'}</div>
     <form id="lf">
       <label><small>线路名称（如：香港VPN、日本节点）</small></label>
       <input name="lineName" placeholder="香港VPN" maxlength="20" required>
@@ -3585,6 +3585,8 @@ app.get('/setup', async (req, res) => {
         shout.textContent=j.ok?('✅ '+j.msg):('❌ '+label+'失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,300)||'服务器没返回原因'));
       }catch(e){shout.textContent='❌ 请求中断：'+e.message+'。可能已保存并在重启，稍等刷新页面看生产账本是哪家，别重复点。';}};
     document.querySelectorAll('[data-shact]').forEach(btn=>{btn.onclick=()=>{const a=btn.dataset.shact,slot=btn.dataset.slot;
+      if(a==='save'&&slot&&shVal('shUrl_'+slot).trim().toLowerCase()==='clear'&&!confirm('确定清除影子槽「'+(btn.dataset.slotlabel||slot)+'」吗？本槽连接串会被删掉、轮换不再同步它，不可恢复，要用得重新填连接串。'))return;
+      if(a==='aiven-fetch'&&btn.dataset.configured==='1'&&!confirm('影子槽「'+(btn.dataset.slotlabel||slot)+'」已经配置了，API 自动填入会覆盖本槽现有连接串，确定覆盖吗？'))return;
       if(a==='promote')shSwitch('promote',slot,'切本槽为生产账本');else shCall(a,slot);};});
     const shr=document.getElementById('shrollback');if(shr)shr.onclick=()=>shSwitch('rollback',null,'切回旧生产');
     const bkPw=()=>document.querySelector('[name=bkPassword]').value||adminPw();
@@ -3637,14 +3639,20 @@ app.get('/setup', async (req, res) => {
       else lout.textContent='❌ '+(j.error||'添加失败');};
     document.getElementById('clines').addEventListener('click',async e=>{
       const b=e.target.closest('[data-delline]');if(!b)return;
-      if(!confirm('确定删除线路「'+b.dataset.linename+'」吗？'))return;
+      if(!confirm('确定删除外部线路「'+b.dataset.linename+'」（'+(b.dataset.linehost||'')+'）吗？删了不可恢复，播放/电视台里这条线就没了，要用得重新添加。'))return;
       const pw=document.querySelector('[name=linePassword]').value||adminPw();
       const r=await fetch('/api/lines/'+encodeURIComponent(b.dataset.delline),{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminPassword:pw})});
       const j=await r.json().catch(()=>({}));
       lout.textContent=j.ok?'✅ 线路已删除':'❌ '+(j.error||'删除失败，在下面填管理密码再删');
       if(j.ok)setTimeout(()=>location.reload(),800);});
-    f.onsubmit=async e=>{e.preventDefault();out.textContent='保存中…';
+    f.onsubmit=async e=>{e.preventDefault();
     const body=Object.fromEntries(new FormData(f));
+    const clears=[];
+    if(String(body.botToken2||'').trim().toLowerCase()==='clear')clears.push('解除第二入口机器人接入（它的 webhook 会解绑，完成地址不再双发到它私聊）');
+    if(String(body.panelPassword||'').trim().toLowerCase()==='clear')clears.push('清除面板第二层锁（之后只剩管理密码一层）');
+    if(clears.length&&!confirm('确定要：'+clears.join('；')+'吗？清除后不可恢复，要用得重新设置。'))return;
+    if(body.newAdminPassword&&!confirm('确定更换管理密码吗？旧登录自动失效要重新登录，旧备份仍用旧密码解、新备份用新密码解。'))return;
+    out.textContent='保存中…';
     const r=await fetch('/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
     out.textContent=j.ok?('✅ '+j.msg):('❌ '+(j.error||'保存失败'));}</script>`));
