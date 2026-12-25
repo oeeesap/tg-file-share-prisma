@@ -433,7 +433,7 @@ function normalizeDatabaseUrl(raw, limitOverride) {
     const asked = Number(url.searchParams.get('connection_limit'));
     url.searchParams.set('connection_limit', String(asked > 0 ? Math.min(limit, asked) : limit));
     if (!url.searchParams.has('pool_timeout'))
-      url.searchParams.set('pool_timeout', WORKER_ID === 'panel' || !WORKER_MODE ? '30' : '15');
+      url.searchParams.set('pool_timeout', WORKER_ID === 'panel' || !WORKER_MODE ? '10' : '15'); // 2026-12-25:30秒排队越堆越堵，10秒快失败靠缓存/重试
     u = url.toString();
   } catch {}
   return u;
@@ -2299,15 +2299,15 @@ async function panelHome(req, res) {
     if($('testResume'))$('testResume').onclick=()=>testAct('resume');
     if($('testDelete'))$('testDelete').onclick=()=>{if(confirm('确定删除测试线这个地址吗？删了不可恢复（不影响正常下载队列）。'))testAct('delete');};
     if($('testPromote'))$('testPromote').onclick=()=>testAct('promote');
-    loadTest();setInterval(()=>{if(!document.hidden)loadTest();},5000);
+    setTimeout(loadTest,2500);setInterval(()=>{if(!document.hidden)loadTest();},15000); // 账本让路:测试线15秒
     addEventListener('scroll',()=>{window.__lastScroll=Date.now()},{passive:true});
     const __touchOff=()=>{setTimeout(()=>{window.__touching=false},300)};
     addEventListener('touchstart',()=>{window.__touching=true;clearTimeout(window.__touchTimer);
       window.__touchTimer=setTimeout(()=>{window.__touching=false},4000);},{passive:true}); // 手势被系统接管时touchend可能不来，4秒自动复位防卡死
     addEventListener('touchend',__touchOff,{passive:true});
     addEventListener('touchcancel',__touchOff,{passive:true});
-    loadTasks();loadTotalSpeed();setInterval(loadTotalSpeed,1000);setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 主控低频：面板30秒刷新，后台标签不刷
-    loadRecent();setInterval(()=>{if(!document.hidden)loadRecent();},60000); // 最近分享60秒刷新
+    loadTasks();setTimeout(loadTotalSpeed,1500);setInterval(loadTotalSpeed,3000);setInterval(()=>{if(!document.hidden)loadTasks();},30000); // 任务优先首载,总速度3秒错峰
+    setTimeout(loadRecent,3500);setInterval(()=>{if(!document.hidden)loadRecent();},60000);
     // 兜底：旧缓存页面曾把表单 GET 跳转成 /?link=磁力…，自动填回并提交一次，随即清掉参数防刷新重复提交
     const qLink=new URLSearchParams(location.search).get('link');
     if(qLink){history.replaceState(null,'',location.pathname);
@@ -2431,7 +2431,8 @@ async function trafficAll() {
 let totalSpeedCache = { at: 0, body: null };
 let totalSpeedInFlight = null;
 app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
-  if (totalSpeedCache.body && Date.now() - totalSpeedCache.at < (globalThis.__memDegraded ? 2000 : 400))
+  if (offlinePanelInFlight && totalSpeedCache.body) return res.json(totalSpeedCache.body); // 任务查询优先,总速度让路不抢池
+  if (totalSpeedCache.body && Date.now() - totalSpeedCache.at < 2000)
     return res.json(totalSpeedCache.body);
   if (totalSpeedInFlight) { // 单飞+回旧值：慢查询期间不往连接池堆新查询
     if (totalSpeedCache.body) return res.json(totalSpeedCache.body);
@@ -2448,6 +2449,9 @@ app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
   res.json(await totalSpeedInFlight);
 });
 let offlinePanelCache = { at: 0, body: null };
+let dedupeCountCache = { at: 0, body: 0 };
+let healthDbCache = { at: 0, body: null };
+let healthDbInFlight = null;
 let offlinePanelInFlight = null;
 async function refreshOfflinePanel() {
   if (offlinePanelInFlight) return offlinePanelInFlight;
@@ -2458,14 +2462,17 @@ async function refreshOfflinePanel() {
     Promise.resolve(p).catch(() => fb),
     new Promise(r => setTimeout(() => r(fb), ms)),
   ]);
-  const __tasksRaw = await Promise.all([
-    withTimeout(offline.listTasks(), 10000, null),
-    withTimeout(offline.dedupeCount(), 4000, 0),
-    withTimeout(trafficAll(), 4000, null),
-  ]);
-  const tasksStale = !Array.isArray(__tasksRaw[0]);
-  const tasks = tasksStale ? [] : __tasksRaw[0];
-  const dedupeCount = __tasksRaw[1]; const trafficBody = __tasksRaw[2];
+  // 串行+任务优先(2026-12-25救账本堵):池只有2连接,三查并行+health/totalSpeed
+  // 一起抢,超时查询不取消仍占池越堵越死。先任务,成功后再依次查剔除(60秒缓存)/流量(20秒缓存)。
+  const __tasksRaw0 = await withTimeout(offline.listTasks(), 10000, null);
+  const tasksStale = !Array.isArray(__tasksRaw0);
+  const tasks = tasksStale ? [] : __tasksRaw0;
+  let dedupeCount = dedupeCountCache.body || 0;
+  if (!tasksStale && Date.now() - dedupeCountCache.at >= 60000) {
+    const d = await withTimeout(offline.dedupeCount(), 3000, null);
+    if (d != null) { dedupeCount = d; dedupeCountCache = { at: Date.now(), body: d }; }
+  }
+  const trafficBody = tasksStale ? trafficAllCache.body : await withTimeout(trafficAll(), 3000, trafficAllCache.body);
   // 只给面板需要的字段；原始地址给复制用，种子文件任务的 link 是 base64 不外发
   const KIND_SOURCE = { 'magnet-bt': '🧲 磁力', torrent: '🧲 种子', ed2k: '🐴 电驴', http: '🔗 直链' };
   const autoRetryOf = t => { try { return JSON.parse(t.streamState || '{}').autoRetry || null; } catch { return null; } };
@@ -3435,7 +3442,25 @@ app.get('/health', async (req, res) => {
   // health 被监控每分钟打：只查聚合计数+最新一条，不拉 list(200)（账本流量）
   const __withTo = (p, ms, fb) => Promise.race([Promise.resolve(p).catch(() => fb),
     new Promise(rs => setTimeout(() => rs(fb), ms))]);
-  const counts = await __withTo(offline.taskCounts(), 3000, { byStatus: {}, last: null });
+  // health缓存30秒单飞(2026-12-25):监控每分钟打+面板刷新抢2连接池,
+  // Promise.race超时不取消底层查询,旧版每次4查排队占池。面板刷新中只回缓存让路。
+  if (!healthDbCache.body || Date.now() - healthDbCache.at >= 30000) {
+    if (!healthDbInFlight && !offlinePanelInFlight) {
+      healthDbInFlight = (async () => {
+        const c = await __withTo(offline.taskCounts(), 3000, null);
+        const t = await __withTo(testLine.healthAsync(), 3000, null);
+        const tr = await __withTo(trafficAll(), 3000, null);
+        const dup = await __withTo(store.dupStats(), 2000, null);
+        healthDbCache = { at: Date.now(), body: {
+          counts: c || healthDbCache.body?.counts || { byStatus: {}, last: null },
+          testLine: t || healthDbCache.body?.testLine || testLine.health(),
+          trafficAll: tr || healthDbCache.body?.trafficAll || trafficAllCache.body,
+          shareDup: dup ?? healthDbCache.body?.shareDup ?? null } };
+      })().catch(() => {}).finally(() => { healthDbInFlight = null; });
+      if (!healthDbCache.body) await healthDbInFlight;
+    }
+  }
+  const counts = healthDbCache.body?.counts || { byStatus: {}, last: null };
   const byStatus = counts.byStatus || {};
   const last = counts.last || null;
   res.json({
@@ -3450,11 +3475,10 @@ app.get('/health', async (req, res) => {
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
     offline: { ...offline.health(), tasks: byStatus, lastTask: last },
-    testLine: await Promise.race([testLine.healthAsync(),
-      new Promise(r => setTimeout(() => r(testLine.health()), 3000))]),
+    testLine: healthDbCache.body?.testLine || testLine.health(),
     mem: memGuardState,
     traffic: traffic.sample(),
-    trafficAll: await __withTo(trafficAll(), 3000, trafficAllCache.body),
+    trafficAll: healthDbCache.body?.trafficAll || trafficAllCache.body,
     dbProvider: dbProviderOf(process.env.DATABASE_URL || cfg.databaseUrl || ''), dbPoolLimit: DB_POOL_LIMIT, configSync: configSyncState,
     ledgerPromote: { available: true, allowAivenProduction: aivenProductionAllowed(), hasRollback: !!cfg.prevDatabaseUrlEnc },
     shadowLedger: shadowLedger.health(),
@@ -3465,7 +3489,7 @@ app.get('/health', async (req, res) => {
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
       running: backupState.running, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
-    transcode: transcode.health(), shareDup: await __withTo(store.dupStats(), 2000, null),
+    transcode: transcode.health(), shareDup: healthDbCache.body?.shareDup ?? null,
     webhookHost: webhookBoundHost || cfg.publicHost || null, linkHost: LINK_HOST,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
@@ -4014,7 +4038,7 @@ async function productionCounts() {
 function aivenProductionUrl(raw) {
   const u = new URL(normalizeDatabaseUrl(raw));
   u.searchParams.set('connection_limit', String(DB_POOL_LIMIT));
-  if (!u.searchParams.has('pool_timeout')) u.searchParams.set('pool_timeout', '30');
+  if (!u.searchParams.has('pool_timeout')) u.searchParams.set('pool_timeout', '10');
   if (!u.searchParams.has('sslmode')) u.searchParams.set('sslmode', 'require');
   return u.toString();
 }

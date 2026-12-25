@@ -12,3 +12,7 @@ for(const m of ['touch-action:pan-x pan-y','overscroll-behavior-y:auto','j.tasks
 if(/^html\{overflow-y:auto\}/m.test(s)) throw new Error('html nested scroller banned');
 if(s.includes('window.scrollTo(0,__sy)')) throw new Error('scrollTo yank banned');
 console.log('PANEL_SCROLL_TELEGRAM_PASS');
+// 2026-12-25 救账本堵:串行任务优先/health缓存/轮询让路,禁三查并行抢2连接池
+for(const m of ['串行+任务优先','healthDbCache','healthDbInFlight','dedupeCountCache','setInterval(loadTotalSpeed,3000)','setTimeout(loadRecent,3500)','任务查询优先,总速度让路']) if(!s.includes(m)) throw new Error('missing '+m);
+if(s.includes('withTimeout(offline.listTasks(), 10000, null),\n    withTimeout(offline.dedupeCount()')) throw new Error('parallel panel queries banned');
+console.log('LEDGER_POOL_YIELD_PASS');
