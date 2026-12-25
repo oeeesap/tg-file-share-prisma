@@ -12,9 +12,15 @@ assert.ok(src.includes("'intent://'"), 'intent 协议');
 assert.ok(src.includes('action=android.intent.action.VIEW'), 'VIEW action');
 assert.ok(src.includes('application/x-mpegURL'), '通用选择器 m3u8 MIME');
 assert.ok(src.includes('type=video/*'), 'KMPlayer 宽类型 video/*');
-assert.ok(src.includes("extIntentUrl(c,'com.kmplayer')"), '优先 KMPlayer 包名');
-assert.ok(src.includes('没打开 KMPlayer，改用通用播放器选择'), '没装 KMP 兜底通用选择器');
-assert.ok(src.includes('粘贴到 KMPlayer 打开'), '没跳走明确提示复制源地址');
+assert.ok(src.includes("pkg:'com.kmplayer'"), 'KMP 包名');
+assert.ok(src.includes("pkg:'org.videolan.vlc'"), 'VLC 包名');
+assert.ok(src.includes("pkg:'com.mxtech.videoplayer.ad'"), 'MX 包名');
+assert.ok(src.includes("pkg2:'com.mxtech.videoplayer.pro'"), 'MX pro 兜底');
+assert.ok(src.includes('id="extPlayer"')&&src.includes('第三方播放器自选'), '自选设置');
+assert.ok(src.includes("localStorage.getItem('tvExtPlayer')"), '选择存 localStorage 默认 KMP');
+assert.ok(src.includes("extChoice()!=='web'"), '点频道直接切所选播放器');
+assert.ok(src.includes('改用系统播放器选择'), '没装所选播放器兜底系统选择器');
+assert.ok(src.includes('复制源地址')&&src.includes('pl.name'), '没跳走明确提示复制源地址');
 assert.ok(src.includes('S.browser_fallback_url'), '无播放器不跳错误页');
 assert.ok(src.includes('armExtFallback'), '兜底计时 pagehide/visibility 取消');
 // 直连官方源不经主机中转，签名源用当前 c.url
