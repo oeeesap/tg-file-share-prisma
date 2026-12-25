@@ -26,7 +26,7 @@ function ssrLogoHtml(c){
   const badge='<span class="chlogo badge" style="background:linear-gradient(140deg,hsl('+hue+',72%,42%),hsl('+((hue+45)%360)+',78%,30%))">'+esc(ssrBadgeText(c))+'</span>';
   if(!c.logo)return badge;
   const dark=/stingray|qello|screamin|6ba705_7aaaf|moviesphere-large|LogoGo/i.test(c.logo);
-  return '<span class="chlogo'+(dark?' dark':'')+'"><img src="'+esc(c.logo)+'" alt="" loading="lazy" onerror="this.parentNode.outerHTML=this.dataset.badge" data-badge="'+esc(badge)+'"></span>';
+  return '<span class="chlogo'+(dark?' dark':'')+'"><img src="'+esc(c.logo)+'" alt="" loading="lazy" decoding="async" fetchpriority="low" width="56" height="38" onerror="this.parentNode.outerHTML=this.dataset.badge" data-badge="'+esc(badge)+'"></span>';
 }
 
 function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', lines = [], logo = '', error = '', syncedAt = 0, standby = false }) {
@@ -37,8 +37,9 @@ function tvPage({ brand = '极速影音中心', channels = [], proxyToken = '', 
   for (const c of channels) { const g = c.group || '未分组'; if (!ssrGroups.includes(g)) ssrGroups.push(g); }
   const ssrList = ssrGroups.map(g => {
     const rows = channels.filter(c => (c.group || '未分组') === g);
-    return '<section class="grpsec open" data-group="' + esc(g) + '">'
-      + '<button type="button" class="grphead" aria-expanded="true"><span>' + esc(g) + '</span>'
+    const ssrOpen = ssrGroups.indexOf(g) === 0; // 只首组展开：272卡全展开首绘后又被JS折叠=卡/白闪
+    return '<section class="grpsec' + (ssrOpen ? ' open' : '') + '" data-group="' + esc(g) + '">'
+      + '<button type="button" class="grphead" aria-expanded="' + (ssrOpen ? 'true' : 'false') + '"><span>' + esc(g) + '</span>'
       + '<span class="cnt">' + rows.length + ' 个频道</span><span class="chev">▾</span></button>'
       + '<div class="grpbody"><div class="chgrid">'
       + rows.map(c => '<button type="button" class="chcard" data-id="' + esc(c.id) + '" title="' + esc(c.name) + '">'
@@ -156,6 +157,15 @@ body{overflow-x:hidden}.topbar{display:none}
 .vwrap{border-radius:0;border-left:0;border-right:0;border-top:0;overflow:visible;position:relative;left:calc(-1*env(safe-area-inset-left,0px));width:calc(100dvw + env(safe-area-inset-left,0px) + env(safe-area-inset-right,0px));aspect-ratio:auto;height:100vh;height:100dvh}
 .vwrap .video-js{width:100%;height:100vh;height:100dvh}
 h1,.meta,#perr,.bar,.func-head,.func-panel,.tv-tools,#chSecs{margin-left:calc(14px + env(safe-area-inset-left));margin-right:calc(14px + env(safe-area-inset-right))}
+}
+html{background:#061426;color-scheme:dark}
+body.is-scrolling .region-panel,body.is-scrolling .region-panel::before,body.is-scrolling .region-panel::after,body.is-scrolling .chip.on,body.is-scrolling .latdot{animation-play-state:paused!important}
+.chcard{contain:layout paint}
+@media(max-width:760px){
+ body{background:linear-gradient(165deg,#050f1d,#0a1f38 55%,#061426)}
+ .topbar{backdrop-filter:none;background:rgba(6,18,36,.96)}
+ .region-panel::after{filter:none}
+ .chcard,.chlogo,.grpsec{box-shadow:none}
 }
 ${fsCss}
 ${fxCss}
@@ -608,9 +618,15 @@ function renderChannels(){
     };
   });
 }
-$('q').addEventListener('input',renderChannels);
+var qTimer=null;$('q').addEventListener('input',function(){clearTimeout(qTimer);qTimer=setTimeout(renderChannels,140);});
 $('favOnly').addEventListener('change',renderChannels);
 renderChannels();
+// 下滑性能（2026-12-25 用户报卡/白屏）：滚动时暂停重动画（波浪/辉光/延迟点），停下恢复
+(function(){var st=null,ticking=false;
+ addEventListener('scroll',function(){
+  if(!ticking){ticking=true;requestAnimationFrame(function(){ticking=false;document.body.classList.add('is-scrolling');});}
+  clearTimeout(st);st=setTimeout(function(){document.body.classList.remove('is-scrolling');},160);
+ },{passive:true});})();
 // ---- 第三方播放器（用户 2026-12-25 回滚定版）：只播放区一排按钮，抓当前台源地址；
 // 频道卡原样不加小按钮。Android intent
 // 直连官方 m3u8 源（签名源用同步到的当前有效地址），不经影视站主机中转；
