@@ -172,7 +172,7 @@ body.is-playing.allow-hide:not(.show-ui) h1,body.is-playing.allow-hide:not(.show
 <h1 id="nowTitle">选一个频道</h1>
 <p class="meta" id="nowMeta">选一个频道开始播放 · 直播源官方/授权频道，画质优选高清</p>
 <p id="perr">${esc(error)}</p>
-<div class="extbar"><span class="lab" style="color:#9db8d6;font-size:13px">第三方播放器自选</span><select id="extPlayer" class="chip" aria-label="第三方播放器自选"><option value="kmp" selected>KMP（KMPlayer）</option><option value="vlc">VLC</option><option value="mx">MX Player</option><option value="system">系统选择器</option><option value="web">网页内播放</option></select><button type="button" class="chip" id="extPlay" disabled>▶ KMP播放</button><button type="button" class="chip" id="extCopy" disabled>复制源地址</button><span class="lab" style="color:#9db8d6;font-size:13px">选好后点频道直接切到所选播放器，直连官方源，不经本站中转</span></div>
+<div class="extbar"><span class="lab" style="color:#9db8d6;font-size:13px">第三方播放器自选</span><select id="extPlayer" class="chip" aria-label="第三方播放器自选"><option value="kmp" selected>KMP（KMPlayer）</option><option value="vlc">VLC</option><option value="mx">MX Player</option><option value="system">系统选择器</option></select><button type="button" class="chip" id="extPlay" disabled>▶ KMP播放</button><button type="button" class="chip" id="extCopy" disabled>复制源地址</button><span class="lab" style="color:#9db8d6;font-size:13px">点频道仍在网页里播（平台播放不变）；点频道旁按钮用所选播放器播，直连官方源，不经本站中转</span></div>
 <div class="func-head">
 <button type="button" class="func-toggle" id="funcToggle" aria-expanded="false" aria-controls="funcPanel" title="展开/折叠播放功能：线路、画面、音画">⚙️ 播放功能<span id="funcState">已折叠 · 线路/画面/音画</span><span id="funcChevron">▾</span></button>
 <span id="latbadge"><span class="latdot"></span><span id="latbadgeTxt">延迟测速中…</span><small>自动监测</small></span>
@@ -595,7 +595,6 @@ function renderChannels(){
       if(!c)return;
       if(favEl){ev.stopPropagation();toggleFav(c);return;}
       if(ev.target.closest('[data-ext]')){ev.stopPropagation();current=c;var _eb=$('extPlay'),_cb=$('extCopy');if(_eb)_eb.disabled=false;if(_cb)_cb.disabled=false;if(/android/i.test(navigator.userAgent)){showLineToast('正在打开 '+extPlayer().name+'：'+c.name);armExtFallback(c);}else{ev.preventDefault();copySource(c);}return;}
-      if(extChoice()!=='web'&&/android/i.test(navigator.userAgent)){openExternal(c);return;}
       play(c);
     };
   });
@@ -606,7 +605,7 @@ renderChannels();
 // ---- 第三方播放器（用户 2026-12-25）：每台按钮，Android 通用 intent 选择器
 // 直连官方 m3u8 源（签名源用同步到的当前有效地址），不经影视站主机中转；
 // 非安卓/无播放器时复制源地址兜底。
-var EXT_PLAYERS={kmp:{label:'KMP',name:'KMPlayer',pkg:'com.kmplayer'},vlc:{label:'VLC',name:'VLC',pkg:'org.videolan.vlc'},mx:{label:'MX',name:'MX Player',pkg:'com.mxtech.videoplayer.ad',pkg2:'com.mxtech.videoplayer.pro'},system:{label:'外▶',name:'系统播放器',pkg:''},web:{label:'KMP',name:'KMPlayer',pkg:'com.kmplayer'}};
+var EXT_PLAYERS={kmp:{label:'KMP',name:'KMPlayer',pkg:'com.kmplayer'},vlc:{label:'VLC',name:'VLC',pkg:'org.videolan.vlc'},mx:{label:'MX',name:'MX Player',pkg:'com.mxtech.videoplayer.ad',pkg2:'com.mxtech.videoplayer.pro'},system:{label:'外▶',name:'系统播放器',pkg:''}};
 function extChoice(){try{var v=localStorage.getItem('tvExtPlayer');return EXT_PLAYERS[v]?v:'kmp';}catch(e){return 'kmp';}}
 function extPlayer(){return EXT_PLAYERS[extChoice()];}
 function refreshExtButtons(){
@@ -673,7 +672,7 @@ function openExternal(c){
 }
 $('extPlay').onclick=function(){if(current)openExternal(current);};
 $('extCopy').onclick=function(){if(current)copySource(current);};
-$('extPlayer').onchange=function(){try{localStorage.setItem('tvExtPlayer',this.value);}catch(e){}refreshExtButtons();showLineToast(this.value==='web'?'已选网页内播放，点频道在网页里播':'已选 '+extPlayer().name+'，点频道直接切过去');};
+$('extPlayer').onchange=function(){try{localStorage.setItem('tvExtPlayer',this.value);}catch(e){}refreshExtButtons();showLineToast('已选 '+extPlayer().name+'，点频道旁按钮用它播；点频道仍网页播放');};
 refreshExtButtons();
 // ---- 实时同步（用户 2026-12-19：电视台必须实时同步）----
 // 打开页面服务端已实时拉最新；开着时每 60 秒后台对一次，有变化才更新列表，
