@@ -1174,19 +1174,21 @@ async function sendBackupToChannel(buf, name, caption, onlyKeys) {
   // 指数退避，最多6次总等待封顶5分钟（2026-12-23 主频道两次 retry after 失败实证）。
   // 一边失败不影响另一边，attempts/messageId 带回 health/面板。
   const targets = [
-    { key: 'primary', chatId: STORAGE_CHAT_ID },
-    { key: 'backup', chatId: BACKUP_CHAT_ID },
-  ].filter((t, i, a) => t.chatId && (!onlyKeys || onlyKeys.includes(t.key))
-    && a.findIndex(x => String(x.chatId) === String(t.chatId)) === i);
-  const result = { primary: null, backup: null, errors: {}, attempts: {}, messageIds: {} };
-  for (const [i, { key, chatId }] of targets.entries()) {
+    { key: 'primary', chatId: STORAGE_CHAT_ID, token: BOT_TOKEN },
+    { key: 'backup', chatId: BACKUP_CHAT_ID, token: BOT_TOKEN },
+    // 用户 2026-12-26 定：备份也发一份到 xlooop_bot 私聊，多一层保险
+    { key: 'bot2', chatId: BOT2_OWNER_CHAT_ID, token: BOT_TOKEN_2 },
+  ].filter((t, i, a) => t.chatId && t.token && (!onlyKeys || onlyKeys.includes(t.key))
+    && a.findIndex(x => String(x.chatId) === String(t.chatId) && x.token === t.token) === i);
+  const result = { primary: null, backup: null, bot2: null, errors: {}, attempts: {}, messageIds: {} };
+  for (const [i, { key, chatId, token: chatIdToken }] of targets.entries()) {
     if (i > 0) await new Promise(r => setTimeout(r, 3000)); // 错峰
     const r = await ledgerBackup.sendWithRetry(async () => {
       const fd = new FormData();
       fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
       fd.append('caption', caption);
       fd.append('document', new Blob([buf], { type: 'application/octet-stream' }), name);
-      const resp = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
+      const resp = await fetch(`https://api.telegram.org/bot${chatIdToken}/sendDocument`,
         { method: 'POST', body: fd, signal: AbortSignal.timeout(90000) });
       const j = await resp.json().catch(() => null);
       if (j?.ok) return { ok: true, messageId: j.result?.message_id || null };
@@ -1263,7 +1265,7 @@ async function runLedgerBackup(reason = 'manual') {
     let channels = null;
     if (BOT_TOKEN && (BACKUP_CHAT_ID || STORAGE_CHAT_ID))
       channels = await sendBackupToChannel(buf, name,
-        `🗄️ 账本备份 ${name}\n${countsText}\n这是账本的加密备份（管理密码加密），主/备份频道各一份。账本出事时在 /setup 上传这个文件恢复。别删、别开自动删除。管理密码忘了这份备份解不开。`);
+        `🗄️ 账本备份 ${name}\n${countsText}\n这是账本的加密备份（管理密码加密），主/备份频道各一份，xlooop 私聊也一份。账本出事时在 /setup 上传这个文件恢复。别删、别开自动删除。管理密码忘了这份备份解不开。`);
     const channelOk = !!(channels && (channels.primary || channels.backup));
     backupState.lastOkAt = new Date().toISOString(); backupState.lastFile = name;
     backupState.lastCounts = data.counts; backupState.lastError = ''; backupState.channelOk = channelOk;
@@ -1271,10 +1273,10 @@ async function runLedgerBackup(reason = 'manual') {
     cfg.ledgerBackupLastOkAt = backupState.lastOkAt; cfg.ledgerBackupLastFile = name;
     cfg.ledgerBackupCounts = data.counts; cfg.ledgerBackupChannelOk = channelOk;
     cfg.ledgerBackupChannels = channels;
-    const failedKeys = channels ? ['primary', 'backup'].filter(k => channels[k] === false) : [];
+    const failedKeys = channels ? ['primary', 'backup', 'bot2'].filter(k => channels[k] === false) : [];
     cfg.ledgerBackupPending = failedKeys.length ? { file: name, keys: failedKeys, at: new Date().toISOString() } : null;
     try { saveCfg(); } catch {}
-    console.log(`账本备份(${reason}) ${name} ${countsText} primary=${channels?.primary} backup=${channels?.backup}`);
+    console.log(`账本备份(${reason}) ${name} ${countsText} primary=${channels?.primary} backup=${channels?.backup} bot2=${channels?.bot2}`);
     if (reason !== 'manual' && notifyChatId())
       tgSend(notifyChatId(), `🗄️ 账本备份完成：${name}\n${countsText}\n已存持久卷，主频道${channels?.primary ? '✅' : '❌'} 备份频道${channels?.backup ? '✅' : '❌'}。账本出事时在 /setup 上传备份文件恢复。`).catch(() => {});
     return { ok: true, file: name, counts: data.counts, size: buf.length, channelOk, channels };
