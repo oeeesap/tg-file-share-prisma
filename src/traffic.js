@@ -292,7 +292,7 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
 // 里（不在主控网卡总量内），单独并入不双计。
 const LINE_NAMES = {
   panel: '主控本机', was: 'xch888111-IDX老主控', idx: 'xielin1919-idx',
-  'idx-fr': 'ffgzs1521-idx-fr', 'idx-tw': 'xielin5533-idx-tw',
+  'idx-fr': 'ffgzs1521-idx-fr', 'vela-hk': 'ccty6789-香港线', 'idx-tw': 'xielin5533-idx-tw',
   'uk-test': '77777777bbc-旧金山', 'vps-film': '影视VPS',
   'cf-http': 'ccty111222-cf-http', 'vps-us': '美国VPS',
   'uk-test-sin': '新加坡测试线', 'uk-test-was': '华盛顿测试线', sin: '新加坡线',

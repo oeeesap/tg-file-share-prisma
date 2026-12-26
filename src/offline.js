@@ -243,7 +243,7 @@ module.exports = function createOffline(deps) {
   // 2026-12-22 用户拍板把美国 VPS 第三线 vps-us 接回新主控自动分流（cap2，
   // UDP/TCP 全通）；它在 Aiven 账本没心跳时 onlineWorkers 自动跳过，不会误分。
   // sin/was 不再分配新任务，只保留历史任务徽章/名称。
-  const AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr', 'vps-us'];
+  const AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr', 'vela-hk', 'vps-us']; // vela-hk=LightVela 香港线 cap3（2026-12-26 用户批准正式线，2核7.4G香港腾讯出口，UDP通）
   // Cloudflare Workers http 线（2026-12-22 用户定）：只接 http/https 直链，
   // 磁力/ed2k/torrent/ftp/视频解析一律不接。Worker 边下边切 4MB 分片回传
   // 主控内部接口，主控存频道+记账本；机器人/账本密钥不进 Worker，
@@ -544,7 +544,7 @@ module.exports = function createOffline(deps) {
     console.log('分享页已解析改写直链', task.name, hadShards ? '(旧HTML分片计数清零)' : '');
     return r;
   }
-  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'cf-http': 'cf-http线', 'vps-film': '影视VPS线', 'uk-test': '旧金山线' };
+  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'vela-hk': '香港线', 'cf-http': 'cf-http线', 'vps-film': '影视VPS线', 'uk-test': '旧金山线' };
   const LEASE_MS = 3 * 60 * 1000;
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
   const shardLock = createShardLock({ getPrisma, ownerId: WORKER_ID });
@@ -617,7 +617,7 @@ module.exports = function createOffline(deps) {
   // 各线总负载 = 已分配 queued + downloading + uploading（不只看 active）。
   // 批量创建时 active 不变、queued 逐个增长，必须把排队算进去才分得开。
   async function workerLoads() {
-    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0, 'idx-tw': 0, 'idx-fr': 0, 'cf-http': 0, 'vps-film': 0, 'uk-test': 0 };
+    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0, 'idx-tw': 0, 'idx-fr': 0, 'vela-hk': 0, 'cf-http': 0, 'vps-film': 0, 'uk-test': 0 };
     const prisma = getPrisma();
     if (prisma) {
       const rows = await prisma.$queryRawUnsafe(
@@ -658,7 +658,7 @@ module.exports = function createOffline(deps) {
     if (online.includes(UK_SFO)) ukSfoLastSeenAt = Date.now();
     return online;
   }
-  const assignBias = id => ({ idx: 0, 'idx-tw': 0.02, 'idx-fr': 0.04, 'vps-us': 0.01, 'cf-http': 0, 'vps-film': 0, 'uk-test': 0 })[id] ?? 0.2;
+  const assignBias = id => ({ idx: 0, 'idx-tw': 0.02, 'idx-fr': 0.04, 'vela-hk': 0.01, 'vps-us': 0.01, 'cf-http': 0, 'vps-film': 0, 'uk-test': 0 })[id] ?? 0.2;
   async function assignWorker(kind, link, opts = {}) {
     const route = routeOf();
     // 手动选线绝对尊重（含 was/vps-us 历史线和 idx-fr）：线暂时离线也先排到该线，
@@ -797,7 +797,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'cf-http': 2, 'vps-film': 3, panel: 0, 'uk-test': 1, 'uk-test-sin': 0, 'uk-test-was': 0 }; // 自动线 cap 共11（IDX3+idx-tw3+idx-fr3+vps-us2）；sin/was 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'vela-hk': 3, 'cf-http': 2, 'vps-film': 3, panel: 0, 'uk-test': 1, 'uk-test-sin': 0, 'uk-test-was': 0 }; // 自动线 cap 共14（IDX3+idx-tw3+idx-fr3+vela-hk3+vps-us2）；sin/was 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] ?? 1; // 必须用 ??：panel 的 0 不能被 || 回退成 1
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;
@@ -2466,7 +2466,7 @@ module.exports = function createOffline(deps) {
     for (const t of tasks.filter(x => mine(x) && ['downloading', 'uploading'].includes(x.status))
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)
         || String(a.id).localeCompare(String(b.id)))) {
-      const originalWorker = ['was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr', 'vps-film', 'uk-test'].includes(t.workerId || t.assignedWorker)
+      const originalWorker = ['was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr', 'vela-hk', 'vps-film', 'uk-test'].includes(t.workerId || t.assignedWorker)
         ? (t.workerId || t.assignedWorker) : WORKER_ID;
       const now = Date.now();
       const note = '重启优先恢复：排队最前，马上断点续传（已转存分片不重下）';
@@ -5490,7 +5490,7 @@ module.exports = function createOffline(deps) {
           if (prisma) {
             const expired = await prisma.$queryRawUnsafe(
               `SELECT id, kind, link FROM offline_tasks
-               WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','idx','idx-tw','idx-fr','vps-us','cf-http','vps-film','uk-test')
+               WHERE status IN ('downloading','uploading') AND COALESCE(assigned_worker,'') IN ('sin','idx','idx-tw','idx-fr','vela-hk','vps-us','cf-http','vps-film','uk-test')
                  AND lease_until IS NOT NULL AND lease_until < NOW() - INTERVAL '2 minutes'`).catch(() => []);
             for (const row of expired || []) {
               const to = await assignWorker(row.kind, row.link, { excludeCf: true }).catch(() => 'idx');
