@@ -5,7 +5,7 @@
 > 账号全称与实例地址记在记事本（`记事本-账号与部署.md`），不进公开仓。
 
 ## 这条线是什么
-- Unikraft 新加坡（sin 区）第二条下载线，账号为 Unikraft ④（66666cnn 开头，安全连接 `custom.unikraft4`）
+- Unikraft 新加坡（sin 区）第二条下载线，账号为 Unikraft 对应账号（记事本登记，安全连接 `custom.unikraft4`）
 - 实例名 `tg-download-worker`，uuid `7fbdf46b-a555-4636-8e84-2e9f380039ac`，规格 1GB 内存 / 1GB 持久卷
 - `WORKER_MODE=download-worker`、`WORKER_ID=sin`，同时下载 2 条（cap2；三线合计华盛顿1+新加坡2+VPS2=5）
 - 根路径伪装「山茶手记」小站；只跑下载 worker，不绑机器人 webhook（华盛顿主控绑）、不转码、不发完成通知（华盛顿统一发，防双发）
@@ -17,7 +17,7 @@
 ## 需要备份什么（清单）
 | 项 | 在哪 | 备份方式 |
 |---|---|---|
-| 账号 | Unikraft ④（66666cnn 开头） | 记事本登记；token 在安全连接 `custom.unikraft4`，**永不进仓库/聊天/记事本** |
+| 账号 | Unikraft 对应账号（记事本登记） | 记事本登记；token 在安全连接 `custom.unikraft4`，**永不进仓库/聊天/记事本** |
 | 实例规格 | sin 区、1GB 内存、1GB 卷、实例名 `tg-download-worker` | 本文 + 记事本；重建照此规格 |
 | 环境变量（密钥类） | 实例 env / 卷上 `/data` 配置 json | 值只存在实例与管理员手里；恢复时在 /setup 或 env 重填，**永不进仓库** |
 | 启动方式 | 官方 Ubuntu 镜像 + 仓库 `deploy/start-unikraft.sh` | 脚本在 GitHub，恢复时引用；启动自动拉 GitHub main 最新代码 |

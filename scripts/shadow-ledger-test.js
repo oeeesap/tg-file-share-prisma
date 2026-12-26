@@ -43,8 +43,8 @@ const sh = require('../src/shadow-ledger');
   assert.strictEqual(sh.pickNextSlot(fake,'slot2').id,'slot3');
   assert.strictEqual(sh.pickNextSlot(fake,'slot3').id,'slot2');
   assert.strictEqual(sh.extractAivenUri({service:{service_uri:'postgres://x'}}),'postgres://x');
-  const uri=await sh.fetchAivenUri({project:'xch666000-111d',service:'pg-724b54b',token:'t'},
-    async (url,opt)=>{assert(url.includes('/project/xch666000-111d/service/pg-724b54b'));assert(opt.headers.Authorization.startsWith('aivenv1 '));
+  const uri=await sh.fetchAivenUri({project:'example-111d',service:'pg-724b54b',token:'t'},
+    async (url,opt)=>{assert(url.includes('/project/example-111d/service/pg-724b54b'));assert(opt.headers.Authorization.startsWith('aivenv1 '));
       return {ok:true,json:async()=>({service:{service_uri:'postgres://avnadmin:p@h.aivencloud.com:1/defaultdb?sslmode=require'}})};});
   assert(uri.includes('aivencloud'));
   for(const n of ['shadowSlotsHtml','aiven-fetch','rotateOnce','data-shact']) assert(server.includes(n),'缺 '+n);

@@ -5,7 +5,7 @@
 > 账号全称与预览地址记在记事本（`记事本-账号与部署.md`），不进公开仓。
 
 ## 这条线是什么
-- Firebase Studio（IDX）第四条下载线，试用定位（可丢弃工人），账号为 xielin1919 开头的小号
+- Firebase Studio（IDX）第四条下载线，试用定位（可丢弃工人），账号为对应账号（记事本登记）
 - 工作区名 `mg`（该账号现有 Node 工作区；新建工作区已被 Firebase Studio 禁用，只能用现有工作区）
 - `WORKER_MODE=download-worker`、`WORKER_ID=idx`，同时下载 3 条（cap3，2026-12-20晚用户批准2→3；五线合计华盛顿1+新加坡2+美国VPS2+IDX3+idx路线-tw3=11）
 - 配置高、带宽大，实测下载明显快于其他线；稳定后可考虑 cap 提到 3–4（改代码 `WORKER_CAPS.idx` + IDX 工作区 `git pull` 重启预览）
@@ -22,13 +22,13 @@
 ## 需要备份什么（清单）
 | 项 | 在哪 | 备份方式 |
 |---|---|---|
-| 账号 | xielin1919 开头小号 | 记事本登记全称；登录前先确认账号，别串号；密码走安全卡/已保存登录，**永不进仓库/聊天/记事本** |
+| 账号 | 对应账号（记事本登记） | 记事本登记全称；登录前先确认账号，别串号；密码走安全卡/已保存登录，**永不进仓库/聊天/记事本** |
 | 工作区 | `mg`（Node 工作区） | 本文 + 记事本；换账号时在新账号现有工作区重建（新建已被禁用） |
 | `.idx/dev.nix` 改动 | 工作区内 | 见下节：packages 加 `pkgs.aria2`（建议再加 `pkgs.ffmpeg` 供转码，缺了程序会下载静态包兜底）、previews 加 web 预览指向 8081；改前备份原文件（如 `/tmp/dev.nix.bak`），**保留原有包和 onStart/xray 配置不动** |
 | 代码 | GitHub `oeeesap/tg-file-share-prisma` main | 工作区内 `git clone` / `git pull` 拉取；记下当时 commit 短哈希便于对齐四线 |
 | 启动脚本 | 仓库 `deploy/idx-download-worker.sh` | 在 GitHub，恢复时直接用；密钥不进脚本 |
 | 配置（密钥类） | 工作区 `.idx-worker-data/` | 值只存在工作区与管理员手里；恢复时在 /setup 重填，**永不进仓库** |
-| 监控 | PyMonitor「xielin1919-IDX下载线」 | 分组「外部线路」，监控预览 `/ping`，有效状态码 **200-399**（见下节）；换预览地址后改监控（PyMonitor 无编辑：加新删旧，名称带邮箱头） |
+| 监控 | PyMonitor「<账号头>-IDX下载线」 | 分组「外部线路」，监控预览 `/ping`，有效状态码 **200-399**（见下节）；换预览地址后改监控（PyMonitor 无编辑：加新删旧，名称带邮箱头） |
 
 ### dev.nix 改动要点（只加两处，其余不动）
 1. `packages` 里加 `pkgs.aria2`（保留原有包）。重建环境后确认 `which aria2c` 有输出（实测 aria2 1.37.0）；装不上时磁力走 WebTorrent 兜底，需实测
@@ -54,13 +54,13 @@
 ## 恢复步骤
 
 ### A. 同账号同工作区恢复（进程挂了/工作区重启/代码更新）
-1. 登录 xielin1919 小号（先确认账号，别串号；不要反复重试登录，防 Google 风控），打开工作区 `mg`
+1. 登录对应账号（记事本登记）（先确认账号，别串号；不要反复重试登录，防 Google 风控），打开工作区 `mg`
 2. 终端进仓库：`cd ~/mg/tg-file-share-prisma && git pull`（首次没有仓库则 `git clone https://github.com/oeeesap/tg-file-share-prisma.git` 后进入）
 3. 确认 `.idx/dev.nix` 两处改动还在（aria2 包 + 8081 previews）；不在就按上节补，**不动 onStart/xray**
 4. 启动/重启预览（8081）；只重启 8081 的 node，**不要碰 8080 xray**
 5. 若配置丢失，打开预览 `/setup`（带对应 `authuser` 参数）填生产连接串 + 管理密码，**两个字段同一次保存一起填**，否则不保存；生产格不要填 Aiven 影子串，会被拒绝。手机浏览器账号对不上会 401，可在已登录该小号的浏览器里接管填写
 6. 验证：预览 `/health` 里 `workerId=idx`、`workerMode=true`、`cap=2`、active 恢复 2、prisma 通；源站 health 总 downloading 回到 **7**
-7. 善后：预览地址变了就更新 PyMonitor「xielin1919-IDX下载线」监控（加新删旧，名称带邮箱头）和记事本
+7. 善后：预览地址变了就更新 PyMonitor「<账号头>-IDX下载线」监控（加新删旧，名称带邮箱头）和记事本
 
 ### B. 换账号重建（原小号没了/工作区没了）
 1. 新账号先登记记事本，登录前先确认用哪个账号；新建工作区已被禁用，用该账号现有 Node 工作区
@@ -82,7 +82,7 @@
 ## 台湾 IDX 第五下载线「idx路线-tw」（2026-12-20 新增，2026-12-20 晚已上线验证）
 
 ### 身份与定位
-- 账号：xielin5533 开头账号（全称只记记事本，不进公开仓）；登录前先确认账号，**不能进错**
+- 账号：对应账号（记事本登记，不进公开仓）；登录前先确认账号，**不能进错**
 - 工作区：`tw`（出口区域台湾 TW，已实测确认）；**播放线路在另一个 `us` 工作区，不要进 us、不要动 us**
 - `WORKER_ID=idx-tw`、**cap3**（用户批准同时开 3 任务），五线合计华盛顿1+新加坡2+美国VPS2+IDX(1919)2+台湾3=**10**
 - 面板标签「idx路线-tw」+台湾国旗图片徽章，selector 可手动选；自动分流按心跳/负载参与，掉线后任务租约过期由其他线接管，恢复后断点继续，不丢已转存分片
@@ -116,12 +116,12 @@
 
 ### 监控（Workers 版）
 - PyMonitor **Workers 版**（默认监控都加 Workers 版，不加 Deplexo 原版）「外部线路」组
-- 名称：`xielin5533-idx路线-tw`（带邮箱头）；地址为预览 `/ping`（带 authuser，完整地址记记事本）
+- 名称：`<账号头>-idx路线-tw`（带账号头）；地址为预览 `/ping`（带 authuser，完整地址记记事本）
 - 有效状态码 **200-399**（检测器跟随重定向以最终码判定，不要改仅 302）；401/404/5xx/超时判真掉线
 - 已验证在线 HTTP 200；预览地址变了就加新删旧（PyMonitor 无编辑入口），名称仍带邮箱头
 
 ### 恢复路径
-1. **进程挂/代码更新**：登录 xielin5533 账号 → 只进 `tw` 工作区（勿进 us）→ `cd ~/tw/tg-file-share-prisma && git pull` → 只重启 8081 预览 → 验证 `/health`：`workerId=idx-tw`、`cap=3`、active 领满 3、`transcode.paused=true`；源站 totalCap=11；`ss` 确认 8080 xray 原进程仍在
+1. **进程挂/代码更新**：登录对应账号（记事本登记） → 只进 `tw` 工作区（勿进 us）→ `cd ~/tw/tg-file-share-prisma && git pull` → 只重启 8081 预览 → 验证 `/health`：`workerId=idx-tw`、`cap=3`、active 领满 3、`transcode.paused=true`；源站 totalCap=11；`ss` 确认 8080 xray 原进程仍在
 2. **配置丢失**：打开预览 `/setup` 重填生产连接串+管理密码同填保存，重启 8081 后按上验证
 3. **dev.nix 改动丢失**：按上节补 aria2/ffmpeg + 8081 previews，**不动 onStart**，重建环境后验证
 4. **磁盘满**：按上节查占用、经用户确认只删缓存（如 docker 缓存），保活/模拟器/其他项目不动

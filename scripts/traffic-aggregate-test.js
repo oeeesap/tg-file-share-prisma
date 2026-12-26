@@ -39,7 +39,7 @@ const rows = [
 const agg = aggregateTraffic(local, rows, { localId: 'panel', now });
 const byId = Object.fromEntries(agg.lines.map(l => [l.id, l]));
 assert.strictEqual(byId.panel.today.total, 2 * GB, '本机用 local 不双计');
-assert.strictEqual(byId.idx.name, 'xielin1919-idx');
+assert.strictEqual(byId.idx.name, 'idx线');
 assert.strictEqual(byId['idx-tw'].online, false, '离线标注');
 assert.strictEqual(byId['idx-tw'].today.total, 10 * GB, '今日离线线今日流量仍计');
 assert.strictEqual(byId['uk-test'].capped, true);

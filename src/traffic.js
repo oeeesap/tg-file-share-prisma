@@ -291,10 +291,10 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
 // 相加，不重复计。cf-http 是 Worker 没网卡，它的字节记在主控 routes.lines
 // 里（不在主控网卡总量内），单独并入不双计。
 const LINE_NAMES = {
-  panel: '主控本机', was: 'xch888111-IDX老主控', idx: 'xielin1919-idx',
-  'idx-fr': 'ffgzs1521-idx-fr', 'vela-hk': 'ccty6789-香港线', 'idx-tw': 'xielin5533-idx-tw',
-  'uk-test': '77777777bbc-旧金山', 'vps-film': '影视VPS',
-  'cf-http': 'ccty111222-cf-http', 'vps-us': '美国VPS',
+  panel: '主控本机', was: 'IDX老主控', idx: 'idx线',
+  'idx-fr': 'idx-fr线', 'vela-hk': '香港线', 'idx-tw': 'idx-tw线',
+  'uk-test': '旧金山线', 'vps-film': '影视VPS',
+  'cf-http': 'cf-http线', 'vps-us': '美国VPS',
   'uk-test-sin': '新加坡测试线', 'uk-test-was': '华盛顿测试线', sin: '新加坡线',
 };
 const num = v => Math.max(0, Number(v) || 0);

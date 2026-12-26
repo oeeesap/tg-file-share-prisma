@@ -3688,11 +3688,11 @@ app.get('/setup', async (req, res) => {
   const setupLines = (await playLinesWithIp().catch(() => customLines())).filter(l => l.custom);
   const shHealth = shadowLedger.health();
   const shadowSlotsHtml = shHealth.slots.map(x => `<details class="foldslot"><summary><b>${esc(x.label)}</b> <small>${esc(x.accountHint || '')} 状态 ${esc(x.state)}${x.sameAsProduction ? '（就是生产库，轮换自动跳过）' : ''} 校验 ${x.verifyOk ? '通过' : '未通过/未导入'} 文件 ${(x.counts && x.counts.FileShare) ?? '-'} 上次同步 ${x.lastSyncAt ? esc(x.lastSyncAt.slice(0,16).replace('T',' ')) : '无'}${x.lastError ? ' ❌' + esc(x.lastError) : ''}</small></summary>
-    <label><small>账号备注（如 xch666000@gmail.com，只记账号不记密码）</small></label><input name="shHint_${x.id}" value="${esc(x.accountHint || '')}" autocomplete="off">
+    <label><small>账号备注（如 example@gmail.com，只记账号不记密码）</small></label><input name="shHint_${x.id}" value="${esc(x.accountHint || '')}" autocomplete="off">
     <label><small>连接串（留空=不改；填 clear=清除本槽）</small></label><input type="password" name="shUrl_${x.id}" placeholder="postgres://…aivencloud.com…?sslmode=require" autocomplete="off">
     <button type="button" data-shact="save" data-slot="${x.id}" data-slotlabel="${esc(x.label)}">保存本槽</button><button type="button" data-shact="import" data-slot="${x.id}">同步校验本槽</button><button type="button" data-shact="check" data-slot="${x.id}">回放检查</button><button type="button" data-shact="promote" data-slot="${x.id}">切本槽为生产</button>
     <details><summary><small>自动填入（不用手填长串）：Aiven API</small></summary>
-    <label><small>Aiven 项目名</small></label><input name="shProj_${x.id}" placeholder="如 xch666000-111d" autocomplete="off">
+    <label><small>Aiven 项目名</small></label><input name="shProj_${x.id}" placeholder="如 example-111d" autocomplete="off">
     <label><small>Aiven 服务名</small></label><input name="shSvc_${x.id}" placeholder="如 pg-724b54b" autocomplete="off">
     <label><small>Aiven API token（只用一次取连接串，不保存）</small></label><input type="password" name="shTok_${x.id}" autocomplete="off">
     <button type="button" data-shact="aiven-fetch" data-slot="${x.id}" data-slotlabel="${esc(x.label)}" data-configured="${x.configured?1:0}">API 自动填入本槽</button></details></details>`).join('');

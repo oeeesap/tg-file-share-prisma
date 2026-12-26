@@ -41,6 +41,6 @@ assert.ok(!server.includes(`SELECT value FROM app_config WHERE key='config'").ca
 assert.ok(server.includes('configPersisted'));
 assert.ok(server.includes('backupConfigInFlight'));
 const merged2=mergeShadowSlots([{id:'slot1',label:'影子1（旧）',enc:'oldenc',lastSyncAt:'2026-12-25T13:00:00Z'}],
-  [{id:'slot1',label:'影子1',enc:'newenc',accountHint:'66666cnn@gmail.com',lastSyncAt:'2026-12-25T12:00:00Z'}]);
+  [{id:'slot1',label:'影子1',enc:'newenc',accountHint:'example@gmail.com',lastSyncAt:'2026-12-25T12:00:00Z'}]);
 assert.strictEqual(merged2[0].enc,'newenc');
 console.log('SHADOW_PERSIST_PASS');
