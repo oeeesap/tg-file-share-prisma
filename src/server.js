@@ -28,6 +28,7 @@ const lineProxyMod = require('./line-proxy');
 const movieSite = require('./movie-site');
 const { createTestLine } = require('./test-line');
 const { verifyBootstrapToken } = require('./bootstrap-cfg');
+const { createPairStore } = require('./pair-claim');
 
 process.on('uncaughtException', e => console.error('uncaughtException(已拦截,不退出):', e && e.stack || e));
 process.on('unhandledRejection', e => console.error('unhandledRejection(已拦截,不退出):', e && e.stack || e));
@@ -3474,13 +3475,35 @@ app.post('/api/download-worker', (req, res) => {
 });
 // 无卷新实例启动拉配置：只认 Ed25519 签名 token（私钥在本地，公钥在
 // bootstrap-cfg.js）。cfg 含连接串/token，绝不打日志，验签不过一律 403。
+function bootstrapCfgOut() {
+  let out = cfg;
+  try { out = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch {}
+  return out;
+}
 app.post('/api/bootstrap-cfg', (req, res) => {
   if (!verifyBootstrapToken(req.headers['x-bootstrap-token']).ok)
     return res.status(403).json({ error: 'forbidden' });
-  let out = cfg;
-  try { out = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch {}
   res.set('Cache-Control', 'no-store');
-  res.json(out);
+  res.json(bootstrapCfgOut());
+});
+// 新下载线配对领配置（device-code 式）：机器生成 8 位 code 轮询 claim，
+// 本地签名批准后一次性领走 cfg。code 内存表 10 分钟过期，不落盘；
+// cfg 含连接串/token，绝不打日志。未批准/过期/不存在一律只回 pending。
+const pairStore = createPairStore();
+app.post('/api/pair-claim', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pairStore.allowIp(String(req.ip || '')))
+    return res.status(429).json({ pending: true });
+  if (pairStore.claim(String(req.body?.code || '')) !== 'approved')
+    return res.json({ pending: true });
+  res.json(bootstrapCfgOut());
+});
+app.post('/api/pair-approve', (req, res) => {
+  if (!verifyBootstrapToken(req.headers['x-bootstrap-token']).ok)
+    return res.status(403).json({ error: 'forbidden' });
+  if (!pairStore.approve(String(req.body?.code || '')))
+    return res.status(400).json({ error: 'bad code' });
+  res.json({ ok: true });
 });
 app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
