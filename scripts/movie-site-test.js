@@ -55,4 +55,9 @@ for (const k of ["app.get('/cinema', requireAuthPage", "app.get('/cinema/poster/
   '🎬 影视站', "localStorage.getItem('watch-progress')", 'queuePoster'])
   assert(s.includes(k), 'server missing: ' + k);
 
+// 影视站片库上限：账本已超500，LIMIT 2000 防数量卡500（字段轻量+5分钟缓存）
+const ms = fs.readFileSync(__dirname + '/../movie-site/src/server.js', 'utf8');
+assert(ms.includes('ORDER BY "createdAt" DESC LIMIT 2000'), 'movie-site FileShare LIMIT must be 2000');
+assert(!ms.includes('ORDER BY "createdAt" DESC LIMIT 500'), 'movie-site FileShare LIMIT 500 must be gone');
+
 console.log('MOVIE_SITE_TEST_PASS');
