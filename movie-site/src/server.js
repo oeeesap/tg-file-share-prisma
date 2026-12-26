@@ -240,10 +240,11 @@ function dbErrKind(e) {
 async function listRows() {
   if (DEMO_DATA) return { rows: DEMO_ITEMS, err: '演示数据（DEMO_DATA=1，仅本地验证）' };
   if (!DATABASE_URL) return { rows: [], err: '还没配置 DATABASE_URL，片库读不到账本。在 /setup 里填账本连接串（Aiven 的 postgres://…aivencloud.com…）。' };
-  if (cache.rows && Date.now() - cache.at < 300000) return cache; // 5分钟缓存，即时触发会失效；防页面刷新反复拉2000行
+  if (cache.rows && Date.now() - cache.at < 300000) return cache; // 5分钟缓存，即时触发会失效；防页面刷新反复拉全量行
   try {
+    // 用户定：无限制，不设 LIMIT，全部 FileShare 行都取（字段轻量+5分钟缓存）
     const { rows } = await getPool().query(
-      'SELECT "shortCode","fileName","mimeType","sizeBytes","createdAt","expiresAt","telegramFileUniqueId","downloadWorker" FROM "FileShare" ORDER BY "createdAt" DESC LIMIT 2000');
+      'SELECT "shortCode","fileName","mimeType","sizeBytes","createdAt","expiresAt","telegramFileUniqueId","downloadWorker" FROM "FileShare" ORDER BY "createdAt" DESC');
     cache = { at: Date.now(), rows, err: '' };
     dbDiag = { rows: rows.length, errKind: '', at: Date.now() };
   } catch (e) {
@@ -409,6 +410,7 @@ async function ensurePosterShardTable() {
     await getPool().query(`CREATE TABLE IF NOT EXISTS "MoviePosterShard" (
       "key" TEXT PRIMARY KEY, "fileId" TEXT NOT NULL, "chatId" TEXT, "messageId" BIGINT,
       "backup" JSONB, "sizeBytes" BIGINT, "updatedAt" TIMESTAMPTZ DEFAULT now())`);
+    // 用户定：无限制，不设 LIMIT，全部 FileShare 行都取（字段轻量+5分钟缓存）
     const { rows } = await getPool().query('SELECT "key","fileId","chatId","messageId","backup","sizeBytes" FROM "MoviePosterShard"');
     for (const r of rows) posterShards.set(r.key, { fileId: r.fileId, chatId: r.chatId,
       messageId: r.messageId ? Number(r.messageId) : null, backup: r.backup || null, size: Number(r.sizeBytes || 0) });
@@ -1393,7 +1395,8 @@ async function tvData(force) {
   if (!data) { try { const c = JSON.parse(fs.readFileSync(path.join(DATA_DIR0, 'tv-token-cache.json'), 'utf8')); const exp = Number(String(c.proxyToken || '').split('.')[0]); if (exp > Date.now() + 60000) tvCachedToken = c.proxyToken; } catch {} }
   if (!data && DATABASE_URL) {
     try {
-      const { rows } = await getPool().query(
+      // 用户定：无限制，不设 LIMIT，全部 FileShare 行都取（字段轻量+5分钟缓存）
+    const { rows } = await getPool().query(
         'SELECT id,name,url,logo,group_name,favorite FROM tv_channels ORDER BY favorite DESC, group_name, sort, created_at');
       data = { channels: rows.map(r => ({ id: r.id, name: r.name, url: r.url, logo: r.logo || '',
         group: r.group_name || '未分组', favorite: !!r.favorite })), proxyToken: tvCachedToken,
