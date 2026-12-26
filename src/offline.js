@@ -257,9 +257,11 @@ module.exports = function createOffline(deps) {
   // UDP/TCP 全通、同一磁力测试峰值 922KB/s；cap1 只优先接磁力/ed2k/torrent，
   // http/视频仍走 IDX/cf，避免 1GB 小盘和测试线被普通直链占满。
   const UK_SFO = 'uk-test';
+  const VELA_HK = 'vela-hk'; // LightVela 香港线（无公网地址，主控靠心跳盯）
   const p2pEligible = kind => ['magnet-bt', 'ed2k', 'torrent'].includes(kind);
   let vpsFilmLastSeenAt = 0; // 防 IDX 线偷走 vps-film 排队的磁力任务
   let ukSfoLastSeenAt = 0; // 防其他线偷走旧金山排队的 P2P 任务
+  let velaLastSeenAt = 0; // 香港线最近心跳（health velaLastSeenAgoS，无公网地址靠它盯掉线）
   // 旧金山日流量硬上限 5GB（2026-12-22 用户定，12-24 强调绝不能超）：
   // 按本机网卡今日总流量（下+上）算。旧机制只停领新任务、正在下的不掐，
   // 大文件把当日冲到 9.64GB。现分两道闸留足余量：今日 ≥4GB 不再领新任务
@@ -646,6 +648,7 @@ module.exports = function createOffline(deps) {
       if (ukSfoCappedKnown) on = on.filter(id => id !== UK_SFO); // 旧金山今日5GB封顶，自动分流跳过
       if (on.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
       if (on.includes(UK_SFO)) ukSfoLastSeenAt = Date.now();
+      if (on.includes(VELA_HK)) velaLastSeenAt = Date.now();
       return on;
     }
     const fresh = await Promise.all(pool.map(id => workerFresh(id)));
@@ -656,6 +659,7 @@ module.exports = function createOffline(deps) {
     if (online.includes(CF_WORKER)) cfLastSeenAt = Date.now();
     if (online.includes(VPS_FILM)) vpsFilmLastSeenAt = Date.now();
     if (online.includes(UK_SFO)) ukSfoLastSeenAt = Date.now();
+    if (online.includes(VELA_HK)) velaLastSeenAt = Date.now();
     return online;
   }
   const assignBias = id => ({ idx: 0, 'idx-tw': 0.02, 'idx-fr': 0.04, 'vela-hk': 0.01, 'vps-us': 0.01, 'cf-http': 0, 'vps-film': 0, 'uk-test': 0 })[id] ?? 0.2;
@@ -717,6 +721,9 @@ module.exports = function createOffline(deps) {
     const ukFresh = !ukSfoCappedKnown && (!!ukFreshRow
       || (Array.isArray(deps.workerIds) && deps.workerIds.includes(UK_SFO)));
     if (ukFresh) ukSfoLastSeenAt = Date.now();
+    const velaFresh = !!(await workerFresh(VELA_HK).catch(() => null))
+      || (Array.isArray(deps.workerIds) && deps.workerIds.includes(VELA_HK));
+    if (velaFresh) velaLastSeenAt = Date.now();
     const loads = {};
     for (const id of online) loads[id] = 0;
     if (vpsFresh) loads[VPS_FILM] = 0;
@@ -5900,7 +5907,7 @@ module.exports = function createOffline(deps) {
       lineProxy: !!(deps.getLineProxy && deps.getLineProxy() && deps.getLineProxy().secret), error: state.error || undefined,
       streaming: [...running.values()].filter(h => h && h.stream).length,
       active: activeTasks.size, cap: MAX_CONCURRENT, maxConcurrent: MAX_CONCURRENT,
-      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, vpsFilmWorker: VPS_FILM, vpsFilmCap: WORKER_CAPS[VPS_FILM], vpsFilmLastSeenAgoS: vpsFilmLastSeenAt ? Math.round((Date.now() - vpsFilmLastSeenAt) / 1000) : null, ukSfoWorker: UK_SFO, ukSfoCap: WORKER_CAPS[UK_SFO], ukSfoLastSeenAgoS: ukSfoLastSeenAt ? Math.round((Date.now() - ukSfoLastSeenAt) / 1000) : null, ukSfoDailyCapBytes: UK_SFO_DAILY_CAP_BYTES, ukSfoClaimBytes: UK_SFO_CLAIM_BYTES, ukSfoStopBytes: UK_SFO_STOP_BYTES, ukSfoTrafficCapped: ukSfoTrafficState().capped, ukSfoTodayBytes: ukSfoTrafficState().todayBytes, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0) + WORKER_CAPS[UK_SFO] + WORKER_CAPS[VPS_FILM] + WORKER_CAPS[CF_WORKER],
+      workerCaps: WORKER_CAPS, autoWorkers: AUTO_WORKERS, cfWorker: CF_WORKER, cfCap: WORKER_CAPS[CF_WORKER], cfLastSeenAgoS: cfLastSeenAt ? Math.round((Date.now() - cfLastSeenAt) / 1000) : null, vpsFilmWorker: VPS_FILM, vpsFilmCap: WORKER_CAPS[VPS_FILM], vpsFilmLastSeenAgoS: vpsFilmLastSeenAt ? Math.round((Date.now() - vpsFilmLastSeenAt) / 1000) : null, ukSfoWorker: UK_SFO, ukSfoCap: WORKER_CAPS[UK_SFO], ukSfoLastSeenAgoS: ukSfoLastSeenAt ? Math.round((Date.now() - ukSfoLastSeenAt) / 1000) : null, velaWorker: VELA_HK, velaCap: WORKER_CAPS[VELA_HK], velaLastSeenAgoS: velaLastSeenAt ? Math.round((Date.now() - velaLastSeenAt) / 1000) : null, ukSfoDailyCapBytes: UK_SFO_DAILY_CAP_BYTES, ukSfoClaimBytes: UK_SFO_CLAIM_BYTES, ukSfoStopBytes: UK_SFO_STOP_BYTES, ukSfoTrafficCapped: ukSfoTrafficState().capped, ukSfoTodayBytes: ukSfoTrafficState().todayBytes, totalCap: AUTO_WORKERS.reduce((a, id) => a + (WORKER_CAPS[id] || 0), 0) + WORKER_CAPS[UK_SFO] + WORKER_CAPS[VPS_FILM] + WORKER_CAPS[CF_WORKER],
       activeStream: activeStreamTasks.size, maxStreamConcurrent: MAX_STREAM_CONCURRENT,
       streamStoreMB: Math.round([...EvictStore.byTask.values()].reduce((a, x) => a + (x.bytes || 0), 0) / 1048576),
       streamStores: EvictStore.byTask.size, rssMB: Math.round(process.memoryUsage().rss / 1048576),

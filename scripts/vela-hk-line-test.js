@@ -31,6 +31,12 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
   assert.deepStrictEqual(hk.health().autoWorkers, ['idx', 'idx-tw', 'idx-fr', 'vela-hk', 'vps-us']);
   assert.strictEqual(hk.health().totalCap, 20, '自动线 cap 共20（旧金山1+影视3+IDX9+香港3+美国2+cf2）');
   assert.strictEqual(hk.health().workerCaps['vela-hk'], 3);
+  assert.strictEqual(hk.health().velaWorker, 'vela-hk');
+  assert.strictEqual(hk.health().velaCap, 3);
+  assert.strictEqual(hk.health().velaLastSeenAgoS, null, '无心跳 velaLastSeenAgoS 为 null');
+  await hk._test.assignWorker('http', 'https://example.com/hb');
+  assert.ok(Number.isFinite(hk.health().velaLastSeenAgoS) && hk.health().velaLastSeenAgoS >= 0,
+    '有心跳后 velaLastSeenAgoS 为秒数: ' + hk.health().velaLastSeenAgoS);
 
   // 自动分流：15 个分到各线含 vela-hk，绝不分 sin/was
   for (const kind of ['magnet-bt', 'ed2k', 'http']) {
@@ -65,5 +71,6 @@ const dist = picks => picks.reduce((m, w) => (m[w] = (m[w] || 0) + 1, m), {});
   assert.ok(traffic.includes("'vela-hk'"), '流量统计含 vela-hk');
   assert.ok(sh.includes('WORKER_ID=vela-hk') && sh.includes('/root/vela-data'), '部署脚本 vela-hk + /root 数据目录');
   assert.ok(sh.includes('unset TRANSCODE_WORKER'), '部署脚本不转码');
+  assert.ok(offSrc.includes('velaLastSeenAgoS') && offSrc.includes('workerFresh(VELA_HK)'), 'health 香港线心跳接线');
   console.log('VELA_HK_LINE_TEST_PASS');
 })().catch(e => { console.error(e); process.exit(1); });
