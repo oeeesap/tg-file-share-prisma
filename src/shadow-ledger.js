@@ -414,9 +414,29 @@ function createShadowLedger(deps) {
     try { await importSnapshot(slot.id, { auto: true }); } catch {}
     return health();
   }
+  // A/B 自动故障轮换（用户 2026-12-27 定）：一组半数以上异常/校验不过，另一组有校验通过
+  // 完整备份时，自动把异常组逐个清旧纳新；另一组无完整备份绝不触发；同组 6 小时冷却。
+  const autoFailover = { lastAt: {}, lastGroup: null, lastReason: '' };
+  async function autoFailoverCheck() {
+    if (passive || busySlotId) return health();
+    if (shouldPauseAuto && shouldPauseAuto()) return health();
+    for (const g of ['A', 'B']) {
+      const mine = slots.filter(s => s.group === g && s.configured && !s.sameAsProduction);
+      const other = slots.filter(s => s.group !== g && s.configured && !s.sameAsProduction);
+      if (!mine.length || !other.some(s => s.state === 'verified' || s.state === 'connected')) continue;
+      const bad = mine.filter(s => s.state === 'error' || (s.verify && s.verify.ok === false));
+      if (bad.length < Math.ceil(mine.length / 2)) continue;
+      if (Date.now() - (autoFailover.lastAt[g] || 0) < 6 * 3600 * 1000) continue;
+      autoFailover.lastAt[g] = Date.now(); autoFailover.lastGroup = g;
+      autoFailover.lastReason = g + '组异常' + bad.length + '/' + mine.length + '，另一组有完整备份，自动轮换';
+      for (const s of mine) { try { await importSnapshot(s.id, { auto: true }); } catch {} }
+      break;
+    }
+    return health();
+  }
   function startTimers() {
     if (passive) return;
-    if (!timer) { timer = setInterval(() => replayCheck().catch(() => {}), 15 * 60 * 1000); timer.unref?.(); }
+    if (!timer) { timer = setInterval(() => replayCheck().then(() => autoFailoverCheck()).catch(() => {}), 15 * 60 * 1000); timer.unref?.(); }
     if (!rotateTimer) {
       rotateTimer = setInterval(() => rotateOnce().catch(() => {}), rotation.intervalHours * 3600 * 1000);
       rotateTimer.unref?.();
@@ -486,7 +506,7 @@ function createShadowLedger(deps) {
     const primary = list.find(x => x.configured && !x.sameAsProduction) || list[0];
     const next = pickNextSlot(slots, rotation.lastSlotId);
     return { ...primary, poolBudget: 'each<=2,separate-aiven-accounts',
-      slots: list, rotation: { ...rotation, nextSlotId: next ? next.id : null, busySlotId } };
+      slots: list, autoFailover, rotation: { ...rotation, nextSlotId: next ? next.id : null, busySlotId } };
   }
   function startImport(slotId) {
     const slot = byId(slotId);
