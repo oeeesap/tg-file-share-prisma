@@ -436,7 +436,7 @@ function createShadowLedger(deps) {
   }
   function startTimers() {
     if (passive) return;
-    if (!timer) { timer = setInterval(() => replayCheck().then(() => autoFailoverCheck()).catch(() => {}), 15 * 60 * 1000); timer.unref?.(); }
+    if (!timer) { timer = setInterval(() => replayCheck().catch(() => {}), 15 * 60 * 1000); const failoverTimer = setInterval(() => autoFailoverCheck().catch(() => {}), 60 * 60 * 1000); failoverTimer.unref?.(); timer.unref?.(); }
     if (!rotateTimer) {
       rotateTimer = setInterval(() => rotateOnce().catch(() => {}), rotation.intervalHours * 3600 * 1000);
       rotateTimer.unref?.();
