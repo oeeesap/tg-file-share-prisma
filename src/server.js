@@ -3546,6 +3546,15 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
       (async () => { for (const s of slots) { try { await shadowLedger.importSnapshot(s); } catch {} } })();
       return res.json({ ok: true, rotating: slots, kept: others.map((s) => s.id), shadow: shadowLedger.health() });
     }
+    else if (action === 'lines-add') {
+      const { name, host } = normalizeCustomLine(req.body?.name, req.body?.host);
+      const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+      if (list.some(l => String(l.host).toLowerCase() === host.toLowerCase()))
+        return res.json({ ok: true, msg: '已存在', lines: list.length });
+      cfg.customLines = [...list, { id: 'custom-' + crypto.randomBytes(4).toString('hex'), name, host }];
+      saveCfg(); backupConfigToDb().catch(() => {});
+      return res.json({ ok: true, lines: cfg.customLines.length });
+    }
     else if (action === 'status') shadow = shadowLedger.health();
     else if (action === 'integrate') {
       if (!integrateState.running) consolidateLedgers().catch(() => {});
