@@ -3533,7 +3533,10 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
       // 一键轮换：清空所选槽旧数据并接入最新整套（同步本身按快照裁剪=清旧纳新）。
       // 定死规则（用户 2026-12-27）：一次最多清 4 个，另一边 4 个号里必须留至少一份
       // 校验通过的完整备份，否则拒绝轮换，备份永不归零。
-      const slots = (Array.isArray(req.body?.slots) ? req.body.slots : [])
+      const group = String(req.body?.group || '').toUpperCase();
+      const slots = (group === 'A' ? ['slot1', 'slot2', 'slot3', 'slot4']
+        : group === 'B' ? ['slot5', 'slot6', 'slot7', 'slot8']
+        : (Array.isArray(req.body?.slots) ? req.body.slots : []))
         .map(String).filter((s) => /^slot[1-8]$/.test(s)).slice(0, 4);
       if (!slots.length) return res.status(400).json({ error: '没选槽' });
       const others = shadowLedger.health().slots

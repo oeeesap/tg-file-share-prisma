@@ -190,14 +190,14 @@ async function readTables(db) {
 // 多影子槽（2026-12-22 用户思路：多建 Aiven 账号，主控定时轮换分摊）
 // 槽1=旧单影子（现已转生产则自动跳过），槽2/3=新 Aiven 影子。
 const SLOT_DEFS = [
-  { id: 'slot1', label: '影子1（旧）' },
-  { id: 'slot2', label: '影子2' },
-  { id: 'slot3', label: '影子3' },
-  { id: 'slot4', label: '影子4' },
-  { id: 'slot5', label: '影子5' },
-  { id: 'slot6', label: '影子6' },
-  { id: 'slot7', label: '影子7' },
-  { id: 'slot8', label: '影子8' },
+  { id: 'slot1', label: '🅰️A组·影子1', group: 'A' },
+  { id: 'slot2', label: '🅰️A组·影子2', group: 'A' },
+  { id: 'slot3', label: '🅰️A组·影子3', group: 'A' },
+  { id: 'slot4', label: '🅰️A组·影子4', group: 'A' },
+  { id: 'slot5', label: '🅱️B组·影子5', group: 'B' },
+  { id: 'slot6', label: '🅱️B组·影子6', group: 'B' },
+  { id: 'slot7', label: '🅱️B组·影子7', group: 'B' },
+  { id: 'slot8', label: '🅱️B组·影子8', group: 'B' },
 ];
 function pickNextSlot(slots, lastId) {
   const usable = (slots || []).filter(x => x && x.configured && !x.sameAsProduction);
@@ -236,7 +236,7 @@ function createShadowLedger(deps) {
       lastError: cfg.shadowLastError || '', trafficAt: cfg.shadowTrafficAt || null });
   const slots = SLOT_DEFS.map(def => {
     const saved = cfg.shadowSlots.find(x => x.id === def.id) || {};
-    return { ...def, label: saved.label || def.label, accountHint: saved.accountHint || '',
+    return { ...def, label: def.label, accountHint: saved.accountHint || '',
       enc: saved.enc || '', db: null, url: '', configured: !!saved.enc, sameAsProduction: false,
       state: saved.enc ? 'configured' : 'unconfigured', startedAt: null,
       lastSyncAt: saved.lastSyncAt || null, lastCheckAt: null, lastOkAt: null, checks: 0, failures: 0,
