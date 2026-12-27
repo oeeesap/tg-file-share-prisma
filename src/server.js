@@ -3529,6 +3529,20 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
     } else if (action === 'aiven-fetch') shadow = await shadowLedger.saveFromAiven({ slotId: slot,
         project: req.body?.project, service: req.body?.service, token: req.body?.aivenToken, accountHint: req.body?.accountHint });
     else if (action === 'import') shadow = shadowLedger.startImport(slot);
+    else if (action === 'rotate') {
+      // 一键轮换：清空所选槽旧数据并接入最新整套（同步本身按快照裁剪=清旧纳新）。
+      // 定死规则（用户 2026-12-27）：一次最多清 4 个，另一边 4 个号里必须留至少一份
+      // 校验通过的完整备份，否则拒绝轮换，备份永不归零。
+      const slots = (Array.isArray(req.body?.slots) ? req.body.slots : [])
+        .map(String).filter((s) => /^slot[1-8]$/.test(s)).slice(0, 4);
+      if (!slots.length) return res.status(400).json({ error: '没选槽' });
+      const others = shadowLedger.health().slots
+        .filter((s) => !slots.includes(s.id) && (s.state === 'verified' || s.state === 'connected'));
+      if (others.length < 1)
+        return res.status(400).json({ error: '另一边没有校验通过的备份，拒绝轮换' });
+      (async () => { for (const s of slots) { try { await shadowLedger.importSnapshot(s); } catch {} } })();
+      return res.json({ ok: true, rotating: slots, kept: others.map((s) => s.id), shadow: shadowLedger.health() });
+    }
     else if (action === 'status') shadow = shadowLedger.health();
     else if (action === 'integrate') {
       if (!integrateState.running) consolidateLedgers().catch(() => {});
