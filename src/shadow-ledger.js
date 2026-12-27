@@ -225,7 +225,7 @@ async function fetchAivenUri({ project, service, token }, fetchImpl = fetch) {
 }
 
 function createShadowLedger(deps) {
-  const { getProductionPrisma, getProductionUrl, getAdminKeyMaterial, cfg, saveCfg, backupDir, passive, getTrafficSnapshot, onPersist } = deps;
+  const { getProductionPrisma, getProductionUrl, getAdminKeyMaterial, cfg, saveCfg, backupDir, passive, getTrafficSnapshot, onPersist, shouldPauseAuto } = deps;
   // cfg.shadowSlots: [{id,label,accountHint,enc,lastSyncAt,counts,verifyOk,source,lastError,trafficAt}]
   // 旧 cfg.shadowDatabaseUrlEnc 自动迁为 slot1；连接串只加密存，不回显。
   if (!Array.isArray(cfg.shadowSlots)) cfg.shadowSlots = [];
@@ -407,6 +407,7 @@ function createShadowLedger(deps) {
   // 只用本地备份快照，不拉生产；失败记该槽、下一轮换下一个，不卡死。
   async function rotateOnce() {
     if (passive || busySlotId) return health();
+    if (shouldPauseAuto && shouldPauseAuto()) return health();
     const slot = pickNextSlot(slots, rotation.lastSlotId);
     if (!slot) return health();
     rotation.lastSlotId = slot.id; rotation.lastRotateAt = new Date().toISOString(); persist();

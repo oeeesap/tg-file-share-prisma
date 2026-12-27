@@ -1144,10 +1144,19 @@ function scheduleConfigBackup() { // 影子 persist 频繁，合并 5 秒后写�
   }, configBackupTries ? 15000 : 5000);
   if (configBackupTimer.unref) configBackupTimer.unref();
 }
+// 主控流量守卫（用户 2026-12-27 定死 ≤5GB/天）：≥4GB 暂停影子自动轮换等非必要后台；
+// 备份/完成通知/webhook 永不砍。手动一键轮换不受限（用户明确操作）。
+const MAIN_DAILY_CAP_BYTES = 5e9;
+function mainTrafficGuard() {
+  let today = 0;
+  try { today = traffic.sample().today.total || 0; } catch {}
+  return { todayBytes: today, capBytes: MAIN_DAILY_CAP_BYTES, level: today >= 4.5e9 ? 2 : today >= 4e9 ? 1 : 0 };
+}
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
   getAdminKeyMaterial: () => ADMIN_KEY(), cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
-  getTrafficSnapshot: () => traffic.snapshot(), onPersist: scheduleConfigBackup });
+  getTrafficSnapshot: () => traffic.snapshot(), onPersist: scheduleConfigBackup,
+  shouldPauseAuto: () => mainTrafficGuard().level >= 1 });
 // 一键整合（2026-12-25 用户定）：账本再多也只点一次——先整套备份，再逐个影子同步同一份
 // 完整快照并校验，最后报哪一槽是最新完整版。迁移时拿最新完整版整套切，不逐个账本凑。
 const integrateState = { running: false, stage: '', startedAt: null, finishedAt: null,
@@ -3632,7 +3641,7 @@ app.get('/health', async (req, res) => {
     lastUpdates: webhookDiag.lastUpdates, customLines: customLines().length,
     movieRefresh: { ...movieRefreshState, ...(() => { const c = movieRefreshConfig(); return { configured: !!(c.base && c.key), urlConfigured: !!c.base, keyConfigured: !!c.key }; })() },
     downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(), workerId: WORKER_ID, workerMode: WORKER_MODE, standby: STANDBY, downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
-    bundleVersion: process.env.BUNDLE_VERSION || null,
+    bundleVersion: process.env.BUNDLE_VERSION || null, mainTrafficGuard: mainTrafficGuard(),
     signatureOk: process.env.SIGNATURE_OK === '1' ? true : (process.env.SIGNATURE_OK === '0' ? false : null),
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
