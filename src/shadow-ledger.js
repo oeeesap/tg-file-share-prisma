@@ -451,7 +451,7 @@ function createShadowLedger(deps) {
       if (!saved || !saved.enc) continue;
       if (slot.enc === saved.enc && slot.state !== 'error') continue;
       if (slot.enc && slot.state === 'connected' && (Date.parse(saved.lastSyncAt||'')||0) < (Date.parse(slot.lastSyncAt||'')||0)) continue;
-      Object.assign(slot, { label: saved.label || slot.label, accountHint: saved.accountHint || '',
+      Object.assign(slot, { label: slot.label, accountHint: saved.accountHint || '',
         enc: saved.enc, configured: true, state: 'configured',
         lastSyncAt: saved.lastSyncAt || null, counts: saved.counts || null,
         verify: saved.verifyOk == null ? null : { ok: !!saved.verifyOk },
