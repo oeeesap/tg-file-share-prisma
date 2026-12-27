@@ -1291,7 +1291,11 @@ async function runLedgerBackup(reason = 'manual') {
 function scheduleLedgerBackup() {
   const tick = () => {
     resendPendingBackup().catch(() => {});
-    if (ledgerBackup.backupDue(backupState.lastOkAt, Date.now(), BACKUP_INTERVAL_MS))
+    // 无卷重启后本地备份文件没了（lastOkAt 还新）：影子同步靠本地备份，
+    // 没文件就先补备一份，否则影子最长等 12 小时还报错。
+    let hasLocal = false;
+    try { hasLocal = fs.readdirSync(BACKUP_DIR).some(f => f.endsWith('.tgfsbak')); } catch {}
+    if (!hasLocal || ledgerBackup.backupDue(backupState.lastOkAt, Date.now(), BACKUP_INTERVAL_MS))
       runLedgerBackup('auto').catch(() => {});
   };
   setTimeout(tick, 120000).unref?.(); // 开机 2 分钟后查：从没备份/超期就先备一份
@@ -3506,6 +3510,37 @@ app.post('/api/pair-approve', (req, res) => {
   if (!pairStore.approve(String(req.body?.code || '')))
     return res.status(400).json({ error: 'bad code' });
   res.json({ ok: true });
+});
+// 影子账本签名维护口（2026-12-27 用户定：账本全权委托，不再让他粘贴 token）：
+// 只认 Ed25519 签名 token（同 bootstrap 信任锚），只许 save/aiven-fetch/import/
+// integrate/status，绝不许 promote/rollback 切生产。token/连接串不打日志。
+app.post('/api/shadow-ledger-signed', async (req, res) => {
+  if (!verifyBootstrapToken(req.headers['x-bootstrap-token']).ok)
+    return res.status(403).json({ error: 'forbidden' });
+  if (PASSIVE) return res.status(400).json({ error: '影子账本只在主控跑' });
+  const action = String(req.body?.action || '');
+  const slot = String(req.body?.slot || 'slot1');
+  try {
+    let shadow;
+    if (action === 'save') {
+      const v = String(req.body?.shadowDatabaseUrl || '').trim();
+      if (!v) return res.status(400).json({ error: '缺连接串' });
+      shadow = await shadowLedger.save(v, slot, { accountHint: req.body?.accountHint });
+    } else if (action === 'aiven-fetch') shadow = await shadowLedger.saveFromAiven({ slotId: slot,
+        project: req.body?.project, service: req.body?.service, token: req.body?.aivenToken, accountHint: req.body?.accountHint });
+    else if (action === 'import') shadow = shadowLedger.startImport(slot);
+    else if (action === 'status') shadow = shadowLedger.health();
+    else if (action === 'integrate') {
+      if (!integrateState.running) consolidateLedgers().catch(() => {});
+      return res.json({ ok: true, shadow: shadowLedger.health(), integrate: integrateState });
+    } else return res.status(400).json({ error: '动作不对' });
+    let configPersisted = null;
+    if (action === 'save' || action === 'aiven-fetch') {
+      try { await backupConfigToDb(); configPersisted = true; }
+      catch (e) { configPersisted = false; scheduleConfigBackup(); }
+    }
+    res.json({ ok: true, shadow, integrate: integrateState, configPersisted });
+  } catch (e) { res.status(400).json({ error: sanitizeDbError(e.message, req.body?.shadowDatabaseUrl) }); }
 });
 app.get('/health', async (req, res) => {
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判

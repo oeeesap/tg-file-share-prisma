@@ -316,7 +316,12 @@ function createShadowLedger(deps) {
       if (!files.length) return null;
       const plain = ledgerBackup.decryptBackup(fs.readFileSync(path.join(backupDir, files[0])), getAdminKeyMaterial());
       return { data: JSON.parse(plain.toString()), source: 'local-backup:' + files[0] };
-    } catch (e) { return { error: '本地账本备份解不开：' + sanitize(e.message, '') }; }
+    } catch (e) {
+      // 无卷主控重启后 /tmp/data/backups 不存在是常态，不是备份损坏：
+      // 返回 null 走「没有本地备份」分支（自动轮换跳过/手动拉生产），别报解不开卡死影子。
+      if (e.code === 'ENOENT') return null;
+      return { error: '本地账本备份解不开：' + sanitize(e.message, '') };
+    }
   }
   async function importSnapshot(slotId, opts = {}) {
     const slot = byId(slotId);
