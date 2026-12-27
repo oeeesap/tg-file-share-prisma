@@ -3827,10 +3827,12 @@ app.get('/setup', async (req, res) => {
     </form><p id="bkout"></p></div>
     <style>details.foldcard{padding:0}details.foldcard>summary{cursor:pointer;list-style:none;padding:18px;font-weight:800;display:flex;justify-content:space-between;gap:10px;align-items:center}details.foldcard>summary::-webkit-details-marker{display:none}details.foldcard>summary::after{content:'展开 ▾';font-size:13px;opacity:.75;white-space:nowrap}details.foldcard[open]>summary::after{content:'收起 ▴'}details.foldcard>.foldbody{padding:0 18px 18px}details.foldslot{border:1px solid rgba(140,190,255,.22);border-radius:12px;padding:10px 12px;margin-top:10px}details.foldslot>summary{cursor:pointer}</style>
     <details class="card foldcard" id="shadowCard"><summary><span>🪞 Aiven 多影子轮换（影子账本）</span><small>影子 ${shConfigured}/${shHealth.slots.length} 已配置 · ${shVerified} 校验通过</small></summary><div class="foldbody">
-    <p><small>六个影子槽，主控每 ${shHealth.rotation.intervalHours} 小时轮换同步一个（只用本地账本备份，不拉生产），各 Aiven 账号分摊。每个影子都是整套完整副本，不是各存一点。槽1旧影子若就是生产库会自动跳过；新账号填空槽。连接串加密存、不回显。填法二选一：①展开「自动填入」填项目名+服务名+Aiven API token，主控自己取连接串（token 不保存）；②浏览器接管时由助手从 Aiven 控制台复制 Service URI 粘进本槽，你不用手填长串。切生产：先同步校验本槽，计数与生产一致才准切，不一致拒绝；切后各下载线/影视站要逐个换同一串。</small></p>
+    <p><small>八个影子槽，🅰️A组影子1-4、🅱️B组影子5-8，主控每 ${shHealth.rotation.intervalHours} 小时轮换同步一个（只用本地账本备份，不拉生产），各 Aiven 账号分摊。每个影子都是整套完整副本，不是各存一点。槽1旧影子若就是生产库会自动跳过；新账号填空槽。连接串加密存、不回显。填法二选一：①展开「自动填入」填项目名+服务名+Aiven API token，主控自己取连接串（token 不保存）；②浏览器接管时由助手从 Aiven 控制台复制 Service URI 粘进本槽，你不用手填长串。切生产：先同步校验本槽，计数与生产一致才准切，不一致拒绝；切后各下载线/影视站要逐个换同一串。</small></p>
     <p><small><b>🧩 一键整合全部账本</b>：点一次，先整套备份（全部表+配置+流量，双频道），再把同一份完整版逐个同步进每个影子并校验，最后告诉你哪一槽是最新完整版。账本建再多也不用逐个备份凑，迁移时整套切最新完整版就行。</small></p>
     <form id="shf"><label><small>管理密码（顶部已填或已登录可留空，只认一个；切生产必须填）</small></label><input type="password" name="shPassword" autocomplete="current-password">
     <button type="button" data-shact="integrate">🧩 一键整合全部账本</button>
+    <button type="button" data-shact="rotate-group" data-group="A">🔁 一键轮换🅰️A组（影子1-4）</button>
+    <button type="button" data-shact="rotate-group" data-group="B">🔁 一键轮换🅱️B组（影子5-8）</button>
     ${shadowSlotsHtml}
     <button type="button" data-shact="rotate">立即轮换同步下一个</button>${cfg.prevDatabaseUrlEnc ? '<button type="button" id="shrollback">切回旧生产（回滚）</button>' : ''}</form><p id="shout"></p></div></details>
     <details class="card foldcard" id="linesCard"><summary><span>🌐 自定义外部线路（外部播放线路）</span><small>线路 ${setupLines.length} 条</small></summary><div class="foldbody">
@@ -3852,14 +3854,14 @@ app.get('/setup', async (req, res) => {
     const shVal=n=>{const e=document.querySelector('[name="'+n+'"]');return e?e.value:'';};
     const adminPw=()=>shVal('adminPassword');
     const shPw=()=>shVal('shPassword')||adminPw();
-    const shCall=async(action,slot)=>{shout.textContent='影子账本处理中…别重复点';
+    const shCall=async(action,slot,group)=>{shout.textContent='影子账本处理中…别重复点';
       try{
-        const body={action,slot,adminPassword:shPw(),shadowDatabaseUrl:slot?shVal('shUrl_'+slot):'',accountHint:slot?shVal('shHint_'+slot):'',project:slot?shVal('shProj_'+slot):'',service:slot?shVal('shSvc_'+slot):'',aivenToken:slot?shVal('shTok_'+slot):''};
+        const body={action,slot,group,adminPassword:shPw(),shadowDatabaseUrl:slot?shVal('shUrl_'+slot):'',accountHint:slot?shVal('shHint_'+slot):'',project:slot?shVal('shProj_'+slot):'',service:slot?shVal('shSvc_'+slot):'',aivenToken:slot?shVal('shTok_'+slot):''};
         const r=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
         const txt=await r.text();let j={};try{j=JSON.parse(txt);}catch{}
         if(!j.ok){shout.textContent='❌ 影子账本失败（HTTP '+r.status+'）：'+(j.error||txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,200)||'服务器没返回原因');return;}
         if(j.msg)shout.textContent='✅ '+j.msg; else shShow(j.shadow);
-        if(action==='import'||action==='rotate'||action==='integrate'){for(let i=0;i<400;i++){await new Promise(r2=>setTimeout(r2,3000));
+        if(action==='import'||action==='rotate'||action==='rotate-group'||action==='integrate'){for(let i=0;i<400;i++){await new Promise(r2=>setTimeout(r2,3000));
           const r3=await fetch('/api/shadow-ledger',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'status',adminPassword:shPw()})});
           j=await r3.json().catch(()=>j);if(j.shadow)shShow(j.shadow);
           if(action==='integrate'&&j.integrate){const ig=j.integrate;
@@ -3882,6 +3884,7 @@ app.get('/setup', async (req, res) => {
     document.querySelectorAll('[data-shact]').forEach(btn=>{btn.onclick=()=>{const a=btn.dataset.shact,slot=btn.dataset.slot;
       if(a==='save'&&slot&&shVal('shUrl_'+slot).trim().toLowerCase()==='clear'&&!confirm('确定清除影子槽「'+(btn.dataset.slotlabel||slot)+'」吗？本槽连接串会被删掉、轮换不再同步它，不可恢复，要用得重新填连接串。'))return;
       if(a==='aiven-fetch'&&btn.dataset.configured==='1'&&!confirm('影子槽「'+(btn.dataset.slotlabel||slot)+'」已经配置了，API 自动填入会覆盖本槽现有连接串，确定覆盖吗？'))return;
+      if(a==='rotate-group'){const g=btn.dataset.group;if(!confirm('一键轮换'+g+'组？本组4个清旧纳新，另一组留完整备份。'))return;if(!confirm('再次确认轮换'+g+'组？'))return;shCall(a,null,g);return;}
       if(a==='promote')shSwitch('promote',slot,'切本槽为生产账本');else shCall(a,slot);};});
     const shr=document.getElementById('shrollback');if(shr)shr.onclick=()=>shSwitch('rollback',null,'切回旧生产');
     const bkPw=()=>document.querySelector('[name=bkPassword]').value||adminPw();
@@ -4230,6 +4233,18 @@ app.post('/api/shadow-ledger', async (req, res) => {
         project: req.body?.project, service: req.body?.service, token: req.body?.aivenToken, accountHint: req.body?.accountHint });
     else if (action === 'import') shadow = shadowLedger.startImport(slot);
     else if (action === 'rotate') { shadowLedger.rotateOnce().catch(() => {}); shadow = shadowLedger.health(); }
+    else if (action === 'rotate-group') {
+      const group = String(req.body?.group || '').toUpperCase();
+      const slots = group === 'A' ? ['slot1', 'slot2', 'slot3', 'slot4']
+        : group === 'B' ? ['slot5', 'slot6', 'slot7', 'slot8'] : [];
+      if (!slots.length) return res.status(400).json({ error: '组不对' });
+      const others = shadowLedger.health().slots
+        .filter((s) => !slots.includes(s.id) && (s.state === 'verified' || s.state === 'connected'));
+      if (others.length < 1)
+        return res.status(400).json({ error: '另一组没有校验通过的完整备份，拒绝轮换' });
+      (async () => { for (const s of slots) { try { await shadowLedger.importSnapshot(s); } catch {} } })();
+      return res.json({ ok: true, msg: '一键轮换' + group + '组已启动：另一组留完整备份，逐个清旧纳新', shadow: shadowLedger.health() });
+    }
     else if (action === 'integrate') {
       if (integrateState.running) return res.json({ ok: true, msg: '一键整合正在跑，等它跑完', shadow: shadowLedger.health(), integrate: integrateState });
       consolidateLedgers().catch(() => {});
