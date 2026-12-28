@@ -92,6 +92,7 @@ async function exportLedger(prisma, extra = {}) {
         const batch = await prisma.$queryRawUnsafe(
           `SELECT * FROM ${q(t)} ORDER BY ctid LIMIT 100 OFFSET ${offset}`);
         rows.push(...batch);
+        if (extra.onProgress) extra.onProgress(t, rows.length);
         if (batch.length < 100) break;
       }
     } catch (e) {

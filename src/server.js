@@ -1319,7 +1319,8 @@ async function runLedgerBackup(reason = 'manual') {
       deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [],
       shadowSlots: cfg.shadowSlots || [], shadowDatabaseUrlEnc: cfg.shadowDatabaseUrlEnc || '',
       shadowRotateLast: cfg.shadowRotateLast || null, shadowRotateAt: cfg.shadowRotateAt || null },
-      traffic: traffic.snapshot() }));
+      traffic: traffic.snapshot(),
+      onProgress: (t, n) => { backupState.stage = t + ':' + n; } }));
     const name = ledgerBackup.backupFileName();
     const buf = ledgerBackup.encryptBackupWithHash(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD_HASH);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -3779,7 +3780,7 @@ app.get('/health', async (req, res) => {
       newestComplete: integrateState.newestComplete, lastError: integrateState.lastError || null },
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
-      running: backupState.running, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
+      running: backupState.running, stage: backupState.stage || null, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
     transcode: transcode.health(), shareDup: healthDbCache.body?.shareDup ?? null,
     webhookHost: webhookBoundHost || cfg.publicHost || null, linkHost: LINK_HOST,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
