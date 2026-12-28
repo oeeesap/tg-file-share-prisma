@@ -1306,7 +1306,9 @@ async function runLedgerBackup(reason = 'manual') {
   if (!adminSet()) return { ok: false, error: '还没设管理密码，备份没法加密' };
   backupState.running = true;
   try {
-    const data = await heavyDbGate.run(() => dbGuard.withStatementTimeout(prisma, 60000, 600000, tx => ledgerBackup.exportLedger(tx, { config: {
+    // 备份导出不走事务 statement_timeout：2026-12-28 实测整表导出在事务里被超时
+    // 逐表吞成空、生成空备份。重查询闸仍限并发，导出本身只读。
+    const data = await heavyDbGate.run(() => ledgerBackup.exportLedger(prisma, { config: {
       botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID,
       storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
       backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
@@ -1317,7 +1319,7 @@ async function runLedgerBackup(reason = 'manual') {
       deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [],
       shadowSlots: cfg.shadowSlots || [], shadowDatabaseUrlEnc: cfg.shadowDatabaseUrlEnc || '',
       shadowRotateLast: cfg.shadowRotateLast || null, shadowRotateAt: cfg.shadowRotateAt || null },
-      traffic: traffic.snapshot() })));
+      traffic: traffic.snapshot() }));
     const name = ledgerBackup.backupFileName();
     const buf = ledgerBackup.encryptBackupWithHash(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD_HASH);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -3643,8 +3645,10 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
       // 同步到 Muse Cloud Drive 多一份副本；backup-now 先生成一份新的再取。
       // 只认 Ed25519 签名（与影子维护同级），文件本身 AES 加密，无明文外泄。
       if (action === 'backup-now') {
-        const r = await runLedgerBackup('manual');
-        if (!r.ok) return res.status(400).json({ error: r.error || '备份失败' });
+        // 异步生成（整表导出+三处发送常超网关 60 秒）：立即返回，调用方轮询
+        // health.ledgerBackup.running=false 后再 backup-fetch 取文件。
+        if (!backupState.running) runLedgerBackup('manual').catch(() => {});
+        return res.json({ ok: true, running: true, lastFile: backupState.lastFile });
       }
       const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
       if (!files.length) return res.status(404).json({ error: '还没有备份' });

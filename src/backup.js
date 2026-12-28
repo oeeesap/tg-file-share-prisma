@@ -84,8 +84,15 @@ function decryptBackup(buf, password) {
 async function exportLedger(prisma, extra = {}) {
   const tables = {};
   for (const t of TABLES) {
-    tables[t] = encodeRows(await prisma.$queryRawUnsafe(`SELECT * FROM ${q(t)}`).catch(() => []));
+    tables[t] = encodeRows(await prisma.$queryRawUnsafe(`SELECT * FROM ${q(t)}`).catch(e => {
+      console.error('账本备份导出表失败', t, String((e && e.message) || e).slice(0, 300));
+      return [];
+    }));
   }
+  // 核心表全空 = 导出失败（2026-12-28 实测事务超时把每张表吞成空还照发频道），
+  // 宁可报错重试也不能生成一份空备份冒充成功。
+  if (!tables.FileShare.length && !tables.offline_tasks.length)
+    throw new Error('账本导出为空（FileShare/offline_tasks 均为 0），拒绝生成空备份');
   return {
     app: 'tg-file-share-prisma', kind: 'ledger-backup', version: 1,
     createdAt: new Date().toISOString(),
