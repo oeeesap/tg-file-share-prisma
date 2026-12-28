@@ -3653,7 +3653,7 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
       try {
         const gf = await tg('getFile', { file_id: doc.file_id });
         const fp = gf?.result?.file_path;
-        if (!fp) return res.status(502).json({ error: 'getFile 失败' });
+        if (!fp) return res.status(502).json({ error: 'getFile 失败', size: doc.file_size || null, tgError: gf?.description || null });
         const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${fp}`);
         if (!r.ok) return res.status(502).json({ error: '下载备份失败 ' + r.status });
         const buf = Buffer.from(await r.arrayBuffer());

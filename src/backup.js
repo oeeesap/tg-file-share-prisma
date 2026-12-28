@@ -89,12 +89,12 @@ async function exportLedger(prisma, extra = {}) {
     // 每批 100 行按 ctid 稳定排序，单查询小而快，不占池太久。
     const rows = [];
     try {
-      for (let offset = 0; ; offset += 100) {
+      for (let offset = 0; ; offset += 500) {
         const batch = await prisma.$queryRawUnsafe(
-          `SELECT * FROM ${q(t)} ORDER BY ctid LIMIT 100 OFFSET ${offset}`);
+          `SELECT * FROM ${q(t)} ORDER BY ctid LIMIT 500 OFFSET ${offset}`);
         rows.push(...batch);
         if (extra.onProgress) extra.onProgress(t, rows.length);
-        if (batch.length < 100) break;
+        if (batch.length < 500) break;
       }
     } catch (e) {
       console.error('账本备份导出表失败', t, String((e && e.message) || e).slice(0, 300));
