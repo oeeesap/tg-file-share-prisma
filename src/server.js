@@ -3641,6 +3641,34 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
   const slot = String(req.body?.slot || 'slot1');
   try {
     let shadow;
+    if (action === 'backup-channel-fetch') {
+      // 本地无备份文件时（无卷重启丢 /tmp）从主频道取最新一份：转发到 owner
+      // 私聊拿 file_id → 下载 → 删转发消息。文件仍是加密 .tgfsbak。
+      const mid = backupState.channels?.messageIds?.primary;
+      if (!BOT_TOKEN || !mid || !OWNER_CHAT_ID)
+        return res.status(404).json({ error: '频道备份消息记录缺失' });
+      const fwd = await tg('forwardMessage', { chat_id: OWNER_CHAT_ID, from_chat_id: STORAGE_CHAT_ID, message_id: mid });
+      const doc = fwd?.result?.document;
+      if (!doc?.file_id) return res.status(502).json({ error: '转发取文件失败' });
+      try {
+        const gf = await tg('getFile', { file_id: doc.file_id });
+        const fp = gf?.result?.file_path;
+        if (!fp) return res.status(502).json({ error: 'getFile 失败' });
+        const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${fp}`);
+        if (!r.ok) return res.status(502).json({ error: '下载备份失败 ' + r.status });
+        const buf = Buffer.from(await r.arrayBuffer());
+        const name = doc.file_name || backupState.lastFile || 'ledger-backup.tgfsbak';
+        res.setHeader('Content-Disposition', 'attachment; filename=' + name);
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('X-Backup-File', name);
+        res.setHeader('X-Backup-Counts', JSON.stringify(backupState.lastCounts || {}));
+        res.setHeader('X-Backup-Last-Ok-At', backupState.lastOkAt || '');
+        return res.send(buf);
+      } finally {
+        if (fwd.result?.message_id)
+          tg('deleteMessage', { chat_id: OWNER_CHAT_ID, message_id: fwd.result.message_id }).catch(() => {});
+      }
+    }
     if (action === 'backup-fetch' || action === 'backup-now') {
       // Muse 网盘直连（用户 2026-12-28）：签名口取最新整套备份（已加密 .tgfsbak）
       // 同步到 Muse Cloud Drive 多一份副本；backup-now 先生成一份新的再取。
