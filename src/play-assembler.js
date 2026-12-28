@@ -76,5 +76,18 @@ function assemblerRedirectUrl({ assemblerUrl, code, q, secret, now = Date.now() 
   if (Number(q)) qs.set('q', String(Number(q)));
   return base + '/p/' + encodeURIComponent(code) + '?' + qs.toString();
 }
+/** 播放跨域头（2026-12-28 备用影视站实证）：播放器 video 带
+ *  crossorigin=anonymous，外部线 302 跳组装线时浏览器要求重定向响应
+ *  本身也带 Access-Control-Allow-Origin，否则拦成 media could not be
+ *  loaded。302/403/404/206 全走同一套头，与本地组装原有写法一致。 */
+const PLAY_CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*', // 跨线路播放+WebAudio 接管不被静音
+  'Timing-Allow-Origin': '*', // 详细统计实测连接速度（资源计时）
+  'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+};
+function applyPlayCors(res) {
+  for (const [k, v] of Object.entries(PLAY_CORS_HEADERS)) res.setHeader(k, v);
+  return res;
+}
 module.exports = { ASM_TTL_MS, asmSig, verifyAsmSig, shouldRedirect, assemblerRedirectUrl,
-  parseAssemblerUrls, pickAssembler, isAssemblerWorker };
+  parseAssemblerUrls, pickAssembler, isAssemblerWorker, PLAY_CORS_HEADERS, applyPlayCors };

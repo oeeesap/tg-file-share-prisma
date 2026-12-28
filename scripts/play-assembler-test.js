@@ -107,3 +107,21 @@ assert.strictEqual(a.isAssemblerWorker({}), false, '空参 false');
 assert.strictEqual(a.isAssemblerWorker(), false, '无参 false');
 
 console.log('play-assembler-test OK');
+
+// ---- 播放跨域头：302/403 必须带（播放器 crossorigin 跨域跟随重定向）----
+{
+  const headers = {};
+  const fakeRes = { setHeader: (k, v) => { headers[k] = v; } };
+  assert.strictEqual(a.applyPlayCors(fakeRes), fakeRes, 'applyPlayCors 回 res 本身');
+  assert.strictEqual(headers['Access-Control-Allow-Origin'], '*', '302/403 带 ACAO *');
+  assert.strictEqual(headers['Timing-Allow-Origin'], '*', '带 Timing-Allow-Origin *');
+  assert.strictEqual(headers['Access-Control-Expose-Headers'],
+    'Content-Length, Content-Range, Accept-Ranges', '带 Expose-Headers');
+  const serverSrc = require('fs').readFileSync(require('path').join(__dirname, '../src/server.js'), 'utf8');
+  const pRoute = serverSrc.slice(serverSrc.indexOf("app.all('/p/:code'"));
+  assert(pRoute.indexOf('playAsm.applyPlayCors(res)') > -1
+    && pRoute.indexOf('playAsm.applyPlayCors(res)') < pRoute.indexOf('res.redirect(302')
+    && pRoute.indexOf('playAsm.applyPlayCors(res)') < pRoute.indexOf("res.status(403)"),
+    '/p/ 跨域头必须在 302 跳转与组装线 403 之前设置');
+}
+console.log('play-assembler-test OK');

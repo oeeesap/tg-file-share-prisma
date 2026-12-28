@@ -3312,6 +3312,9 @@ app.get('/d/:code', async (req, res) => {
 // 播放直链：Range + inline，网页播放器拖动进度、KMPlayer/VLC/IINA/PotPlayer 等第三方播放器都能直接打开。
 // 跨分片定位只取需要的片、片内切片流式输出，不整文件载入内存；/d/ 下载保持原样。
 app.all('/p/:code', async (req, res) => {
+  // 跨域头先行：302 跳组装线/403/404/206 全带（播放器 crossorigin
+  // 跨域跟随重定向要求跳转响应本身过 CORS，2026-12-28 备用站实证）
+  playAsm.applyPlayCors(res);
   if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).send('method not allowed');
   // 播放组装线（方案A试点）：主控只回签名跳转，字节走组装线；组装线只认签名。
   // PLAY_ASSEMBLER_MODE=off|pilot|on（pilot 仅 ?asm=1 跳）；地址
@@ -3356,9 +3359,6 @@ app.all('/p/:code', async (req, res) => {
   res.setHeader('Content-Type', vs ? 'video/mp4' : contentTypeFor(row.fileName, row.mimeType));
   res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(cleanShareName(vs?.fileName || row.fileName))}`);
   res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Access-Control-Allow-Origin', '*'); // 跨线路播放+WebAudio 接管不被静音
-  res.setHeader('Timing-Allow-Origin', '*'); // 详细统计实测连接速度（资源计时）
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
   res.setHeader('X-Accel-Buffering', 'no'); // 外部线路网关（IDX 预览等）别攒包缓冲，边到边送
   // 内容不变（分片不可变）：允许浏览器/播放器缓存，拖回已播位置不用重新取片。
   // 原画永不变可长缓存；转码档可能重转，保守 1 小时。
