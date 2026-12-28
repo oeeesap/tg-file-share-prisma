@@ -23,6 +23,7 @@ const ledgerBackup = require('./backup');
 const { createShadowLedger, encryptUrl: encryptLedgerUrl, decryptUrl: decryptLedgerUrl, countsDiff } = require('./shadow-ledger');
 const panelLock = require('./panel-lock');
 const { disguisePage } = require('./disguise');
+const playAsm = require('./play-assembler');
 const videoSite = require('./video-site');
 const lineProxyMod = require('./line-proxy');
 const movieSite = require('./movie-site');
@@ -1368,6 +1369,9 @@ const app = express();
 if (WORKER_MODE) app.use((req, res, next) => {
   // 下载线不开公开面板：根路径与主控同款伪装页；只留健康检查；还没配置时允许 /setup 填 DATABASE_URL 一次
   if (req.path === '/health' || req.path === '/ping') return next();
+  // 组装线试点（方案A）：ASSEMBLER=1 的自有线路只放行带主控签名的 /p/ 播放组装，
+  // 签名在 /p/ 路由里验；没签名/过期一律 403，不开面板、不当开放代理。
+  if (process.env.ASSEMBLER === '1' && /^\/p\/[^/]+$/.test(req.path)) return next();
   if (req.path === '/setup') return next(); // 已配置也可进：保存需管理密码校验，换账本连接串（如 Prisma→Neon）走这里
   if (req.path === '/' || req.path === '/index.html') return res.type('html').send(disguisePage()); // 与主控同款伪装页（隐藏优先，各下载线一致）
   return res.status(404).send('not found');
@@ -3237,6 +3241,21 @@ app.get('/d/:code', async (req, res) => {
 // 跨分片定位只取需要的片、片内切片流式输出，不整文件载入内存；/d/ 下载保持原样。
 app.all('/p/:code', async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).send('method not allowed');
+  // 播放组装线（方案A试点）：主控只回签名跳转，字节走组装线；组装线只认签名。
+  // PLAY_ASSEMBLER_MODE=off|pilot|on（pilot 仅 ?asm=1 跳），PLAY_ASSEMBLER_URL=组装线地址。
+  const asmSecret = process.env.PLAY_ASM_SECRET || LINE_PROXY_SECRET || ADMIN_KEY();
+  if (WORKER_MODE && process.env.ASSEMBLER === '1') {
+    if (!playAsm.verifyAsmSig(asmSecret, req.params.code, req.query.q, req.query.exp, req.query.asig))
+      return res.status(403).send('组装线签名无效或已过期');
+  } else if (!WORKER_MODE && playAsm.shouldRedirect({
+    mode: String(process.env.PLAY_ASSEMBLER_MODE || cfg.playAssemblerMode || 'off'),
+    asmParam: req.query.asm, hasSig: !!req.query.asig,
+    assemblerUrl: process.env.PLAY_ASSEMBLER_URL || cfg.playAssemblerUrl || '',
+  })) {
+    return res.redirect(302, playAsm.assemblerRedirectUrl({
+      assemblerUrl: process.env.PLAY_ASSEMBLER_URL || cfg.playAssemblerUrl,
+      code: req.params.code, q: req.query.q, secret: asmSecret }));
+  }
   const row = await playRow(req.params.code);
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date())) return res.status(404).send('not found');
   if (!BOT_TOKEN) return res.status(500).send('BOT_TOKEN not configured');
