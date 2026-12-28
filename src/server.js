@@ -179,6 +179,58 @@ const WORKER_MODE = process.env.WORKER_MODE === 'download-worker';
 const STANDBY = process.env.STANDBY === '1';
 const PASSIVE = WORKER_MODE || STANDBY;
 const WORKER_ID = String(process.env.WORKER_ID || (WORKER_MODE ? 'sin' : 'was'));
+// 播放组装线多线（2026-12-28 用户批准 was+sin+idx 三线分担，pilot 先行）：
+// PLAY_ASSEMBLER_URLS 逗号多地址 / cfg.playAssemblerUrls，fallback 旧单
+// PLAY_ASSEMBLER_URL / cfg.playAssemblerUrl；/p/ 按 code+q 哈希选健康线
+// 签名跳转。主控每 60 秒探活各线 /ping（超时 5 秒、不阻塞请求），连续
+// 2 次失败剔除、成功一次恢复；全挂回退本地组装（日志限频）。health 的
+// playAssembler 字段看各线状态（只报地址/健康，不报密钥）。
+const playAssemblerMode = () => String(process.env.PLAY_ASSEMBLER_MODE || cfg.playAssemblerMode || 'off').trim().toLowerCase();
+const playAssemblerUrls = () => playAsm.parseAssemblerUrls(
+  process.env.PLAY_ASSEMBLER_URLS, process.env.PLAY_ASSEMBLER_URL,
+  cfg.playAssemblerUrls, cfg.playAssemblerUrl);
+const isAssemblerWorker = () => playAsm.isAssemblerWorker({
+  workerMode: WORKER_MODE, assemblerEnv: process.env.ASSEMBLER, workerId: WORKER_ID });
+const playAsmLineState = new Map(); // url -> {url,healthy,fails,lastOkAt,lastError}
+function playAsmLines(urls) { // 按当前地址表同步状态（新线默认健康等探活裁定，旧线清掉）
+  const keep = new Set(urls);
+  for (const url of [...playAsmLineState.keys()]) if (!keep.has(url)) playAsmLineState.delete(url);
+  return urls.map(url => {
+    if (!playAsmLineState.has(url))
+      playAsmLineState.set(url, { url, healthy: true, fails: 0, lastOkAt: null, lastError: null });
+    return playAsmLineState.get(url);
+  });
+}
+let playAsmProbing = false, playAsmProbeTimer = null, playAsmAllDownLogAt = 0;
+async function probePlayAssemblers() {
+  if (WORKER_MODE || playAsmProbing || playAssemblerMode() === 'off') return;
+  const lines = playAsmLines(playAssemblerUrls());
+  if (!lines.length) return;
+  playAsmProbing = true;
+  try {
+    await Promise.all(lines.map(async line => {
+      try {
+        const r = await fetch(line.url + '/ping', { signal: AbortSignal.timeout(5000), redirect: 'follow' });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        line.fails = 0; line.healthy = true;
+        line.lastOkAt = new Date().toISOString(); line.lastError = null;
+      } catch (e) {
+        line.fails += 1;
+        line.lastError = String(e && e.message || e).slice(0, 200);
+        if (line.fails >= 2) line.healthy = false; // 连续 2 次失败才剔除，抖一下不误杀
+      }
+    }));
+  } finally { playAsmProbing = false; }
+}
+function ensurePlayAssemblerProbe() { // 仅主控、mode!=off 且有地址时启动；cfg 后改的下次请求/health 补启动
+  if (WORKER_MODE || playAsmProbeTimer || playAssemblerMode() === 'off' || !playAssemblerUrls().length) return;
+  probePlayAssemblers().catch(() => {});
+  playAsmProbeTimer = setInterval(() => probePlayAssemblers().catch(() => {}), 60000);
+  playAsmProbeTimer.unref?.();
+}
+const playAssemblerHealth = () => ({ mode: playAssemblerMode(),
+  lines: playAsmLines(playAssemblerUrls()).map(l => ({ ...l })) });
+ensurePlayAssemblerProbe();
 // 轻主控伪装（用户 2026-12-22）：根路径绿色小站，面板第二页 /panel；其余实例首页不变。
 const DISGUISE_HOME = WORKER_ID === 'panel' || process.env.DISGUISE_HOME === '1';
 const HOME_PATH = DISGUISE_HOME ? '/panel' : '/';
@@ -1381,9 +1433,10 @@ const app = express();
 if (WORKER_MODE) app.use((req, res, next) => {
   // 下载线不开公开面板：根路径与主控同款伪装页；只留健康检查；还没配置时允许 /setup 填 DATABASE_URL 一次
   if (req.path === '/health' || req.path === '/ping') return next();
-  // 组装线试点（方案A）：ASSEMBLER=1 的自有线路只放行带主控签名的 /p/ 播放组装，
-  // 签名在 /p/ 路由里验；没签名/过期一律 403，不开面板、不当开放代理。
-  if (process.env.ASSEMBLER === '1' && /^\/p\/[^/]+$/.test(req.path)) return next();
+  // 组装线试点（方案A）：ASSEMBLER=1 或 idx 线（代码认 WORKER_ID，见
+  // play-assembler.js）只放行带主控签名的 /p/ 播放组装，签名在 /p/
+  // 路由里验；没签名/过期一律 403，不开面板、不当开放代理。
+  if (isAssemblerWorker() && /^\/p\/[^/]+$/.test(req.path)) return next();
   if (req.path === '/setup') return next(); // 已配置也可进：保存需管理密码校验，换账本连接串（如 Prisma→Neon）走这里
   if (req.path === '/' || req.path === '/index.html') return res.type('html').send(disguisePage()); // 与主控同款伪装页（隐藏优先，各下载线一致）
   return res.status(404).send('not found');
@@ -2696,6 +2749,10 @@ app.get('/s/:code', async (req, res) => {
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date()))
     return res.status(404).send(page('不存在', '<div class="card">链接不存在或已过期。<br><a href="/">回首页</a></div>'));
   const kind = mediaKind(row.fileName, row.mimeType);
+  // 组装线试点透传：/s/:code?asm=1 时本页所有 /p/ 地址都带 &asm=1，
+  // 外部线反代回主控后主控才 pilot 跳组装线；不带 asm 行为完全不变。
+  const asmSuffix = String(req.query.asm || '') === '1' ? '&asm=1' : '';
+  const asmJs = asmSuffix ? "+'&asm=1'" : ''; // 前端拼 URL 用；无 asm 时模板原文不变
   let pUrl = ''; // 播放地址只走外部线路，下面拿到线路后定；无外部线不回退本机
   // 打开分享页也触发补生成（已有文件/失败重试），后台排队不挡页面
   if (kind === 'video') transcode.enqueueShare(row, { priority: true }).catch(() => {});
@@ -2707,7 +2764,7 @@ app.get('/s/:code', async (req, res) => {
     (kind === 'video' || kind === 'audio') ? playLinesWithIp().catch(() => []) : [],
   ]);
   if ((kind === 'video' || kind === 'audio') && playLines.length && playLines[0].host)
-    pUrl = `https://${playLines[0].host}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}`;
+    pUrl = `https://${playLines[0].host}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}${asmSuffix}`;
   const vLabel = v => { const n = v.quality === 1080 ? '兼容档' : `${v.quality}p`;
     return v.status === 'done' ? n
     : v.status === 'skipped' ? (v.quality === 1080 ? '兼容档（原画已兼容）' : `${n}（原画更低）`)
@@ -2740,11 +2797,11 @@ app.get('/s/:code', async (req, res) => {
   const initLineScript = (kind === 'video' || kind === 'audio') && Object.keys(lineHosts).length
     ? `<script>(function(){try{var id=localStorage.getItem('play-line');var hosts=${JSON.stringify(lineHosts)};
       if(id&&hosts[id]){var el=document.getElementById('player');
-        window.__initialLine=id;el.src='https://'+hosts[id]+'/p/${row.shortCode}?via='+encodeURIComponent(id);}}catch(e){}})();</script>` : '';
+        window.__initialLine=id;el.src='https://'+hosts[id]+'/p/${row.shortCode}?via='+encodeURIComponent(id)${asmJs};}}catch(e){}})();</script>` : '';
   const player = kind === 'video'
-    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="auto"${firstLineHost ? ` src="https://${esc(firstLineHost)}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}"` : ''}></video></div>${initLineScript}`
+    ? `<div class="vwrap"><video id="player" controls playsinline crossorigin="anonymous" preload="auto"${firstLineHost ? ` src="https://${esc(firstLineHost)}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}${asmSuffix}"` : ''}></video></div>${initLineScript}`
     : kind === 'audio'
-    ? `<audio id="player" controls crossorigin="anonymous" preload="auto"${firstLineHost ? ` src="https://${esc(firstLineHost)}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}"` : ''}></audio>${initLineScript}`
+    ? `<audio id="player" controls crossorigin="anonymous" preload="auto"${firstLineHost ? ` src="https://${esc(firstLineHost)}/p/${row.shortCode}?via=${encodeURIComponent(playLines[0].id)}${asmSuffix}"` : ''}></audio>${initLineScript}`
     : kind === 'image'
     ? `<img class="preview" alt="${esc(row.fileName)}" src="/p/${row.shortCode}">`
     : '';
@@ -2900,7 +2957,7 @@ app.get('/s/:code', async (req, res) => {
       const extUrl=()=>{
         if(!window.__lineBase)return ''; // 主机不播放：无外部线不回退本机
         return window.__lineBase+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'')
-          +(window.__curQ?'&q='+window.__curQ:'');
+          +(window.__curQ?'&q='+window.__curQ:'')${asmJs};
       };
       const syncExt=()=>{
         const url=extUrl();window.__curPlayUrl=url;
@@ -3010,7 +3067,7 @@ app.get('/s/:code', async (req, res) => {
         player.addEventListener('loadedmetadata',finish,{once:true});
         player.addEventListener('canplay',finish,{once:true});
         setTimeout(finish,6000);
-        player.src=window.__lineBase+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'')+(q?'&q='+q:'')+(t>0.5?'#t='+t.toFixed(3):'');
+        player.src=window.__lineBase+'/p/'+code+'?via='+encodeURIComponent(window.__lineId||'')+(q?'&q='+q:'')${asmJs}+(t>0.5?'#t='+t.toFixed(3):'');
         player.load();
         if(wasPlaying)player.play().catch(()=>{});
       });
@@ -3257,19 +3314,35 @@ app.get('/d/:code', async (req, res) => {
 app.all('/p/:code', async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).send('method not allowed');
   // 播放组装线（方案A试点）：主控只回签名跳转，字节走组装线；组装线只认签名。
-  // PLAY_ASSEMBLER_MODE=off|pilot|on（pilot 仅 ?asm=1 跳），PLAY_ASSEMBLER_URL=组装线地址。
-  const asmSecret = process.env.PLAY_ASM_SECRET || LINE_PROXY_SECRET || ADMIN_KEY();
-  if (WORKER_MODE && process.env.ASSEMBLER === '1') {
+  // PLAY_ASSEMBLER_MODE=off|pilot|on（pilot 仅 ?asm=1 跳）；地址
+  // PLAY_ASSEMBLER_URLS 逗号多线 / cfg.playAssemblerUrls，fallback 旧单
+  // PLAY_ASSEMBLER_URL / cfg.playAssemblerUrl，按 code+q 哈希选健康线。
+  // 验签密钥统一派生材料（2026-12-28：PLAY_ASM_SECRET 在 Unikraft API
+  // 被掩码读不回、idx 加 env 要登录 IDX 不许）：部署时删 was/主控的
+  // PLAY_ASM_SECRET env、sin 不设，三线+idx 都靠账本统一的
+  // adminPasswordHash 派生（syncConfigWithDb 已统一）；顺序保留 env/cfg
+  // 显式密钥优先，方便将来统一换。
+  const asmSecret = process.env.PLAY_ASM_SECRET || cfg.playAsmSecret || LINE_PROXY_SECRET || ADMIN_KEY();
+  if (isAssemblerWorker()) {
     if (!playAsm.verifyAsmSig(asmSecret, req.params.code, req.query.q, req.query.exp, req.query.asig))
       return res.status(403).send('组装线签名无效或已过期');
-  } else if (!WORKER_MODE && playAsm.shouldRedirect({
-    mode: String(process.env.PLAY_ASSEMBLER_MODE || cfg.playAssemblerMode || 'off'),
-    asmParam: req.query.asm, hasSig: !!req.query.asig,
-    assemblerUrl: process.env.PLAY_ASSEMBLER_URL || cfg.playAssemblerUrl || '',
-  })) {
-    return res.redirect(302, playAsm.assemblerRedirectUrl({
-      assemblerUrl: process.env.PLAY_ASSEMBLER_URL || cfg.playAssemblerUrl,
-      code: req.params.code, q: req.query.q, secret: asmSecret }));
+  } else if (!WORKER_MODE) {
+    ensurePlayAssemblerProbe();
+    const asmUrls = playAssemblerUrls();
+    if (playAsm.shouldRedirect({
+      mode: playAssemblerMode(), asmParam: req.query.asm,
+      hasSig: !!req.query.asig, assemblerUrls: asmUrls,
+    })) {
+      const healthy = playAsmLines(asmUrls).filter(l => l.healthy).map(l => l.url);
+      const picked = playAsm.pickAssembler(healthy, req.params.code, req.query.q);
+      if (picked) return res.redirect(302, playAsm.assemblerRedirectUrl({
+        assemblerUrl: picked, code: req.params.code, q: req.query.q, secret: asmSecret }));
+      // 全挂：回退下面本地组装，播放不断；日志 60 秒限频别刷屏
+      if (Date.now() - playAsmAllDownLogAt > 60000) {
+        playAsmAllDownLogAt = Date.now();
+        console.warn('[play-assembler] 组装线全部不健康，回退本地组装:', asmUrls.join(','));
+      }
+    }
   }
   const row = await playRow(req.params.code);
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date())) return res.status(404).send('not found');
@@ -3612,6 +3685,7 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
   } catch (e) { res.status(400).json({ error: sanitizeDbError(e.message, req.body?.shadowDatabaseUrl) }); }
 });
 app.get('/health', async (req, res) => {
+  ensurePlayAssemblerProbe(); // mode/地址经 cfg 后改时补启动探活（非阻塞）
   // webhookInfo 超过 60 秒就后台刷新，不然 pending/lastError 是旧快照会误判
   if (!webhookDiag.infoAt || Date.now() - Date.parse(webhookDiag.infoAt) > 300000)
     refreshWebhookInfo().catch(() => {});
@@ -3676,6 +3750,7 @@ app.get('/health', async (req, res) => {
     movieRefresh: { ...movieRefreshState, ...(() => { const c = movieRefreshConfig(); return { configured: !!(c.base && c.key), urlConfigured: !!c.base, keyConfigured: !!c.key }; })() },
     downloadLine: downloadLine() ? downloadLine().name : 'local', panelLock: panelSet(), workerId: WORKER_ID, workerMode: WORKER_MODE, standby: STANDBY, downloadWorkerRoute: cfg.downloadWorkerRoute || 'auto',
     bundleVersion: process.env.BUNDLE_VERSION || null, mainTrafficGuard: mainTrafficGuard(),
+    playAssembler: playAssemblerHealth(),
     signatureOk: process.env.SIGNATURE_OK === '1' ? true : (process.env.SIGNATURE_OK === '0' ? false : null),
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),

@@ -6,7 +6,11 @@
  *  跳转（几 KB），播放字节改走组装线，不再过主控。
  *  模式：off=旧行为；pilot=仅 ?asm=1 时跳转（试点验收）；on=全部跳转。
  *  签名 HMAC-SHA256，密钥与 dl-fetch 线路签名同源（LINE_PROXY_SECRET，
- *  没配则管理密码派生），绑 code+q+exp，7 天有效，防组装线被当开放代理。 */
+ *  没配则管理密码派生），绑 code+q+exp，7 天有效，防组装线被当开放代理。
+ *  多线（2026-12-28 用户批准 was+sin+idx 三线分担）：PLAY_ASSEMBLER_URLS
+ *  逗号多地址（或 cfg.playAssemblerUrls），兼容旧单 URL；按 code+q 哈希
+ *  稳定选线（同片同档位永远同一条线，Range/拖动不跨线乱跳），主控探活
+ *  剔除挂掉的线、全挂回退本地组装（接线在 server.js）。 */
 const crypto = require('crypto');
 
 const ASM_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -23,18 +27,54 @@ function verifyAsmSig(secret, code, q, exp, sig, now = Date.now()) {
   const a = Buffer.from(String(sig)), b = Buffer.from(want);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
-/** 主控侧：该不该把这次 /p/ 跳到组装线。已带 asig 的请求不跳（防环）。 */
-function shouldRedirect({ mode, asmParam, hasSig, assemblerUrl }) {
-  if (!assemblerUrl || hasSig) return false;
+/** 解析组装线地址表：逗号多地址，兼容旧单 URL；去空格/空项/尾斜杠/重复。
+ *  优先级：多地址（env > cfg）> 旧单 URL（env > cfg）。取第一个非空来源，
+ *  不合并——切到多线时旧单 URL 里残留的线不会被偷偷加回来。
+ *  cfg.playAssemblerUrls 填数组也认。 */
+function parseAssemblerUrls(envUrls, envUrl, cfgUrls, cfgUrl) {
+  for (const src of [envUrls, cfgUrls, envUrl, cfgUrl]) {
+    const parts = (Array.isArray(src) ? src : [src])
+      .flatMap(v => String(v || '').split(','))
+      .map(v => v.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+    if (parts.length) return [...new Set(parts)];
+  }
+  return [];
+}
+/** 按 code+q 哈希稳定选线：同一片同一档位永远落同一条（播放中途
+ *  Range 请求不跨线）；不同 code 自然分摊到各线。无可用线回 ''。 */
+function pickAssembler(urls, code, q) {
+  const list = (Array.isArray(urls) ? urls : []).filter(Boolean);
+  if (!list.length) return '';
+  if (list.length === 1) return list[0];
+  const h = crypto.createHash('sha256')
+    .update(String(code || '') + ':' + (Number(q) || 0)).digest();
+  return list[h.readUInt32BE(0) % list.length];
+}
+/** 主控侧：该不该把这次 /p/ 跳到组装线。已带 asig 的请求不跳（防环）。
+ *  assemblerUrls 数组（多线）与旧 assemblerUrl 单值都认。 */
+function shouldRedirect({ mode, asmParam, hasSig, assemblerUrl, assemblerUrls }) {
+  const hasLine = (Array.isArray(assemblerUrls) && assemblerUrls.some(Boolean))
+    || !!assemblerUrl;
+  if (!hasLine || hasSig) return false;
   if (mode === 'on') return true;
   if (mode === 'pilot') return String(asmParam || '') === '1';
   return false;
 }
+/** 这台是不是组装线：下载线 + ASSEMBLER=1，或 idx 线（2026-12-28：
+ *  idx 是旧 bash 进程在跑、改启动脚本不生效，靠 30 分钟自动拉代码重启
+ *  node 生效，故代码里按 WORKER_ID 认；idx-fr/idx-tw 不受影响）。 */
+function isAssemblerWorker({ workerMode, assemblerEnv, workerId } = {}) {
+  if (!workerMode) return false;
+  return assemblerEnv === '1' || assemblerEnv === 1 || assemblerEnv === true
+    || String(workerId || '') === 'idx';
+}
 function assemblerRedirectUrl({ assemblerUrl, code, q, secret, now = Date.now() }) {
-  const base = String(assemblerUrl || '').replace(/\/$/, '');
+  const base = String(assemblerUrl || '').replace(/\/+$/, '');
   const exp = now + ASM_TTL_MS;
   const qs = new URLSearchParams({ exp: String(exp), asig: asmSig(secret, code, q, exp) });
   if (Number(q)) qs.set('q', String(Number(q)));
   return base + '/p/' + encodeURIComponent(code) + '?' + qs.toString();
 }
-module.exports = { ASM_TTL_MS, asmSig, verifyAsmSig, shouldRedirect, assemblerRedirectUrl };
+module.exports = { ASM_TTL_MS, asmSig, verifyAsmSig, shouldRedirect, assemblerRedirectUrl,
+  parseAssemblerUrls, pickAssembler, isAssemblerWorker };
