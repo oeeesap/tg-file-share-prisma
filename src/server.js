@@ -20,6 +20,7 @@ const { createShardLock, singleFlight } = require('./shard-lock');
 const { extractDownloadLinksDetailed } = require('./links');
 const { bot2ChatId, isBot2ChatId, stripBot2ChatId, decideBot2Action, bot2Conflict } = require('./multibot');
 const ledgerBackup = require('./backup');
+const dbGuard = require('./db-guard');
 const { createShadowLedger, encryptUrl: encryptLedgerUrl, decryptUrl: decryptLedgerUrl, countsDiff } = require('./shadow-ledger');
 const panelLock = require('./panel-lock');
 const { disguisePage } = require('./disguise');
@@ -1153,6 +1154,11 @@ function mainTrafficGuard() {
   try { today = traffic.sample().today.total || 0; } catch {}
   return { todayBytes: today, capBytes: MAIN_DAILY_CAP_BYTES, level: today >= 4.5e9 ? 2 : today >= 4e9 ? 1 : 0 };
 }
+// 重查询并发闸（2026-12-28 防堵）：面板预热/流量汇总/备份导出等重查询
+// 同时最多 2 条，给心跳/完成通知/claim 留连接；等待超时放行防死锁。
+const heavyDbGate = dbGuard.createHeavyGate({ max: 2, waitMs: 20000 });
+const PROCESS_BOOT_AT = Date.now();
+const BOOT_BACKUP_DELAY_MS = dbGuard.bootBackupDelayMs();
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
   getAdminKeyMaterial: () => ADMIN_KEY(), cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
@@ -1248,7 +1254,7 @@ async function runLedgerBackup(reason = 'manual') {
   if (!adminSet()) return { ok: false, error: '还没设管理密码，备份没法加密' };
   backupState.running = true;
   try {
-    const data = await ledgerBackup.exportLedger(prisma, { config: {
+    const data = await heavyDbGate.run(() => dbGuard.withStatementTimeout(prisma, 60000, 600000, tx => ledgerBackup.exportLedger(tx, { config: {
       botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID,
       storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
       backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
@@ -1259,7 +1265,7 @@ async function runLedgerBackup(reason = 'manual') {
       deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [],
       shadowSlots: cfg.shadowSlots || [], shadowDatabaseUrlEnc: cfg.shadowDatabaseUrlEnc || '',
       shadowRotateLast: cfg.shadowRotateLast || null, shadowRotateAt: cfg.shadowRotateAt || null },
-      traffic: traffic.snapshot() });
+      traffic: traffic.snapshot() })));
     const name = ledgerBackup.backupFileName();
     const buf = ledgerBackup.encryptBackupWithHash(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD_HASH);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -1305,10 +1311,16 @@ function scheduleLedgerBackup() {
     // 没文件就先补备一份，否则影子最长等 12 小时还报错。
     let hasLocal = false;
     try { hasLocal = fs.readdirSync(BACKUP_DIR).some(f => f.endsWith('.tgfsbak')); } catch {}
-    if (!hasLocal || ledgerBackup.backupDue(backupState.lastOkAt, Date.now(), BACKUP_INTERVAL_MS))
-      runLedgerBackup('auto').catch(() => {});
+    // 2026-12-28 防堵：开机补备份延迟15–30分钟错峰+流量守卫level≥1延后，
+    // 不再开机2分钟整表导出抢池（堵35分钟实证）；到期24小时没成功仍跑。
+    const d = dbGuard.autoBackupDecision({ hasLocal, lastOkAt: backupState.lastOkAt,
+      now: Date.now(), intervalMs: BACKUP_INTERVAL_MS,
+      bootAgeMs: Date.now() - PROCESS_BOOT_AT, bootDelayMs: BOOT_BACKUP_DELAY_MS,
+      guardLevel: mainTrafficGuard().level });
+    if (d.run) runLedgerBackup('auto').catch(() => {});
+    else if (d.reason !== 'not-due') console.log('账本自动备份延后:', d.reason);
   };
-  setTimeout(tick, 120000).unref?.(); // 开机 2 分钟后查：从没备份/超期就先备一份
+  setTimeout(tick, BOOT_BACKUP_DELAY_MS).unref?.(); // 开机补备份错峰15–30分钟
   setInterval(tick, 3600000).unref?.(); // 主控低频：备份到期检查1小时（备份本身12小时不变）
 }
 async function consolidateLedgers() {
@@ -2447,7 +2459,7 @@ async function trafficAll() {
     return trafficAllCache.body;
   if (trafficAllInFlight) return trafficAllCache.body || trafficAllInFlight;
   trafficAllInFlight = (async () => {
-    const rows = await Promise.race([offline.workerTrafficRows().catch(() => null),
+    const rows = await Promise.race([heavyDbGate.run(() => offline.workerTrafficRows()).catch(() => null),
       new Promise(rs => setTimeout(() => rs(null), 6000))]);
     // 2026-12-26 流量清零根因:查询超时回[]还缓存20秒,面板只剩主控本机。
     // 超时/查空绝不覆盖上一份好汇总;没好缓存才用本机数兜底且不缓存降级版。
@@ -2493,7 +2505,7 @@ let healthDbInFlight = null;
 let offlinePanelInFlight = null;
 async function refreshOfflinePanel() {
   if (offlinePanelInFlight) return offlinePanelInFlight;
-  offlinePanelInFlight = (async () => {
+  offlinePanelInFlight = heavyDbGate.run(async () => { // 面板等闸最多5秒就放行,不让用户干等
   // 三查并行+各自超时兜底（2026-12-25 面板卡「任务加载中/统计中」）：
   // 旧版串行等账本，任一查询被连接池/影子同步拖住整口无回应、前端无超时干等。
   const withTimeout = (p, ms, fb) => Promise.race([
@@ -2555,7 +2567,7 @@ async function refreshOfflinePanel() {
   if (__body.tasks.length && !tasksStale) offlinePanelCache = { at: Date.now(), body: __body };
   else if (offlinePanelCache.body) return offlinePanelCache.body; // 查空/超时不塌陷
   return __body;
-  })().finally(() => { offlinePanelInFlight = null; });
+  }, 5000).finally(() => { offlinePanelInFlight = null; });
   return offlinePanelInFlight;
 }
 app.get('/api/offline', requireAuthApi, async (req, res) => {
@@ -2592,7 +2604,10 @@ async function trafficLedgerSync() {
   } catch (e) { console.error('流量账本同步失败', String(e.message || e).slice(0, 160)); }
 }
 if (!WORKER_MODE && !STANDBY) {
-  setTimeout(() => { refreshOfflinePanel().catch(() => {}); trafficAll().catch(() => {}); trafficLedgerSync().catch(() => {}); }, 12000).unref?.();
+  // 启动错峰（2026-12-28 防堵）：预热三件错开45/90/150秒，不开机全挤抢池
+  setTimeout(() => refreshOfflinePanel().catch(() => {}), dbGuard.BOOT_STAGGER_MS.panelWarm).unref?.();
+  setTimeout(() => trafficAll().catch(() => {}), dbGuard.BOOT_STAGGER_MS.trafficAll).unref?.();
+  setTimeout(() => trafficLedgerSync().catch(() => {}), dbGuard.BOOT_STAGGER_MS.trafficLedger).unref?.();
   setInterval(() => { refreshOfflinePanel().catch(() => {}); }, 5 * 60000).unref?.();
   setInterval(() => { trafficLedgerSync().catch(() => {}); }, 5 * 60000).unref?.();
 }
