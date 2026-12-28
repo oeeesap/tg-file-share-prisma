@@ -3671,6 +3671,18 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
       saveCfg(); backupConfigToDb().catch(() => {});
       return res.json({ ok: true, lines: cfg.customLines.length });
     }
+    else if (action === 'lines-rename') {
+      // 线路改名对版部署方（用户 2026-12-28）：按 host 找线改显示名，
+      // 持久化进账本 app_config，重启合并 saved 同 host 压过种子旧名不回退。
+      const { name, host } = normalizeCustomLine(req.body?.name, req.body?.host);
+      if (isRetiredLine({ name })) return res.status(400).json({ error: '这个名字已退役' });
+      const list = Array.isArray(cfg.customLines) ? cfg.customLines : [];
+      const line = list.find(l => String(l.host).toLowerCase() === host.toLowerCase());
+      if (!line) return res.status(404).json({ error: '没这条线' });
+      const oldName = line.name; line.name = name;
+      saveCfg(); await backupConfigToDb().catch(() => {});
+      return res.json({ ok: true, oldName, name, lines: list.length });
+    }
     else if (action === 'status') shadow = shadowLedger.health();
     else if (action === 'integrate') {
       if (!integrateState.running) consolidateLedgers().catch(() => {});
