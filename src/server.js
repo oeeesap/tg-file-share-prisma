@@ -3638,6 +3638,27 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
   const slot = String(req.body?.slot || 'slot1');
   try {
     let shadow;
+    if (action === 'backup-fetch' || action === 'backup-now') {
+      // Muse 网盘直连（用户 2026-12-28）：签名口取最新整套备份（已加密 .tgfsbak）
+      // 同步到 Muse Cloud Drive 多一份副本；backup-now 先生成一份新的再取。
+      // 只认 Ed25519 签名（与影子维护同级），文件本身 AES 加密，无明文外泄。
+      if (action === 'backup-now') {
+        const r = await runLedgerBackup('manual');
+        if (!r.ok) return res.status(400).json({ error: r.error || '备份失败' });
+      }
+      const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
+      if (!files.length) return res.status(404).json({ error: '还没有备份' });
+      const want = path.basename(String(req.body?.file || ''));
+      const name = want ? files.find(f => f === want) : files[0];
+      if (!name) return res.status(404).json({ error: '本地没有这份备份：' + want });
+      const buf = fs.readFileSync(path.join(BACKUP_DIR, name));
+      res.setHeader('Content-Disposition', 'attachment; filename=' + name);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('X-Backup-File', name);
+      res.setHeader('X-Backup-Counts', JSON.stringify(backupState.lastCounts || {}));
+      res.setHeader('X-Backup-Last-Ok-At', backupState.lastOkAt || '');
+      return res.send(buf);
+    }
     if (action === 'save') {
       const v = String(req.body?.shadowDatabaseUrl || '').trim();
       if (!v) return res.status(400).json({ error: '缺连接串' });
