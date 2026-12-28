@@ -1304,7 +1304,7 @@ async function runLedgerBackup(reason = 'manual') {
   if (backupState.running) return { ok: false, error: '账本备份正在跑，等它跑完' };
   if (!prisma) return { ok: false, error: 'Prisma 还没连上，没法备份账本' };
   if (!adminSet()) return { ok: false, error: '还没设管理密码，备份没法加密' };
-  backupState.running = true;
+  backupState.running = true; backupState.stage = 'gate-wait';
   try {
     // 备份导出不走事务 statement_timeout：2026-12-28 实测整表导出在事务里被超时
     // 逐表吞成空、生成空备份。重查询闸仍限并发，导出本身只读。

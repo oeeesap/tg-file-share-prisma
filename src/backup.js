@@ -84,6 +84,7 @@ function decryptBackup(buf, password) {
 async function exportLedger(prisma, extra = {}) {
   const tables = {};
   for (const t of TABLES) {
+    if (extra.onProgress) extra.onProgress(t, 0);
     // 分页导出（2026-12-28 实测整表 SELECT * 在 Aiven 慢查询下卡死/超时吞空）：
     // 每批 100 行按 ctid 稳定排序，单查询小而快，不占池太久。
     const rows = [];
