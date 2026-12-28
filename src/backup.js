@@ -84,10 +84,21 @@ function decryptBackup(buf, password) {
 async function exportLedger(prisma, extra = {}) {
   const tables = {};
   for (const t of TABLES) {
-    tables[t] = encodeRows(await prisma.$queryRawUnsafe(`SELECT * FROM ${q(t)}`).catch(e => {
+    // 分页导出（2026-12-28 实测整表 SELECT * 在 Aiven 慢查询下卡死/超时吞空）：
+    // 每批 100 行按 ctid 稳定排序，单查询小而快，不占池太久。
+    const rows = [];
+    try {
+      for (let offset = 0; ; offset += 100) {
+        const batch = await prisma.$queryRawUnsafe(
+          `SELECT * FROM ${q(t)} ORDER BY ctid LIMIT 100 OFFSET ${offset}`);
+        rows.push(...batch);
+        if (batch.length < 100) break;
+      }
+    } catch (e) {
       console.error('账本备份导出表失败', t, String((e && e.message) || e).slice(0, 300));
-      return [];
-    }));
+      if (t === 'FileShare' || t === 'offline_tasks') throw e;
+    }
+    tables[t] = encodeRows(rows);
   }
   // 核心表全空 = 导出失败（2026-12-28 实测事务超时把每张表吞成空还照发频道），
   // 宁可报错重试也不能生成一份空备份冒充成功。
