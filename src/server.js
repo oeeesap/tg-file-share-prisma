@@ -1671,6 +1671,10 @@ small{color:#9db8d6}
 .stbadge.failed{color:#fff;background:linear-gradient(145deg,rgba(185,28,28,.9),rgba(220,38,38,.72));border:1px solid #fca5a5;box-shadow:0 0 10px rgba(239,68,68,.55);letter-spacing:.06em}
 .stbadge.cancelled{color:#fee2e2;background:rgba(220,38,38,.32);border:1px solid #f87171}
 .stbadge.done{color:#dcfce7;background:rgba(22,163,74,.35);border:1px solid #4ade80}
+.row.task-seeking{border-left:5px solid #64748b;background:rgba(100,116,139,.08);opacity:.72}
+.stbadge.seeking{color:#cbd5e1;background:rgba(100,116,139,.35);border:1px solid #94a3b8;box-shadow:none}
+.plabel.seeking{color:#94a3b8}.pfill.seeking{background:linear-gradient(90deg,#475569,#64748b);box-shadow:none}
+.livecounts{margin:8px 0;padding:9px 12px;border:1px solid rgba(125,211,252,.4);border-radius:14px;background:rgba(2,32,71,.55);font-weight:800}
 /* 正在下载进度条不变（用户定）：原蓝色实条，只改排队为紫色闪烁 */
 .pfill.downloading,.pfill.uploading{background:linear-gradient(90deg,#0284c7,#38bdf8);box-shadow:0 0 10px rgba(56,189,248,.55)}
 @keyframes pflow{from{background-position:0 0}to{background-position:60px 0}}
@@ -2147,8 +2151,9 @@ async function panelHome(req, res) {
       // 总速度只由 1 秒轮询更新，任务列表刷新不覆盖，防两个快照打架跳数
       const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx-fr'?'idx路线-fr':w==='vela-hk'?'香港线':w==='cf-http'?'cf-http线':w==='vps-film'?'影视VPS线':w==='uk-test'?'旧金山线':w==='idx'?'IDX线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
-      const searching=['downloading','uploading'].includes(t.status)&&!(pct>0);const queued=t.status==='queued';
-      const stCls=['downloading','uploading','queued','paused','failed','cancelled','done'].includes(t.status)?t.status:'queued';
+      const seeking=['downloading','uploading'].includes(t.status)&&t.displayState==='seeking';
+      const searching=seeking||(['downloading','uploading'].includes(t.status)&&!(pct>0));const queued=t.status==='queued';
+      const stCls=seeking?'seeking':(['downloading','uploading','queued','paused','failed','cancelled','done'].includes(t.status)?t.status:'queued');
       const pos=queuePos[t.id]||1;
       const retryWait=t.status==='failed'&&t.retryPhase==='priority-wait';
       const retrySecs=retryWait&&t.retryAt?Math.max(0,Math.ceil((Number(t.retryAt)-Date.now())/1000)):0;
@@ -2184,8 +2189,8 @@ async function panelHome(req, res) {
           : '')
         +'</span></div>';
       const stBadge='<span class="stbadge '+stCls+'">'
-        +(['downloading','uploading'].includes(t.status)?'<i></i>':'')
-        +(restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
+        +(['downloading','uploading'].includes(t.status)&&!seeking?'<i></i>':'')
+        +(seeking?'🔎 找源中':restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
           :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
       const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
       const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='vela-hk'?'<span class="workerbadge velahk"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/hk.png" alt="">香港线</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
@@ -2227,7 +2232,9 @@ async function panelHome(req, res) {
       otasks.style.minHeight=otasks.offsetHeight+'px'; // 重绘期间撑住高度防滚动位置被夹
       // 保持原排序：按 active 原顺序过滤
       const __shownSet=new Set(__shown.map(t=>t.id));
-      otasks.innerHTML=(active.filter(t=>__shownSet.has(t.id)).map(taskRow).join('')
+      const __lc=j.liveCounts||{total:__live.length,downloading:__live.length,seeking:0,queued:__queued.length};
+      otasks.innerHTML=('<div class="livecounts">⬇️ 下载中 '+__lc.total+'（真下载 '+__lc.downloading+' · 🔎 找源中 '+__lc.seeking+'）· ⏳ 排队 '+__lc.queued+'</div>'
+      +active.filter(t=>__shownSet.has(t.id)).map(taskRow).join('')
       +((__queued.length>__qlim||__rest.length>__qlim)?'<button type="button" id="queueMore" style="width:100%;margin-top:8px">'+(window.__showAllQueued?'收起，只看前 '+__qlim+' 条':'显示全部（排队 '+__queued.length+' · 失败/暂停/取消 '+__rest.length+'，当前各显示前 '+__qlim+' 条）')+'</button>':''))
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';
       const __qm=$('queueMore');if(__qm)__qm.onclick=()=>{window.__showAllQueued=!window.__showAllQueued;loadTasks();};
@@ -2554,6 +2561,39 @@ app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
   })().finally(() => { totalSpeedInFlight = null; });
   res.json(await totalSpeedInFlight);
 });
+// 找源中显示（2026-12-29 用户批准）：只改面板显示口径，不改调度/状态/数据。
+// 真实字节窗口判定+滞回防闪烁：30s增量>=256KB(跨度>=10s)或>=2MB进真下载；
+// 连续60s零增量退找源中；新任务45s宽限。bytes=max(已转存,进度字节)。
+const __seekSamples = new Map(); // id -> {pts:[{t,b}], prev, firstSeen}
+function __displayState(t) {
+  if (!['downloading', 'uploading'].includes(t.status)) return '';
+  const now = Date.now();
+  const bytes = Math.max(Number(t.uploadedBytes) || 0,
+    Number(t.size) > 0 ? Number(t.size) * (Number(t.progress) || 0) / 100 : 0);
+  let s = __seekSamples.get(t.id);
+  if (!s) { s = { pts: [], prev: null, firstSeen: now }; __seekSamples.set(t.id, s); }
+  const lastPt = s.pts[s.pts.length - 1];
+  if (!lastPt || now - lastPt.t >= 8000) s.pts.push({ t: now, b: Math.max(bytes, lastPt ? lastPt.b : 0) });
+  s.pts = s.pts.filter(p => now - p.t <= 300000);
+  const pts = s.pts, last = pts[pts.length - 1];
+  let state;
+  if (pts.length < 2) state = s.prev || ((now - s.firstSeen) < 45000 ? 'downloading' : 'seeking');
+  else {
+    let base = pts[0];
+    for (const p of pts) { if (p.t <= now - 30000) base = p; else break; }
+    if (base === last) base = pts[pts.length - 2];
+    const span = last.t - base.t, delta = Math.max(0, last.b - base.b);
+    let lastGrowth = pts[0].t;
+    for (let i = 1; i < pts.length; i++) if (pts[i].b > pts[i - 1].b) lastGrowth = pts[i].t;
+    const stall = now - lastGrowth, everGrew = last.b > pts[0].b;
+    if (delta >= 2 * 1024 * 1024 || (span >= 10000 && delta >= 256 * 1024)) state = 'downloading';
+    else if (s.prev === 'downloading' && stall < 60000) state = 'downloading';
+    else if ((now - s.firstSeen) < 45000 && !everGrew) state = 'downloading';
+    else state = (stall >= 60000 || !everGrew) ? 'seeking' : (s.prev || 'seeking');
+  }
+  s.prev = state;
+  return state;
+}
 let offlinePanelCache = { at: 0, body: null };
 let dedupeCountCache = { at: 0, body: 0 };
 let healthDbCache = { at: 0, body: null };
@@ -2591,6 +2631,7 @@ async function refreshOfflinePanel() {
   const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
   const __body = { ok: true, tasksStale, mem: memGuardState, engine: offline.health(), traffic: trafficBody || traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
+    displayState: __displayState(t),
     source: t.kind === 'video' ? (videoSite.sourceOf(t.link).icon + ' ' + videoSite.sourceOf(t.link).label)
       : (KIND_SOURCE[t.kind] || t.kind),
     error: t.error, shareCode: t.shareCode, mode: t.mode,
@@ -2620,6 +2661,11 @@ async function refreshOfflinePanel() {
     sourceProbePhase: sourceProbeOf(t)?.phase || '', sourceProbeTried: sourceProbeOf(t)?.tried || [],
     sourceProbeQueuedAt: sourceProbeOf(t)?.queuedAt || null,
   }); }) };
+  { const __live = __body.tasks.filter(x => ['downloading', 'uploading'].includes(x.status));
+    __body.liveCounts = { total: __live.length,
+      downloading: __live.filter(x => x.displayState !== 'seeking').length,
+      seeking: __live.filter(x => x.displayState === 'seeking').length,
+      queued: __body.tasks.filter(x => x.status === 'queued').length }; }
   if (__body.tasks.length && !tasksStale) offlinePanelCache = { at: Date.now(), body: __body };
   else if (offlinePanelCache.body) return offlinePanelCache.body; // 查空/超时不塌陷
   return __body;
