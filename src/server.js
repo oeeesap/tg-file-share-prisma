@@ -2137,8 +2137,12 @@ async function panelHome(req, res) {
       const taskLineRank={was:0,sin:1,'vps-us':2,idx:3,'idx-tw':4,'idx-fr':5,'vela-hk':6,'cf-http':7,'vps-film':8,'uk-test':9};
       const qRank=t=>t.restartPhase==='restart-queued'?0:t.sourceProbePhase==='rotate-queued'?1:t.retryPhase==='priority-queued'?2:(t.queueDemoted||t.retryPhase==='normal-queued')?4:3;
       const qTime=t=>qRank(t)===4?(Number(t.demotedQueuedAt)||Number(t.retryQueuedAt)||Date.now()):Number(t.restartQueuedAt)||Number(t.sourceProbeQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
+      // 下载/转存内分区（用户2026-12-29定）：真下载全部在最前面，灰色找源中全部接下面；
+      // 组内保持原线路+创建时间稳定排序，其他状态顺序不变。
+      const seekRank=t=>(['downloading','uploading'].includes(t.status)&&t.displayState==='seeking')?1:0;
       const sortedTasks=[...j.tasks].sort((a,b)=>
         ((taskStatusRank[a.status]??6)-(taskStatusRank[b.status]??6))
+        ||(seekRank(a)-seekRank(b))
         ||(a.status==='queued'&&b.status==='queued'?qRank(a)-qRank(b):0)
         ||((taskLineRank[a.worker||a.assignedWorker]??0)-(taskLineRank[b.worker||b.assignedWorker]??0))
         ||(a.status==='queued'&&b.status==='queued'?qTime(a)-qTime(b):new Date(a.createdAt||0)-new Date(b.createdAt||0))

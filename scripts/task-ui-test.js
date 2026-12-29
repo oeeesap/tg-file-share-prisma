@@ -51,8 +51,10 @@ assert.ok(src.includes('const taskStatusRank={downloading:0,uploading:0,queued:1
 assert.ok(src.includes('const active=sortedTasks.filter'), '活动列表使用排序后任务');
 const taskStatusRank = { downloading: 0, uploading: 0, queued: 1, paused: 2, failed: 3, cancelled: 4, done: 5 };
 const taskLineRank = { was: 0, sin: 1, 'vps-us': 2 };
+const seekRank = t => (['downloading', 'uploading'].includes(t.status) && t.displayState === 'seeking') ? 1 : 0;
 const sortTasks = rows => [...rows].sort((a, b) =>
   ((taskStatusRank[a.status] ?? 6) - (taskStatusRank[b.status] ?? 6))
+  || (seekRank(a) - seekRank(b))
   || ((taskLineRank[a.worker || a.assignedWorker] ?? 0) - (taskLineRank[b.worker || b.assignedWorker] ?? 0))
   || (new Date(a.createdAt || 0) - new Date(b.createdAt || 0))
   || String(a.id).localeCompare(String(b.id)));
@@ -73,6 +75,17 @@ assert.deepStrictEqual(sortTasks(mixed).map(t => t.id),
   ['d-was', 'd-sin1', 'd-sin2', 'd-vps1', 'd-vps2', 'q-was', 'q-vps', 'paused1', 'failed1', 'cancelled1', 'done1'],
   '下载/转存5条置顶，其后排队/暂停/失败/取消/完成，同状态线路+创建时间稳定');
 assert.deepStrictEqual(sortTasks([...mixed].reverse()).map(t => t.id), sortTasks(mixed).map(t => t.id), '输入顺序变化不跳动');
+// 真下载在前、灰色找源中接下面（用户2026-12-29定）：组内保持线路+创建时间原顺序
+assert.ok(src.includes("const seekRank=t=>(['downloading','uploading'].includes(t.status)&&t.displayState==='seeking')?1:0"), '找源中排序分区');
+const seekMixed = [
+  { id: 'seek-was', status: 'downloading', displayState: 'seeking', worker: 'was', createdAt: '2026-12-20T00:00:01Z' },
+  { id: 'real-vps', status: 'downloading', displayState: 'downloading', worker: 'vps-us', createdAt: '2026-12-20T00:00:02Z' },
+  { id: 'q1', status: 'queued', worker: 'was', createdAt: '2026-12-20T00:00:03Z' },
+  { id: 'real-was', status: 'uploading', displayState: 'downloading', worker: 'was', createdAt: '2026-12-20T00:00:04Z' },
+  { id: 'seek-sin', status: 'downloading', displayState: 'seeking', worker: 'sin', createdAt: '2026-12-20T00:00:05Z' },
+];
+assert.deepStrictEqual(sortTasks(seekMixed).map(t => t.id),
+  ['real-was', 'real-vps', 'seek-was', 'seek-sin', 'q1'], '真下载全部在前，找源中接下面，排队其后');
 console.log('TASK_UI_TEST_PASS');
 
 assert.ok(src.includes('pausedAutoQueue') && src.includes('暂停自动入队'), '紫色排队显示暂停自动入队');
@@ -91,7 +104,7 @@ assert.ok(!src.includes('content-visibility:auto'), 'content-visibility 安卓�
 assert.ok(src.includes('background:#050f1d') && !src.includes('overscroll-behavior-y:none'), '深色底防白闪且不锁overscroll');
 assert.ok(src.includes('touch-action:pan-y'), '原生纵向滚动');
 assert.ok(src.includes('__qlim=window.innerWidth<=560?30:80'), '手机排队限量30');
-assert.ok(src.includes('__showAllQueued') && src.includes('显示全部排队'), '排队限量渲染可展开');
+assert.ok(src.includes('__showAllQueued') && src.includes('显示全部（排队'), '排队限量渲染可展开');
 assert.ok(src.includes('*{backdrop-filter:none!important'), '手机关毛玻璃防滚动拖死');
 assert.ok(src.includes('.stbadge.queued,.pfill.queued,.pfill.failed'), '手机关排队闪烁动画');
 assert.ok(src.includes('— 到底了 —'), '底部标记');
