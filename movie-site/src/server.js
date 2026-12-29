@@ -1116,12 +1116,25 @@ player.on('playing',function(){
 });
 player.on('error',function(){
   lineErrorCount++; playErrCount++;
+  var me=player.error&&player.error(); var decodeErr=me&&(me.code===3||me.code===4);
+  if(decodeErr&&quality==='1080'){setPlayStatus('兼容档仍无法解码，请用 KMPlayer 打开（换线路也一样）');return;}
+  if(decodeErr&&quality===''){
+    // 编码分流（2026-12-30）：mp4 内实际 HEVC/EAC3 等解码错，换线没用。
+    // 有兼容档切兼容档（锁定线不变），无兼容档提示 KMPlayer，不切线。
+    fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+      var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
+      if(v&&v.status==='done'){quality='1080';markQualityChips();showLineToast('原画编码浏览器解不了，已切兼容档（线路不变）');applySrc(true);}
+      else if(v&&v.status==='skipped'){handleLineError();}
+      else setPlayStatus('本集编码浏览器无法解码，且无兼容档，请用 KMPlayer 打开（换线路也一样）');
+    }).catch(function(){setPlayStatus('本集编码浏览器无法解码，请用 KMPlayer 打开（换线路也一样）');});
+    return;
+  }
   if(quality===''&&INCOMPATIBLE){ // 不兼容原画解不了：自动切兼容档，不切线乱闪
     quality='1080'; markQualityChips();
     showLineToast('原画浏览器不支持，自动切兼容档');
     applySrc(true); return;
   }
-  if(quality===''){handleLineError();return;} // 正常 MP4 出错是线路问题，换线/重连，不跳兼容版
+  if(quality===''){handleLineError();return;} // 非解码错是线路问题，换线/重连，不跳兼容版
   if(quality==='1080'){
     // 先分清是兼容版没生成好（404）还是线路问题：查状态，没好就停下等，不重试闪
     fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'})
@@ -1175,6 +1188,7 @@ function handleLineError(){
     setPlayStatus('播放多次出错，已停止自动重试。可以换一条线路，或稍后再点播放。');
     return;
   }
+  if(lineErrorCount===1){setLatBadgeStatus('线路抖动，同线重试…');setTimeout(function(){applySrc(true);},800);return;}
   if(!switchLine(bestUntriedLine(),'线路掉线，自动切到',true))
     setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');
 }
@@ -1193,6 +1207,7 @@ if(lineIdx!==0||quality!==AUTO_QUALITY)applySrc(false);
 else{var u0=srcUrl();
   document.getElementById('kmBtn').href='intent://'+u0.replace(/^https?:\\/\\//,'')+'#Intent;scheme=https;package=com.kmplayer;type=video/*;end';
   document.getElementById('vlcBtn').href='vlc://'+u0; pingLine();}
+try{var _l=LINES[lineIdx];if(_l&&_l.base){var _pc=document.createElement('link');_pc.rel='preconnect';_pc.href=_l.base;_pc.crossOrigin='anonymous';document.head.appendChild(_pc);fetch(_l.base+'/p/'+CODE+(quality?'?q='+quality:''),{headers:{Range:'bytes=0-1023'},cache:'no-store'}).then(function(r){try{r.body&&r.body.cancel();}catch(e){}}).catch(function(){});}}catch(e){}
 var autoPingStarted=false;
 function startAutoPing(){
   if(autoPingStarted||LINES.length<2)return; // 手动选线也测速存分，卡顿自救要用；只是不自动切

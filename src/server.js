@@ -3157,8 +3157,8 @@ app.get('/s/:code', async (req, res) => {
         autoCompatTried=true;window.__origStuck=true;
         const cb=qbar.querySelector('[data-q="1080"]');
         const qn=document.getElementById('qnow');
-        if(cb&&!cb.disabled){if(qn)qn.textContent='原画解码不支持，已自动切兼容档';cb.click();}
-        else if(qn)qn.textContent='原画解码不支持，兼容档生成中，好了点兼容档';
+        if(cb&&!cb.disabled){if(qn)qn.textContent='原画编码浏览器解不了，已自动切兼容档（线路不变）';cb.click();}
+        else if(qn)qn.textContent='本集编码浏览器无法解码，且无兼容档，请用 KMPlayer 打开（换线路也一样）';
       });
       // Edge 显示 0:00/0:00、Firefox file is corrupt 有时不发 error 事件：
       // 10 秒还没拿到时长/可播，就判原画卡住，有兼容档自动切、没好等轮询切。
@@ -3169,8 +3169,8 @@ app.get('/s/:code', async (req, res) => {
         window.__origStuck=true;
         const cb=qbar.querySelector('[data-q="1080"]');
         const qn=document.getElementById('qnow');
-        if(cb&&!cb.disabled){if(qn)qn.textContent='原画在此浏览器播不了，已自动切兼容档';cb.click();}
-        else if(qn)qn.textContent='原画在此浏览器播不了，兼容档生成中，好了自动切换';
+        if(cb&&!cb.disabled){if(qn)qn.textContent='原画在此浏览器播不了，已自动切兼容档（线路不变）';cb.click();}
+        else if(qn)qn.textContent='本集编码浏览器无法解码，且无兼容档，请用 KMPlayer 打开（换线路也一样）';
       },10000);
       // 音画同步微调：原文件时间戳正常时不用动；手机解码漂移/源片固定偏移时，
       // 启用独立音轨（同地址）按偏移播放，视频静音，漂移超 0.35s 自动校正。
