@@ -492,6 +492,7 @@ module.exports = function createTv(deps) {
     return n;
   }
   let seeding = null;
+  let seedFailures = 0, seedNextAt = 0, seedDone = false;
   async function dedupePresets() {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
@@ -518,6 +519,8 @@ module.exports = function createTv(deps) {
     }
   }
   function seedIfEmpty() {
+    if (seedDone) return Promise.resolve();
+    if (Date.now() < seedNextAt) return Promise.resolve();
     // 并发打开页面时只跑一份种子，避免竞态插出重复预置
     if (!seeding) seeding = (async () => {
       try {
@@ -690,7 +693,14 @@ module.exports = function createTv(deps) {
           const byKey = new Map(allPresets.map(c => [c.name + '\n' + c.url, c.logo]));
           for (const c of mem) if (!c.logo && byKey.has(c.name + '\n' + c.url)) c.logo = byKey.get(c.name + '\n' + c.url);
         }
-      } catch (e) { console.error('tv seed:', e.message); }
+        seedDone = true; seedFailures = 0;
+      } catch (e) {
+        console.error('tv seed:', e.message);
+        seedFailures++;
+        // 防堵定稿：失败指数退避封顶6小时，最多5次后长退避
+        const delay = Math.min(6 * 3600000, 60000 * 2 ** Math.min(seedFailures - 1, 8));
+        seedNextAt = Date.now() + (seedFailures >= 5 ? 6 * 3600000 : delay);
+      }
     })().finally(() => { seeding = null; });
     return seeding;
   }

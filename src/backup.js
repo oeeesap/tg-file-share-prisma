@@ -10,6 +10,7 @@
  */
 const crypto = require('crypto');
 const zlib = require('zlib');
+const { withStatementTimeout } = require('./db-guard');
 
 const MAGIC = 'TGFSBK1';
 // dedupe_log/dedupe_counter 一并备份/同步（2026-12-21：切Aiven前补上，
@@ -88,13 +89,30 @@ async function exportLedger(prisma, extra = {}) {
     // 分页导出（2026-12-28 实测整表 SELECT * 在 Aiven 慢查询下卡死/超时吞空）：
     // 每批 100 行按 ctid 稳定排序，单查询小而快，不占池太久。
     const rows = [];
+    let consecutiveTimeouts = 0;
     try {
-      for (let offset = 0; ; offset += 500) {
-        const batch = await prisma.$queryRawUnsafe(
-          `SELECT * FROM ${q(t)} ORDER BY ctid LIMIT 500 OFFSET ${offset}`);
+      let offset = 0;
+      while (true) {
+        let batch;
+        try {
+          // 防堵定稿：每批30秒 statement_timeout 真取消，连接回池
+          batch = await withStatementTimeout(prisma, extra.batchTimeoutMs || 30000, 60000,
+            tx => tx.$queryRawUnsafe(`SELECT * FROM ${q(t)} ORDER BY ctid LIMIT 500 OFFSET ${offset}`));
+          consecutiveTimeouts = 0;
+        } catch (e) {
+          const msg = String((e && e.message) || e);
+          if (/statement timeout|canceling statement/i.test(msg)) {
+            consecutiveTimeouts++;
+            if (consecutiveTimeouts >= 2)
+              throw new Error(`账本导出熔断：${t} 连续2批超时，不生成半份备份`);
+            continue; // 重试同一批
+          }
+          throw e;
+        }
         rows.push(...batch);
         if (extra.onProgress) extra.onProgress(t, rows.length);
         if (batch.length < 500) break;
+        offset += 500;
       }
     } catch (e) {
       console.error('账本备份导出表失败', t, String((e && e.message) || e).slice(0, 300));
