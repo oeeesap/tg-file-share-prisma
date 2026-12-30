@@ -1,6 +1,7 @@
 'use strict';
 /** 服务器流量监测：采样 /proc/net/dev 网卡累计计数（非 lo），增量按北京时间记入每日桶。
- *  持久化到 DATA_DIR/traffic.json，重启不丢；网卡计数清零（容器重启）时以当前值计增量。
+ *  持久化到 DATA_DIR/traffic.json，重启不丢；网卡计数变小（容器/接口增减）只重置基线不计增量，
+ *  防把主机开机以来累计整份灌进今日（2026-12-30 影视VPS误算626GB）。
  *  首次采样只建基线，不把开机以来历史算进今天。
  *  另按请求入口自动识别流量来源（当前服务器直达 / 外部VPS线路 / 自带线路）：
  *  播放·电视·下载请求带线路标记（via），或按转发域名/Host/Referer 匹配线路域名；
@@ -123,8 +124,8 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
       save();
       return summary();
     }
-    const drx = cur.rx >= state.last.rx ? cur.rx - state.last.rx : cur.rx;
-    const dtx = cur.tx >= state.last.tx ? cur.tx - state.last.tx : cur.tx;
+    const drx = cur.rx >= state.last.rx ? cur.rx - state.last.rx : 0;
+    const dtx = cur.tx >= state.last.tx ? cur.tx - state.last.tx : 0;
     if (drx || dtx) {
       const k = dayKey(t);
       const d = state.days[k] || (state.days[k] = { rx: 0, tx: 0 });
@@ -336,7 +337,7 @@ function aggregateTraffic(local, rows, opts = {}) {
     if (!hb || hb < monthStart) continue;
     const src = {};
     for (const p of ['today', 'week', 'month'])
-      src[p] = (rep && at >= starts[p]) ? rep[p] : null;
+      src[p] = (rep && at >= starts[p] && (p !== 'today' || rep.day === todayKey)) ? rep[p] : null;
     pushLine(id, src, {
       online: now - hb < 5 * 60e3, heartbeatAt: hb,
       mode: String(r.mode || ''), reported: !!rep,

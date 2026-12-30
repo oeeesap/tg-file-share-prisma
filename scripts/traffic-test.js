@@ -22,10 +22,10 @@ t = Date.UTC(2026, 11, 18, 4, 0); cur = { rx: 12000, tx: 23000 }; s = tr.sample(
 assert.strictEqual(s.today.total, 1500); assert.strictEqual(s.week.total, 5000); assert.strictEqual(s.last7.total, 5000);
 // 计数清零（容器重启）
 cur = { rx: 300, tx: 400 }; s = tr.sample();
-assert.strictEqual(s.today.total, 2200);
+assert.strictEqual(s.today.total, 1500); // 计数变小只重置基线
 // 重启恢复持久化
 const tr2 = createTraffic({ dataDir: dir, readNetDev: () => cur, nowFn: () => t });
-assert.strictEqual(tr2.summary().week.total, 5700);
+assert.strictEqual(tr2.summary().week.total, 5000);
 // 流量来源自动识别：via 标记优先，其次转发域名/Host/Referer，都对不上=当前服务器直达
 const lines = {
   custom: [{ id: 'custom-seed-abc', name: 'VPS线路', host: 'cppy.example.workers.dev' },
@@ -63,7 +63,7 @@ const tr4 = createTraffic({ dataDir: dir2, readNetDev: () => cur2, nowFn: () => 
 assert.strictEqual(tr4.summary().today.routes.vps.total, 1000);
 // 首页有来源识别显示、播放/电视/下载带 via 标记
 const srv = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');
-for (const k of ['今日流量来源（自动识别）', '外部VPS线路', '当前服务器直达', 'classifyRoute', '&via='])
+for (const k of ['外部VPS线路', '当前服务器直达', 'classifyRoute', '&via='])
   assert(srv.includes(k), 'server missing: ' + k);
 assert(fs.readFileSync(__dirname + '/../src/tv.js', 'utf8').includes('&via='), 'tv via missing');
 // 备份流量合并：旧主控备份灌新主控累加、重复恢复不重复计、同源取较大

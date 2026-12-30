@@ -66,4 +66,7 @@ assert(srv.includes('trafficLinesHead') && srv.includes('trafficLinesBody'), '�
 assert(srv.includes("localStorage.getItem('fold-traffic-lines')"), '折叠状态未读 localStorage');
 assert(srv.includes("localStorage.setItem('fold-traffic-lines'"), '折叠状态未存 localStorage');
 assert(srv.includes("closest('#trafficLinesHead')"), '折叠点击未用事件委托（重渲染会丢）');
+// rep.day 非今日不计今日
+const agg2=aggregateTraffic(local,[{worker_id:'idx',mode:'download-worker',heartbeat_at:new Date(now-60e3),traffic:{at:now-60e3,day:'2026-12-22',today:{rx:99*GB,tx:99*GB},week:{rx:1,tx:1},month:{rx:1,tx:1}}}],{localId:'panel',now});
+assert.strictEqual(agg2.lines.find(l=>l.id==='idx').today.total,0,'错日不计今日');
 console.log('TRAFFIC_AGGREGATE_TEST_PASS');
