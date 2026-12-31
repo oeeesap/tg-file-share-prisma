@@ -2793,7 +2793,7 @@ module.exports = function createOffline(deps) {
     if (active >= WORKER_CAPS[CF_WORKER]) return { ok: true, task: null, active };
     // 先续租约过期的 cf 在下任务（Worker 重启/超时后断点续传），再领排队新任务
     const candidates = mineCf
-      .filter(t => cfEligible(t.kind, t.link)
+      .filter(t => cfEligible(t.kind, t.link) && !sourceProbeLine.needsProbeFirst(t) // 测源先挑
         && (t.status === 'queued'
           || (t.status === 'downloading' && (!t.leaseUntil || new Date(t.leaseUntil).getTime() <= Date.now()))))
       .sort((a, b) => (a.status === b.status ? 0 : a.status === 'downloading' ? -1 : 1)
@@ -4620,6 +4620,7 @@ module.exports = function createOffline(deps) {
         const qRank = queueRankOf;
         const qTime = queueTimeOf;
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t))
+          && !(restartPriorityOf(t)?.phase !== 'restart-queued' && sourceProbeLine.needsProbeFirst(t)) // 测源先挑，下载线不抢未测新地址
           && !(WORKER_ID === UK_SFO && !p2pEligible(t.kind))) // 旧金山 cap1 只领 P2P，不偷 http/视频
           .sort((a, b) => qRank(a) - qRank(b) || qTime(a) - qTime(b)
             || String(a.id).localeCompare(String(b.id)));
@@ -5975,39 +5976,42 @@ module.exports = function createOffline(deps) {
   // 测源专线执行器（idx-ts-probe，8081）：永不停连续测排队零进度地址，
   // 只探源不下载不转存；测通立刻扔下载线待源优先，接着测下一条。
   let probeLineRunning=false, probeLineTimer=null;
-  async function probeOneSource(task){
+  async function probeOneSource(task,onSpeed){ let speedKbs=0; const setSpeed=v=>{speedKbs=Math.max(0,Math.round(Number(v)||0)); try{onSpeed&&onSpeed(speedKbs)}catch{}}; const done=(ok)=>({ok:!!ok,speedKbs});
     const link=String(task.link||'');
     try{
       if(task.kind==='http'||/^https?:/i.test(link)){
-        const r=await fetch(fetchUrl(link),{headers:{Range:'bytes=0-65535'},signal:AbortSignal.timeout(60000),redirect:'follow'});
-        if(!r.ok&&r.status!==206) return false;
+        const t0=Date.now();
+        const r=await fetch(fetchUrl(link),{headers:{Range:'bytes=0-262143'},signal:AbortSignal.timeout(60000),redirect:'follow'});
+        if(!r.ok&&r.status!==206) return done(false);
         const buf=Buffer.from(await r.arrayBuffer().catch(()=>new ArrayBuffer(0)));
-        return buf.length>0||Number(r.headers.get('content-length'))>0;
+        setSpeed(buf.length/1024/Math.max(0.1,(Date.now()-t0)/1000));
+        return done(buf.length>0||Number(r.headers.get('content-length'))>0);
       }
       if(task.kind==='video'){
-        const cmd=await ensureYtDlp().catch(()=>null); if(!cmd) return false;
-        return await new Promise(resolve=>{
+        const cmd=await ensureYtDlp().catch(()=>null); if(!cmd) return done(false);
+        return done(await new Promise(resolve=>{
           const c=spawn(cmd.bin,[...cmd.prefix,'-J','--skip-download',link],{stdio:['ignore','pipe','pipe']});
           let out=''; const to=setTimeout(()=>{try{c.kill('SIGTERM')}catch{} resolve(false)},60000);
           c.stdout.on('data',d=>{out+=d; if(out.length>200000){clearTimeout(to);try{c.kill('SIGTERM')}catch{} resolve(true)}});
           c.on('error',()=>{clearTimeout(to);resolve(false)});
           c.on('close',code=>{clearTimeout(to);resolve(code===0&&out.trim().startsWith('{'))});
-        });
+        }));
       }
       if(task.kind==='ed2k'){
-        if(!await ensureAmule().catch(()=>false)) return false;
+        if(!await ensureAmule().catch(()=>false)) return done(false);
         await njCmd(['--remote','add',link],20000).catch(()=>{});
         for(let i=0;i<12;i++){ await new Promise(r=>setTimeout(r,5000));
           const d=await njCmd(['--remote','downloads'],10000).catch(()=>({out:''}));
-          if(/downloading|sources?\s*[:=]\s*[1-9]|speed\s*[:=]\s*[1-9]/i.test(d.out)) return true; }
-        return false;
+          const sm=d.out.match(/speed\s*[:=]\s*([\d.]+)\s*(KB|MB|B)/i); if(sm) setSpeed(Number(sm[1])*(/MB/i.test(sm[2])?1024:/KB/i.test(sm[2])?1:1/1024));
+          if(/downloading|sources?\s*[:=]\s*[1-9]|speed\s*[:=]\s*[1-9]/i.test(d.out)) return done(true); }
+        return done(false);
       }
       // magnet/torrent/ftp：aria2 只探源，拿到字节/peers供数即停删残留
-      if(!hasBin('aria2c')) return false;
+      if(!hasBin('aria2c')) return done(false);
       const dir=path.join(DATA_DIR,'source-probe',task.id); fs.mkdirSync(dir,{recursive:true});
       const input=task.kind==='torrent'&&link.startsWith('torrent-file:')
         ? (()=>{const f=path.join(dir,'probe.torrent');fs.writeFileSync(f,Buffer.from(link.slice(13),'base64'));return f})() : link;
-      return await new Promise(resolve=>{
+      return done(await new Promise(resolve=>{
         const args=['--dir='+dir,'--seed-time=0','--file-allocation=none','--summary-interval=2',
           '--console-log-level=notice','--bt-tracker='+BT_TRACKERS.join(','),'--bt-max-peers=200',
           '--listen-port=6893','--dht-listen-port=6894','--enable-dht=true','--enable-peer-exchange=true',
@@ -6019,11 +6023,13 @@ module.exports = function createOffline(deps) {
         const on=d=>{const t=String(d);
           const m=t.match(/\[#[^\]]*?([\d.]+)\s*([KMG]i?B)\//i);
           const cn=t.match(/\bCN:(\d+)/), dl=t.match(/\bDL:([\d.]+)\s*([KMG]i?B)/i);
-          if((m&&Number(m[1])>0)||(cn&&Number(cn[1])>0&&dl&&Number(dl[1])>0)) finish(true);};
+          if(dl) setSpeed(Number(dl[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[dl[2].toUpperCase()]||1));
+          // 放宽：拿到元数据/连上peer/有速度任一就算测通，不必等真下到字节(IDX出口弱)
+          if((m&&Number(m[1])>0)||(cn&&Number(cn[1])>0)||(dl&&Number(dl[1])>0)||/metadata.*(complete|downloaded)|got metadata/i.test(t)) finish(true);};
         c.stdout.on('data',on); c.stderr.on('data',on);
         c.on('error',()=>finish(false)); c.on('close',code=>finish(code===0));
-      });
-    }catch{ return false; }
+      }));
+    }catch{ return done(false); }
   }
   async function probeLineTick(){
     if(WORKER_ID!==sourceProbeLine.PROBE_WORKER||probeLineRunning) return;
@@ -6032,19 +6038,22 @@ module.exports = function createOffline(deps) {
       while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
         const tasks=await taskStore.listByStatuses(['queued'],400).catch(()=>[]);
         const cand=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
-          .sort((a,b)=>new Date(a.createdAt)-new Date(b.createdAt))[0];
+          .sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt))[0]; // 新资源优先测
         const prev=state.sourceProbeLine||{}; const counts={verified:prev.verified||0,failed:prev.failed||0,deleted:prev.deleted||0,probed:prev.probed||0};
-        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:true,...counts,last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
-        state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
+        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
+        state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         await taskStore.update(cand.id,{error:'🛰️测源专线实时测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
-        const ok=await probeOneSource(cand);
+        let lastBeat=0;
+        const pr=await probeOneSource(cand,kbs=>{ if(state.sourceProbeLine) state.sourceProbeLine.speedKbs=kbs;
+          if(Date.now()-lastBeat>2000){ lastBeat=Date.now(); workerHeartbeat().catch(()=>{}); } });
+        const ok=pr&&pr.ok, speedKbs=(pr&&pr.speedKbs)||0;
         const r=await applyProbeResult(cand,ok);
-        counts.probed++; if(r.action==='verified')counts.verified++; else if(r.action==='delete')counts.deleted++; else if(r.action==='retry')counts.failed++;
-        state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,...counts,last:{name:String(cand.name||'').slice(0,80),ok,action:r.action,at:Date.now()},at:Date.now()};
+        counts.probed++; if(r.action==='verified')counts.verified++; else if(r.action==='delete')counts.deleted++; else if(r.action==='retry'||r.action==='exhausted')counts.failed++;
+        state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs,...counts,last:{name:String(cand.name||'').slice(0,80),ok,action:r.action,at:Date.now()},at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         console.log('测源专线',cand.name,ok?'测通→待源优先等候':'没找到源',r.action);
-        if(r.action==='retry') await new Promise(res=>setTimeout(res,1000));
+        await new Promise(res=>setTimeout(res,300));
       }
     }catch(e){ console.error('测源专线 tick:',e.message); }
     finally{ probeLineRunning=false; }
@@ -6063,13 +6072,14 @@ module.exports = function createOffline(deps) {
         speedKbs: 0, error: '🚀测源通过 · 待源优先等候中（下载线满时排最前，空出名额优先下载）' }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
       setTimeout(() => scheduleQueue().catch(() => {}), 300);
-    } else if (r.action === 'delete') {
-      const d = await deleteTask(cur.id).catch(e => ({ ok: false, error: e.message }));
-      if (d.ok) await clearDedupeHistoryFor(cur).catch(() => {});
-      return { ...r, deleted: !!d.ok };
+    } else if (r.action === 'exhausted') { // 停自动删：3次没源放行下载线自己找源
+      await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
+        error: '🛰️测源3次没找到源（已停自动删）· 放行下载线自己找源' }).catch(() => {});
+      await clearLease(cur.id).catch(() => {});
+      setTimeout(() => scheduleQueue().catch(() => {}), 300);
     } else {
       await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
-        error: `🛰️测源专线测源中：第 ${r.state.attempts}/3 次没找到源，继续测（5分钟内3次失败自动删除）` }).catch(() => {});
+        error: `🛰️测源专线测源中：第 ${r.state.attempts}/3 次没找到源，继续测（已停自动删）` }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
     }
     return r;

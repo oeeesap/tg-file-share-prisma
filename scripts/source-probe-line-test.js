@@ -12,7 +12,11 @@ for (let i = 0; i < 2; i++) {
   now += 60000;
 }
 r = P.recordProbeResult(t, false, now);
-assert.strictEqual(r.action, 'delete', '5分钟内3次失败删');
+assert.strictEqual(r.action, 'exhausted', '停自动删:3次没源放行下载');
+assert.strictEqual(P.AUTO_DELETE,false);
+assert.strictEqual(P.needsProbeFirst(base,now),true,'未测新地址下载线不许抢');
+assert.strictEqual(P.needsProbeFirst({...base,streamState:JSON.stringify({sourceProbeLine:r.state})},now),false,'3次没源放行');
+assert.strictEqual(P.isProbeCandidate({...base,createdAt:new Date(now).toISOString()},now),true);
 assert.strictEqual(P.recordProbeResult(base, true, now).action, 'verified');
 assert.strictEqual(P.recordProbeResult({ ...base, progress: 5 }, false, now).action, 'skip');
 assert.strictEqual(P.recordProbeResult({ ...base, shareCode: 'x' }, false, now).action, 'skip');
@@ -26,6 +30,7 @@ const fs=require('fs');const off=fs.readFileSync(__dirname+'/../src/offline.js',
 assert.ok(off.includes("'idx-ts-probe': 0")&&off.includes("'idx-ts-download': 3")&&off.includes('probeLineTick')&&off.includes('待源优先等候'));
 assert.ok(srv.includes('测源专线')&&srv.includes('probebadge verified')&&srv.includes('待源优先等候'));
 // 下载路线区实线：livecounts 后、任务行前必须有测源专线整行（不只流量区文字）
+assert.ok(off.includes('needsProbeFirst')&&off.includes('speedKbs')&&srv.includes('KB/s'));
 assert.ok(srv.includes('probe-live-row')&&srv.includes('测源专线实线')&&srv.includes('🛰️测源专线 1条')&&srv.includes('🚀测通<br>➜ 下载线优先'));
 assert.ok(srv.indexOf('__probeRow')<srv.indexOf('active.filter(t=>__shownSet.has(t.id)).map(taskRow)'));
 console.log('SOURCE_PROBE_LINE_TEST_PASS');
