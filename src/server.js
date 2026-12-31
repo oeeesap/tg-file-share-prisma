@@ -2146,7 +2146,8 @@ async function panelHome(req, res) {
           const hb=l.online?'🟢':(l.heartbeatAt?'⚪ 离线·最后心跳 '+new Date(l.heartbeatAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'⚪');
           const cap=l.capped?' ⚠️今日已达封顶休息':(l.id==='uk-test'?'（日封顶5GB）':'');
           const wait=l.reported===false?' · 流量待上报（拉新代码后自动有）':'';
-          return '<div class="rrow"><span>'+hb+' '+escH(l.name)+cap+wait+'</span><b>'+fm(l.today.total)+' · '+pct(l.today.total)+'</b></div>'
+          const probe=l.id==='idx-ts-probe';
+          return '<div class="rrow"'+(probe?' style="background:linear-gradient(145deg,rgba(45,212,191,.22),rgba(20,184,166,.10));border:1px solid #2dd4bf;border-radius:10px;padding:6px 8px;box-shadow:0 0 12px rgba(45,212,191,.45)"':'')+'><span>'+hb+' '+(probe?'<span class="workerbadge probe">🔎测源专线 · 独一无二</span> 只测源不下载 · 测通扔下载线优先':escH(l.name))+cap+wait+'</span><b>'+fm(l.today.total)+' · '+pct(l.today.total)+'</b></div>'
             +'<div class="rrow"><span><small>⬇ 下载 '+fm(l.today.rx)+'　⬆ 上传 '+fm(l.today.tx)+'　本周 '+fm(l.week.total)+'　本月 '+fm(l.month.total)+'</small></span></div>';
         }).join('');
         const tOpen=(()=>{try{return localStorage.getItem('fold-traffic-lines')==='1';}catch{return false;}})();

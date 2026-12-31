@@ -297,6 +297,7 @@ const LINE_NAMES = {
   'uk-test': '旧金山线', 'vps-film': '影视VPS',
   'cf-http': 'cf-http线', 'vps-us': '美国VPS',
   'uk-test-sin': '新加坡测试线', 'uk-test-was': '华盛顿测试线', sin: '新加坡线',
+  'idx-ts-probe': '🔎测源专线', 'idx-ts-download': 'idx正常下载线',
 };
 const num = v => Math.max(0, Number(v) || 0);
 function periodOf(x) {
@@ -361,7 +362,9 @@ function aggregateTraffic(local, rows, opts = {}) {
   const sum = p => lines.reduce((a, l) => ({
     rx: a.rx + l[p].rx, tx: a.tx + l[p].tx, total: a.total + l[p].total,
   }), { rx: 0, tx: 0, total: 0 });
-  lines.sort((a, b) => (b.today.total - a.today.total)
+  // 测源专线独一无二：永远钉在各线路最前（用户2027-01-01定），其余按流量
+  lines.sort((a, b) => ((a.id === 'idx-ts-probe' ? 0 : 1) - (b.id === 'idx-ts-probe' ? 0 : 1))
+    || (b.today.total - a.today.total)
     || (b.month.total - a.month.total) || a.id.localeCompare(b.id));
   return {
     aggregate: true, at: now, day: todayKey,
