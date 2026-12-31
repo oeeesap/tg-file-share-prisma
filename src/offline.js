@@ -569,7 +569,7 @@ module.exports = function createOffline(deps) {
     let trafficJson = '';
     try {
       const rep = deps.getTrafficReport && deps.getTrafficReport();
-      if (rep) trafficJson = JSON.stringify(rep).slice(0, 2000);
+      if (rep) { if (WORKER_ID===sourceProbeLine.PROBE_WORKER && state.sourceProbeLine) rep.probe=state.sourceProbeLine; trafficJson = JSON.stringify(rep).slice(0, 4000); }
     } catch {}
     await prisma.$executeRawUnsafe(
       `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at,traffic_json) VALUES($1,$2,$3,NOW(),$4)
@@ -6033,11 +6033,16 @@ module.exports = function createOffline(deps) {
         const tasks=await taskStore.listByStatuses(['queued'],400).catch(()=>[]);
         const cand=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
           .sort((a,b)=>new Date(a.createdAt)-new Date(b.createdAt))[0];
-        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,label:'测源专线',idle:true,at:new Date().toISOString()}; break; }
-        state.sourceProbeLine={worker:WORKER_ID,label:'测源专线',idle:false,taskId:cand.id,at:new Date().toISOString()};
-        await taskStore.update(cand.id,{error:'🔎测源专线测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
+        const prev=state.sourceProbeLine||{}; const counts={verified:prev.verified||0,failed:prev.failed||0,deleted:prev.deleted||0,probed:prev.probed||0};
+        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:true,...counts,last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
+        state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
+        await workerHeartbeat().catch(()=>{});
+        await taskStore.update(cand.id,{error:'🛰️测源专线实时测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
         const ok=await probeOneSource(cand);
         const r=await applyProbeResult(cand,ok);
+        counts.probed++; if(r.action==='verified')counts.verified++; else if(r.action==='delete')counts.deleted++; else if(r.action==='retry')counts.failed++;
+        state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,...counts,last:{name:String(cand.name||'').slice(0,80),ok,action:r.action,at:Date.now()},at:Date.now()};
+        await workerHeartbeat().catch(()=>{});
         console.log('测源专线',cand.name,ok?'测通→待源优先等候':'没找到源',r.action);
         if(r.action==='retry') await new Promise(res=>setTimeout(res,1000));
       }
@@ -6055,7 +6060,7 @@ module.exports = function createOffline(deps) {
       await setAutoRetry(cur, { failures: 0, phase: 'priority-queued',
         failedAt: null, retryAt: null, queuedAt: now, lastError: '' }).catch(() => {});
       await taskStore.update(cur.id, { status: 'queued', assignedWorker, workerId: null,
-        speedKbs: 0, error: '✅测源通过 · 待源优先等候中（下载线满时排最前，空出名额优先下载）' }).catch(() => {});
+        speedKbs: 0, error: '🚀测源通过 · 待源优先等候中（下载线满时排最前，空出名额优先下载）' }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
       setTimeout(() => scheduleQueue().catch(() => {}), 300);
     } else if (r.action === 'delete') {
@@ -6064,7 +6069,7 @@ module.exports = function createOffline(deps) {
       return { ...r, deleted: !!d.ok };
     } else {
       await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
-        error: `🔎测源专线测源中：第 ${r.state.attempts}/3 次没找到源，继续测（5分钟内3次失败自动删除）` }).catch(() => {});
+        error: `🛰️测源专线测源中：第 ${r.state.attempts}/3 次没找到源，继续测（5分钟内3次失败自动删除）` }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
     }
     return r;

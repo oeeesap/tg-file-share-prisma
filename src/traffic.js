@@ -297,7 +297,7 @@ const LINE_NAMES = {
   'uk-test': '旧金山线', 'vps-film': '影视VPS',
   'cf-http': 'cf-http线', 'vps-us': '美国VPS',
   'uk-test-sin': '新加坡测试线', 'uk-test-was': '华盛顿测试线', sin: '新加坡线',
-  'idx-ts-probe': '🔎测源专线', 'idx-ts-download': 'idx正常下载线',
+  'idx-ts-probe': '🛰️测源专线', 'idx-ts-download': 'idx正常下载线',
 };
 const num = v => Math.max(0, Number(v) || 0);
 function periodOf(x) {
@@ -342,7 +342,7 @@ function aggregateTraffic(local, rows, opts = {}) {
     pushLine(id, src, {
       online: now - hb < 5 * 60e3, heartbeatAt: hb,
       mode: String(r.mode || ''), reported: !!rep,
-      capped: String(r.mode || '').includes('traffic-capped'),
+      capped: String(r.mode || '').includes('traffic-capped'), probe: (rep && rep.probe) || null,
     });
   }
   // cf-http 无网卡上报：用本机 routes.lines 里的 cf 字节（今日/本月）

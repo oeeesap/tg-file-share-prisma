@@ -2147,7 +2147,7 @@ async function panelHome(req, res) {
           const cap=l.capped?' ⚠️今日已达封顶休息':(l.id==='uk-test'?'（日封顶5GB）':'');
           const wait=l.reported===false?' · 流量待上报（拉新代码后自动有）':'';
           const probe=l.id==='idx-ts-probe';
-          return '<div class="rrow"'+(probe?' style="background:linear-gradient(145deg,rgba(45,212,191,.22),rgba(20,184,166,.10));border:1px solid #2dd4bf;border-radius:10px;padding:6px 8px;box-shadow:0 0 12px rgba(45,212,191,.45)"':'')+'><span>'+hb+' '+(probe?'<span class="workerbadge probe">🔎测源专线 · 独一无二</span> 只测源不下载 · 测通扔下载线优先':escH(l.name))+cap+wait+'</span><b>'+fm(l.today.total)+' · '+pct(l.today.total)+'</b></div>'
+          return '<div class="rrow"'+(probe?' style="background:linear-gradient(145deg,rgba(45,212,191,.22),rgba(20,184,166,.10));border:1px solid #2dd4bf;border-radius:10px;padding:6px 8px;box-shadow:0 0 12px rgba(45,212,191,.45)"':'')+'><span>'+hb+' '+(probe?'<span class="workerbadge probe">🛰️测源专线 · 独一无二</span> '+(l.probe?(l.probe.idle?'实时待命 · 等新地址':'实时测源中：'+escH(l.probe.name||'')+' 第'+(l.probe.attempts||1)+'/3次')+' · 已测'+(l.probe.probed||0)+' 测通'+(l.probe.verified||0)+' 没源'+(l.probe.failed||0)+' 删除'+(l.probe.deleted||0)+(l.probe.last?' · 上条'+(l.probe.last.ok?'🚀测通扔下载线':'没找到源'):''):'只测源不下载 · 测通扔下载线优先')+'':escH(l.name))+cap+wait+'</span><b>'+fm(l.today.total)+' · '+pct(l.today.total)+'</b></div>'
             +'<div class="rrow"><span><small>⬇ 下载 '+fm(l.today.rx)+'　⬆ 上传 '+fm(l.today.tx)+'　本周 '+fm(l.week.total)+'　本月 '+fm(l.month.total)+'</small></span></div>';
         }).join('');
         const tOpen=(()=>{try{return localStorage.getItem('fold-traffic-lines')==='1';}catch{return false;}})();
@@ -2183,7 +2183,7 @@ async function panelHome(req, res) {
           .sort((a,b)=>qRank(a)-qRank(b)||qTime(a)-qTime(b)||String(a.id).localeCompare(String(b.id)))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
       // 总速度只由 1 秒轮询更新，任务列表刷新不覆盖，防两个快照打架跳数
-      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx-fr'?'idx路线-fr':w==='vela-hk'?'香港线':w==='cf-http'?'cf-http线':w==='vps-film'?'影视VPS线':w==='uk-test'?'旧金山线':w==='idx-ts-probe'?'🔎测源专线':w==='idx-ts-download'?'idx正常下载线':w==='idx'?'IDX线':'华盛顿线';
+      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx-fr'?'idx路线-fr':w==='vela-hk'?'香港线':w==='cf-http'?'cf-http线':w==='vps-film'?'影视VPS线':w==='uk-test'?'旧金山线':w==='idx-ts-probe'?'🛰️测源专线':w==='idx-ts-download'?'idx正常下载线':w==='idx'?'IDX线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const seeking=['downloading','uploading'].includes(t.status)&&t.displayState==='seeking';
       const searching=seeking||(['downloading','uploading'].includes(t.status)&&!(pct>0));const queued=t.status==='queued';
@@ -2202,7 +2202,7 @@ async function panelHome(req, res) {
       const restartActive=['downloading','uploading'].includes(t.status)&&t.restartPhase==='restart-active';
       const bar='<div class="pbar '+stCls+'"><div class="pfill '+(searching?'searching':stCls)+'" style="width:'+pct+'%"></div></div>'
         +'<div class="plabel '+stCls+'"><span>'
-        +(probeVerified?'✅测源通过 · 待源优先等候中 · 排队第 '+pos+' 位 · '+lineName(t.assignedWorker||t.worker):probeProbing?'🔎测源专线测源中 '+(t.probeLineAttempts||0)+'/3 · 排队第 '+pos+' 位':restartQ?'⏳ 重启优先恢复 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+        +(probeVerified?'🚀测源通过 · 待源优先等候中 · 排队第 '+pos+' 位 · '+lineName(t.assignedWorker||t.worker):probeProbing?'🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3 · 排队第 '+pos+' 位':restartQ?'⏳ 重启优先恢复 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :probeQ?'🔎 换线找源 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :prioQ?'⏳ 出错优先重试排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :demotedQ?'⏳ 排队最后面第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
@@ -2224,12 +2224,12 @@ async function panelHome(req, res) {
         +'</span></div>';
       const stBadge='<span class="stbadge '+stCls+'">'
         +(['downloading','uploading'].includes(t.status)&&!seeking?'<i></i>':'')
-        +(probeVerified?'✅测源通过·待源优先等候':probeProbing?'🔎测源专线测源中 '+(t.probeLineAttempts||0)+'/3':seeking?'🔎 找源中':restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
+        +(probeVerified?'🚀测源通过·待源优先等候':probeProbing?'🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3':seeking?'🔎 找源中':restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
           :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
       const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
-      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='vela-hk'?'<span class="workerbadge velahk"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/hk.png" alt="">香港线</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx-ts-probe'?'<span class="workerbadge probe">🔎测源专线</span>':badgeWorker==='idx-ts-download'?'<span class="workerbadge tsdl">idx正常下载线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
-      const pb=probeVerified?'<span class="probebadge verified">✅测源通过·待源优先</span>':probeProbing?'<span class="probebadge probing">🔎测源专线测源中 '+(t.probeLineAttempts||0)+'/3</span>':'';return '<div class="row task-'+stCls+(probeVerified?' task-probe-verified':probeProbing?' task-probe-probing':'')+'"><div style="flex:1;min-width:0">'+stBadge+wb+pb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
-      +(probeVerified?'✅测源通过 · 待源优先等候中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（下载满排最前，空槽优先下）':probeProbing?'🔎测源专线测源中 '+(t.probeLineAttempts||0)+'/3（5分钟3次失败自动删除）':restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
+      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='vela-hk'?'<span class="workerbadge velahk"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/hk.png" alt="">香港线</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx-ts-probe'?'<span class="workerbadge probe">🛰️测源专线</span>':badgeWorker==='idx-ts-download'?'<span class="workerbadge tsdl">idx正常下载线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
+      const pb=probeVerified?'<span class="probebadge verified">🚀测源通过·优先下载</span>':probeProbing?'<span class="probebadge probing">🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3</span>':'';return '<div class="row task-'+stCls+(probeVerified?' task-probe-verified':probeProbing?' task-probe-probing':'')+'"><div style="flex:1;min-width:0">'+stBadge+wb+pb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
+      +(probeVerified?'🚀测源通过 · 待源优先等候中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（下载满排最前，空槽优先下）':probeProbing?'🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3（5分钟3次失败自动删除）':restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
         :restartActive?'⬇️ 重启优先恢复 · 断点续传中'
         :probeQ?'🔎 换线找源 · 已找过'+(t.sourceProbeTried||[]).length+'条线，换'+lineName(t.assignedWorker||t.worker)+'继续找 · 第 '+pos+' 位'
         :probeActive?'🔎 换线找源中 · 已找过'+(t.sourceProbeTried||[]).length+'条线'
@@ -3939,7 +3939,7 @@ app.get('/health', async (req, res) => {
       lastError: mirrorState.lastError || null, errors: mirrorState.errors },
     configured: !!prisma && !!BOT_TOKEN,
     readyForWebUpload: !!prisma && !!BOT_TOKEN && !!STORAGE_CHAT_ID,
-    offline: (() => { const h = offline.health(); delete h.streamTasks; return { ...h, tasks: byStatus, lastTask: last }; })(), // 2026-12-26 health瘦身:streamTasks占56KB里50KB,监控/面板都不需要
+    offline: (() => { const h = offline.health(); delete h.streamTasks; const pl=((healthDbCache.body?.trafficAll||trafficAllCache.body)?.lines||[]).find(l=>l.id==='idx-ts-probe'); return { ...h, sourceProbeLine: h.sourceProbeLine || (pl&&pl.probe) || null, tasks: byStatus, lastTask: last }; })(), // 2026-12-26 health瘦身:streamTasks占56KB里50KB,监控/面板都不需要
     testLine: healthDbCache.body?.testLine || testLine.health(),
     mem: memGuardState,
     traffic: traffic.sample(),
