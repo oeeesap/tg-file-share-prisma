@@ -5981,11 +5981,15 @@ module.exports = function createOffline(deps) {
     try{
       if(task.kind==='http'||/^https?:/i.test(link)){
         const t0=Date.now();
-        const r=await fetch(fetchUrl(link),{headers:{Range:'bytes=0-262143'},signal:AbortSignal.timeout(60000),redirect:'follow'});
+        const r=await fetch(fetchUrl(link),{headers:{Range:'bytes=0-1048575'},signal:AbortSignal.timeout(60000),redirect:'follow'});
         if(!r.ok&&r.status!==206) return done(false);
-        const buf=Buffer.from(await r.arrayBuffer().catch(()=>new ArrayBuffer(0)));
-        setSpeed(buf.length/1024/Math.max(0.1,(Date.now()-t0)/1000));
-        return done(buf.length>0||Number(r.headers.get('content-length'))>0);
+        let got=0; const reader=r.body&&r.body.getReader?r.body.getReader():null;
+        if(reader){ while(got<1048576){ const {done:rd,value}=await reader.read(); if(rd)break;
+          got+=value?value.length:0; setSpeed(got/1024/Math.max(0.1,(Date.now()-t0)/1000)); }
+          try{await reader.cancel()}catch{} }
+        else { const buf=Buffer.from(await r.arrayBuffer().catch(()=>new ArrayBuffer(0))); got=buf.length;
+          setSpeed(got/1024/Math.max(0.1,(Date.now()-t0)/1000)); }
+        return done(got>0); // 真拿到字节+真实速度才算测通
       }
       if(task.kind==='video'){
         const cmd=await ensureYtDlp().catch(()=>null); if(!cmd) return done(false);
@@ -6024,8 +6028,11 @@ module.exports = function createOffline(deps) {
           const m=t.match(/\[#[^\]]*?([\d.]+)\s*([KMG]i?B)\//i);
           const cn=t.match(/\bCN:(\d+)/), dl=t.match(/\bDL:([\d.]+)\s*([KMG]i?B)/i);
           if(dl) setSpeed(Number(dl[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[dl[2].toUpperCase()]||1));
-          // 放宽：拿到元数据/连上peer/有速度任一就算测通，不必等真下到字节(IDX出口弱)
-          if((m&&Number(m[1])>0)||(cn&&Number(cn[1])>0)||(dl&&Number(dl[1])>0)||/metadata.*(complete|downloaded)|got metadata/i.test(t)) finish(true);};
+          // 真测：实际下载速度>0或已下字节>0才算测通（速度就是有效证明，用户2027-01-01）；
+          // 只连上peer/拿到元数据不算，继续测到60秒上限，面板实时显示当前地址+KB/s。
+          const dlKbs=dl?Number(dl[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[dl[2].toUpperCase()]||1):0;
+          const gotKib=m?Number(m[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[m[2].toUpperCase()]||1):0;
+          if(dlKbs>0||gotKib>0) finish(true);};
         c.stdout.on('data',on); c.stderr.on('data',on);
         c.on('error',()=>finish(false)); c.on('close',code=>finish(code===0));
       }));
@@ -6038,7 +6045,8 @@ module.exports = function createOffline(deps) {
       while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
         const tasks=await taskStore.listByStatuses(['queued'],400).catch(()=>[]);
         const cand=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
-          .sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt))[0]; // 新资源优先测
+          .sort((a,b)=>{const za=sourceProbeLine.zeroProgress(a)?0:1,zb=sourceProbeLine.zeroProgress(b)?0:1;
+            return za-zb||(za?new Date(a.createdAt)-new Date(b.createdAt):new Date(b.createdAt)-new Date(a.createdAt));})[0]; // 新地址优先，排队旧的随后
         const prev=state.sourceProbeLine||{}; const counts={verified:prev.verified||0,failed:prev.failed||0,deleted:prev.deleted||0,probed:prev.probed||0};
         if(!cand){ state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
         state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
@@ -6072,14 +6080,17 @@ module.exports = function createOffline(deps) {
         speedKbs: 0, error: '🚀测源通过 · 待源优先等候中（下载线满时排最前，空出名额优先下载）' }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
       setTimeout(() => scheduleQueue().catch(() => {}), 300);
-    } else if (r.action === 'exhausted') { // 停自动删：3次没源放行下载线自己找源
+    } else if (r.action === 'delete') { // 5分钟3次无效零进度：删清历史不死循环（用户定死）
+      await deleteTask(cur.id).catch(() => {});
+      await clearDedupeHistoryFor(cur).catch(() => {});
+    } else if (r.action === 'exhausted') { // 有进度绝不删：3次没源放行下载线自己找源
       await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
-        error: '🛰️测源3次没找到源（已停自动删）· 放行下载线自己找源' }).catch(() => {});
+        error: '🛰️测源3次没找到源 · 放行下载线自己找源' }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
       setTimeout(() => scheduleQueue().catch(() => {}), 300);
     } else {
       await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
-        error: `🛰️测源专线测源中：第 ${r.state.attempts}/3 次没找到源，继续测（已停自动删）` }).catch(() => {});
+        error: `🛰️测源专线测源中：第 ${r.state.attempts}/3 次没找到源，先测下一条` }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
     }
     return r;

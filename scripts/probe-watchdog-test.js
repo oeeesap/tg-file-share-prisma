@@ -17,7 +17,7 @@ function makeOffline(workerId = 'vps-us') {
     sendChunkToTelegram: async () => ({}), notifyStorageAddress: async () => {},
     tgSend: async () => {}, downloadUrl: c => '/d/' + c, shareUrl: c => '/s/' + c, playUrl: c => '/p/' + c,
     cfg: {}, saveCfg: () => {}, getNotifyChatId: () => null, getPrisma: () => null,
-    ready: () => ({ ok: true }), workerId, workerIds: ['was', 'sin', 'vps-us'] });
+    ready: () => ({ ok: true }), workerId, workerIds: ['idx', 'idx-tw', 'vps-us'] });
 }
 (async () => {
   await new Promise(r => hang.listen(0, '127.0.0.1', r)); port = hang.address().port;
@@ -42,7 +42,7 @@ function makeOffline(workerId = 'vps-us') {
     assert.ok(await T.taskStore.getLight(young.id), '按id能查到老任务');
     // 下一个排队任务（本线）
     await T.taskStore.create({ id: 'next' + round, link: 'http://127.0.0.1:' + port + '/next.mp4',
-      kind: 'http', name: 'next.mp4', size: 10000000, hash: '', status: 'queued', assignedWorker: 'vps-us' });
+      kind: 'http', name: 'next.mp4', size: 10000000, hash: '', status: 'queued', assignedWorker: 'vps-us', streamState: JSON.stringify({ sourceProbeLine: { phase: 'verified-waiting' } }) }); // 测源通过白色地址才可领
     const nxt = await T.taskStore.getLight('next' + round);
     nxt.createdAt = new Date(Date.now() - 3600000);
     T.activeTasks.add(young.id);

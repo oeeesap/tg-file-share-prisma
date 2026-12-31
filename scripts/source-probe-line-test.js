@@ -3,7 +3,7 @@ const assert = require('assert');
 const P = require('../src/source-probe-line');
 const base = { status: 'queued', progress: 0, uploadedBytes: 0, chunkCount: 0 };
 assert.strictEqual(P.isProbeCandidate(base), true);
-assert.strictEqual(P.isProbeCandidate({ ...base, chunkCount: 1 }), false);
+assert.strictEqual(P.isProbeCandidate({ ...base, chunkCount: 1 }), true,'排队有进度也测，测通白色');
 let t = { ...base }, now = 1000000, r;
 for (let i = 0; i < 2; i++) {
   r = P.recordProbeResult(t, false, now);
@@ -12,14 +12,16 @@ for (let i = 0; i < 2; i++) {
   now += 60000;
 }
 r = P.recordProbeResult(t, false, now);
-assert.strictEqual(r.action, 'exhausted', '停自动删:3次没源放行下载');
-assert.strictEqual(P.AUTO_DELETE,false);
+assert.strictEqual(r.action, 'delete', '5分钟3次无效零进度删清历史');
+assert.strictEqual(P.AUTO_DELETE,true);
 assert.strictEqual(P.needsProbeFirst(base,now),true,'未测新地址下载线不许抢');
-assert.strictEqual(P.needsProbeFirst({...base,streamState:JSON.stringify({sourceProbeLine:r.state})},now),false,'3次没源放行');
+assert.strictEqual(P.needsProbeFirst({...base,streamState:JSON.stringify({sourceProbeLine:{phase:'probe-exhausted'}})},now),false,'有进度3次没源放行');
+assert.strictEqual(P.needsProbeFirst({...base,progress:50,createdAt:new Date(now-3600000).toISOString()},now),true,'没测通不准抢，无超时放行');
 assert.strictEqual(P.isProbeCandidate({...base,createdAt:new Date(now).toISOString()},now),true);
 assert.strictEqual(P.recordProbeResult(base, true, now).action, 'verified');
-assert.strictEqual(P.recordProbeResult({ ...base, progress: 5 }, false, now).action, 'skip');
-assert.strictEqual(P.recordProbeResult({ ...base, shareCode: 'x' }, false, now).action, 'skip');
+assert.strictEqual(P.recordProbeResult({ ...base, progress: 5 }, true, now).action, 'verified','有进度测通白色');
+let tp={...base,progress:5},rp;for(let i=0;i<3;i++){rp=P.recordProbeResult(tp,false,now+i*60000);tp={...tp,streamState:JSON.stringify({sourceProbeLine:rp.state})};}
+assert.strictEqual(rp.action,'exhausted','有进度绝不删');
 // 超窗重置计数，不误删
 const old = { ...base, streamState: JSON.stringify({ sourceProbeLine: { attempts: 2, firstAt: now - 400000 } }) };
 assert.strictEqual(P.recordProbeResult(old, false, now).action, 'retry');
@@ -35,4 +37,5 @@ assert.ok(srv.includes('probe-live-row')&&srv.includes('测源专线实线')&&sr
 assert.ok(srv.indexOf('__probeRow')<srv.indexOf('active.filter(t=>__shownSet.has(t.id)).map(taskRow)'));
 assert.ok(srv.includes('.probebadge.verified{color:#0f172a;background:linear-gradient(145deg,#ffffff')&&srv.includes('.pfill.probe-verified')&&srv.includes('probeVerified?\' probe-verified\''),'测通标记白色徽章+白色进度条，不用紫色');
 assert.ok(!srv.includes('.probebadge.verified{color:#fff;background:linear-gradient(145deg,#9333ea'),'测通徽章不得再紫色');
+assert.ok(srv.includes('probeLiveTitle')&&srv.includes('probeLiveDetail'),'测源实线3秒实时当前地址速度');
 console.log('SOURCE_PROBE_LINE_TEST_PASS');

@@ -2129,7 +2129,13 @@ async function panelHome(req, res) {
       try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),4000);
         const r=await fetch('/api/offline/total-speed?t='+Date.now(),{cache:'no-store',signal:ctl.signal});clearTimeout(tm);
         const j=await r.json().catch(()=>null);
-        if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);}catch{}finally{window.__tsBusy=false;}}
+        if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);
+        const pr=j&&j.probe; // 测源实线3秒实时：当前地址+速度+下一条（不等30秒任务刷新）
+        if(pr&&$('probeLiveTitle')){$('probeLiveTitle').textContent=pr.online?(pr.idle?'实时待命 · 等新地址':'实时测源中'):'测源线离线 · 等心跳';
+          if($('probeLiveDetail'))$('probeLiveDetail').textContent=(pr.online&&!pr.idle?'正在测：'+(pr.name||'排队地址')+' · 第'+(pr.attempts||1)+'/3次 · ':'只测源不下载 · 连续测下一条 · ')
+            +'⚡ '+(pr.speedKbs||0)+' KB/s · 已测'+(pr.probed||0)+' · 测通'+(pr.verified||0)+' · 没源'+(pr.failed||0)+' · 删除'+(pr.deleted||0)
+            +(pr.last?' · 上条'+(pr.last.ok?'🚀测通已扔下载线':'没找到源'):'');}
+        }catch{}finally{window.__tsBusy=false;}}
     async function loadTasks(force){if(window.__ltBusy)return;
       // 首载/强制刷新绝不因滚动手势被无限推迟（2026-12-25 卡「任务加载中」：
       // touchcancel 没复位 __touching 时旧逻辑每1.6秒自推迟，永远不发请求）；
@@ -2238,7 +2244,7 @@ async function panelHome(req, res) {
       const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
       const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='vela-hk'?'<span class="workerbadge velahk"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/hk.png" alt="">香港线</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx-ts-probe'?'<span class="workerbadge probe">🛰️测源专线</span>':badgeWorker==='idx-ts-download'?'<span class="workerbadge tsdl">idx正常下载线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
       const pb=probeVerified?'<span class="probebadge verified">🚀测源通过·优先下载</span>':probeProbing?'<span class="probebadge probing">🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3</span>':'';return '<div class="row task-'+stCls+(probeVerified?' task-probe-verified':probeProbing?' task-probe-probing':'')+'"><div style="flex:1;min-width:0">'+stBadge+wb+pb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
-      +(probeVerified?'🚀测源通过 · 待源优先等候中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（下载满排最前，空槽优先下）':probeProbing?'🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3（已停自动删）':restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
+      +(probeVerified?'🚀测源通过 · 待源优先等候中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（下载满排最前，空槽优先下）':probeProbing?'🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3（5分钟3次无效删）':restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
         :restartActive?'⬇️ 重启优先恢复 · 断点续传中'
         :probeQ?'🔎 换线找源 · 已找过'+(t.sourceProbeTried||[]).length+'条线，换'+lineName(t.assignedWorker||t.worker)+'继续找 · 第 '+pos+' 位'
         :probeActive?'🔎 换线找源中 · 已找过'+(t.sourceProbeTried||[]).length+'条线'
@@ -2279,7 +2285,7 @@ async function panelHome(req, res) {
       const __probeLine=(j.traffic&&j.traffic.lines||[]).find(l=>l.id==='idx-ts-probe')||null;
       const __probe=__probeLine&&__probeLine.probe;
       const __probeOnline=!!(__probeLine&&__probeLine.online);
-      const __probeRow='<div class="probe-live-row'+(__probeOnline?'':' offline')+'" aria-label="测源专线实线"><span class="probe-dot"></span><div class="probe-live-main"><span class="workerbadge probe">🛰️测源专线 · 独一无二</span> <b>'+(__probeOnline?(__probe&&!__probe.idle?'实时测源中':'实时待命 · 等新地址'):'测源线离线 · 等心跳')+'</b><br><small>'
+      const __probeRow='<div class="probe-live-row'+(__probeOnline?'':' offline')+'" aria-label="测源专线实线"><span class="probe-dot"></span><div class="probe-live-main"><span class="workerbadge probe">🛰️测源专线 · 独一无二</span> <b id="probeLiveTitle">'+(__probeOnline?(__probe&&!__probe.idle?'实时测源中':'实时待命 · 等新地址'):'测源线离线 · 等心跳')+'</b><br><small id="probeLiveDetail">'
         +(__probe&&!__probe.idle?'正在测：'+escH(__probe.name||'排队地址')+' · 第'+(__probe.attempts||1)+'/3次 · ':'只测源不下载 · 连续测下一条 · ')
         +(__probe?'⚡ '+(__probe.speedKbs||0)+' KB/s · 已测'+(__probe.probed||0)+' · 测通'+(__probe.verified||0)+' · 没源'+(__probe.failed||0)+' · 删除'+(__probe.deleted||0):'等待测源状态上报')
         +(__probe&&__probe.last?' · 上条'+(__probe.last.ok?'🚀测通已扔下载线':'没找到源'):'')
@@ -2606,8 +2612,11 @@ app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
   totalSpeedInFlight = (async () => {
   const r = await Promise.race([offline.totalSpeed().catch(() => null),
     new Promise(rs => setTimeout(() => rs(null), 3000))]);
-  const body = r ? { ok: true, totalKBs: r.totalKBs, active: r.active, byWorker: r.byWorker || {} }
-    : { ok: false, totalKBs: 0, active: 0 };
+  if (Date.now() - trafficAllCache.at > 5000) trafficAll().catch(() => {}); // 测源状态跟上，单飞护池
+  const __pl = ((trafficAllCache.body || {}).lines || []).find(l => l.id === 'idx-ts-probe');
+  const probe = __pl ? { online: !!__pl.online, ...(__pl.probe || { idle: true, speedKbs: 0 }) } : null;
+  const body = r ? { ok: true, totalKBs: r.totalKBs, active: r.active, byWorker: r.byWorker || {}, probe }
+    : { ok: false, totalKBs: 0, active: 0, probe };
   if (r) totalSpeedCache = { at: Date.now(), body };
   return totalSpeedCache.body || body;
   })().finally(() => { totalSpeedInFlight = null; });
