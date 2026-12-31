@@ -1300,6 +1300,27 @@ async function resendPendingBackup() {
   } catch (e) { console.error('账本备份补发失败:', e.message); }
   finally { backupResendRunning = false; }
 }
+
+let backupVerifyRunning=false;
+async function verifyLatestBackup(reason='manual', fileName=null, expectedSha256=null){
+  if(backupVerifyRunning) return cfg.ledgerBackupVerify||null;
+  backupVerifyRunning=true;
+  try{
+    let name=fileName?path.basename(String(fileName)):null;
+    if(!name){ try{name=fs.readdirSync(BACKUP_DIR).filter(f=>f.endsWith('.tgfsbak')).sort().reverse()[0]||null;}catch{} }
+    if(!name){ cfg.ledgerBackupVerify={at:new Date().toISOString(),file:null,ok:false,error:'no-local-file',reason}; try{saveCfg();}catch{} return cfg.ledgerBackupVerify; }
+    const buf=fs.readFileSync(path.join(BACKUP_DIR,name));
+    const r=ledgerBackup.verifyBackup(buf, ADMIN_KEY(), {expectedSha256: expectedSha256||undefined});
+    cfg.ledgerBackupVerify={at:new Date().toISOString(),file:name,sha256:r.sha256,ok:r.ok,counts:r.counts,createdAt:r.createdAt,error:r.error||'',reason};
+    try{saveCfg();}catch{}
+    if(!r.ok){ const key=name+':'+(r.error||''); const last=cfg.ledgerBackupVerifyAlert||{};
+      if(last.key!==key || Date.now()-Date.parse(last.at||0)>86400000){ cfg.ledgerBackupVerifyAlert={key,at:new Date().toISOString()}; try{saveCfg();}catch{}
+        try{await tgSend(notifyChatId(),'⚠️ 账本备份解密校验失败 '+name+' '+(r.error||''));}catch{} } }
+    return cfg.ledgerBackupVerify;
+  }catch(e){ cfg.ledgerBackupVerify={at:new Date().toISOString(),file:fileName||null,ok:false,error:String(e.message||e).slice(0,200),reason}; try{saveCfg();}catch{} return cfg.ledgerBackupVerify; }
+  finally{backupVerifyRunning=false;}
+}
+
 async function runLedgerBackup(reason = 'manual') {
   if (backupState.running) return { ok: false, error: '账本备份正在跑，等它跑完' };
   if (!prisma) return { ok: false, error: 'Prisma 还没连上，没法备份账本' };
@@ -1325,6 +1346,7 @@ async function runLedgerBackup(reason = 'manual') {
     const buf = ledgerBackup.encryptBackupWithHash(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD_HASH);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
     fs.writeFileSync(path.join(BACKUP_DIR, name), buf, { mode: 0o600 });
+    const _vr=ledgerBackup.verifyBackup(buf, ADMIN_KEY()); cfg.ledgerBackupVerify={at:new Date().toISOString(),file:name,sha256:_vr.sha256,ok:_vr.ok,counts:_vr.counts,createdAt:_vr.createdAt,error:_vr.error||'',reason:'pre-send'}; try{saveCfg();}catch{} if(!_vr.ok) throw new Error('备份解密校验未过，不发送: '+(_vr.error||''));
     for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 14))
       fs.unlinkSync(path.join(BACKUP_DIR, old));
     const countsText = `文件记录 ${data.counts.FileShare} · 离线任务 ${data.counts.offline_tasks} · 转码档 ${data.counts.file_variants} · 电视台 ${data.counts.tv_channels}`;
@@ -2745,8 +2767,9 @@ app.post('/api/maintenance/failed-cleanup-signed', async (req, res) => {
   if (PASSIVE) return res.status(400).json({ error: '只在主控跑' });
   try {
     const list = await offline.listFailedCleanup();
-    const noSrc = list.items.filter(it => Number(it.failures || 0) >= 3
-      && /没找到片源|找不到片源|没找到源|找不到源|各条线都找过|满 ?1 ?分钟没找到/.test(String(it.error || '')));
+    // noSource 标记由 offline.isNoSourceDead 同一份口径算（含 lastError），
+    // 不在此处复制正则，防与自动清/classify 漂移。
+    const noSrc = list.items.filter(it => it.noSource);
     const want = Array.isArray(req.body?.ids) && req.body.ids.length
       ? noSrc.filter(it => req.body.ids.map(String).includes(String(it.id))) : noSrc;
     if (req.body?.dryRun !== false)
@@ -3781,6 +3804,7 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
           tg('deleteMessage', { chat_id: OWNER_CHAT_ID, message_id: fwd.result.message_id }).catch(() => {});
       }
     }
+    if (action === 'backup-verify') { const v=await verifyLatestBackup('signed', req.body?.file||null, req.body?.sha256||null); return res.json({ok:!!(v&&v.ok),verify:v}); }
     if (action === 'backup-fetch' || action === 'backup-now') {
       // Muse 网盘直连（用户 2026-12-28）：签名口取最新整套备份（已加密 .tgfsbak）
       // 同步到 Muse Cloud Drive 多一份副本；backup-now 先生成一份新的再取。
@@ -3920,7 +3944,7 @@ app.get('/health', async (req, res) => {
       newestComplete: integrateState.newestComplete, lastError: integrateState.lastError || null },
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
-      running: backupState.running, stage: backupState.stage || null, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
+      running: backupState.running, verify: cfg.ledgerBackupVerify || null, stage: backupState.stage || null, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
     transcode: transcode.health(), shareDup: healthDbCache.body?.shareDup ?? null,
     webhookHost: webhookBoundHost || cfg.publicHost || null, linkHost: LINK_HOST,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,

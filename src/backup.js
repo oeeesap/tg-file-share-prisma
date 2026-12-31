@@ -270,4 +270,55 @@ async function sendWithRetry(sendFn, opts = {}) {
   return last;
 }
 
-module.exports = { encryptBackupWithHash, parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };
+
+function verifyBackup(buf, hashMaterial, opts = {}) {
+  const out = { ok: false, v: null, size: buf ? buf.length : 0,
+    sha256: buf ? crypto.createHash('sha256').update(buf).digest('hex') : null,
+    createdAt: null, counts: null, checks: {}, error: '' };
+  try {
+    if (!buf || !buf.length) throw new Error('备份文件为空');
+    if (buf.length > (opts.maxBytes || 64 * 1024 * 1024)) throw new Error('备份文件异常过大，拒绝校验');
+    const nl = buf.indexOf(0x0a);
+    const h = JSON.parse(buf.subarray(0, nl).toString());
+    out.v = h.v ?? null;
+    out.checks.header = h.magic === MAGIC && !!h.iv && !!h.tag;
+    if (!out.checks.header) throw new Error('文件头不对（magic/iv/tag）');
+    if (h.v !== 2) { // v1 需管理密码明文，主控只有哈希：如实报，不算损坏
+      out.error = '旧格式 v1 备份，主控哈希解不开，需恢复时填管理密码';
+      out.checks.needsPassword = true;
+      return out;
+    }
+    // GCM tag 校验在此完成：密文被改/截断/哈希不对都会抛错
+    const plain = decryptBackup(buf, hashMaterial);
+    let data;
+    try { data = JSON.parse(plain.toString()); } finally { plain.fill(0); }
+    out.checks.decrypt = true;
+    out.createdAt = data.createdAt || null;
+    out.checks.kind = data.app === 'tg-file-share-prisma' && data.kind === 'ledger-backup';
+    out.checks.createdAt = Number.isFinite(Date.parse(data.createdAt || ''));
+    const counts = {};
+    let tablesOk = !!data.tables;
+    for (const t of TABLES) {
+      const rows = data.tables && data.tables[t];
+      if (!Array.isArray(rows)) { tablesOk = false; counts[t] = null; }
+      else counts[t] = rows.length;
+    }
+    out.counts = counts;
+    out.checks.tables = tablesOk;
+    out.checks.countsMatch = tablesOk && TABLES.every(t => data.counts && data.counts[t] === counts[t]);
+    out.checks.coreNonEmpty = counts.FileShare > 0 || counts.offline_tasks > 0;
+    // 只报有没有，不报内容
+    out.checks.hasConfig = !!(data.config && data.config.botToken && data.config.adminPasswordHash);
+    out.checks.hasTraffic = !!data.traffic;
+    if (opts.expectedCounts)
+      out.checks.expectedCounts = TABLES.every(t => opts.expectedCounts[t] === counts[t]);
+    if (opts.expectedSha256) out.checks.shaMatch = opts.expectedSha256 === out.sha256;
+    out.ok = Object.values(out.checks).every(Boolean);
+    if (!out.ok) out.error = '校验未过: ' + Object.entries(out.checks).filter(([, v]) => !v).map(([k]) => k).join(',');
+  } catch (e) {
+    out.error = String((e && e.message) || e).slice(0, 200);
+  }
+  return out;
+}
+
+module.exports = { verifyBackup, encryptBackupWithHash, parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };

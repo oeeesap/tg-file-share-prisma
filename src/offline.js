@@ -5523,6 +5523,15 @@ module.exports = function createOffline(deps) {
     }, 30000).unref?.();
     poll().catch(() => {});
     if (!WORKER_MODE) setTimeout(() => backfillStateSmall().catch(() => {}), 15000).unref?.();
+    // 没源自动清：只主控（下载线 WORKER_MODE 不跑、备用影视不调 init），
+    // 开机错峰 5 分钟后首扫、之后 10 分钟一轮；默认 dry-run 只记不删，
+    // NO_SOURCE_AUTO_CLEAN=on 才真删、=off 停扫（改环境须重启）。
+    if (!WORKER_MODE && NO_SOURCE_AUTO_CLEAN_MODE !== 'off') {
+      const tickNoSource = () => autoCleanupNoSource(
+        { dryRun: NO_SOURCE_AUTO_CLEAN_MODE !== 'on' }).catch(() => {});
+      setTimeout(tickNoSource, 5 * 60000).unref?.();
+      setInterval(tickNoSource, 10 * 60000).unref?.();
+    }
   }
 
   async function createTorrentTask(buffer, fileName, req, chatId) {
@@ -5735,6 +5744,19 @@ module.exports = function createOffline(deps) {
   const isRescuableError = msg =>
     /空间不足|边下边转存|磁盘|下不下|未知错误|退出码 ?1|引擎|destroyed|限流|Too Many|retry after|连接|网络|超时|timeout|ECONN|ETIMEDOUT|EAI_AGAIN|socket|解析|海外|返回空|spawn|ENOENT|ENOMEM|内存|找源中|正在找源/i
       .test(String(msg || ''));
+  // 没源死源判定（用户 2026-12-31 口径）：failed、从没下载过（零进度/
+  // 零已转存/零分片/无分享码）、累计失败>=3、错误是没找到片源类。
+  // classify（手动面板/签名维护口）与自动清共用这一份，防两处正则漂移。
+  const NO_SOURCE_RE = /没找到片源|找不到片源|没找到源|找不到源|各条线都找过|满 ?1 ?分钟没找到/;
+  const NO_SOURCE_MIN_FAILURES = 3;
+  function isNoSourceDead(t) {
+    if (!t || t.status !== 'failed') return false;
+    if (Number(t.progress || 0) > 0 || Number(t.uploadedBytes || 0) > 0
+      || Number(t.chunkCount || 0) > 0 || t.shareCode) return false;
+    const ar = autoRetryOf(t);
+    if (Number(ar?.failures || 0) < NO_SOURCE_MIN_FAILURES) return false;
+    return NO_SOURCE_RE.test(String(t.error || '') + ' ' + String(ar?.lastError || ''));
+  }
   function classifyFailedCleanup(t, now = Date.now()) {
     if (!t || t.status !== 'failed') return null;
     if (Number(t.progress || 0) > 0 || Number(t.uploadedBytes || 0) > 0
@@ -5743,8 +5765,7 @@ module.exports = function createOffline(deps) {
     const errText = String(t.error || '') + ' ' + String(ar?.lastError || '');
     // 用户 2026-12-31：从没下到、没找到片源、连续3次重试的通通删，
     // 不受48h/可救文案挡（零进度/分片/分享已在上面前置拦截）。
-    if (Number(ar?.failures || 0) >= 3
-      && /没找到片源|找不到片源|没找到源|找不到源|各条线都找过|满 ?1 ?分钟没找到/.test(errText)) return 'D';
+    if (isNoSourceDead(t)) return 'D';
     const stopped = (ar && ['stopped', 'hard'].includes(ar.phase))
       || /已停下/.test(String(t.error || ''));
     const createdMs = t.createdAt ? new Date(t.createdAt).getTime() : 0;
@@ -5782,6 +5803,7 @@ module.exports = function createOffline(deps) {
       const row = { id: t.id, name: t.name, kind: t.kind, cat,
         error: String(t.error || '').slice(0, 160),
         failures: Number(autoRetryOf(t)?.failures || 0),
+        noSource: isNoSourceDead(t),
         createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null };
       (cat === 'R' ? requeue : items).push(row);
     }
@@ -5878,6 +5900,68 @@ module.exports = function createOffline(deps) {
     return { ok: true, deleted, skipped: skipped.length,
       remaining: (await listFailedCleanup()).total };
   }
+  // ---------- 没源自动清（2026-12-31 口径，dry-run 先行） ----------
+  // 自动清比手动多两道闸：①phase 必须已停死（stopped/hard），还挂着
+  // priority-wait/normal-queued 的会自动重试，不抢；②第 3 次失败后
+  // 30 分钟宽限（failedAt 起算，缺失退 updatedAt，都没有不删），给
+  // 用户看见/手动继续留窗口。模式 NO_SOURCE_AUTO_CLEAN=dry-run（默认，
+  // 只扫只记不删）|on（真删）|off；部署新代码默认不删，真删须显式改
+  // 环境并重启。只主控 init() 起定时器，下载线/备用影视不跑。
+  const NO_SOURCE_GRACE_MS = Number(deps.noSourceGraceMs || 30 * 60 * 1000);
+  const NO_SOURCE_AUTO_CLEAN_MODE = String(deps.noSourceAutoCleanMode
+    || process.env.NO_SOURCE_AUTO_CLEAN || 'dry-run').toLowerCase();
+  const NO_SOURCE_AUTO_CLEAN_LIMIT = 50; // 单轮上限，主控低频防账本突发
+  function noSourceFailedAt(t) {
+    const ar = autoRetryOf(t);
+    const ms = Number(ar?.failedAt || 0)
+      || (t.updatedAt ? new Date(t.updatedAt).getTime() : 0);
+    return ms > 0 ? ms : null;
+  }
+  function isNoSourceAutoClean(t, now = Date.now()) {
+    if (!isNoSourceDead(t)) return false;
+    const ar = autoRetryOf(t);
+    if (!ar || !['stopped', 'hard'].includes(ar.phase)) return false;
+    const failedAt = noSourceFailedAt(t);
+    return !!failedAt && now - failedAt >= NO_SOURCE_GRACE_MS;
+  }
+  let noSourceAutoCleanRunning = false;
+  async function autoCleanupNoSource(opts = {}) {
+    const dryRun = opts.dryRun !== false;
+    const now = Number(opts.now || Date.now());
+    const limit = Math.max(1, Number(opts.limit || NO_SOURCE_AUTO_CLEAN_LIMIT));
+    if (noSourceAutoCleanRunning)
+      return { ok: true, skipped: 'running', dryRun, matched: 0, eligible: 0, deleted: 0 };
+    noSourceAutoCleanRunning = true;
+    try {
+      const tasks = await taskStore.listByStatuses(['failed'], 1000).catch(() => []);
+      const dead = tasks.filter(isNoSourceDead);
+      const eligible = dead.filter(t => isNoSourceAutoClean(t, now));
+      const sample = eligible.slice(0, 10).map(t => ({ id: t.id, name: t.name,
+        failures: Number(autoRetryOf(t)?.failures || 0),
+        failedAt: noSourceFailedAt(t) ? new Date(noSourceFailedAt(t)).toISOString() : null }));
+      let deleted = 0; const skipped = [];
+      if (!dryRun) {
+        for (const it of eligible.slice(0, limit)) {
+          const cur = await taskStore.getLight(it.id).catch(() => null);
+          if (!cur || !isNoSourceAutoClean(cur, now)) { skipped.push(it.id); continue; }
+          const r = await deleteTask(it.id).catch(e => ({ ok: false, error: e.message }));
+          if (r.ok) { deleted++; await clearDedupeHistoryFor(cur).catch(() => {}); }
+          else skipped.push(it.id);
+          await new Promise(r2 => setTimeout(r2, 30)); // 主控低频
+        }
+      }
+      const trace = { at: new Date(now).toISOString(), dryRun,
+        mode: NO_SOURCE_AUTO_CLEAN_MODE, matched: dead.length,
+        eligible: eligible.length, waitingGrace: dead.length - eligible.length,
+        deleted, skipped: skipped.length, capped: eligible.length > limit,
+        sample };
+      state.lastNoSourceAutoClean = trace; // health 留痕（内存态，重启清零）
+      console.log(`没源自动清${dryRun ? '(dry-run只记不删)' : ''}: 没源死源 ${trace.matched}，`
+        + `过宽限 ${trace.eligible}，宽限内 ${trace.waitingGrace}，已删 ${deleted}`
+        + (sample.length ? `，样例 ${sample.map(s => s.name).join(' / ').slice(0, 160)}` : ''));
+      return { ok: true, ...trace };
+    } finally { noSourceAutoCleanRunning = false; }
+  }
   // 只有删除才移除任务记录和本地残留；已转存到电报的分片/已生成分享不删
   async function deleteTask(id) {
     const t = await taskStore.getLight(id).catch(() => null); // 按id查，老任务不在list(50)里也不能看不见
@@ -5902,6 +5986,7 @@ module.exports = function createOffline(deps) {
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init, cfClaim, cfChunk, cfFinish, cfFail, cfHeartbeat,
     cleanupTrackerFragments, isTrackerFragment, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, classifyFailedCleanup,
+    isNoSourceDead, isNoSourceAutoClean, autoCleanupNoSource,
     taskCounts: () => taskStore.counts(),
     workerTrafficRows,
     dedupeLog: limit => listDedupeLog(limit),
@@ -5931,6 +6016,7 @@ module.exports = function createOffline(deps) {
           dhtNodes: (() => { try { return sharedBtClient && sharedBtClient.dht ? sharedBtClient.dht.nodes.length : null; } catch { return null; } })(),
           ageMin: t.createdAt ? Math.round((Date.now() - new Date(t.createdAt)) / 60000) : null }; }),
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
+      lastNoSourceAutoClean: state.lastNoSourceAutoClean || null,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { btTrackersFor, sanitizeMagnetForWorker, sanitizeTorrentBuffer, aria2ExcludeTrackersFor, isDeadTracker, DEAD_TRACKER_HOSTS, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, aria2KeepDownloadOf, BT_PORT, ARIA2_PORT, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
@@ -5938,5 +6024,5 @@ module.exports = function createOffline(deps) {
       notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       smallStateOf, backfillStateSmall, taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, ukSfoCapWatchdog, UK_SFO_DAILY_CAP_BYTES, UK_SFO_CLAIM_BYTES, UK_SFO_STOP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
-      classifyFailedCleanup, isRescueTask, isRescuableError, isSharePageBadError, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
+      classifyFailedCleanup, isNoSourceDead, isNoSourceAutoClean, autoCleanupNoSource, NO_SOURCE_GRACE_MS, NO_SOURCE_AUTO_CLEAN_MODE, isRescueTask, isRescuableError, isSharePageBadError, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };
 };
