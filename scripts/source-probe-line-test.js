@@ -38,4 +38,11 @@ assert.ok(srv.indexOf('__probeRow')<srv.indexOf('active.filter(t=>__shownSet.has
 assert.ok(srv.includes('.probebadge.verified{color:#0f172a;background:linear-gradient(145deg,#ffffff')&&srv.includes('.pfill.probe-verified')&&srv.includes('probeVerified?\' probe-verified\''),'测通标记白色徽章+白色进度条，不用紫色');
 assert.ok(!srv.includes('.probebadge.verified{color:#fff;background:linear-gradient(145deg,#9333ea'),'测通徽章不得再紫色');
 assert.ok(srv.includes('probeLiveTitle')&&srv.includes('probeLiveDetail'),'测源实线3秒实时当前地址速度');
+assert.deepStrictEqual(P.PROBE_EXECUTORS,['vela-hk','idx-ts-probe'],'香港线P2P主测IDX备用');
+assert.strictEqual(P.isProbeExecutor('vela-hk'),true);assert.strictEqual(P.isProbeExecutor('idx'),false);
+assert.strictEqual(P.isProbeCandidate({...base,streamState:JSON.stringify({sourceProbeLine:{phase:'probing',probingBy:'vela-hk',probingAt:now}})},now),false,'在测中不双测');
+assert.strictEqual(P.isProbeCandidate({...base,streamState:JSON.stringify({sourceProbeLine:{phase:'probing',probingBy:'vela-hk',probingAt:now-80000}})},now),true,'锁过期可接替');
+assert.ok(off.includes('isProbeExecutor')&&off.includes("workerFresh('vela-hk')"),'IDX只在香港离线接替');
+const tr=require('fs').readFileSync(__dirname+'/../src/traffic.js','utf8');
+assert.ok(tr.includes("executor==='vela-hk'"),'面板合并香港测源状态');
 console.log('SOURCE_PROBE_LINE_TEST_PASS');

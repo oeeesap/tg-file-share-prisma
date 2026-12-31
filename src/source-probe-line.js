@@ -23,6 +23,7 @@ function isProbeCandidate(t, now = Date.now()) {
   const sp = probeStateOf(t);
   if (sp && ['verified','verified-waiting','probe-exhausted'].includes(sp.phase)) return false;
   if (sp && Number(sp.nextAt) > now) return false; // 重试间隔内先测下一条，不堵队
+  if (sp && sp.phase === 'probing' && now - (Number(sp.probingAt)||0) < 75000) return false; // 已有执行线在测，防双测/误删
   return true;
 }
 // 测源先挑：未测/测源中的零进度新任务下载线不许抢；测通、3次没源放行、
@@ -58,5 +59,10 @@ module.exports = { PROBE_WINDOW_MS, PROBE_MAX_ATTEMPTS, PROBE_ATTEMPT_MS,
   zeroProgress, probeStateOf, isProbeCandidate, needsProbeFirst, recordProbeResult, AUTO_DELETE: true };
 
 const PROBE_WORKER='idx-ts-probe', PROBE_DOWNLOAD_WORKER='idx-ts-download';
+// 测源执行线（2027-01-01）：IDX 出口挡 P2P 且无 aria2，磁力测不出速度（已测85测通0）；
+// 改由 P2P 正常线香港线 vela-hk（UDP通、aria2在）主测，idx-ts-probe 只在香港线离线时接替。
+const PROBE_EXECUTORS=['vela-hk','idx-ts-probe'];
+const isProbeExecutor=id=>PROBE_EXECUTORS.includes(String(id||''));
+module.exports.PROBE_EXECUTORS=PROBE_EXECUTORS;module.exports.isProbeExecutor=isProbeExecutor;
 const isVerifiedWaiting=t=>{const sp=probeStateOf(t);return !!sp&&['verified','verified-waiting'].includes(sp.phase);};
 module.exports.PROBE_WORKER=PROBE_WORKER;module.exports.PROBE_DOWNLOAD_WORKER=PROBE_DOWNLOAD_WORKER;module.exports.isVerifiedWaiting=isVerifiedWaiting;

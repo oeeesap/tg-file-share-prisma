@@ -362,6 +362,11 @@ function aggregateTraffic(local, rows, opts = {}) {
   const sum = p => lines.reduce((a, l) => ({
     rx: a.rx + l[p].rx, tx: a.tx + l[p].tx, total: a.total + l[p].total,
   }), { rx: 0, tx: 0, total: 0 });
+  // 测源执行在香港线（P2P正常），状态合并显示到青色测源专线行；香港优先、测源中优先、最新优先
+  const __probes=lines.filter(l=>l.probe).map(l=>l.probe)
+    .sort((x,y)=>((x.executor==='vela-hk'?0:1)-(y.executor==='vela-hk'?0:1))||((x.idle?1:0)-(y.idle?1:0))||((Number(y.at)||0)-(Number(x.at)||0)));
+  const __probeRow=lines.find(l=>l.id==='idx-ts-probe');
+  if(__probeRow&&__probes.length){ __probeRow.probe=__probes[0]; if(now-(Number(__probes[0].at)||0)<5*60e3) __probeRow.online=true; }
   // 测源专线独一无二：永远钉在各线路最前（用户2027-01-01定），其余按流量
   lines.sort((a, b) => ((a.id === 'idx-ts-probe' ? 0 : 1) - (b.id === 'idx-ts-probe' ? 0 : 1))
     || (b.today.total - a.today.total)

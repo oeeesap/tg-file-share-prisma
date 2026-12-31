@@ -569,7 +569,7 @@ module.exports = function createOffline(deps) {
     let trafficJson = '';
     try {
       const rep = deps.getTrafficReport && deps.getTrafficReport();
-      if (rep) { if (WORKER_ID===sourceProbeLine.PROBE_WORKER && state.sourceProbeLine) rep.probe=state.sourceProbeLine; trafficJson = JSON.stringify(rep).slice(0, 4000); }
+      if (rep) { if (sourceProbeLine.isProbeExecutor(WORKER_ID) && state.sourceProbeLine) rep.probe=state.sourceProbeLine; trafficJson = JSON.stringify(rep).slice(0, 4000); }
     } catch {}
     await prisma.$executeRawUnsafe(
       `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at,traffic_json) VALUES($1,$2,$3,NOW(),$4)
@@ -5525,7 +5525,7 @@ module.exports = function createOffline(deps) {
       if (n) scheduleQueue().catch(() => {});
     }, 30000).unref?.();
     poll().catch(() => {});
-    if(WORKER_ID===sourceProbeLine.PROBE_WORKER){ // 测源永不停
+    if(sourceProbeLine.isProbeExecutor(WORKER_ID)){ // 测源永不停（香港线主测，IDX线备用）
       setTimeout(()=>probeLineTick().catch(()=>{}),3000).unref?.();
       probeLineTimer=setInterval(()=>probeLineTick().catch(()=>{}),5000); probeLineTimer.unref?.();
     }
@@ -6039,17 +6039,25 @@ module.exports = function createOffline(deps) {
     }catch{ return done(false); }
   }
   async function probeLineTick(){
-    if(WORKER_ID!==sourceProbeLine.PROBE_WORKER||probeLineRunning) return;
+    if(!sourceProbeLine.isProbeExecutor(WORKER_ID)||probeLineRunning) return;
+    // 香港线 P2P 正常主测；IDX 测源线只在香港线心跳过期时接替，防 IDX 误判没源删好地址
+    if(WORKER_ID===sourceProbeLine.PROBE_WORKER && await workerFresh('vela-hk').catch(()=>null)) return;
     probeLineRunning=true;
     try{
       while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
         const tasks=await taskStore.listByStatuses(['queued'],400).catch(()=>[]);
-        const cand=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
+        const cands=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
           .sort((a,b)=>{const za=sourceProbeLine.zeroProgress(a)?0:1,zb=sourceProbeLine.zeroProgress(b)?0:1;
-            return za-zb||(za?new Date(a.createdAt)-new Date(b.createdAt):new Date(b.createdAt)-new Date(a.createdAt));})[0]; // 新地址优先，排队旧的随后
+            return za-zb||(za?new Date(a.createdAt)-new Date(b.createdAt):new Date(b.createdAt)-new Date(a.createdAt));}); // 新地址优先，排队旧的随后
+        let cand=null;
+        for(const c of cands){ // 抢测源锁：同一条只许一条执行线测
+          const claim=await transitionNotifyState(c,st=>{ const sp=st.sourceProbeLine||{};
+            if(sp.phase==='probing'&&Date.now()-(Number(sp.probingAt)||0)<75000&&sp.probingBy!==WORKER_ID) return 'skip';
+            st.sourceProbeLine={...sp,phase:'probing',probingBy:WORKER_ID,probingAt:Date.now()}; }).catch(()=>null);
+          if(claim&&claim.ok){ cand=c; break; } }
         const prev=state.sourceProbeLine||{}; const counts={verified:prev.verified||0,failed:prev.failed||0,deleted:prev.deleted||0,probed:prev.probed||0};
-        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
-        state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
+        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
+        state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         await taskStore.update(cand.id,{error:'🛰️测源专线实时测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
         let lastBeat=0;
@@ -6058,7 +6066,7 @@ module.exports = function createOffline(deps) {
         const ok=pr&&pr.ok, speedKbs=(pr&&pr.speedKbs)||0;
         const r=await applyProbeResult(cand,ok);
         counts.probed++; if(r.action==='verified')counts.verified++; else if(r.action==='delete')counts.deleted++; else if(r.action==='retry'||r.action==='exhausted')counts.failed++;
-        state.sourceProbeLine={worker:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs,...counts,last:{name:String(cand.name||'').slice(0,80),ok,action:r.action,at:Date.now()},at:Date.now()};
+        state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs,...counts,last:{name:String(cand.name||'').slice(0,80),ok,action:r.action,at:Date.now()},at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         console.log('测源专线',cand.name,ok?'测通→待源优先等候':'没找到源',r.action);
         await new Promise(res=>setTimeout(res,300));
