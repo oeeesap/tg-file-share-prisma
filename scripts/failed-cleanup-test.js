@@ -35,7 +35,7 @@ async function mk(id, patch) {
     streamState: JSON.stringify({ autoRetry: { failures: 1, phase: 'hard', legacyRescueAt: 1 } }) }); // 空间不足 -> 可救 R
   await mk('fresh1', { error: '找不到源 XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试',
     createdAt: freshT,
-    streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) }); // 48h内 -> 可救不删
+    streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) }); // 2026-12-31新口径:没源3次->可剔除D(不受48h挡)
   await mk('dead1', { error: '找不到源 XXX 出错：优先重试和排队重试都试过了，已停下，点继续可手动再试',
     createdAt: old,
     streamState: JSON.stringify({ autoRetry: { failures: 3, phase: 'stopped' } }) }); // 老死源 -> 可剔除 D
@@ -51,11 +51,11 @@ async function mk(id, patch) {
     streamState: JSON.stringify({ autoRetry: { failures: 1, phase: 'priority-wait' } }) }); // A（没下到）
 
   const list = await off.listFailedCleanup();
-  assert.strictEqual(list.total, 2, '可剔除应2(dead1/b2): ' + JSON.stringify(list));
-  assert.deepStrictEqual(list.items.map(x => x.id).sort(), ['b2', 'dead1'], '可删只剩死源');
+  assert.strictEqual(list.total, 3, '可剔除应3(dead1/b2/fresh1): ' + JSON.stringify(list));
+  assert.deepStrictEqual(list.items.map(x => x.id).sort(), ['b2', 'dead1', 'fresh1'], '可删只剩死源+没源3次');
   assert.ok(list.requeue.some(x => x.id === 'space1'), '空间不足进可救不进可删');
   assert.ok(list.requeue.some(x => x.id === 'b1'), '退出码1进可救');
-  assert.ok(list.requeue.some(x => x.id === 'fresh1'), '昨晚新建进可救不进可删');
+  assert.ok(!list.requeue.some(x => x.id === 'fresh1'), '没源3次不进可救');
   assert.ok(list.requeue.every(x => x.createdAt), '名单带创建时间');
   assert.strictEqual(new Set([...list.items, ...list.requeue].map(x => x.id)).size,
     list.total + list.requeueTotal, '三区去重');
@@ -67,17 +67,17 @@ async function mk(id, patch) {
 
   // 前端名单混入不该删的 id：服务端复核只删 D 区，48h内/可救拦截
   const r = await off.cleanupFailedTasks(['a1', 'b1', 'space1', 'fresh1', 'dead1', 'prog', 'done1', 'queue1', 'share1']);
-  assert.strictEqual(r.deleted, 1, '只删dead1: ' + JSON.stringify(r));
+  assert.strictEqual(r.deleted, 2, '只删dead1/fresh1: ' + JSON.stringify(r));
   const left = (await T.taskStore.list(100)).map(t => t.id);
-  for (const id of ['a1', 'b1', 'space1', 'fresh1', 'prog', 'done1', 'queue1', 'share1', 'b2', 'wait1'])
+  for (const id of ['a1', 'b1', 'space1', 'prog', 'done1', 'queue1', 'share1', 'b2', 'wait1'])
     assert.ok(left.includes(id), id + ' 应保留');
-  assert.ok(!left.includes('dead1'), 'dead1 应已删');
+  assert.ok(!left.includes('dead1') && !left.includes('fresh1'), 'dead1/fresh1 应已删');
   assert.strictEqual(r.remaining, 1, '还剩 b2');
   // 可救重新排队：状态 queued、停止/legacyRescueAt 标记清除
   const rq = await off.requeueFailedTasks(['space1', 'fresh1', 'dead1', 'prog']);
-  assert.strictEqual(rq.queued, 2, '只排space1/fresh1: ' + JSON.stringify(rq));
+  assert.strictEqual(rq.queued, 1, '只排space1: ' + JSON.stringify(rq));
   const after = await T.taskStore.list(100);
-  for (const id of ['space1', 'fresh1']) {
+  for (const id of ['space1']) {
     const t = after.find(x => x.id === id);
     assert.strictEqual(t.status, 'queued', id + ' 应queued');
     const ar = T.autoRetryOf(t);

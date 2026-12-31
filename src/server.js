@@ -2737,6 +2737,25 @@ app.get('/api/offline/failed-cleanup', requireAuthApi, async (req, res) => {
 app.post('/api/offline/failed-cleanup', requireAuthApi, async (req, res) => {
   res.json(await offline.cleanupFailedTasks(req.body?.ids));
 });
+// 签名维护口（2026-12-31 用户批准）：没源3次零进度批删，不用面板cookie。
+// 只认 Ed25519 签名；dryRun默认只列符合批，正式删逐条服务端复核+清dedupe。
+app.post('/api/maintenance/failed-cleanup-signed', async (req, res) => {
+  if (!verifyBootstrapToken(req.headers['x-bootstrap-token']).ok)
+    return res.status(403).json({ error: 'forbidden' });
+  if (PASSIVE) return res.status(400).json({ error: '只在主控跑' });
+  try {
+    const list = await offline.listFailedCleanup();
+    const noSrc = list.items.filter(it => Number(it.failures || 0) >= 3
+      && /没找到片源|找不到片源|没找到源|找不到源|各条线都找过|满 ?1 ?分钟没找到/.test(String(it.error || '')));
+    const want = Array.isArray(req.body?.ids) && req.body.ids.length
+      ? noSrc.filter(it => req.body.ids.map(String).includes(String(it.id))) : noSrc;
+    if (req.body?.dryRun !== false)
+      return res.json({ ok: true, dryRun: true, total: list.total, matched: want.length,
+        items: want.map(it => ({ id: it.id, name: it.name, failures: it.failures, error: it.error })) });
+    const r = await offline.cleanupFailedTasks(want.map(it => it.id));
+    res.json({ ok: true, dryRun: false, matched: want.length, ...r });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 app.post('/api/offline/failed-requeue', requireAuthApi, async (req, res) => {
   res.json(await offline.requeueFailedTasks(req.body?.ids));
 });

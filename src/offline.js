@@ -5741,6 +5741,10 @@ module.exports = function createOffline(deps) {
       || Number(t.chunkCount || 0) > 0 || t.shareCode) return null;
     const ar = autoRetryOf(t);
     const errText = String(t.error || '') + ' ' + String(ar?.lastError || '');
+    // 用户 2026-12-31：从没下到、没找到片源、连续3次重试的通通删，
+    // 不受48h/可救文案挡（零进度/分片/分享已在上面前置拦截）。
+    if (Number(ar?.failures || 0) >= 3
+      && /没找到片源|找不到片源|没找到源|找不到源|各条线都找过|满 ?1 ?分钟没找到/.test(errText)) return 'D';
     const stopped = (ar && ['stopped', 'hard'].includes(ar.phase))
       || /已停下/.test(String(t.error || ''));
     const createdMs = t.createdAt ? new Date(t.createdAt).getTime() : 0;
@@ -5760,7 +5764,7 @@ module.exports = function createOffline(deps) {
         || Number(t.chunkCount || 0) > 0);
   }
   async function listFailedCleanup() {
-    const tasks = await taskStore.listByStatuses(['failed', 'cancelled', 'paused'], 500).catch(() => []);
+    const tasks = await taskStore.listByStatuses(['failed', 'cancelled', 'paused'], 1000).catch(() => []);
     const items = [], requeue = [], rescue = [];
     for (const t of tasks) {
       if (isRescueTask(t)) {
