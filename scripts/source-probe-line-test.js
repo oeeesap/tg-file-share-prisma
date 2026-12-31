@@ -33,4 +33,6 @@ assert.ok(srv.includes('测源专线')&&srv.includes('probebadge verified')&&srv
 assert.ok(off.includes('needsProbeFirst')&&off.includes('speedKbs')&&srv.includes('KB/s'));
 assert.ok(srv.includes('probe-live-row')&&srv.includes('测源专线实线')&&srv.includes('🛰️测源专线 1条')&&srv.includes('🚀测通<br>➜ 下载线优先'));
 assert.ok(srv.indexOf('__probeRow')<srv.indexOf('active.filter(t=>__shownSet.has(t.id)).map(taskRow)'));
+assert.ok(srv.includes('.probebadge.verified{color:#0f172a;background:linear-gradient(145deg,#ffffff')&&srv.includes('.pfill.probe-verified')&&srv.includes('probeVerified?\' probe-verified\''),'测通标记白色徽章+白色进度条，不用紫色');
+assert.ok(!srv.includes('.probebadge.verified{color:#fff;background:linear-gradient(145deg,#9333ea'),'测通徽章不得再紫色');
 console.log('SOURCE_PROBE_LINE_TEST_PASS');

@@ -1659,14 +1659,18 @@ h1{font-size:24px;margin:6px 0 14px}h2{font-size:19px;margin:2px 0 8px;word-brea
 .workerbadge.tsdl{color:#ecfeff;background:linear-gradient(145deg,rgba(8,145,178,.65),rgba(21,94,117,.65));border:1px solid #67e8f9}
 .probebadge{display:inline-block;padding:1px 8px;margin-right:6px;border-radius:999px;font-size:11px;font-weight:800;vertical-align:1px;white-space:nowrap}
 .probebadge.probing{color:#451a03;background:linear-gradient(145deg,#fbbf24,#f59e0b);border:1px solid #fde68a;box-shadow:0 0 10px rgba(245,158,11,.6)}
-.probebadge.verified{color:#fff;background:linear-gradient(145deg,#9333ea,#7c3aed);border:1px solid #d8b4fe;box-shadow:0 0 12px rgba(147,51,234,.7)}
-.row.task-probe-verified{border-left:5px solid #a855f7!important;background:rgba(147,51,234,.14)!important}
+.probebadge.verified{color:#0f172a;background:linear-gradient(145deg,#ffffff,#e2e8f0);border:1px solid #ffffff;box-shadow:0 0 14px rgba(255,255,255,.85)}
+.row.task-probe-verified{border-left:5px solid #ffffff!important;background:rgba(255,255,255,.16)!important;box-shadow:inset 0 0 0 1px rgba(255,255,255,.35),0 0 14px rgba(255,255,255,.25)}
+.stbadge.probe-verified{color:#0f172a;background:linear-gradient(145deg,#ffffff,#e2e8f0);border:1px solid #ffffff;box-shadow:0 0 12px rgba(255,255,255,.8)}
+.pbar.probe-verified{height:12px;background:rgba(255,255,255,.16);border:1px solid #ffffff}
+.pfill.probe-verified{width:100%!important;background:repeating-linear-gradient(45deg,#ffffff 0 14px,#e2e8f0 14px 28px,#f8fafc 28px 42px);background-size:60px 100%;box-shadow:0 0 14px rgba(255,255,255,.85);animation:pflow 1s linear infinite,qblink 1.2s ease-in-out infinite}
+.plabel.probe-verified{color:#ffffff}
 .row.task-probe-probing{border-left:5px solid #f59e0b!important;background:rgba(245,158,11,.12)!important}
 .probe-live-row{display:flex;gap:10px;align-items:center;margin:8px 0;padding:12px;border:2px solid #2dd4bf;border-left:8px solid #2dd4bf;border-radius:14px;background:linear-gradient(145deg,rgba(45,212,191,.28),rgba(13,148,136,.12));box-shadow:0 0 18px rgba(45,212,191,.55);color:#ecfdf5}
 .probe-live-row .probe-dot{width:12px;height:12px;flex:0 0 12px;border-radius:50%;background:#2dd4bf;box-shadow:0 0 14px #2dd4bf;animation:stpulse 1s ease-in-out infinite}
 .probe-live-row.offline{border-color:#64748b;border-left-color:#64748b;background:rgba(100,116,139,.16);box-shadow:none}.probe-live-row.offline .probe-dot{background:#94a3b8;box-shadow:none;animation:none}
 .probe-live-main{flex:1;min-width:0;word-break:break-all}.probe-live-main b{font-size:16px}.probe-live-main small{color:#99f6e4}
-.probe-live-arrow{flex:0 0 auto;text-align:center;color:#d8b4fe;font-weight:900;font-size:12px;line-height:1.35}
+.probe-live-arrow{flex:0 0 auto;text-align:center;color:#ffffff;text-shadow:0 0 10px rgba(255,255,255,.8);font-weight:900;font-size:12px;line-height:1.35}
 .sec .chip{width:30px;height:30px;flex:0 0 30px;display:grid;place-items:center;border-radius:10px;background:linear-gradient(145deg,rgba(56,189,248,.35),rgba(37,99,235,.35));border:1px solid rgba(140,190,255,.4);font-size:15px}
 .sec small{margin-left:auto;font-weight:500;text-align:right}
 .notice{border-color:rgba(250,204,21,.45);background:linear-gradient(160deg,rgba(250,204,21,.12),rgba(255,255,255,.04))}
@@ -2205,8 +2209,8 @@ async function panelHome(req, res) {
       const pausedQ=queued&&!!t.pausedAutoQueue;const probeVerified=queued&&(t.probeLinePhase==='verified-waiting'||t.probeLinePhase==='verified');const probeProbing=queued&&t.probeLinePhase==='probing';
       const restartQ=queued&&t.restartPhase==='restart-queued';
       const restartActive=['downloading','uploading'].includes(t.status)&&t.restartPhase==='restart-active';
-      const bar='<div class="pbar '+stCls+'"><div class="pfill '+(searching?'searching':stCls)+'" style="width:'+pct+'%"></div></div>'
-        +'<div class="plabel '+stCls+'"><span>'
+      const bar='<div class="pbar '+stCls+(probeVerified?' probe-verified':'')+'"><div class="pfill '+(probeVerified?'probe-verified':searching?'searching':stCls)+'" style="width:'+pct+'%"></div></div>'
+        +'<div class="plabel '+stCls+(probeVerified?' probe-verified':'')+'"><span>'
         +(probeVerified?'🚀测源通过 · 待源优先等候中 · 排队第 '+pos+' 位 · '+lineName(t.assignedWorker||t.worker):probeProbing?'🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3 · 排队第 '+pos+' 位':restartQ?'⏳ 重启优先恢复 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :probeQ?'🔎 换线找源 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :prioQ?'⏳ 出错优先重试排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
@@ -2227,7 +2231,7 @@ async function panelHome(req, res) {
             +(Number(t.speedKBs)>=1024?' ('+(Number(t.speedKBs)/1024).toFixed(1)+' MB/s)':'')
           : '')
         +'</span></div>';
-      const stBadge='<span class="stbadge '+stCls+'">'
+      const stBadge='<span class="stbadge '+stCls+(probeVerified?' probe-verified':'')+'">'
         +(['downloading','uploading'].includes(t.status)&&!seeking?'<i></i>':'')
         +(probeVerified?'🚀测源通过·待源优先等候':probeProbing?'🛰️测源专线测源中 '+(t.probeLineAttempts||0)+'/3':seeking?'🔎 找源中':restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
           :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
