@@ -1,0 +1,28 @@
+'use strict';
+const assert = require('assert');
+const P = require('../src/source-probe-line');
+const base = { status: 'queued', progress: 0, uploadedBytes: 0, chunkCount: 0 };
+assert.strictEqual(P.isProbeCandidate(base), true);
+assert.strictEqual(P.isProbeCandidate({ ...base, chunkCount: 1 }), false);
+let t = { ...base }, now = 1000000, r;
+for (let i = 0; i < 2; i++) {
+  r = P.recordProbeResult(t, false, now);
+  assert.strictEqual(r.action, 'retry');
+  t = { ...base, streamState: JSON.stringify({ sourceProbeLine: r.state }) };
+  now += 60000;
+}
+r = P.recordProbeResult(t, false, now);
+assert.strictEqual(r.action, 'delete', '5分钟内3次失败删');
+assert.strictEqual(P.recordProbeResult(base, true, now).action, 'verified');
+assert.strictEqual(P.recordProbeResult({ ...base, progress: 5 }, false, now).action, 'skip');
+assert.strictEqual(P.recordProbeResult({ ...base, shareCode: 'x' }, false, now).action, 'skip');
+// 超窗重置计数，不误删
+const old = { ...base, streamState: JSON.stringify({ sourceProbeLine: { attempts: 2, firstAt: now - 400000 } }) };
+assert.strictEqual(P.recordProbeResult(old, false, now).action, 'retry');
+assert.strictEqual(P.recordProbeResult(base,true,now).state.phase,'verified-waiting');
+assert.strictEqual(P.isVerifiedWaiting({streamState:JSON.stringify({sourceProbeLine:{phase:'verified-waiting'}})}),true);
+assert.strictEqual(P.isProbeCandidate({...base,streamState:JSON.stringify({sourceProbeLine:{phase:'verified-waiting'}})}),false);
+const fs=require('fs');const off=fs.readFileSync(__dirname+'/../src/offline.js','utf8');const srv=fs.readFileSync(__dirname+'/../src/server.js','utf8');
+assert.ok(off.includes("'idx-ts-probe': 0")&&off.includes("'idx-ts-download': 3")&&off.includes('probeLineTick')&&off.includes('待源优先等候'));
+assert.ok(srv.includes('测源专线')&&srv.includes('probebadge verified')&&srv.includes('待源优先等候'));
+console.log('SOURCE_PROBE_LINE_TEST_PASS');

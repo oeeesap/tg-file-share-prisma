@@ -43,7 +43,7 @@ function makeOffline(workerId) {
   }
   assert.ok(seen.some(x => x.assigned === 'idx-fr'), '找源轮换包含 idx-fr');
   assert.strictEqual(seen[2].phase, 'exhausted', '各线都找过停止换线');
-  assert.strictEqual(seen[2].rank, 4, '各线没源降队尾');
+  assert.strictEqual(seen[2].rank, 5, '各线没源降队尾');
   assert.ok(/各条线都找过仍没找到源，已分配到排队最后面/.test(seen[2].error));
   console.log('1 找源三线轮换后降队尾通过', JSON.stringify(seen.map(x => x.worker + '->' + x.assigned + ':' + x.phase)));
   const serverSrc = fs.readFileSync(__dirname + '/../src/server.js', 'utf8');

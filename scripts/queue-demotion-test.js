@@ -54,8 +54,8 @@ async function mk(off, id, worker, ageMs, extra = {}) {
     await failTask(badError, '连接反复中断', null);
     badError.assignedWorker = 'sin';
     const rows = await taskStore.list(100);
-    assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-source-old')), 4);
-    assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-error-old')), 4);
+    assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-source-old')), 5);
+    assert.strictEqual(queueRankOf(rows.find(t => t.id === 'bad-error-old')), 5);
     assert.ok(queueDemotionOf(rows.find(t => t.id === 'bad-source-old')).reason.includes('各条线都找过'));
     assert.ok(/排队最后面/.test(rows.find(t => t.id === 'bad-error-old').error));
     await scheduleQueue();

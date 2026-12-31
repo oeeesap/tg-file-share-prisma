@@ -1655,6 +1655,13 @@ h1{font-size:24px;margin:6px 0 14px}h2{font-size:19px;margin:2px 0 8px;word-brea
 .workerbadge.vpsfilm{color:#ede9fe;background:linear-gradient(145deg,rgba(124,58,237,.55),rgba(76,29,149,.55));border:1px solid rgba(196,181,253,.75)}
 .workerbadge.idxfr{color:#eff6ff;background:linear-gradient(90deg,rgba(37,99,235,.55),rgba(248,250,252,.35),rgba(220,38,38,.55));border:1px solid rgba(191,219,254,.65)}
 .workerbadge.velahk{color:#ffe4e6;background:linear-gradient(145deg,rgba(220,38,38,.55),rgba(153,27,27,.55));border:1px solid rgba(254,202,202,.7)}
+.workerbadge.probe{color:#042f2e;background:linear-gradient(145deg,#2dd4bf,#14b8a6);border:1px solid #5eead4;box-shadow:0 0 10px rgba(45,212,191,.65)}
+.workerbadge.tsdl{color:#ecfeff;background:linear-gradient(145deg,rgba(8,145,178,.65),rgba(21,94,117,.65));border:1px solid #67e8f9}
+.probebadge{display:inline-block;padding:1px 8px;margin-right:6px;border-radius:999px;font-size:11px;font-weight:800;vertical-align:1px;white-space:nowrap}
+.probebadge.probing{color:#451a03;background:linear-gradient(145deg,#fbbf24,#f59e0b);border:1px solid #fde68a;box-shadow:0 0 10px rgba(245,158,11,.6)}
+.probebadge.verified{color:#fff;background:linear-gradient(145deg,#9333ea,#7c3aed);border:1px solid #d8b4fe;box-shadow:0 0 12px rgba(147,51,234,.7)}
+.row.task-probe-verified{border-left:5px solid #a855f7!important;background:rgba(147,51,234,.14)!important}
+.row.task-probe-probing{border-left:5px solid #f59e0b!important;background:rgba(245,158,11,.12)!important}
 .sec .chip{width:30px;height:30px;flex:0 0 30px;display:grid;place-items:center;border-radius:10px;background:linear-gradient(145deg,rgba(56,189,248,.35),rgba(37,99,235,.35));border:1px solid rgba(140,190,255,.4);font-size:15px}
 .sec small{margin-left:auto;font-weight:500;text-align:right}
 .notice{border-color:rgba(250,204,21,.45);background:linear-gradient(160deg,rgba(250,204,21,.12),rgba(255,255,255,.04))}
@@ -2156,9 +2163,9 @@ async function panelHome(req, res) {
       // 任务排序（用户定）：正在下载/转存的 5 条置顶，其后排队、暂停、失败、取消、完成；
       // 同状态按线路（华盛顿→新加坡→美国VPS）+创建时间+id 稳定排序，刷新不跳动。
       const taskStatusRank={downloading:0,uploading:0,queued:1,paused:2,failed:3,cancelled:4,done:5};
-      const taskLineRank={was:0,sin:1,'vps-us':2,idx:3,'idx-tw':4,'idx-fr':5,'vela-hk':6,'cf-http':7,'vps-film':8,'uk-test':9};
-      const qRank=t=>t.restartPhase==='restart-queued'?0:t.sourceProbePhase==='rotate-queued'?1:t.retryPhase==='priority-queued'?2:(t.queueDemoted||t.retryPhase==='normal-queued')?4:3;
-      const qTime=t=>qRank(t)===4?(Number(t.demotedQueuedAt)||Number(t.retryQueuedAt)||Date.now()):Number(t.restartQueuedAt)||Number(t.sourceProbeQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
+      const taskLineRank={was:0,sin:1,'vps-us':2,idx:3,'idx-tw':4,'idx-fr':5,'vela-hk':6,'cf-http':7,'vps-film':8,'uk-test':9,'idx-ts-download':10,'idx-ts-probe':11};
+      const qRank=t=>t.restartPhase==='restart-queued'?0:(t.probeLinePhase==='verified-waiting'||t.probeLinePhase==='verified')?1:t.sourceProbePhase==='rotate-queued'?2:t.retryPhase==='priority-queued'?3:(t.queueDemoted||t.retryPhase==='normal-queued')?5:4;
+      const qTime=t=>qRank(t)===5?(Number(t.demotedQueuedAt)||Number(t.retryQueuedAt)||Date.now()):Number(t.restartQueuedAt)||Number(t.probeLineQueuedAt)||Number(t.sourceProbeQueuedAt)||Number(t.retryQueuedAt)||new Date(t.createdAt||0).getTime()||0;
       // 下载/转存内分区（用户2026-12-29定）：真下载全部在最前面，灰色找源中全部接下面；
       // 组内保持原线路+创建时间稳定排序，其他状态顺序不变。
       const seekRank=t=>(['downloading','uploading'].includes(t.status)&&t.displayState==='seeking')?1:0;
@@ -2175,7 +2182,7 @@ async function panelHome(req, res) {
           .sort((a,b)=>qRank(a)-qRank(b)||qTime(a)-qTime(b)||String(a.id).localeCompare(String(b.id)))
           .forEach(t=>{const w=t.assignedWorker||t.worker||'was';byLine[w]=(byLine[w]||0)+1;queuePos[t.id]=byLine[w];});}
       // 总速度只由 1 秒轮询更新，任务列表刷新不覆盖，防两个快照打架跳数
-      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx-fr'?'idx路线-fr':w==='vela-hk'?'香港线':w==='cf-http'?'cf-http线':w==='vps-film'?'影视VPS线':w==='uk-test'?'旧金山线':w==='idx'?'IDX线':'华盛顿线';
+      const lineName=w=>w==='sin'?'新加坡线':w==='vps-us'?'美国VPS线':w==='idx-tw'?'idx路线-tw':w==='idx-fr'?'idx路线-fr':w==='vela-hk'?'香港线':w==='cf-http'?'cf-http线':w==='vps-film'?'影视VPS线':w==='uk-test'?'旧金山线':w==='idx-ts-probe'?'🔎测源专线':w==='idx-ts-download'?'idx正常下载线':w==='idx'?'IDX线':'华盛顿线';
       const taskRow=t=>{const pct=t.status==='done'?100:Math.max(0,Math.min(100,Number(t.progress)||0));
       const seeking=['downloading','uploading'].includes(t.status)&&t.displayState==='seeking';
       const searching=seeking||(['downloading','uploading'].includes(t.status)&&!(pct>0));const queued=t.status==='queued';
@@ -2189,12 +2196,12 @@ async function panelHome(req, res) {
       const demotedQ=queued&&(t.queueDemoted||normalQ);
       const probeQ=queued&&t.sourceProbePhase==='rotate-queued';
       const probeActive=['downloading','uploading'].includes(t.status)&&t.sourceProbePhase==='rotate-active';
-      const pausedQ=queued&&!!t.pausedAutoQueue;
+      const pausedQ=queued&&!!t.pausedAutoQueue;const probeVerified=queued&&(t.probeLinePhase==='verified-waiting'||t.probeLinePhase==='verified');const probeProbing=queued&&t.probeLinePhase==='probing';
       const restartQ=queued&&t.restartPhase==='restart-queued';
       const restartActive=['downloading','uploading'].includes(t.status)&&t.restartPhase==='restart-active';
       const bar='<div class="pbar '+stCls+'"><div class="pfill '+(searching?'searching':stCls)+'" style="width:'+pct+'%"></div></div>'
         +'<div class="plabel '+stCls+'"><span>'
-        +(restartQ?'⏳ 重启优先恢复 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
+        +(probeVerified?'✅测源通过 · 待源优先等候中 · 排队第 '+pos+' 位 · '+lineName(t.assignedWorker||t.worker):probeProbing?'🔎测源专线测源中 '+(t.probeLineAttempts||0)+'/3 · 排队第 '+pos+' 位':restartQ?'⏳ 重启优先恢复 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :probeQ?'🔎 换线找源 · 排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :prioQ?'⏳ 出错优先重试排队第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
           :demotedQ?'⏳ 排队最后面第 '+pos+' 位 · 前面还有 '+(pos-1)+' 个 · '+lineName(t.assignedWorker||t.worker)
@@ -2216,12 +2223,12 @@ async function panelHome(req, res) {
         +'</span></div>';
       const stBadge='<span class="stbadge '+stCls+'">'
         +(['downloading','uploading'].includes(t.status)&&!seeking?'<i></i>':'')
-        +(seeking?'🔎 找源中':restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
+        +(probeVerified?'✅测源通过·待源优先等候':probeProbing?'🔎测源专线测源中 '+(t.probeLineAttempts||0)+'/3':seeking?'🔎 找源中':restartQ?'⏳ 重启优先恢复第'+pos+'位':restartActive?'⬇️ 重启优先恢复':probeQ?'🔎 换线找源第'+pos+'位':probeActive?'🔎 换线找源中':prioQ?'⏳ 优先重试排队第'+pos+'位':demotedQ?'⏳ 排队最后面第'+pos+'位'
           :pausedQ?'⏳ 暂停自动入队第'+pos+'位':queued?'⏳ 排队第'+pos+'位':retryWait?'XXX 出错 · 2分钟后优先重试':stTxt[t.status]||t.status)+'</span>';
       const badgeWorker=['downloading','uploading'].includes(t.status)?t.worker:(t.assignedWorker||t.worker);
-      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='vela-hk'?'<span class="workerbadge velahk"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/hk.png" alt="">香港线</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
-      return '<div class="row task-'+stCls+'"><div style="flex:1;min-width:0">'+stBadge+wb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
-      +(restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
+      const wb=badgeWorker==='sin'?'<span class="workerbadge sin"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/sg.png" alt="">新加坡第二线</span>':badgeWorker==='vps-us'?'<span class="workerbadge vps"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">美国VPS第三线</span>':badgeWorker==='idx-tw'?'<span class="workerbadge idxtw"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/tw.png" alt="">idx路线-tw</span>':badgeWorker==='idx-fr'?'<span class="workerbadge idxfr"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/fr.png" alt="">idx路线-fr</span>':badgeWorker==='vela-hk'?'<span class="workerbadge velahk"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/hk.png" alt="">香港线</span>':badgeWorker==='cf-http'?'<span class="workerbadge cfhttp">☁️ cf-http线</span>':badgeWorker==='vps-film'?'<span class="workerbadge vpsfilm">🎬 影视VPS线</span>':badgeWorker==='uk-test'?'<span class="workerbadge uksfo"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">旧金山线</span>':badgeWorker==='idx-ts-probe'?'<span class="workerbadge probe">🔎测源专线</span>':badgeWorker==='idx-ts-download'?'<span class="workerbadge tsdl">idx正常下载线</span>':badgeWorker==='idx'?'<span class="workerbadge idx">IDX试用线</span>':'<span class="workerbadge was"><img loading="lazy" decoding="async" src="https://flagcdn.com/w40/us.png" alt="">华盛顿原线</span>';
+      const pb=probeVerified?'<span class="probebadge verified">✅测源通过·待源优先</span>':probeProbing?'<span class="probebadge probing">🔎测源专线测源中 '+(t.probeLineAttempts||0)+'/3</span>':'';return '<div class="row task-'+stCls+(probeVerified?' task-probe-verified':probeProbing?' task-probe-probing':'')+'"><div style="flex:1;min-width:0">'+stBadge+wb+pb+(t.source?'<span class="srcbadge">'+escH(t.source)+'</span>':'')+escH(t.name)+'<br><small>'
+      +(probeVerified?'✅测源通过 · 待源优先等候中 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（下载满排最前，空槽优先下）':probeProbing?'🔎测源专线测源中 '+(t.probeLineAttempts||0)+'/3（5分钟3次失败自动删除）':restartQ?'⏳ 重启优先恢复 · '+lineName(t.assignedWorker||t.worker)+'第 '+pos+' 位（断点续传）'
         :restartActive?'⬇️ 重启优先恢复 · 断点续传中'
         :probeQ?'🔎 换线找源 · 已找过'+(t.sourceProbeTried||[]).length+'条线，换'+lineName(t.assignedWorker||t.worker)+'继续找 · 第 '+pos+' 位'
         :probeActive?'🔎 换线找源中 · 已找过'+(t.sourceProbeTried||[]).length+'条线'
@@ -2655,6 +2662,7 @@ async function refreshOfflinePanel() {
   const restartPriorityOf = t => { try { return JSON.parse(t.streamState || '{}').restartPriority || null; } catch { return null; } };
   const queueDemotionOf = t => { try { return JSON.parse(t.streamState || '{}').queueDemotion || null; } catch { return null; } };
   const sourceProbeOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbe || null; } catch { return null; } };
+  const probeLineOf = t => { try { return JSON.parse(t.streamState || '{}').sourceProbeLine || null; } catch { return null; } };
   const __body = { ok: true, tasksStale, mem: memGuardState, engine: offline.health(), traffic: trafficBody || traffic.sample(), dedupeCount, tasks: tasks.map(t => { const ar = autoRetryOf(t); return ({
     id: t.id, name: t.name, kind: t.kind, status: t.status, progress: t.progress,
     displayState: __displayState(t),
@@ -2663,8 +2671,8 @@ async function refreshOfflinePanel() {
     error: t.error, shareCode: t.shareCode, mode: t.mode,
     worker: (() => { const w = ['downloading','uploading'].includes(t.status)
         ? (t.workerId || t.assignedWorker) : (t.assignedWorker || t.workerId);
-      return ['was','sin','vps-us','idx','idx-tw','idx-fr','vela-hk','cf-http','vps-film','uk-test'].includes(w) ? w : 'was'; })(),
-    assignedWorker: ['was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr', 'vela-hk', 'cf-http', 'vps-film', 'uk-test'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
+      return ['was','sin','vps-us','idx','idx-tw','idx-fr','vela-hk','cf-http','vps-film','uk-test','idx-ts-probe','idx-ts-download'].includes(w) ? w : 'was'; })(),
+    assignedWorker: ['was', 'sin', 'vps-us', 'idx', 'idx-tw', 'idx-fr', 'vela-hk', 'cf-http', 'vps-film', 'uk-test', 'idx-ts-probe', 'idx-ts-download'].includes(t.assignedWorker) ? t.assignedWorker : 'was',
     createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
     uploadedBytes: t.uploadedBytes, chunkCount: t.chunkCount,
     size: t.size != null ? String(t.size) : null,
@@ -2684,7 +2692,7 @@ async function refreshOfflinePanel() {
     restartPhase: restartPriorityOf(t)?.phase || '', restartQueuedAt: restartPriorityOf(t)?.queuedAt || null,
     queueDemoted: !!queueDemotionOf(t), demotedQueuedAt: queueDemotionOf(t)?.queuedAt || null,
     demotionReason: queueDemotionOf(t)?.reason || '', demotionCount: queueDemotionOf(t)?.count || 0,
-    sourceProbePhase: sourceProbeOf(t)?.phase || '', sourceProbeTried: sourceProbeOf(t)?.tried || [],
+    sourceProbePhase: sourceProbeOf(t)?.phase || '', sourceProbeTried: sourceProbeOf(t)?.tried || [], probeLinePhase: probeLineOf(t)?.phase || '', probeLineAttempts: probeLineOf(t)?.attempts || 0, probeLineQueuedAt: probeLineOf(t)?.queuedAt || probeLineOf(t)?.verifiedAt || null,
     sourceProbeQueuedAt: sourceProbeOf(t)?.queuedAt || null,
   }); }) };
   { const __live = __body.tasks.filter(x => ['downloading', 'uploading'].includes(x.status));

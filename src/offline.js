@@ -16,6 +16,7 @@ const videoSite = require('./video-site');
 const { extractDownloadLinks, extractDownloadLinksDetailed } = require('./links');
 const { createShardLock } = require('./shard-lock');
 const sharePage = require('./share-page');
+const sourceProbeLine = require('./source-probe-line');
 
 const MIME_BY_EXT = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mov: 'video/quicktime',
@@ -243,7 +244,7 @@ module.exports = function createOffline(deps) {
   // 2026-12-22 用户拍板把美国 VPS 第三线 vps-us 接回新主控自动分流（cap2，
   // UDP/TCP 全通）；它在 Aiven 账本没心跳时 onlineWorkers 自动跳过，不会误分。
   // sin/was 不再分配新任务，只保留历史任务徽章/名称。
-  const AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr', 'vela-hk', 'vps-us']; // vela-hk=LightVela 香港线 cap3（2026-12-26 用户批准正式线，2核7.4G香港腾讯出口，UDP通）
+  const AUTO_WORKERS = ['idx', 'idx-tw', 'idx-fr', 'vela-hk', 'vps-us', 'idx-ts-download']; // idx-ts-download=8888888bbc正常下载线cap3；idx-ts-probe只测源不入下载候选 // vela-hk=LightVela 香港线 cap3（2026-12-26 用户批准正式线，2核7.4G香港腾讯出口，UDP通）
   // Cloudflare Workers http 线（2026-12-22 用户定）：只接 http/https 直链，
   // 磁力/ed2k/torrent/ftp/视频解析一律不接。Worker 边下边切 4MB 分片回传
   // 主控内部接口，主控存频道+记账本；机器人/账本密钥不进 Worker，
@@ -546,7 +547,7 @@ module.exports = function createOffline(deps) {
     console.log('分享页已解析改写直链', task.name, hadShards ? '(旧HTML分片计数清零)' : '');
     return r;
   }
-  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'vela-hk': '香港线', 'cf-http': 'cf-http线', 'vps-film': '影视VPS线', 'uk-test': '旧金山线' };
+  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'vela-hk': '香港线', 'cf-http': 'cf-http线', 'vps-film': '影视VPS线', 'uk-test': '旧金山线', 'idx-ts-probe': '测源专线', 'idx-ts-download': 'idx正常下载线' };
   const LEASE_MS = 3 * 60 * 1000;
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
   const shardLock = createShardLock({ getPrisma, ownerId: WORKER_ID });
@@ -619,7 +620,7 @@ module.exports = function createOffline(deps) {
   // 各线总负载 = 已分配 queued + downloading + uploading（不只看 active）。
   // 批量创建时 active 不变、queued 逐个增长，必须把排队算进去才分得开。
   async function workerLoads() {
-    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0, 'idx-tw': 0, 'idx-fr': 0, 'vela-hk': 0, 'cf-http': 0, 'vps-film': 0, 'uk-test': 0 };
+    const loads = { was: 0, sin: 0, 'vps-us': 0, idx: 0, 'idx-tw': 0, 'idx-fr': 0, 'vela-hk': 0, 'cf-http': 0, 'vps-film': 0, 'uk-test': 0, 'idx-ts-download': 0 };
     const prisma = getPrisma();
     if (prisma) {
       const rows = await prisma.$queryRawUnsafe(
@@ -804,7 +805,7 @@ module.exports = function createOffline(deps) {
   // （找源卡住有停滞轮换换下一个，不再额外开5个找源名额冲破同时5个）。
   // 流式上限与每线 cap 一致（用户截图纠正）：新加坡/VPS 可2个流式，
   // 不能 cap=2 却被流式1个卡住空名额。内存靠每任务分片淘汰上限+RSS刹车。
-  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'vela-hk': 3, 'cf-http': 2, 'vps-film': 3, panel: 0, 'uk-test': 1, 'uk-test-sin': 0, 'uk-test-was': 0 }; // 自动线 cap 共14（IDX3+idx-tw3+idx-fr3+vela-hk3+vps-us2）；sin/was 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
+  const WORKER_CAPS = { was: 1, sin: 2, 'vps-us': 2, idx: 3, 'idx-tw': 3, 'idx-fr': 3, 'vela-hk': 3, 'cf-http': 2, 'vps-film': 3, panel: 0, 'uk-test': 1, 'uk-test-sin': 0, 'uk-test-was': 0, 'idx-ts-probe': 0, 'idx-ts-download': 3 }; // 自动线 cap 共14（IDX3+idx-tw3+idx-fr3+vela-hk3+vps-us2）；sin/was 只保留历史徽章；panel=512 主控只做面板/调度/通知/账本，cap0 不领下载
   const MAX_CONCURRENT = WORKER_CAPS[WORKER_ID] ?? 1; // 必须用 ??：panel 的 0 不能被 || 回退成 1
   const MAX_ACTIVE_WITH_PROBING = MAX_CONCURRENT;
   const MAX_STREAM_CONCURRENT = MAX_CONCURRENT;
@@ -1168,7 +1169,7 @@ module.exports = function createOffline(deps) {
   // ---------- 任务存储：Prisma offline_tasks 表，没有库时内存 ----------
   const TASK_STATE_KEYS = ['notifyChatId','notifyState','notifiedDone','notifyTargets',
     'notifyResend20261220StartedAt','notifyResend20261220At','autoRetry','queueDemotion',
-    'sourceProbe','restartPriority','pausedAutoQueue','sharePage'];
+    'sourceProbe','sourceProbeLine','restartPriority','pausedAutoQueue','sharePage'];
   // 小键单独存 state_small 列（2026-12-25 任务列表仍超时深查）：stream_state
   // 含 torrentB64 等大值被 TOAST 压缩，列表每刷对 658 行 detoast+::jsonb 解析
   // 整段，在 Aiven 免费小 CPU 上超 10 秒；超时放弃后前端重试又堆一条同查
@@ -2455,10 +2456,11 @@ module.exports = function createOffline(deps) {
     return v && typeof v === 'object' ? v : null;
   };
   const queueRankOf = t => restartPriorityOf(t)?.phase === 'restart-queued' ? 0
-    : sourceProbeOf(t)?.phase === 'rotate-queued' ? 1
-    : autoRetryOf(t)?.phase === 'priority-queued' ? 2
-    : (queueDemotionOf(t) || autoRetryOf(t)?.phase === 'normal-queued') ? 4 : 3;
-  const queueTimeOf = t => queueRankOf(t) === 4
+    : sourceProbeLine.isVerifiedWaiting(t) ? 1 // 测源通过待源优先等候：下载满也排最前，空槽先领
+    : sourceProbeOf(t)?.phase === 'rotate-queued' ? 2
+    : autoRetryOf(t)?.phase === 'priority-queued' ? 3
+    : (queueDemotionOf(t) || autoRetryOf(t)?.phase === 'normal-queued') ? 5 : 4;
+  const queueTimeOf = t => queueRankOf(t) === 5
     ? (Number(queueDemotionOf(t)?.queuedAt) || Number(autoRetryOf(t)?.queuedAt) || Date.now())
     : Number(restartPriorityOf(t)?.queuedAt) || Number(sourceProbeOf(t)?.queuedAt)
       || Number(autoRetryOf(t)?.queuedAt) || new Date(t.createdAt).getTime() || 0;
@@ -5522,6 +5524,10 @@ module.exports = function createOffline(deps) {
       if (n) scheduleQueue().catch(() => {});
     }, 30000).unref?.();
     poll().catch(() => {});
+    if(WORKER_ID===sourceProbeLine.PROBE_WORKER){ // 测源永不停
+      setTimeout(()=>probeLineTick().catch(()=>{}),3000).unref?.();
+      probeLineTimer=setInterval(()=>probeLineTick().catch(()=>{}),5000); probeLineTimer.unref?.();
+    }
     if (!WORKER_MODE) setTimeout(() => backfillStateSmall().catch(() => {}), 15000).unref?.();
     // 没源自动清：只主控（下载线 WORKER_MODE 不跑、备用影视不调 init），
     // 开机错峰 5 分钟后首扫、之后 10 分钟一轮；默认 dry-run 只记不删，
@@ -5962,6 +5968,107 @@ module.exports = function createOffline(deps) {
       return { ok: true, ...trace };
     } finally { noSourceAutoCleanRunning = false; }
   }
+  // 测源线执行层（用户 2026-12-31）：探源结果落账。测通扔下载线优先，
+  // 5分钟内3次失败零进度删清历史，有进度/分片/分享绝不碰。
+  // 探源动作本身由测源 worker 调用本函数汇报；默认未启用探源 worker 时不跑。
+
+  // 测源专线执行器（idx-ts-probe，8081）：永不停连续测排队零进度地址，
+  // 只探源不下载不转存；测通立刻扔下载线待源优先，接着测下一条。
+  let probeLineRunning=false, probeLineTimer=null;
+  async function probeOneSource(task){
+    const link=String(task.link||'');
+    try{
+      if(task.kind==='http'||/^https?:/i.test(link)){
+        const r=await fetch(fetchUrl(link),{headers:{Range:'bytes=0-65535'},signal:AbortSignal.timeout(60000),redirect:'follow'});
+        if(!r.ok&&r.status!==206) return false;
+        const buf=Buffer.from(await r.arrayBuffer().catch(()=>new ArrayBuffer(0)));
+        return buf.length>0||Number(r.headers.get('content-length'))>0;
+      }
+      if(task.kind==='video'){
+        const cmd=await ensureYtDlp().catch(()=>null); if(!cmd) return false;
+        return await new Promise(resolve=>{
+          const c=spawn(cmd.bin,[...cmd.prefix,'-J','--skip-download',link],{stdio:['ignore','pipe','pipe']});
+          let out=''; const to=setTimeout(()=>{try{c.kill('SIGTERM')}catch{} resolve(false)},60000);
+          c.stdout.on('data',d=>{out+=d; if(out.length>200000){clearTimeout(to);try{c.kill('SIGTERM')}catch{} resolve(true)}});
+          c.on('error',()=>{clearTimeout(to);resolve(false)});
+          c.on('close',code=>{clearTimeout(to);resolve(code===0&&out.trim().startsWith('{'))});
+        });
+      }
+      if(task.kind==='ed2k'){
+        if(!await ensureAmule().catch(()=>false)) return false;
+        await njCmd(['--remote','add',link],20000).catch(()=>{});
+        for(let i=0;i<12;i++){ await new Promise(r=>setTimeout(r,5000));
+          const d=await njCmd(['--remote','downloads'],10000).catch(()=>({out:''}));
+          if(/downloading|sources?\s*[:=]\s*[1-9]|speed\s*[:=]\s*[1-9]/i.test(d.out)) return true; }
+        return false;
+      }
+      // magnet/torrent/ftp：aria2 只探源，拿到字节/peers供数即停删残留
+      if(!hasBin('aria2c')) return false;
+      const dir=path.join(DATA_DIR,'source-probe',task.id); fs.mkdirSync(dir,{recursive:true});
+      const input=task.kind==='torrent'&&link.startsWith('torrent-file:')
+        ? (()=>{const f=path.join(dir,'probe.torrent');fs.writeFileSync(f,Buffer.from(link.slice(13),'base64'));return f})() : link;
+      return await new Promise(resolve=>{
+        const args=['--dir='+dir,'--seed-time=0','--file-allocation=none','--summary-interval=2',
+          '--console-log-level=notice','--bt-tracker='+BT_TRACKERS.join(','),'--bt-max-peers=200',
+          '--listen-port=6893','--dht-listen-port=6894','--enable-dht=true','--enable-peer-exchange=true',
+          '--max-download-limit=1M','--max-overall-upload-limit=2M',input];
+        const c=spawn(binPath('aria2c'),args,{stdio:['ignore','pipe','pipe']});
+        let done=false; const finish=v=>{if(done)return;done=true;clearTimeout(to);try{c.kill('SIGTERM')}catch{}
+          setTimeout(()=>fs.rmSync(dir,{recursive:true,force:true}),500);resolve(v)};
+        const to=setTimeout(()=>finish(false),60000);
+        const on=d=>{const t=String(d);
+          const m=t.match(/\[#[^\]]*?([\d.]+)\s*([KMG]i?B)\//i);
+          const cn=t.match(/\bCN:(\d+)/), dl=t.match(/\bDL:([\d.]+)\s*([KMG]i?B)/i);
+          if((m&&Number(m[1])>0)||(cn&&Number(cn[1])>0&&dl&&Number(dl[1])>0)) finish(true);};
+        c.stdout.on('data',on); c.stderr.on('data',on);
+        c.on('error',()=>finish(false)); c.on('close',code=>finish(code===0));
+      });
+    }catch{ return false; }
+  }
+  async function probeLineTick(){
+    if(WORKER_ID!==sourceProbeLine.PROBE_WORKER||probeLineRunning) return;
+    probeLineRunning=true;
+    try{
+      while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
+        const tasks=await taskStore.listByStatuses(['queued'],400).catch(()=>[]);
+        const cand=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
+          .sort((a,b)=>new Date(a.createdAt)-new Date(b.createdAt))[0];
+        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,label:'测源专线',idle:true,at:new Date().toISOString()}; break; }
+        state.sourceProbeLine={worker:WORKER_ID,label:'测源专线',idle:false,taskId:cand.id,at:new Date().toISOString()};
+        await taskStore.update(cand.id,{error:'🔎测源专线测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
+        const ok=await probeOneSource(cand);
+        const r=await applyProbeResult(cand,ok);
+        console.log('测源专线',cand.name,ok?'测通→待源优先等候':'没找到源',r.action);
+        if(r.action==='retry') await new Promise(res=>setTimeout(res,1000));
+      }
+    }catch(e){ console.error('测源专线 tick:',e.message); }
+    finally{ probeLineRunning=false; }
+  }
+
+  async function applyProbeResult(task, ok, now = Date.now()) {
+    const cur = await taskStore.getLight(task.id).catch(() => null) || task;
+    const r = sourceProbeLine.recordProbeResult(cur, ok, now);
+    if (r.action === 'skip') return r;
+    await transitionNotifyState(cur, st => { st.sourceProbeLine = r.state; }).catch(() => {});
+    if (r.action === 'verified') {
+      const assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
+      await setAutoRetry(cur, { failures: 0, phase: 'priority-queued',
+        failedAt: null, retryAt: null, queuedAt: now, lastError: '' }).catch(() => {});
+      await taskStore.update(cur.id, { status: 'queued', assignedWorker, workerId: null,
+        speedKbs: 0, error: '✅测源通过 · 待源优先等候中（下载线满时排最前，空出名额优先下载）' }).catch(() => {});
+      await clearLease(cur.id).catch(() => {});
+      setTimeout(() => scheduleQueue().catch(() => {}), 300);
+    } else if (r.action === 'delete') {
+      const d = await deleteTask(cur.id).catch(e => ({ ok: false, error: e.message }));
+      if (d.ok) await clearDedupeHistoryFor(cur).catch(() => {});
+      return { ...r, deleted: !!d.ok };
+    } else {
+      await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
+        error: `🔎测源专线测源中：第 ${r.state.attempts}/3 次没找到源，继续测（5分钟内3次失败自动删除）` }).catch(() => {});
+      await clearLease(cur.id).catch(() => {});
+    }
+    return r;
+  }
   // 只有删除才移除任务记录和本地残留；已转存到电报的分片/已生成分享不删
   async function deleteTask(id) {
     const t = await taskStore.getLight(id).catch(() => null); // 按id查，老任务不在list(50)里也不能看不见
@@ -5986,7 +6093,7 @@ module.exports = function createOffline(deps) {
       return ts; },
     cancelTask, retryTask, pauseTask, pauseAll, resumeAll, deleteTask, init, cfClaim, cfChunk, cfFinish, cfFail, cfHeartbeat,
     cleanupTrackerFragments, isTrackerFragment, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, classifyFailedCleanup,
-    isNoSourceDead, isNoSourceAutoClean, autoCleanupNoSource,
+    isNoSourceDead, isNoSourceAutoClean, autoCleanupNoSource, applyProbeResult, probeLineTick, probeOneSource,
     taskCounts: () => taskStore.counts(),
     workerTrafficRows,
     dedupeLog: limit => listDedupeLog(limit),
@@ -6016,7 +6123,7 @@ module.exports = function createOffline(deps) {
           dhtNodes: (() => { try { return sharedBtClient && sharedBtClient.dht ? sharedBtClient.dht.nodes.length : null; } catch { return null; } })(),
           ageMin: t.createdAt ? Math.round((Date.now() - new Date(t.createdAt)) / 60000) : null }; }),
       lastScheduleAgoS: state.lastScheduleAt ? Math.round((Date.now() - state.lastScheduleAt) / 1000) : null, maxMB: MAX_MB, maxLabel: MAX_LABEL, bigExclusiveGB: 5,
-      lastNoSourceAutoClean: state.lastNoSourceAutoClean || null,
+      lastNoSourceAutoClean: state.lastNoSourceAutoClean || null, sourceProbeLine: state.sourceProbeLine || null,
       disk: diskInfo(DATA_DIR), tmpDisk: diskInfo('/tmp'), lastCleanup: state.lastCleanup || null }),
     _test: { btTrackersFor, sanitizeMagnetForWorker, sanitizeTorrentBuffer, aria2ExcludeTrackersFor, isDeadTracker, DEAD_TRACKER_HOSTS, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, aria2KeepDownloadOf, BT_PORT, ARIA2_PORT, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
