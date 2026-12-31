@@ -1662,6 +1662,11 @@ h1{font-size:24px;margin:6px 0 14px}h2{font-size:19px;margin:2px 0 8px;word-brea
 .probebadge.verified{color:#fff;background:linear-gradient(145deg,#9333ea,#7c3aed);border:1px solid #d8b4fe;box-shadow:0 0 12px rgba(147,51,234,.7)}
 .row.task-probe-verified{border-left:5px solid #a855f7!important;background:rgba(147,51,234,.14)!important}
 .row.task-probe-probing{border-left:5px solid #f59e0b!important;background:rgba(245,158,11,.12)!important}
+.probe-live-row{display:flex;gap:10px;align-items:center;margin:8px 0;padding:12px;border:2px solid #2dd4bf;border-left:8px solid #2dd4bf;border-radius:14px;background:linear-gradient(145deg,rgba(45,212,191,.28),rgba(13,148,136,.12));box-shadow:0 0 18px rgba(45,212,191,.55);color:#ecfdf5}
+.probe-live-row .probe-dot{width:12px;height:12px;flex:0 0 12px;border-radius:50%;background:#2dd4bf;box-shadow:0 0 14px #2dd4bf;animation:stpulse 1s ease-in-out infinite}
+.probe-live-row.offline{border-color:#64748b;border-left-color:#64748b;background:rgba(100,116,139,.16);box-shadow:none}.probe-live-row.offline .probe-dot{background:#94a3b8;box-shadow:none;animation:none}
+.probe-live-main{flex:1;min-width:0;word-break:break-all}.probe-live-main b{font-size:16px}.probe-live-main small{color:#99f6e4}
+.probe-live-arrow{flex:0 0 auto;text-align:center;color:#d8b4fe;font-weight:900;font-size:12px;line-height:1.35}
 .sec .chip{width:30px;height:30px;flex:0 0 30px;display:grid;place-items:center;border-radius:10px;background:linear-gradient(145deg,rgba(56,189,248,.35),rgba(37,99,235,.35));border:1px solid rgba(140,190,255,.4);font-size:15px}
 .sec small{margin-left:auto;font-weight:500;text-align:right}
 .notice{border-color:rgba(250,204,21,.45);background:linear-gradient(160deg,rgba(250,204,21,.12),rgba(255,255,255,.04))}
@@ -2267,7 +2272,16 @@ async function panelHome(req, res) {
       // 保持原排序：按 active 原顺序过滤
       const __shownSet=new Set(__shown.map(t=>t.id));
       const __lc=j.liveCounts||{total:__live.length,downloading:__live.length,seeking:0,queued:__queued.length};
-      otasks.innerHTML=('<div class="livecounts">⬇️ 下载中 '+__lc.total+'（真下载 '+__lc.downloading+' · 🔎 找源中 '+__lc.seeking+'）· ⏳ 排队 '+__lc.queued+'</div>'
+      const __probeLine=(j.traffic&&j.traffic.lines||[]).find(l=>l.id==='idx-ts-probe')||null;
+      const __probe=__probeLine&&__probeLine.probe;
+      const __probeOnline=!!(__probeLine&&__probeLine.online);
+      const __probeRow='<div class="probe-live-row'+(__probeOnline?'':' offline')+'" aria-label="测源专线实线"><span class="probe-dot"></span><div class="probe-live-main"><span class="workerbadge probe">🛰️测源专线 · 独一无二</span> <b>'+(__probeOnline?(__probe&&!__probe.idle?'实时测源中':'实时待命 · 等新地址'):'测源线离线 · 等心跳')+'</b><br><small>'
+        +(__probe&&!__probe.idle?'正在测：'+escH(__probe.name||'排队地址')+' · 第'+(__probe.attempts||1)+'/3次 · ':'只测源不下载 · 连续测下一条 · ')
+        +(__probe?'已测'+(__probe.probed||0)+' · 测通'+(__probe.verified||0)+' · 没源'+(__probe.failed||0)+' · 删除'+(__probe.deleted||0):'等待测源状态上报')
+        +(__probe&&__probe.last?' · 上条'+(__probe.last.ok?'🚀测通已扔下载线':'没找到源'):'')
+        +'</small></div><div class="probe-live-arrow">🚀测通<br>➜ 下载线优先</div></div>';
+      otasks.innerHTML=('<div class="livecounts">⬇️ 下载中 '+__lc.total+'（真下载 '+__lc.downloading+' · 🔎 找源中 '+__lc.seeking+'）· 🛰️测源专线 1条 · ⏳ 排队 '+__lc.queued+'</div>'
+      +__probeRow
       +active.filter(t=>__shownSet.has(t.id)).map(taskRow).join('')
       +((__queued.length>__qlim||__rest.length>__qlim)?'<button type="button" id="queueMore" style="width:100%;margin-top:8px">'+(window.__showAllQueued?'收起，只看前 '+__qlim+' 条':'显示全部（排队 '+__queued.length+' · 失败/暂停/取消 '+__rest.length+'，当前各显示前 '+__qlim+' 条）')+'</button>':''))
       ||'<p><small>没有进行中的任务。把磁力/电驴地址粘贴到上面框里，点「开始离线下载」；下好的会自动移到下面「已下载完成」。</small></p>';

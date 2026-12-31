@@ -25,4 +25,7 @@ assert.strictEqual(P.isProbeCandidate({...base,streamState:JSON.stringify({sourc
 const fs=require('fs');const off=fs.readFileSync(__dirname+'/../src/offline.js','utf8');const srv=fs.readFileSync(__dirname+'/../src/server.js','utf8');
 assert.ok(off.includes("'idx-ts-probe': 0")&&off.includes("'idx-ts-download': 3")&&off.includes('probeLineTick')&&off.includes('待源优先等候'));
 assert.ok(srv.includes('测源专线')&&srv.includes('probebadge verified')&&srv.includes('待源优先等候'));
+// 下载路线区实线：livecounts 后、任务行前必须有测源专线整行（不只流量区文字）
+assert.ok(srv.includes('probe-live-row')&&srv.includes('测源专线实线')&&srv.includes('🛰️测源专线 1条')&&srv.includes('🚀测通<br>➜ 下载线优先'));
+assert.ok(srv.indexOf('__probeRow')<srv.indexOf('active.filter(t=>__shownSet.has(t.id)).map(taskRow)'));
 console.log('SOURCE_PROBE_LINE_TEST_PASS');
