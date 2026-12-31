@@ -3080,9 +3080,28 @@ app.get('/s/:code', async (req, res) => {
       else{const first=bar.querySelector('[data-line]:not([disabled])');
         if(first)apply(first.dataset.line,window.__initialLine!==first.dataset.line);
         else syncExt();}
+      let manualLine=false; // 本次打开后用户亲手点过线路 = 锁定，自动逻辑不切走
       bar.addEventListener('click',e=>{const b=e.target.closest('.qbtn');if(!b)return;
         if(b.dataset.hostBan){showHostBan();return;}
-        if(!b.disabled)apply(b.dataset.line,true);});
+        if(!b.disabled){manualLine=true;apply(b.dataset.line,true);}});
+      // 线路类错误（code 4 等）自动换线：换到没试过的外部线，主机线永不选；
+      // 不覆盖用户记住的线路偏好；手动锁定返回 'manual' 只同线重试；
+      // 全部试完返回 'exhausted'，由调用方按编码问题收尾。播起来清试过名单。
+      const autoTried=new Set();
+      el.addEventListener('playing',()=>autoTried.clear());
+      window.__lineFailover=()=>{
+        if(manualLine)return 'manual';
+        if(window.__lineId)autoTried.add(window.__lineId);
+        const cand=[...bar.querySelectorAll('[data-line]')].find(b=>
+          !b.disabled&&b.dataset.host&&!autoTried.has(b.dataset.line)
+          &&b.dataset.line!=='was'&&b.dataset.line!=='local'
+          &&!/本机|华盛顿源站/.test(b.dataset.name||''));
+        if(!cand)return 'exhausted';
+        const pref=localStorage.getItem('play-line');
+        const ok=apply(cand.dataset.line,true);
+        if(pref)localStorage.setItem('play-line',pref);else localStorage.removeItem('play-line');
+        return ok?'switched':'exhausted';
+      };
     })();
     // 分辨率切换：保持播放进度和播放状态；未生成好的档位轮询状态，好了自动可点
     const player=document.getElementById('player'),qbar=document.getElementById('qbar');
@@ -3149,28 +3168,52 @@ app.get('/s/:code', async (req, res) => {
         }catch{setTimeout(poll,15000);}
       };
       setTimeout(poll,8000); // 兼容档生成好且原画卡住时要能自动切，不只更新按钮
-      // 解码失败自动切兼容档：原画编码手机解不了时，不用用户自己找按钮
-      let autoCompatTried=false;
-      player.addEventListener('error',()=>{
-        const err=player.error;if(!err||autoCompatTried||curQ)return;
-        if(err.code!==3&&err.code!==4)return; // 3=解码错误 4=格式不支持
-        autoCompatTried=true;window.__origStuck=true;
+      // 错误分流（2026-12-31 误判修复）：只有 code 3（MEDIA_ERR_DECODE）是
+      // 真解码错，走编码分流（有兼容档切档、没有提示 KMPlayer，不切线）；
+      // code 4（SRC_NOT_SUPPORTED）在源 403/404、跳转/CORS/组装线连不上时
+      // 同样触发，是线路问题：先同线重试一次，再自动换线（手动锁定不切走），
+      // 全部线路都 code 4 后才按编码问题收尾。勿把 code 4 加回解码判定。
+      let autoCompatTried=false,lineRetryTried=false;
+      player.addEventListener('playing',()=>{lineRetryTried=false;});
+      const codecFallback=()=>{
+        if(autoCompatTried)return;autoCompatTried=true;window.__origStuck=true;
         const cb=qbar.querySelector('[data-q="1080"]');
         const qn=document.getElementById('qnow');
         if(cb&&!cb.disabled){if(qn)qn.textContent='原画编码浏览器解不了，已自动切兼容档（线路不变）';cb.click();}
         else if(qn)qn.textContent='本集编码浏览器无法解码，且无兼容档，请用 KMPlayer 打开（换线路也一样）';
+      };
+      player.addEventListener('error',()=>{
+        const err=player.error;if(!err)return;
+        const qn=document.getElementById('qnow');
+        if(err.code===3){ // 真解码错
+          if(curQ==='1080'){if(qn)qn.textContent='兼容档仍无法解码，请用 KMPlayer 打开（换线路也一样）';return;}
+          if(!curQ)codecFallback();
+          return;
+        }
+        if(err.code!==4)return; // 其他错误不抢原有逻辑
+        if(!lineRetryTried){ // 先同线重试一次（线路抖动）
+          lineRetryTried=true;
+          if(qn)qn.textContent='线路抖动，同线重试…';
+          const t=player.currentTime>1?player.currentTime:(window.__lastPlayTime||0);
+          const src=(window.__curPlayUrl||player.currentSrc||player.src||'').split('#')[0];
+          if(src){player.src=src+(t>0.5?'#t='+t.toFixed(3):'');player.load();
+            if(window.__intendPlaying)player.play().catch(()=>{});}
+          return;
+        }
+        const r=window.__lineFailover?window.__lineFailover():'exhausted';
+        if(r==='switched'){lineRetryTried=false;if(qn)qn.textContent='当前线路出错，已自动换一条线路重试…';}
+        else if(r==='manual'){if(qn)qn.textContent='当前线路出错（你手动锁定的线路不会被自动换走），可以手动换一条线路试试。';}
+        else if(!curQ)codecFallback(); // 全部线路都 code 4，才按编码问题收尾
+        else if(qn)qn.textContent='全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。';
       });
-      // Edge 显示 0:00/0:00、Firefox file is corrupt 有时不发 error 事件：
-      // 10 秒还没拿到时长/可播，就判原画卡住，有兼容档自动切、没好等轮询切。
+      // 10 秒还没拿到时长/可播只提示加载慢（慢线也会这样），不下编码结论、
+      // 不自动切兼容档（2026-12-31 误判修复）。
       setTimeout(()=>{
         if(curQ||player.ended)return;
         const ok=isFinite(player.duration)&&player.duration>0&&player.readyState>=1;
         if(ok)return;
-        window.__origStuck=true;
-        const cb=qbar.querySelector('[data-q="1080"]');
         const qn=document.getElementById('qnow');
-        if(cb&&!cb.disabled){if(qn)qn.textContent='原画在此浏览器播不了，已自动切兼容档（线路不变）';cb.click();}
-        else if(qn)qn.textContent='本集编码浏览器无法解码，且无兼容档，请用 KMPlayer 打开（换线路也一样）';
+        if(qn)qn.textContent='加载较慢，正在缓冲…可以换一条线路试试';
       },10000);
       // 音画同步微调：原文件时间戳正常时不用动；手机解码漂移/源片固定偏移时，
       // 启用独立音轨（同地址）按偏移播放，视频静音，漂移超 0.35s 自动校正。

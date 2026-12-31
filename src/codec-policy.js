@@ -18,6 +18,10 @@
  *    - 用户手动锁定线路 -> 永不自动切走锁定线，只推荐切兼容/KMPlayer
  *    - 已在兼容档仍解码错 -> 提示 KMPlayer，不切线、不循环切档
  *    - 网络/组装类错误（非解码）-> 不走本策略，交原有切线逻辑
+ *    - MEDIA_ERR_SRC_NOT_SUPPORTED（code 4）不算解码错（2026-12-31 误判修复）：
+ *      源 403/404、跳转/CORS/组装线连不上同样触发 code 4，先同线重试→换线，
+ *      全部线路都 code 4 后才由播放页按编码问题提示；只有 code 3
+ *      （MEDIA_ERR_DECODE）才直接走本策略分流。
  */
 const BROWSER_VIDEO = new Set(['h264']);
 const BROWSER_AUDIO = new Set(['aac', 'mp3']);
@@ -48,7 +52,8 @@ function probeClassify(ffprobe) {
   };
 }
 
-const DECODE_ERRORS = new Set(['decode', 'codec', 'unsupported', 'media_err_decode', 'media_err_src_not_supported']);
+// 只认真解码错（code 3）；code 4 / src_not_supported 是线路类，先重试换线
+const DECODE_ERRORS = new Set(['decode', 'codec', 'media_err_decode']);
 
 function decideOnDecodeError(ctx) {
   const c = ctx || {};

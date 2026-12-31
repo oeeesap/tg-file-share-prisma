@@ -45,5 +45,13 @@ eq('compat fails kmplayer', d.action, 'prompt-kmplayer');
 // 网络错误不走编码策略
 d = decideOnDecodeError({ hasCompat: false, userLockedLine: false, currentTier: 'original', errorKind: 'network' });
 eq('network delegate', d.action, 'delegate-line-failover');
+// code 4（SRC_NOT_SUPPORTED）是线路问题，不走编码策略（2026-12-31 误判修复）
+d = decideOnDecodeError({ hasCompat: false, userLockedLine: false, currentTier: 'original', errorKind: 'media_err_src_not_supported' });
+eq('code4 delegate line failover', d.action, 'delegate-line-failover');
+d = decideOnDecodeError({ hasCompat: true, userLockedLine: false, currentTier: 'original', errorKind: 'unsupported' });
+eq('unsupported delegate line failover', d.action, 'delegate-line-failover');
+// code 3（MEDIA_ERR_DECODE）才走编码分流
+d = decideOnDecodeError({ hasCompat: false, userLockedLine: false, currentTier: 'original', errorKind: 'media_err_decode' });
+eq('code3 codec prompt', d.action, 'prompt-no-compat');
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

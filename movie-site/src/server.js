@@ -1047,7 +1047,7 @@ function pingAll(cb){
 // 兼容版状态：MKV/HEVC 原画手机浏览器解不了，兼容档没生成好时 /p/?q=1080 回 404，
 // 旧版把这种错误当线路掉线连环切线/重连，画面一直闪（2026-12-20）。
 // 现在：先查转码状态，没好就停下显示进度、15 秒轮询，好了自动播；错误重试有上限。
-var variantPollTimer=null, playErrCount=0;
+var variantPollTimer=null, playErrCount=0, lastErrCode=0;
 function setPlayStatus(msg){
   var el=document.getElementById('playStatus'); if(!el)return;
   el.textContent=msg||''; el.style.display=msg?'block':'none';
@@ -1083,7 +1083,7 @@ function pollVariant(){
   };
   tick();
 }
-player.on('playing',function(){playErrCount=0;setPlayStatus('');});
+player.on('playing',function(){playErrCount=0;lineErrorCount=0;lastErrCode=0;setPlayStatus('');});
 // 原画有画面没声音（AC3/DTS/EAC3 浏览器不支持，如 02 Episode 2）才切兼容档。
 // 2026-12-20 回归修复：正常 MP4（H.264+AAC，AUTO_QUALITY=''）绝不跑无声检测、
 // 绝不自动跳兼容版——audioTracks 为空/音频字节为 0 在部分浏览器缓冲期是假阳性。
@@ -1116,7 +1116,12 @@ player.on('playing',function(){
 });
 player.on('error',function(){
   lineErrorCount++; playErrCount++;
-  var me=player.error&&player.error(); var decodeErr=me&&(me.code===3||me.code===4);
+  var me=player.error&&player.error(); lastErrCode=me?me.code:0;
+  // 只有 code 3（MEDIA_ERR_DECODE）是真解码错，走编码分流；code 4
+  // （SRC_NOT_SUPPORTED）在源 403/404、跳转/CORS/组装线连不上时同样触发，
+  // 是线路问题：落到下面 handleLineError 同线重试→换线，全部线路都
+  // code 4 后才按编码问题提示（2026-12-31 误判修复，勿把 code 4 加回来）。
+  var decodeErr=me&&me.code===3;
   if(decodeErr&&quality==='1080'){setPlayStatus('兼容档仍无法解码，请用 KMPlayer 打开（换线路也一样）');return;}
   if(decodeErr&&quality===''){
     // 编码分流（2026-12-30）：mp4 内实际 HEVC/EAC3 等解码错，换线没用。
@@ -1179,18 +1184,33 @@ function showManualLineError(){
     el.appendChild(btn);
   }
 }
+function promptCodecAfterAllLines(){
+  // code 4 已同线重试+换遍线路仍失败，才按编码问题收尾（真 HEVC 等）：
+  // 有兼容档切兼容档，无兼容档提示 KMPlayer；手动锁定不走这里（不抢锁定）。
+  if(lastErrCode!==4||quality!=='')return false;
+  fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+    var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
+    if(v&&v.status==='done'){quality='1080';markQualityChips();showLineToast('原画编码浏览器解不了，已切兼容档（线路不变）');applySrc(true);}
+    else if(v&&v.status==='skipped')setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');
+    else setPlayStatus('本集编码浏览器无法解码，且无兼容档，请用 KMPlayer 打开（换线路也一样）');
+  }).catch(function(){setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');});
+  return true;
+}
 function handleLineError(){
   if(manualLine){ // 手动绝对锁定：只原线重连一次，仍出错就停下给一键切线
     if(lineErrorCount>=2){ showManualLineError(); return; }
     setLatBadgeStatus('当前线路出错，自动重连（已锁定不切换）…');
     setTimeout(function(){applySrc(true);},3000);return;}
   if(playErrCount>4){ // 有上限：不再无限闪烁重试
+    if(promptCodecAfterAllLines())return;
     setPlayStatus('播放多次出错，已停止自动重试。可以换一条线路，或稍后再点播放。');
     return;
   }
   if(lineErrorCount===1){setLatBadgeStatus('线路抖动，同线重试…');setTimeout(function(){applySrc(true);},800);return;}
-  if(!switchLine(bestUntriedLine(),'线路掉线，自动切到',true))
+  if(!switchLine(bestUntriedLine(),'线路掉线，自动切到',true)){
+    if(promptCodecAfterAllLines())return;
     setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');
+  }
 }
 // 兼容档开播前先查一次：没生成好直接显示状态等，不等浏览器报错闪一轮
 if(quality==='1080'){
