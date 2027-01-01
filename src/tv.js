@@ -472,6 +472,27 @@ const PRESET_CHANNELS_V15 = [
   { name: "Game+ 加拿大电竞游戏（720p）", url: "https://a-cdn.klowdtv.com/live2/fntsy_720p/playlist.m3u8", group: "加拿大", logo: "https://i.imgur.com/Lj69WbR.png" },
 ];
 
+// 日本/韩国补台（2027-01-02 用户要求多新增，实测清单+分片，低清400p不放）
+const PRESET_CHANNELS_V16 = [
+  { name: "QVC 日本购物（1080p）", url: "https://d1flvb4iqlercm.cloudfront.net/live/live_1080p_2nd.m3u8", group: "日本", logo: "https://i.imgur.com/6TWUVrh.png" },
+  { name: "Weathernews 日本天气（720p）", url: "https://rch01e-alive-hls.akamaized.net/38fb45b25cdb05a1/out/v1/4e907bfabc684a1dae10df8431a84d21/index.m3u8", group: "日本", logo: "https://i.imgur.com/A8uRSTS.png" },
+  { name: "GSTV 日本购物（720p）", url: "https://japaneast.av.mk.io/mediakindcdn-mediakind/ca01a143-f823-4432-b670-c22ff9643ce4/index.qfm/manifest(format=m3u8-cmaf)", group: "日本", logo: "https://i.imgur.com/ECnVG5I.png" },
+  { name: "CGNTV Japan 日本台（1080p）", url: "https://d2p4mrcwl6ly4.cloudfront.net/out/v1/8d50f69fdbbf411a8d302743e4263716/CGNWebLiveJP.m3u8", group: "日本", logo: "https://i.imgur.com/5LNZeVq.png" },
+  { name: "Arirang TV 韩国国际（1080p）", url: "https://amdlive-ch04-ctnd-com.akamaized.net/arirang_4ch/smil:arirang_4ch.smil/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/Asu5pE9.png" },
+  { name: "KTV 韩国国政台（1080p）", url: "https://hlive.ktv.go.kr/live/klive_h.stream/playlist.m3u8", group: "韩国", logo: "" },
+  { name: "Gugak TV 韩国国乐台（1080p）", url: "https://mgugaklive.nowcdn.co.kr/gugakvideo/gugakvideo.stream/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/Ey7Htm8.png" },
+  { name: "BTN TV 韩国台（1080p）", url: "https://btn.nowcdn.co.kr/btn/btnlive2m/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/sOoS7RQ.png" },
+  { name: "TBS TV 韩国首尔台（1080p）", url: "https://cdntv.tbs.seoul.kr/tbs/tbs_tv_web.smil/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/iOnWS6V.png" },
+  { name: "WBC TV 韩国台（1080p）", url: "https://hls.midibus.kinxcdn.com/live/ch_19b36d47/19b81079d4dfc4f7/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/IkFev3L.png" },
+  { name: "FGTV 韩国台（720p）", url: "https://fgtvlive.fgtv.com/smil:fgtv.smil/playlist.m3u8", group: "韩国", logo: "" },
+  { name: "GS Shop 韩国购物（720p）", url: "https://gstv-gsshop.gsshop.com/gsshop_hd/gsshop_hd.stream/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/F7QDbEy.png" },
+  { name: "GS My Shop 韩国购物（720p）", url: "https://gstv-myshop.gsshop.com/myshop_hd/myshop_hd.stream/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/ETPQwui.png" },
+  { name: "Lotte Home Shopping 韩国乐天购物（720p）", url: "https://pchlslivesw.lotteimall.com/live/livestream/lotteimalllive_mp4.m3u8", group: "韩国", logo: "https://i.imgur.com/dJeNehc.png" },
+  { name: "Shinsegae TV Shopping 韩国新世界购物（1080p）", url: "https://liveout.catenoid.net/live-02-shinsegaetvshopping/shinsegaetvshopping_720p/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/Hq3yjqA.png" },
+  { name: "W Shopping 韩国购物（720p）", url: "https://liveout.catenoid.net/live-05-wshopping/wshopping_1500k/playlist.m3u8", group: "韩国", logo: "https://i.imgur.com/hfXjVJd.png" },
+];
+
+
 
 
 
@@ -660,7 +681,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14, ...PRESET_CHANNELS_V15].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14, ...PRESET_CHANNELS_V15, ...PRESET_CHANNELS_V16].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -893,11 +914,22 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.name.startsWith('CityNews Toronto'))) {
           await addChannels(PRESET_CHANNELS_V15);
         }
+        if (prisma) {
+          const doneJk = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v21_japan_korea'");
+          if (!doneJk.length) {
+            await addChannels(PRESET_CHANNELS_V16);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v21_japan_korea','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '韩国')) {
+          await addChannels(PRESET_CHANNELS_V16);
+        }
         // 高清台标补填只补一次（2026-12-19 用户：台标要用高清）：只更新 logo
         // 为空的预置行（名称+地址完全一致），用户自己填的台标不覆盖。
         const allPresets = [...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3,
           ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6,
-          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14, ...PRESET_CHANNELS_V15]
+          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14, ...PRESET_CHANNELS_V15, ...PRESET_CHANNELS_V16]
           .filter(c => c.logo);
         if (prisma) {
           const doneLogos = await prisma.$queryRawUnsafe(
