@@ -452,6 +452,15 @@ const PRESET_CHANNELS_V13 = [
   { name: "RT 俄罗斯西语新闻（1080p）", url: "https://rt-esp.rttv.com/live/rtesp/playlist.m3u8", group: "俄罗斯", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a0/RT_logo.svg/960px-RT_logo.svg.png" },
 ];
 
+// 阿联酋补齐4台（2027-01-02 首批漏种，实测清单+分片通）
+const PRESET_CHANNELS_V14 = [
+  { name: "Sharjah TV 阿联酋沙迦台（1080p）", url: "https://live.kwikmotion.com/smc1live/smc1tv.smil/playlist.m3u8", group: "阿联酋", logo: "https://maraya.faulio.com/storage/mediagallery/bd/e5/fullhd_e2d4b08eb269edbf134b01459cc79b9802f63b8b.png" },
+  { name: "Sharjah 2 阿联酋沙迦二台（1080p）", url: "https://svs.itworkscdn.net/smc2live/smc2tv.smil/playlist.m3u8", group: "阿联酋", logo: "https://i.imgur.com/Wd3Xvd1.png" },
+  { name: "Ajman TV 阿联酋阿治曼台（720p）", url: "https://cdn1.logichost.in/ajmantv/live/playlist.m3u8", group: "阿联酋", logo: "https://i.imgur.com/hVNIwgE.png" },
+  { name: "MBC Persia 阿联酋波斯语台（1080p）", url: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-persia/818ee8e4b592dc497608f066d825bfb4/index.m3u8", group: "阿联酋", logo: "https://i.imgur.com/4FXiyjn.png" },
+];
+
+
 
 
 
@@ -638,7 +647,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -849,11 +858,22 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.group === '以色列')) {
           await addChannels(PRESET_CHANNELS_V13);
         }
+        if (prisma) {
+          const doneAe = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v19_uae_extra'");
+          if (!doneAe.length) {
+            await addChannels(PRESET_CHANNELS_V14);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v19_uae_extra','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.name.startsWith('Sharjah TV'))) {
+          await addChannels(PRESET_CHANNELS_V14);
+        }
         // 高清台标补填只补一次（2026-12-19 用户：台标要用高清）：只更新 logo
         // 为空的预置行（名称+地址完全一致），用户自己填的台标不覆盖。
         const allPresets = [...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3,
           ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6,
-          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13]
+          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14]
           .filter(c => c.logo);
         if (prisma) {
           const doneLogos = await prisma.$queryRawUnsafe(
