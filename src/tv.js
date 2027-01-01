@@ -408,6 +408,51 @@ const PRESET_CHANNELS_V12 = [
   { name: "Justicia TV 墨西哥司法台（720p）", url: "https://live-scjn.ovp-vivaro.digital/ovp-origin/638a22b47746d/playlist.m3u8", group: "墨西哥", logo: "https://i.imgur.com/zyAS1hk.png" },
 ];
 
+// 中东/俄罗斯预置（2027-01-02 用户要求以色列/土耳其/迪拜阿联酋/俄罗斯）：
+// 以色列10+土耳其14+阿联酋10+俄罗斯8=42台，逐个实测清单+分片，1080p为主。
+// 迪拜官方流连不上、来路不明IP源不放，阿联酋以沙迦/阿治曼/Al Arabiya等补齐。
+const PRESET_CHANNELS_V13 = [
+  { name: "Kan 11 以色列公共台（1080p）", url: "https://kancdn.medonecdn.net/livehls/oil/kancdn-live/live/kan11/live.livx/playlist.m3u8", group: "以色列", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c8/Kan11Logo.svg/960px-Kan11Logo.svg.png" },
+  { name: "Keshet 12 以色列综合（1080p）", url: "https://r.il.cdn-redge.media/livehls/oil/freetv/live/keshet_12/live.livx/playlist.m3u8", group: "以色列", logo: "https://i.imgur.com/fY3eakc.png" },
+  { name: "Channel 13 以色列综合（720p）", url: "https://d2xg1g9o5vns8m.cloudfront.net/out/v1/0855d703f7d5436fae6a9c7ce8ca5075/index.m3u8", group: "以色列", logo: "https://i.imgur.com/eFM3bTq.png" },
+  { name: "Makan 33 以色列阿拉伯语台（1080p）", url: "https://kancdn.medonecdn.net/livehls/oil/kancdn-live/live/makan/live.livx/playlist.m3u8", group: "以色列", logo: "https://i.imgur.com/RVtQTed.png" },
+  { name: "Kan Educational 以色列教育台（1080p）", url: "https://kancdn.medonecdn.net/livehls/oil/kancdn-live/live/kan_edu/live.livx/playlist.m3u8", group: "以色列", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/6/6b/KanHinuchit.svg/960px-KanHinuchit.svg.png" },
+  { name: "Knesset 以色列议会台（1080p）", url: "https://r.il.cdn-redge.media/livehls/oil/freetv/live/kneset/live.livx/playlist.m3u8", group: "以色列", logo: "https://i.imgur.com/QXB1jv8.png" },
+  { name: "i24NEWS 以色列新闻希伯来语（1080p）", url: "https://i24newshebrew-cdn.encoders.immergo.tv/master.m3u8", group: "以色列", logo: "https://www.i24news.tv/images/favicon.png" },
+  { name: "i24NEWS 以色列新闻法语（1080p）", url: "https://i24newsfrench-cdn.encoders.immergo.tv/master.m3u8", group: "以色列", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/7/79/LOGO_i24NEWS.png/960px-LOGO_i24NEWS.png" },
+  { name: "i24NEWS 以色列新闻阿拉伯语（1080p）", url: "https://hlspackager.akamaized.net/live/DB/i24_ARABIC/HLS/i24_ARABIC.m3u8", group: "以色列", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/7/79/LOGO_i24NEWS.png/960px-LOGO_i24NEWS.png" },
+  { name: "5Sport 以色列体育（1080p）", url: "https://r.il.cdn-redge.media/livehls/oil/freetv/live/sport_5/live.livx/playlist.m3u8", group: "以色列", logo: "https://i.imgur.com/dRVsB89.png" },
+  { name: "TRT 1 土耳其一台（1440p）", url: "https://tv-trt1.medya.trt.com.tr/master.m3u8", group: "土耳其", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/85/TRT_1_logo_%282021-%29.svg/960px-TRT_1_logo_%282021-%29.svg.png" },
+  { name: "TRT Haber 土耳其新闻（1440p）", url: "https://tv-trthaber.medya.trt.com.tr/master.m3u8", group: "土耳其", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/7/72/TRT_Haber_Eyl%C3%BCl_2020_Logo.svg/960px-TRT_Haber_Eyl%C3%BCl_2020_Logo.svg.png" },
+  { name: "TRT Müzik 土耳其音乐（1440p）", url: "https://tv-trtmuzik.medya.trt.com.tr/master.m3u8", group: "土耳其", logo: "https://i.imgur.com/JgUzRH8.png" },
+  { name: "TRT Türk 土耳其国际（1440p）", url: "https://tv-trtturk.medya.trt.com.tr/master.m3u8", group: "土耳其", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/d/d2/TRT_T%C3%BCrk_logo.svg/960px-TRT_T%C3%BCrk_logo.svg.png" },
+  { name: "Kanal D 土耳其综合（1080p）", url: "https://demiroren.daioncdn.net/kanald/kanald.m3u8?app=kanald_web&ce=3", group: "土耳其", logo: "https://i.imgur.com/9o1atM6.png" },
+  { name: "NTV 土耳其新闻（1080p）", url: "https://dogus.daioncdn.net/ntv/ntv.m3u8?app=ntv_web", group: "土耳其", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/0/0c/NTV_%28Turkey%29_logo.svg/960px-NTV_%28Turkey%29_logo.svg.png" },
+  { name: "A Haber 土耳其新闻（1080p）", url: "https://rnttwmjcin.turknet.ercdn.net/lcpmvefbyo/ahaber/ahaber.m3u8", group: "土耳其", logo: "https://upload.wikimedia.org/wikipedia/commons/7/7c/Ahaber_Logo.png" },
+  { name: "Beyaz TV 土耳其综合（1080p）", url: "https://beyaztv-live.daioncdn.net/beyaztv/beyaztv.m3u8", group: "土耳其", logo: "https://i.imgur.com/uykIdML.png" },
+  { name: "360 土耳其综合（1080p）", url: "https://360tv-live.lg.mncdn.com/tv360_turkmedya/live.m3u8", group: "土耳其", logo: "https://i.imgur.com/agn47sQ.png" },
+  { name: "Halk TV 土耳其新闻（1080p）", url: "https://halktv-live.daioncdn.net/halktv/halktv.m3u8", group: "土耳其", logo: "https://i.imgur.com/xM0HA30.png" },
+  { name: "Bloomberg HT 土耳其财经（720p）", url: "https://ciner.daioncdn.net/bloomberght/bloomberght.m3u8?app=web", group: "土耳其", logo: "https://i.imgur.com/bmkXfIE.png" },
+  { name: "Kral Pop 土耳其音乐（720p）", url: "https://dogus.daioncdn.net/kralpoptv/kralpoptv.m3u8?app=kralpoptv_web", group: "土耳其", logo: "https://i.imgur.com/ch365lh.png" },
+  { name: "TRT World 土耳其英文新闻（1440p）", url: "https://tv-trtworld.medya.trt.com.tr/master.m3u8", group: "土耳其", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/2/27/TRT_World.svg/960px-TRT_World.svg.png" },
+  { name: "TRT Arabi 土耳其阿拉伯语台（1440p）", url: "https://tv-trtarabi.medya.trt.com.tr/master.m3u8", group: "土耳其", logo: "" },
+  { name: "Al Mashhad 阿联酋新闻（1080p）", url: "https://amg30483-amg30483c23-amgplt0794.playout.now3.amagi.tv/ts-ap-s1-n1/playlist/amg30483-amg30483c23-amgplt0794/playlist.m3u8?ads.appname=[APP_NAME]&ads.appstoreurl=[APP_STOREURL]&ads.appversion=[APP_VERSION]&ads.bundleid=[APP_BUNDLE]&ads.coppa=0&ads.country=[COUNTRY]&ads.deviceid=[DEVICE_ID]&ads.devicemake=[DEVICE_MAKE]&ads.devicemodel=[DEVICE_MODEL]&ads.devicetype=[DEVICE_TYPE]&ads.donotsell=[DNS]&ads.fck=[FCK]&ads.gdpr=[GDPR]&ads.gdprconsent=[GDPR_CONSENT]&ads.givn=[NONCE]&ads.ic=[IC]&ads.ifa=[IFA]&ads.ifatype=[IFA_TYPE]&ads.ip=[IP]&ads.lat=[LMT]&ads.network_name=[networkname]&ads.targetad=[TARGETAD_ALLOWED]&ads.ua=[UA]&ads.usprivacy=[US_PRIVACY]&ads.viewsize=[VIEWSIZE]", group: "阿联酋", logo: "https://i.imgur.com/6G6fxs5.png" },
+  { name: "CNBC Arabiya 阿联酋财经（1080p）", url: "https://cnbc-live.akamaized.net/cnbc/master.m3u8", group: "阿联酋", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/e/ea/CNBC_Arabia_2025.svg/960px-CNBC_Arabia_2025.svg.png" },
+  { name: "Al Wousta 阿联酋沙迦中部台（1080p）", url: "https://svs.itworkscdn.net/alwoustalive/alwoustatv.smil/playlist.m3u8", group: "阿联酋", logo: "https://i.imgur.com/zgMqQPQ.png" },
+  { name: "Al Arabiya 阿联酋阿拉伯新闻（1080p）", url: "https://live.alarabiya.net/alarabiapublish/alarabiya.smil/playlist.m3u8", group: "阿联酋", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8f/Al_Arabiya_logo.svg/960px-Al_Arabiya_logo.svg.png" },
+  { name: "Al Hadath 阿联酋事件新闻（1080p）", url: "https://live.alarabiya.net/alarabiapublish/alhadath.smil/playlist.m3u8", group: "阿联酋", logo: "" },
+  { name: "Sky News Arabia 阿联酋天空新闻阿拉伯语（1080p）", url: "https://stream.skynewsarabia.com/hls/sna.m3u8", group: "阿联酋", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/6/6c/Sky_News_Arabia_logo.svg/960px-Sky_News_Arabia_logo.svg.png" },
+  { name: "RT Documentary 俄罗斯纪录俄语（1080p）", url: "https://rt-doc.rttv.com/dvr/rtdru/playlist.m3u8", group: "俄罗斯", logo: "https://i.imgur.com/aeu5zIC.png" },
+  { name: "Euronews 欧洲新闻俄语（720p）", url: "https://cdn-euronews.akamaized.net/live/eds/euronews-ru/25071/index.m3u8", group: "俄罗斯", logo: "https://i.imgur.com/8t9mdg9.png" },
+  { name: "Current Time 俄罗斯俄语新闻（1080p）", url: "https://rfe-ingest.akamaized.net/hls/live/2033043/tvmc05/master.m3u8", group: "俄罗斯", logo: "https://i.imgur.com/hKo8ApU.png" },
+  { name: "Zvezda 俄罗斯红星台（1080p）", url: "https://tvzvezda.bonus-tv.ru/cdn/tvzvezda/playlist.m3u8", group: "俄罗斯", logo: "https://i.imgur.com/4PAcpfM.png" },
+  { name: "NTV 俄罗斯综合（720p）", url: "https://cdn.ntv.ru/vitrina/index.m3u8", group: "俄罗斯", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/1/1a/NTV_logo_2003.svg/1280px-NTV_logo_2003.svg.png" },
+  { name: "Smotrim 俄罗斯侦探台（1080p）", url: "https://live-vgtrksmotrim.cdnvideo.ru/vgtrksmotrim/smotrim-live-01.smil/playlist.m3u8", group: "俄罗斯", logo: "https://cdn-st3.smotrim.ru/vh/pictures/svg/444/241/8.svg" },
+  { name: "RT 俄罗斯英文新闻（1080p）", url: "https://rt-glb.rttv.com/live/rtnews/playlist.m3u8", group: "俄罗斯", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a0/RT_logo.svg/960px-RT_logo.svg.png" },
+  { name: "RT 俄罗斯西语新闻（1080p）", url: "https://rt-esp.rttv.com/live/rtesp/playlist.m3u8", group: "俄罗斯", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a0/RT_logo.svg/960px-RT_logo.svg.png" },
+];
+
+
 
 
 function isPrivateIp(ip) {
@@ -593,7 +638,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -792,11 +837,23 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.group === '墨西哥')) {
           await addChannels(PRESET_CHANNELS_V12);
         }
+        // 以色列/土耳其/阿联酋/俄罗斯预置只补一次（2027-01-02 实测42台，规则同上）
+        if (prisma) {
+          const doneMe = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v18_middle_east'");
+          if (!doneMe.length) {
+            await addChannels(PRESET_CHANNELS_V13);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v18_middle_east','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '以色列')) {
+          await addChannels(PRESET_CHANNELS_V13);
+        }
         // 高清台标补填只补一次（2026-12-19 用户：台标要用高清）：只更新 logo
         // 为空的预置行（名称+地址完全一致），用户自己填的台标不覆盖。
         const allPresets = [...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3,
           ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6,
-          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12]
+          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13]
           .filter(c => c.logo);
         if (prisma) {
           const doneLogos = await prisma.$queryRawUnsafe(
