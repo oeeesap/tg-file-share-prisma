@@ -79,4 +79,12 @@ assert.strictEqual(agg2.lines.find(l=>l.id==='idx').today.total,0,'错日不计�
  assert.strictEqual(yagg.year.total,20*GB,'年度=本机10+老线本月兜底3+旧线7');
  assert.ok(!yagg.lines.find(l=>l.id==='sin'),'旧线不列行');
  assert.strictEqual(yagg.cumulative.total,20*GB,'累计=本机10+老线兜底3+旧线7，永不清零');}
+// 外部播放汇总：各线播放分项相加，旧线只计累计
+{const pnow=Date.parse('2027-06-15T12:00:00+08:00');
+ const plocal={since:pnow,caps:{},lineStatus:[],today:{rx:0,tx:0,lines:[]},week:{rx:0,tx:0,lines:[]},month:{rx:0,tx:0,lines:[]},year:{rx:0,tx:0,lines:[]},cumulative:{rx:0,tx:0,lines:[]},play:{today:1*GB,week:2*GB,month:3*GB,year:4*GB,cumulative:5*GB}};
+ const pagg=aggregateTraffic(plocal,[
+  {worker_id:'idx',mode:'download-worker',heartbeat_at:new Date(pnow-60e3),traffic:{at:pnow-60e3,day:'2027-06-15',today:{rx:0,tx:0},week:{rx:0,tx:0},month:{rx:0,tx:0},play:{today:10*GB,week:10*GB,month:10*GB,year:10*GB,cumulative:20*GB}}},
+ ],{localId:'panel',now:pnow});
+ assert.strictEqual(pagg.play.today,11*GB,'播放今日汇总');
+ assert.strictEqual(pagg.play.cumulative,25*GB,'播放累计汇总');}
 console.log('TRAFFIC_AGGREGATE_TEST_PASS');

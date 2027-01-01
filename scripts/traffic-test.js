@@ -101,4 +101,12 @@ assert.strictEqual(trNew2.summary().cumulative.total, 4500, '累计=全部每日
 assert.strictEqual(trNew2.summary().year.total, 4500);
 trNew2.mergeSnapshot({ since: 1, days: { '2026-01-01': { rx: 1, tx: 1 } }, cumulative: { rx: 1, tx: 1 } }, 'old');
 assert.ok(trNew2.summary().cumulative.total >= 4500, '旧备份不许把累计弄小');
+// 外部播放分项记账（2027-01-01）：只记播放字节、累计只增、重启还在
+{const dirP=fs.mkdtempSync(path.join(os.tmpdir(),'traffic-play-'));
+ let pt=Date.UTC(2027,0,1,4,0); const tp=createTraffic({dataDir:dirP,readNetDev:()=>({rx:0,tx:0}),nowFn:()=>pt});
+ tp.sample(); pt+=2000; tp.recordPlay(1000); pt+=2000; tp.recordPlay(500);
+ assert.strictEqual(tp.summary().play.today,1500);
+ assert.strictEqual(tp.summary().play.cumulative,1500);
+ const tp2=createTraffic({dataDir:dirP,readNetDev:()=>({rx:0,tx:0}),nowFn:()=>Date.UTC(2027,0,1,5,0)});
+ assert.strictEqual(tp2.summary().play.cumulative,1500,'播放累计重启不丢');}
 console.log('TRAFFIC_TEST_PASS');

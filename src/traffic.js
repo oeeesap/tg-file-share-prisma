@@ -81,14 +81,14 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
   const file = path.join(dataDir || '/data', 'traffic.json');
   const read = readNetDev || (() => parseNetDev(fs.readFileSync('/proc/net/dev', 'utf8')));
   const now = nowFn || Date.now;
-  let state = { last: null, days: {}, since: null, mergedTraffic: {}, cumulative: null };
+  let state = { last: null, days: {}, since: null, mergedTraffic: {}, cumulative: null, playCumulative: null };
   // 主文件损坏/丢失时回退 .bak，计数绝不因重启清零（用户规则：所有数据不能随便清除）
   for (const f of [file, file + '.bak']) {
     try {
       const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
       if (raw && typeof raw === 'object' && raw.days) {
         state = { last: raw.last || null, days: raw.days || {}, since: raw.since || null,
-          mergedTraffic: raw.mergedTraffic || {}, cumulative: raw.cumulative || null };
+          mergedTraffic: raw.mergedTraffic || {}, cumulative: raw.cumulative || null, playCumulative: raw.playCumulative ?? null };
         break;
       }
     } catch {}
@@ -99,6 +99,13 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
     let rx = 0, tx = 0;
     for (const d of Object.values(state.days || {})) { rx += Number(d && d.rx) || 0; tx += Number(d && d.tx) || 0; }
     state.cumulative = { rx, tx };
+  }
+  // 外部播放字节单独记账（用户2027-01-01）：组装线数自己吐出的播放字节，
+  // 已含在网卡总量里，只做分项显示不重复加总数；累计同样只增不减。
+  if (!Number.isFinite(state.playCumulative)) {
+    let pb = 0;
+    for (const d of Object.values(state.days || {})) pb += Number(d && d.playBytes) || 0;
+    state.playCumulative = pb;
   }
   let lastSaveAt = 0, saveDirty = false, persistError = null, persistedAt = null, saveTimer = null;
   function save() {
@@ -166,14 +173,25 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
     else if (!saveTimer) { saveTimer = setTimeout(() => { saveTimer = null; if (saveDirty) save(); }, 1100); saveTimer.unref?.(); }
     saveDirty = true;
   }
+  function recordPlay(bytes) {
+    bytes = Math.max(0, Number(bytes) || 0);
+    if (!bytes) return;
+    const k = dayKey(now());
+    const d = state.days[k] || (state.days[k] = { rx: 0, tx: 0 });
+    d.playBytes = (Number(d.playBytes) || 0) + bytes;
+    state.playCumulative += bytes;
+    if (now() - lastSaveAt >= 1000) save();
+    else if (!saveTimer) { saveTimer = setTimeout(() => { saveTimer = null; if (saveDirty) save(); }, 1100); saveTimer.unref?.(); }
+    saveDirty = true;
+  }
   function sumRange(fromKey, toKey) {
-    let rx = 0, tx = 0;
+    let rx = 0, tx = 0, playBytes = 0;
     const routes = { local: { rx: 0, tx: 0 }, vps: { rx: 0, tx: 0 }, builtin: { rx: 0, tx: 0 } };
     const lines = {};
     for (let k = fromKey; k <= toKey; k = addDays(k, 1)) {
       const d = state.days[k];
       if (!d) continue;
-      rx += d.rx || 0; tx += d.tx || 0;
+      rx += d.rx || 0; tx += d.tx || 0; playBytes += Number(d.playBytes) || 0;
       for (const kind of Object.keys(routes)) {
         const r = d.routes?.[kind];
         if (r) { routes[kind].rx += r.rx || 0; routes[kind].tx += r.tx || 0; }
@@ -193,7 +211,7 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
     const lineList = Object.values(lines)
       .map(l => ({ ...l, total: l.rx + l.tx }))
       .sort((a, b) => b.total - a.total);
-    return { rx, tx, total: rx + tx, routes, lines: lineList };
+    return { rx, tx, total: rx + tx, playBytes, routes, lines: lineList };
   }
   function summary() {
     const t = now();
@@ -215,13 +233,18 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
         : (dailyPct >= 80 || monthlyPct >= 80) ? 'warn' : 'ok';
       return { ...x, dailyCapBytes, dailyPct, monthlyPct, level };
     }).sort((a, b) => Math.max(b.dailyPct, b.monthlyPct) - Math.max(a.dailyPct, a.monthlyPct));
+    const weekSum = sumRange(weekStartKey(t), today);
+    const yearSum = sumRange(today.slice(0, 4) + '-01-01', today);
     return {
       since: state.since, persistedAt, persistError,
+      play: { today: todaySum.playBytes || 0, week: weekSum.playBytes || 0,
+        month: monthSum.playBytes || 0, year: yearSum.playBytes || 0,
+        cumulative: state.playCumulative },
       caps: CAPS, lineStatus,
       today: todaySum,
-      week: sumRange(weekStartKey(t), today),
+      week: weekSum,
       month: monthSum,
-      year: sumRange(today.slice(0, 4) + '-01-01', today), // 年度总流量（用户2027-01-01）
+      year: yearSum, // 年度总流量（用户2027-01-01）
       cumulative: { rx: state.cumulative.rx, tx: state.cumulative.tx, total: state.cumulative.rx + state.cumulative.tx, lines: [] },
       last7: sumRange(addDays(today, -6), today),
       last30: sumRange(addDays(today, -29), today),
@@ -229,7 +252,7 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
   }
   // 备份用快照：每日桶+起始时间，进账本备份一起加密存频道/持久卷
   function snapshot() {
-    return { since: state.since, days: JSON.parse(JSON.stringify(state.days || {})), cumulative: { ...state.cumulative } };
+    return { since: state.since, days: JSON.parse(JSON.stringify(state.days || {})), cumulative: { ...state.cumulative }, playCumulative: state.playCumulative };
   }
   /** 从备份合并流量（主控迁移/恢复时补回旧流量，绝不清零现有）：
    *  - 同一统计源（since 相同，如恢复自己更新的备份）：按日取较大值；
@@ -266,6 +289,11 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
       curDay = day;
       const seenDay = contrib ? (contrib[key] || (contrib[key] = { rx: 0, tx: 0 })) : null;
       mergeBucket(day, srcDay, seenDay);
+      { const pv = Math.max(0, Number(srcDay.playBytes) || 0);
+        if (sameLineage) day.playBytes = Math.max(Number(day.playBytes) || 0, pv);
+        else { const prev = Math.max(0, Number(seenDay && seenDay.playBytes) || 0);
+          if (pv > prev) day.playBytes = (Number(day.playBytes) || 0) + (pv - prev);
+          if (seenDay) seenDay.playBytes = Math.max(prev, pv); } }
       if (srcDay.routes && typeof srcDay.routes === 'object') {
         if (!day.routes) day.routes = {};
         if (seenDay && !seenDay.routes) seenDay.routes = {};
@@ -293,12 +321,15 @@ function createTraffic({ dataDir, readNetDev, nowFn, caps } = {}) {
     { let rx = 0, tx = 0;
       for (const d of Object.values(state.days || {})) { rx += Number(d && d.rx) || 0; tx += Number(d && d.tx) || 0; }
       state.cumulative.rx = Math.max(state.cumulative.rx, Number(snap.cumulative && snap.cumulative.rx) || 0, rx);
-      state.cumulative.tx = Math.max(state.cumulative.tx, Number(snap.cumulative && snap.cumulative.tx) || 0, tx); }
+      state.cumulative.tx = Math.max(state.cumulative.tx, Number(snap.cumulative && snap.cumulative.tx) || 0, tx);
+      let pb = 0;
+      for (const d of Object.values(state.days || {})) pb += Number(d && d.playBytes) || 0;
+      state.playCumulative = Math.max(state.playCumulative, Number(snap.playCumulative) || 0, pb); }
     if (snap.since && (!state.since || Number(snap.since) < Number(state.since))) state.since = snap.since;
     if (dayCount) save();
     return { days: dayCount, addedRx, addedTx, mode: sameLineage ? 'max' : 'add' };
   }
-  return { sample, summary, record, snapshot, mergeSnapshot, _state: () => state };
+  return { sample, summary, record, recordPlay, snapshot, mergeSnapshot, _state: () => state };
 }
 
 // 全线路汇总（2026-12-23 用户指出流量卡只算当前服务器、今天不止这么点）：
@@ -336,6 +367,11 @@ function aggregateTraffic(local, rows, opts = {}) {
   const seen = new Set();
   let orphanYear = { rx: 0, tx: 0 }; // 本年有流量但本月没心跳的旧线：不列行，年度总数不丢（用户2027-01-01）
   let orphanCum = { rx: 0, tx: 0 }; // 累计同理：旧线消失累计也不能清零/变小
+  const play = { today: 0, week: 0, month: 0, year: 0, cumulative: 0 }; // 外部播放分项（已含在网卡总量，不重复加）
+  const addPlay = (src, onlyCum) => { if (!src || typeof src !== 'object') return;
+    for (const p of ['today', 'week', 'month', 'year', 'cumulative'])
+      if (!onlyCum || p === 'cumulative') play[p] += Math.max(0, Number(src[p]) || 0); };
+  addPlay(local && local.play);
   const pushLine = (id, src, extra = {}) => {
     if (!id || seen.has(id)) return;
     seen.add(id);
@@ -355,7 +391,7 @@ function aggregateTraffic(local, rows, opts = {}) {
     // 本月内没心跳的旧线不列（已删/长期离线），免得面板堆死线；但本年流量并入年度总数，不随月度消失
     if (!hb || hb < monthStart) {
       if (rep && at >= yearStart) { const y = periodOf(rep.year || rep.month); orphanYear.rx += y.rx; orphanYear.tx += y.tx; }
-      if (rep) { const c = periodOf(rep.cumulative || rep.year || rep.month); orphanCum.rx += c.rx; orphanCum.tx += c.tx; }
+      if (rep) { const c = periodOf(rep.cumulative || rep.year || rep.month); orphanCum.rx += c.rx; orphanCum.tx += c.tx; addPlay(rep.play, true); }
       continue;
     }
     const src = {};
@@ -363,6 +399,10 @@ function aggregateTraffic(local, rows, opts = {}) {
       src[p] = (rep && at >= starts[p] && (p !== 'today' || rep.day === todayKey)) ? rep[p] : null;
     if (!src.year && rep && at >= yearStart) src.year = rep.month; // 老代码线还没上报year，先用本月兜底不让年度变小
     src.cumulative = rep ? (rep.cumulative || rep.year || rep.month) : null; // 累计不看周期起点，老线用年/本月兜底
+    if (rep && rep.play) { const pp = {};
+      for (const p of ['today', 'week', 'month', 'year'])
+        pp[p] = (at >= starts[p] && (p !== 'today' || rep.day === todayKey)) ? rep.play[p] : 0;
+      pp.cumulative = rep.play.cumulative; addPlay(pp); }
     pushLine(id, src, {
       online: now - hb < 5 * 60e3, heartbeatAt: hb,
       mode: String(r.mode || ''), reported: !!rep,
@@ -407,7 +447,7 @@ function aggregateTraffic(local, rows, opts = {}) {
       let rx = c.rx + orphanCum.rx, tx = c.tx + orphanCum.tx;
       for (const p of ['today', 'week', 'month', 'year']) { const x = sum(p); rx = Math.max(rx, x.rx); tx = Math.max(tx, x.tx); }
       return { rx, tx, total: rx + tx }; })(),
-    lines,
+    lines, play,
     local: local ? { today: periodOf(local.today), week: periodOf(local.week), month: periodOf(local.month), year: periodOf(local.year), cumulative: periodOf(local.cumulative || local.year) } : null,
   };
 }

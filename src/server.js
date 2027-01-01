@@ -1113,7 +1113,7 @@ const offline = require('./offline')({
   // 心跳上报本机网卡流量，主控面板全线路汇总（2026-12-23）
   getTrafficReport: () => { const s = traffic.sample(); const p = x => ({ rx: x.rx, tx: x.tx });
     return { at: Date.now(), day: trafficDayKey(), since: s.since,
-      today: p(s.today), week: p(s.week), month: p(s.month), year: p(s.year || s.month), cumulative: p(s.cumulative || s.year || s.month) }; },
+      today: p(s.today), week: p(s.week), month: p(s.month), year: p(s.year || s.month), cumulative: p(s.cumulative || s.year || s.month), play: s.play || null }; },
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -2169,6 +2169,7 @@ async function panelHome(req, res) {
         const tOpen=(()=>{try{return localStorage.getItem('fold-traffic-lines')==='1';}catch{return false;}})();
         const __thtml='<div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<span class="eq"><i></i><i></i><i></i><i></i></span><small>各线网卡实测 · 心跳上报汇总</small></div><div class="traffic-grid">'
           +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+card('🗓️','本年',j.traffic.year||j.traffic.month)+card('♾️','累计总计',j.traffic.cumulative||j.traffic.year||j.traffic.month)+'</div>'
+          +(j.traffic.play?'<div class="troute" style="margin-top:8px"><div class="rhead">🎬 外部播放流量（已含在总流量里，不重复计）</div><div class="rrow"><span><small>今日 '+fm(j.traffic.play.today)+'　本周 '+fm(j.traffic.play.week)+'　本月 '+fm(j.traffic.play.month)+'　本年 '+fm(j.traffic.play.year)+'　累计 '+fm(j.traffic.play.cumulative)+'</small></span></div></div>':'')
           +'<div class="troute"><div class="rhead fold-head'+(tOpen?' open':'')+'" id="trafficLinesHead" role="button" tabindex="0" aria-expanded="'+tOpen+'">🔎 今日各线路流量<span class="cnt">'+(j.traffic.lines||[]).length+' 条线</span><span class="arrow">▾</span></div>'
           +'<div class="fold-body'+(tOpen?' open':'')+'" id="trafficLinesBody">'
           +(tlines||'<div class="rrow"><span>各线流量待上报，拉新代码后自动汇总</span></div>')
@@ -3581,7 +3582,7 @@ app.all('/p/:code', async (req, res) => {
         const up = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId, c.messageId, c.backup).catch(() => null);
         if (!up) throw new Error('chunk fetch failed');
         const reader = up.body.getReader();
-        for (;;) { const { done, value } = await reader.read(); if (done) break; if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r)); }
+        for (;;) { const { done, value } = await reader.read(); if (done) break; try { traffic.recordPlay(value.byteLength); } catch {} if (!res.write(Buffer.from(value))) await new Promise(r => res.once('drain', r)); }
       }
       res.end();
     } catch (e) { console.error('play error:', e.message); res.end(); }
@@ -3637,7 +3638,9 @@ app.all('/p/:code', async (req, res) => {
       // 背压照旧，网关和播放器都平滑。
       for (let off = 0; off < buf.length; off += 256 * 1024) {
         if (res.destroyed) throw new Error('client gone');
-        if (!res.write(buf.subarray(off, off + 256 * 1024)))
+        const part = buf.subarray(off, off + 256 * 1024);
+        try { traffic.recordPlay(part.length); } catch {} // 外部播放分项记账（组装线本机数，不经主控）
+        if (!res.write(part))
           await new Promise(r => res.once('drain', r));
       }
     };
