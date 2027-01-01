@@ -3964,11 +3964,11 @@ module.exports = function createOffline(deps) {
         // bt-request-peer-speed-limit：整体速度低于 100K 时 aria2 主动扩 peer
         // 数找源（原来 0=关，慢速涓流就守着几个 peer 不扩，2026-12-22）
         // bt-tracker-interval：tracker 回 interval 动辄几千秒，120 秒刷新 peer 表
-        '--bt-max-peers=200', '--bt-request-peer-speed-limit=500K', '--bt-tracker-interval=120',
+        '--bt-max-peers=400', '--bt-request-peer-speed-limit=500K', '--bt-tracker-interval=120', // peer上限400找更多供数（2027-01-01速度上不去）
         // 复用上轮存的 .torrent 元数据，轮换/重启不再重新找源拿元数据
         '--bt-load-saved-metadata=true',
         // 上传给足换 unchoke（tit-for-tat）：限太低 peer 不供数
-        '--max-overall-upload-limit=2M',
+        '--max-overall-upload-limit=5M', // 上传给足换unchoke
         '--bt-require-crypto=false', '--bt-min-crypto-level=plain',
         '--peer-id-prefix=-qB4550-', '--peer-agent=qBittorrent/4.5.5',
         '--bt-tracker-connect-timeout=10', '--bt-tracker-timeout=10');
