@@ -79,7 +79,7 @@ assert.strictEqual(P.needsProbeFirst(exh,now),false,'轮测中下载线照常接
 const rr=P.recordProbeResult(exh,false,now);
 assert.strictEqual(rr.action,'exhausted');assert.strictEqual(rr.state.phase,'probe-exhausted','轮测没通保持已放行不删');
 assert.strictEqual(P.recordProbeResult(exh,true,now,456).state.speedKbs,456,'轮测通白色带速度');
-assert.ok(off.includes('gotKib>=256'),'磁力有真实速度才判通');
+assert.ok(off.includes('gotKib>=1024'),'磁力有真实速度才判通');
 assert.ok(off.includes('已被下载线接走，轮测不打扰'),'轮测不抢下载中任务');
 assert.ok(srv.includes('连续轮测'),'面板显示连续轮测');
 console.log('PROBE_CONTINUOUS_REPROBE_SPEED_PASS');
