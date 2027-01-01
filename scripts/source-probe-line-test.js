@@ -99,3 +99,17 @@ console.log('PROBE_RED_PURPLE_REPROBE_PASS');
  if(!off.includes('白色慢速换线继续下')||!off.includes('p2pEligible(t.kind) && sourceProbeLine.isVerifiedWaiting'))throw new Error('white stable missing');
  if(!srv.includes('health永不等库')||!srv.includes('runExclusive'))throw new Error('freeze guard missing');
  console.log('WHITE_STABLE_FREEZE_GUARD_PASS');}
+
+// 2027-01-01 白色磁力优先香港线，别让 IDX 接
+const whiteMag={...base,kind:'magnet-bt',streamState:JSON.stringify({sourceProbeLine:{phase:'verified-waiting',verifiedAt:now}})};
+assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx-tw',now),true,'白色磁力不让IDX接');
+assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx',now+11*60000),true,'11分钟也不放行IDX');
+assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'vela-hk',now),false,'香港线可接白色磁力');
+assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'vps-film',now),false,'影视VPS可接');
+assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx-tw',now+61*60000),false,'60分钟没P2P接IDX才兜底');
+assert.strictEqual(P.whiteP2pBlockedForWorker({...whiteMag,streamState:JSON.stringify({sourceProbeLine:{phase:'verified-waiting'}})},'idx-fr',now),true,'没测通时间不放行IDX');
+assert.strictEqual(P.whiteP2pBlockedForWorker({...whiteMag,kind:'http'},'idx',now),false,'白色直链IDX照常接');
+assert.ok(off.includes('whiteP2pBlockedForWorker(t, WORKER_ID)')&&off.includes('白色磁力也优先香港线'),'领取闸走白色P2P规则');
+assert.ok(off.includes("p2pEligible(cur.kind) && await workerFresh('vela-hk')"),'测通白色磁力分香港线');
+assert.ok(off.includes('白色P2P排队搬香港线'),'排队误分IDX搬香港');
+console.log('PROBE_WHITE_MAGNET_HK_FIRST_PASS');

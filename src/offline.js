@@ -761,6 +761,17 @@ module.exports = function createOffline(deps) {
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     for (const t of queuedDesc) {
       const from = t.assignedWorker || 'was';
+      // 白色磁力/电驴/种子排队只归 P2P 线：误分 IDX 的搬香港，已在香港的不搬走
+      if (p2pEligible(t.kind) && sourceProbeLine.isVerifiedWaiting(t)) {
+        if (from === VELA_HK) continue;
+        if (velaFresh && !['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(from)) {
+          await taskStore.update(t.id, { assignedWorker: VELA_HK,
+            error: '🚀测源通过 · 待源优先等候中（香港线优先，空槽先下）' }).catch(() => {});
+          t.assignedWorker = VELA_HK; if (from in loads) loads[from]--; loads[VELA_HK] = (loads[VELA_HK] || 0) + 1; moved++;
+          console.log('白色P2P排队搬香港线:', t.name, from); continue;
+        }
+        if (!['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(from)) continue; // 香港没活也不搬 IDX 闲线
+      }
       // cf-http 的 http 排队任务不搬走（它自己 cron 领）；cf 掉线或误分了非 http 才搬回 idx 三线
       if (from === CF_WORKER && cfFresh && cfEligible(t.kind, t.link)) continue;
       // 存量 P2P 排队先搬旧金山 cap1（UDP 全通、已实测供数）；它满了再影视 VPS。
@@ -4657,11 +4668,11 @@ module.exports = function createOffline(deps) {
         const hasNonEd2k = eligible.some(t => t.kind !== 'ed2k');
         // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
         const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
-          // 白色电驴只给 P2P 通的线接（香港/影视VPS/旧金山/美国VPS），IDX 挡 P2P
-          // 接了也卡2片0速（2027-01-01）；测通超10分钟没 P2P 线接才放行 IDX 兜底
-          && !(p2pEligible(t.kind) && sourceProbeLine.isVerifiedWaiting(t)
-            && !['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(WORKER_ID)
-            && Date.now() - (Number(sourceProbeLine.probeStateOf(t)?.verifiedAt) || 0) < 10 * 60 * 1000)
+          // 白色磁力/电驴/种子只给 P2P 通的线接（香港/影视VPS/旧金山/美国VPS），
+          // IDX 挡 P2P 接了速度低分片不动（用户2027-01-01：白色磁力也优先香港线，
+          // 别让 IDX 接）；测通超60分钟没 P2P 线接才放行 IDX 兜底
+          && !sourceProbeLine.whiteP2pBlockedForWorker(t, WORKER_ID)
+          && !(['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(WORKER_ID) && false)
           && !(t.kind === 'ed2k' && ed2kActive >= ed2kCap && hasNonEd2k && !sourceProbeLine.isVerifiedWaiting(t))); // 白色电驴优先接，不被电驴上限卡2片
         if (!next) break;
         // 领取前跨线拦重复（重要指令）：同地址已有更早的排队/下载/上传/暂停，
@@ -4890,8 +4901,8 @@ module.exports = function createOffline(deps) {
       const spW = sourceProbeLine.probeStateOf(curW) || {};
       const slow = Number(curW.speedKbs||0) > 0 || /速度太慢/.test(reason||'');
       if (slow && (Number(spW.slowRotations)||0) < 3) { // 慢速真下载保留白色换线，不消失
-        await transitionNotifyState(curW, st => { st.sourceProbeLine = { ...spW, phase:'verified-waiting', slowRotations:(Number(spW.slowRotations)||0)+1, queuedAt:Date.now() }; }).catch(()=>{});
-        await taskStore.update(task.id,{status:'queued',workerId:null,speedKbs:0,error:'🚀白色慢速换线继续下（白色保留）'}).catch(()=>{});
+        await transitionNotifyState(curW, st => { st.sourceProbeLine = { ...spW, phase:'verified-waiting', slowRotations:(Number(spW.slowRotations)||0)+1, queuedAt:Date.now(), verifiedAt:Date.now() }; }).catch(()=>{});
+        await taskStore.update(task.id,{status:'queued',workerId:null,speedKbs:0,assignedWorker:(p2pEligible(curW.kind)?'vela-hk':curW.assignedWorker),error:'🚀白色慢速换线继续下（白色保留，优先香港线）'}).catch(()=>{});
         const prW=getPrisma(); if(prW) await prW.$executeRawUnsafe('UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1',task.id).catch(()=>{});
         releaseTask(task.id); pendingCtx.set(task.id,{req,chatId}); return;
       }
@@ -6168,8 +6179,8 @@ module.exports = function createOffline(deps) {
     await transitionNotifyState(cur, st => { st.sourceProbeLine = r.state; }).catch(() => {});
     if (r.action === 'verified') {
       let assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
-      // 白色电驴优先香港线（P2P通、刚测通就在它引擎里），不分 IDX 卡2片
-      if (cur.kind === 'ed2k' && await workerFresh('vela-hk').catch(() => null)) assignedWorker = 'vela-hk';
+      // 白色磁力/电驴/种子优先香港线（P2P通、刚测通就在它引擎里），不分 IDX
+      if (p2pEligible(cur.kind) && await workerFresh('vela-hk').catch(() => null)) assignedWorker = 'vela-hk';
       await setAutoRetry(cur, { failures: 0, phase: 'priority-queued',
         failedAt: null, retryAt: null, queuedAt: now, lastError: '' }).catch(() => {});
       await taskStore.update(cur.id, { status: 'queued', assignedWorker, workerId: null,

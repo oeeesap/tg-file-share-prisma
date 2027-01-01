@@ -114,3 +114,20 @@ module.exports.probeTier = probeTier; module.exports.REPROBE_MS = REPROBE_MS;
 module.exports.probeSkipCounts = probeSkipCounts;
 const isVerifiedWaiting=t=>{const sp=probeStateOf(t);return !!sp&&['verified','verified-waiting'].includes(sp.phase);};
 module.exports.PROBE_WORKER=PROBE_WORKER;module.exports.PROBE_DOWNLOAD_WORKER=PROBE_DOWNLOAD_WORKER;module.exports.isVerifiedWaiting=isVerifiedWaiting;
+
+// 白色磁力/电驴/种子优先 P2P 线（用户 2027-01-01：白色磁力也优先香港线，别让 IDX 接）。
+// IDX 出口挡 P2P，接了速度低、当前片凑不齐、分片不动；香港等 P2P 线先接，
+// IDX 只在测通 60 分钟仍没 P2P 线接时兜底，免得香港停了白色全堵死。
+const WHITE_P2P_WORKERS = ['vela-hk', 'vps-film', 'uk-test', 'vps-us'];
+const WHITE_P2P_IDX_FALLBACK_MS = 60 * 60 * 1000;
+function whiteP2pBlockedForWorker(t, workerId, now = Date.now()) {
+  if (!t || !['magnet-bt', 'ed2k', 'torrent'].includes(t.kind)) return false;
+  if (!isVerifiedWaiting(t)) return false;
+  if (WHITE_P2P_WORKERS.includes(String(workerId || ''))) return false;
+  const verifiedAt = Number(probeStateOf(t)?.verifiedAt) || 0;
+  if (!verifiedAt) return true; // 没测通时间不放行 IDX，先等 P2P 线
+  return now - verifiedAt < WHITE_P2P_IDX_FALLBACK_MS;
+}
+module.exports.WHITE_P2P_WORKERS = WHITE_P2P_WORKERS;
+module.exports.WHITE_P2P_IDX_FALLBACK_MS = WHITE_P2P_IDX_FALLBACK_MS;
+module.exports.whiteP2pBlockedForWorker = whiteP2pBlockedForWorker;
