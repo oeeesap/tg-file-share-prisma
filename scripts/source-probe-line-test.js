@@ -115,3 +115,6 @@ assert.ok(off.includes('白色P2P排队搬香港线'),'排队误分IDX搬香港'
 console.log('PROBE_WHITE_MAGNET_HK_FIRST_PASS');
 assert.ok(off.includes('有分片/进度或真速度的白色永不消失'),'白色有进度不消失');
 console.log('PROBE_WHITE_NEVER_VANISH_PASS');
+
+assert.ok(off.includes('25秒无peer无字节=死源'),'死源快速跳下一条');
+console.log('PROBE_FAST_FAIL_PASS');

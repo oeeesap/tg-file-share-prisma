@@ -6073,7 +6073,7 @@ module.exports = function createOffline(deps) {
         if(!link) return done(false); // 空地址不测（列表投影带hash时link为空，须先取全行）
         if(!await ensureAmule().catch(()=>false)) return done(false);
         await njCmd(['--remote','add',link],20000).catch(()=>{});
-        for(let i=0;i<12;i++){ await new Promise(r=>setTimeout(r,5000));
+        for(let i=0;i<7;i++){ await new Promise(r=>setTimeout(r,5000)); // 电驴35秒没源跳下一条，不耗满60秒
           const d=await njCmd(['--remote','downloads'],10000).catch(()=>({out:''}));
           // 只认本任务段落：有源正在发送或真实速度>0才测通（旧版全表任意
           // downloading 就判通，测速0白色卡2片，2027-01-01 修）
@@ -6102,18 +6102,20 @@ module.exports = function createOffline(deps) {
           '--bt-tracker-connect-timeout=10','--bt-tracker-timeout=10',
           '--max-download-limit=1M','--max-overall-upload-limit=2M',input];
         const c=spawn(binPath('aria2c'),args,{stdio:['ignore','pipe','pipe']}); const probeT0=Date.now();
-        let done=false; const finish=v=>{if(done)return;done=true;clearTimeout(to);try{c.kill('SIGTERM')}catch{}
+        let done=false, fastFail=null; const finish=v=>{if(done)return;done=true;clearTimeout(to);clearTimeout(fastFail);try{c.kill('SIGTERM')}catch{}
           setTimeout(()=>fs.rmSync(dir,{recursive:true,force:true}),500);resolve(v)};
         const to=setTimeout(()=>finish(false),60000);
+        let probeCn=0, probeGotKib=0;
+        fastFail=setTimeout(()=>{ if(probeGotKib<=0&&probeCn<=0) finish(false); },25000); // 25秒无peer无字节=死源，快速跳下一条不耗满60秒
         const on=d=>{const t=String(d);
           const m=t.match(/\[#[^\]]*?([\d.]+)\s*([KMG]i?B)\//i);
-          const cn=t.match(/\bCN:(\d+)/), dl=t.match(/\bDL:([\d.]+)\s*([KMG]i?B)/i);
+          const cn=t.match(/\bCN:(\d+)/); if(cn) probeCn=Number(cn[1]); const dl=t.match(/\bDL:([\d.]+)\s*([KMG]i?B)/i);
           if(dl) setSpeed(Number(dl[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[dl[2].toUpperCase()]||1));
           // 真测：实际下载速度>0或已下字节>0才算测通（速度就是有效证明，用户2027-01-01）；
           // 只连上peer/拿到元数据不算，继续测到60秒上限，面板实时显示当前地址+KB/s。
           const dlKbs=dl?Number(dl[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[dl[2].toUpperCase()]||1):0;
           const gotKib=m?Number(m[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[m[2].toUpperCase()]||1):0;
-          if(gotKib>0) setSpeed(gotKib/Math.max(1,(Date.now()-probeT0)/1000)); // 已下字节/秒=真实速度
+          if(gotKib>0){probeGotKib=gotKib; setSpeed(gotKib/Math.max(1,(Date.now()-probeT0)/1000));} // 已下字节/秒=真实速度
           if(dlKbs>0||gotKib>=256) finish(true);}; // 刚拿到几KB就判通速度必为0，多测到有真实速度再扔
         c.stdout.on('data',on); c.stderr.on('data',on);
         c.on('error',()=>finish(false)); c.on('close',code=>finish(code===0));
