@@ -103,10 +103,10 @@ console.log('PROBE_RED_PURPLE_REPROBE_PASS');
 // 2027-01-01 白色磁力优先香港线，别让 IDX 接
 const whiteMag={...base,kind:'magnet-bt',streamState:JSON.stringify({sourceProbeLine:{phase:'verified-waiting',verifiedAt:now}})};
 assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx-tw',now),true,'白色磁力不让IDX接');
-assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx',now+11*60000),true,'11分钟也不放行IDX');
+assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx',now+9*60000),true,'10分钟内先给香港');
 assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'vela-hk',now),false,'香港线可接白色磁力');
 assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'vps-film',now),false,'影视VPS可接');
-assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx-tw',now+61*60000),false,'60分钟没P2P接IDX才兜底');
+assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx-tw',now+11*60000),false,'10分钟后IDX正常接白色');
 assert.strictEqual(P.whiteP2pBlockedForWorker({...whiteMag,streamState:JSON.stringify({sourceProbeLine:{phase:'verified-waiting'}})},'idx-fr',now),true,'没测通时间不放行IDX');
 assert.strictEqual(P.whiteP2pBlockedForWorker({...whiteMag,kind:'http'},'idx',now),false,'白色直链IDX照常接');
 assert.ok(off.includes('whiteP2pBlockedForWorker(t, WORKER_ID)')&&off.includes('白色磁力也优先香港线'),'领取闸走白色P2P规则');

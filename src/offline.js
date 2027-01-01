@@ -762,7 +762,8 @@ module.exports = function createOffline(deps) {
     for (const t of queuedDesc) {
       const from = t.assignedWorker || 'was';
       // 白色磁力/电驴/种子排队只归 P2P 线：误分 IDX 的搬香港，已在香港的不搬走
-      if (p2pEligible(t.kind) && sourceProbeLine.isVerifiedWaiting(t)) {
+      if (p2pEligible(t.kind) && sourceProbeLine.isVerifiedWaiting(t)
+        && sourceProbeLine.whiteP2pBlockedForWorker(t, 'idx')) { // 测通10分钟内先香港，之后IDX正常接不硬搬
         if (from === VELA_HK) continue;
         if (velaFresh && !['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(from)) {
           await taskStore.update(t.id, { assignedWorker: VELA_HK,
@@ -4670,7 +4671,7 @@ module.exports = function createOffline(deps) {
         const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
           // 白色磁力/电驴/种子只给 P2P 通的线接（香港/影视VPS/旧金山/美国VPS），
           // IDX 挡 P2P 接了速度低分片不动（用户2027-01-01：白色磁力也优先香港线，
-          // 别让 IDX 接）；测通超60分钟没 P2P 线接才放行 IDX 兜底
+          // 别让 IDX 接）；测通超10分钟没 P2P 线接 IDX 正常接，不让线闲着
           && !sourceProbeLine.whiteP2pBlockedForWorker(t, WORKER_ID)
           && !(['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(WORKER_ID) && false)
           && !(t.kind === 'ed2k' && ed2kActive >= ed2kCap && hasNonEd2k && !sourceProbeLine.isVerifiedWaiting(t))); // 白色电驴优先接，不被电驴上限卡2片
