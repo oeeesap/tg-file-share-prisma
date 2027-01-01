@@ -6020,7 +6020,7 @@ module.exports = function createOffline(deps) {
   // 只探源不下载不转存；测通立刻扔下载线待源优先，接着测下一条。
   let probeLineRunning=false, probeLineTimer=null, probeLineStartedAt=0;
   const probeWithTimeout=(p,ms,fb)=>Promise.race([Promise.resolve(p).catch(()=>fb),new Promise(r=>setTimeout(()=>r(fb),ms))]);
-  async function probeOneSource(task,onSpeed){ let speedKbs=0; const setSpeed=v=>{speedKbs=Math.max(0,Math.round(Number(v)||0)); try{onSpeed&&onSpeed(speedKbs)}catch{}}; const done=(ok)=>({ok:!!ok,speedKbs});
+  async function probeOneSource(task,onSpeed){ let speedKbs=0; const setSpeed=v=>{speedKbs=Math.max(speedKbs,Math.round(Number(v)||0)); try{onSpeed&&onSpeed(speedKbs)}catch{}}; const done=(ok)=>({ok:!!ok,speedKbs});
     const link=String(task.link||'');
     try{
       if(task.kind==='http'||/^https?:/i.test(link)){
@@ -6077,7 +6077,7 @@ module.exports = function createOffline(deps) {
           '--peer-id-prefix=-qB4550-','--peer-agent=qBittorrent/4.5.5',
           '--bt-tracker-connect-timeout=10','--bt-tracker-timeout=10',
           '--max-download-limit=1M','--max-overall-upload-limit=2M',input];
-        const c=spawn(binPath('aria2c'),args,{stdio:['ignore','pipe','pipe']});
+        const c=spawn(binPath('aria2c'),args,{stdio:['ignore','pipe','pipe']}); const probeT0=Date.now();
         let done=false; const finish=v=>{if(done)return;done=true;clearTimeout(to);try{c.kill('SIGTERM')}catch{}
           setTimeout(()=>fs.rmSync(dir,{recursive:true,force:true}),500);resolve(v)};
         const to=setTimeout(()=>finish(false),60000);
@@ -6089,7 +6089,8 @@ module.exports = function createOffline(deps) {
           // 只连上peer/拿到元数据不算，继续测到60秒上限，面板实时显示当前地址+KB/s。
           const dlKbs=dl?Number(dl[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[dl[2].toUpperCase()]||1):0;
           const gotKib=m?Number(m[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[m[2].toUpperCase()]||1):0;
-          if(dlKbs>0||gotKib>0) finish(true);};
+          if(gotKib>0) setSpeed(gotKib/Math.max(1,(Date.now()-probeT0)/1000)); // 已下字节/秒=真实速度
+          if(dlKbs>0||gotKib>=256) finish(true);}; // 刚拿到几KB就判通速度必为0，多测到有真实速度再扔
         c.stdout.on('data',on); c.stderr.on('data',on);
         c.on('error',()=>finish(false)); c.on('close',code=>finish(code===0));
       }));
@@ -6108,13 +6109,19 @@ module.exports = function createOffline(deps) {
       while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
         const tasks=await probeWithTimeout(taskStore.listByStatuses(['queued'],400),8000,[]);
         const cands=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
-          .sort((a,b)=>{const za=sourceProbeLine.zeroProgress(a)?0:1,zb=sourceProbeLine.zeroProgress(b)?0:1;
-            return za-zb||(za?new Date(a.createdAt)-new Date(b.createdAt):new Date(b.createdAt)-new Date(a.createdAt));}); // 新地址优先，排队旧的随后
+          .sort((a,b)=>{const ta=sourceProbeLine.probeTier(a),tb=sourceProbeLine.probeTier(b);
+            if(ta!==tb) return ta-tb; // 新地址先测，已放行轮测随后，永不停测下一条
+            if(ta===1) return (Number(sourceProbeLine.probeStateOf(a)?.lastAt)||0)-(Number(sourceProbeLine.probeStateOf(b)?.lastAt)||0); // 轮测最久没测的先
+            const za=sourceProbeLine.zeroProgress(a)?0:1,zb=sourceProbeLine.zeroProgress(b)?0:1;
+            return za-zb||(za?new Date(a.createdAt)-new Date(b.createdAt):new Date(b.createdAt)-new Date(a.createdAt));});
         let cand=null;
         for(const c of cands){ // 抢测源锁：同一条只许一条执行线测
           const claim=await probeWithTimeout(transitionNotifyState(c,st=>{ const sp=st.sourceProbeLine||{};
-            if(sp.phase==='probing'&&Date.now()-(Number(sp.probingAt)||0)<75000&&sp.probingBy!==WORKER_ID) return 'skip';
-            st.sourceProbeLine={...sp,phase:'probing',probingBy:WORKER_ID,probingAt:Date.now()}; }),8000,null);
+            if(Date.now()-(Number(sp.probingAt)||0)<75000&&sp.probingBy&&sp.probingBy!==WORKER_ID&&(sp.phase==='probing'||sp.reprobing)) return 'skip';
+            // 轮测已放行地址时保持已放行状态，下载线照常接，不因轮测被堵
+            st.sourceProbeLine=sp.phase==='probe-exhausted'
+              ? {...sp,phase:'probe-exhausted',reprobing:true,probingBy:WORKER_ID,probingAt:Date.now()}
+              : {...sp,phase:'probing',probingBy:WORKER_ID,probingAt:Date.now()}; }),8000,null);
           if(claim&&claim.ok){ cand=c; break; } }
         const prev=state.sourceProbeLine||{}; const counts={verified:prev.verified||0,failed:prev.failed||0,deleted:prev.deleted||0,probed:prev.probed||0};
         if(!cand){ state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,queue:sourceProbeLine.probeSkipCounts(tasks),last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
@@ -6123,7 +6130,7 @@ module.exports = function createOffline(deps) {
         { const full=await probeWithTimeout(taskStore.get(cand.id),8000,null);
           if(full&&full.link) cand={...cand,...full};
           else if(cand.kind==='magnet-bt'&&cand.hash) cand={...cand,link:'magnet:?xt=urn:btih:'+cand.hash}; }
-        state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
+        state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:Math.min(3,(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1),cycle:(sourceProbeLine.probeStateOf(cand)?.cycles||0)+(sourceProbeLine.probeTier(cand)===1?1:0),...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         await taskStore.update(cand.id,{error:'🛰️测源专线实时测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
         let lastBeat=0;
@@ -6146,6 +6153,7 @@ module.exports = function createOffline(deps) {
 
   async function applyProbeResult(task, ok, now = Date.now(), speedKbs = 0) {
     const cur = await taskStore.getLight(task.id).catch(() => null) || task;
+    if (cur.status && cur.status !== 'queued') return { action: 'skip', reason: '已被下载线接走，轮测不打扰' };
     const r = sourceProbeLine.recordProbeResult(cur, ok, now, speedKbs);
     if (r.action === 'skip') return r;
     await transitionNotifyState(cur, st => { st.sourceProbeLine = r.state; }).catch(() => {});

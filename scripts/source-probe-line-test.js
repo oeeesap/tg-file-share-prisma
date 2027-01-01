@@ -70,3 +70,16 @@ assert.ok(off.includes('白色卡住降回测源重测'),'白色卡住降级重�
 assert.ok(off.includes('probeStatus')&&srv.includes('offline.probeStatus()'),'测源状态直查不靠流量缓存');
 assert.ok(!srv.includes('heavyDbGate.run(() => offline.workerTrafficRows())'),'流量汇总不被重查询闸堵');
 console.log('PROBE_DEEP_FIX_PASS');
+
+// 2027-01-01 连续轮测+真实速度：已放行不停测，轮测不堵下载线
+const exh={...base,streamState:JSON.stringify({sourceProbeLine:{phase:'probe-exhausted',attempts:3,lastAt:now-120000}})};
+assert.strictEqual(P.isProbeCandidate(exh,now),true,'已放行隔1分钟继续轮测下一条');
+assert.strictEqual(P.isProbeCandidate({...base,streamState:JSON.stringify({sourceProbeLine:{phase:'probe-exhausted',attempts:3,lastAt:now}})},now),false,'刚测完先测别的');
+assert.strictEqual(P.needsProbeFirst(exh,now),false,'轮测中下载线照常接');
+const rr=P.recordProbeResult(exh,false,now);
+assert.strictEqual(rr.action,'exhausted');assert.strictEqual(rr.state.phase,'probe-exhausted','轮测没通保持已放行不删');
+assert.strictEqual(P.recordProbeResult(exh,true,now,456).state.speedKbs,456,'轮测通白色带速度');
+assert.ok(off.includes('gotKib>=256'),'磁力有真实速度才判通');
+assert.ok(off.includes('已被下载线接走，轮测不打扰'),'轮测不抢下载中任务');
+assert.ok(srv.includes('连续轮测'),'面板显示连续轮测');
+console.log('PROBE_CONTINUOUS_REPROBE_SPEED_PASS');

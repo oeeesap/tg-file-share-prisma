@@ -17,13 +17,23 @@ function probeStateOf(t) {
     return st.sourceProbeLine || null;
   } catch { return null; }
 }
+const REPROBE_MS = 60 * 1000; // 已放行地址隔1分钟轮测下一轮，测源永不停
+function probeTier(t, now = Date.now()) { // 0=新地址先测 1=已放行轮测 9=不测
+  const sp = probeStateOf(t);
+  if (sp && sp.phase === 'probe-exhausted') return 1;
+  return 0;
+}
 function isProbeCandidate(t, now = Date.now()) {
-  // 排队地址全先过测源（新地址零进度优先测；已排队有进度的也测，测通才白色扔下载线）
+  // 排队地址全先过测源；测完放行的也不停：隔1分钟继续轮测下一条，
+  // 轮测中仍是已放行状态，下载线照常能接，不堵队（2027-01-01 用户：继续下一个测源中）
   if (!t || t.status !== 'queued') return false;
   const sp = probeStateOf(t);
-  if (sp && ['verified','verified-waiting','probe-exhausted'].includes(sp.phase)) return false;
-  if (sp && Number(sp.nextAt) > now) return false; // 重试间隔内先测下一条，不堵队
-  if (sp && sp.phase === 'probing' && now - (Number(sp.probingAt)||0) < 75000) return false; // 已有执行线在测，防双测/误删
+  if (sp && ['verified','verified-waiting'].includes(sp.phase)) return false;
+  if (sp && Number(sp.probingAt) && now - Number(sp.probingAt) < 75000 && sp.reprobing) return false;
+  if (sp && sp.phase === 'probing' && now - (Number(sp.probingAt)||0) < 75000) return false;
+  if (sp && sp.phase === 'probe-exhausted')
+    return now >= Math.max(Number(sp.nextAt)||0, (Number(sp.lastAt)||0) + REPROBE_MS);
+  if (sp && Number(sp.nextAt) > now) return false;
   return true;
 }
 // 测源先挑：未测/测源中的零进度新任务下载线不许抢；测通、3次没源放行、
@@ -44,6 +54,8 @@ function recordProbeResult(t, ok, now = Date.now(), speedKbs = 0) {
   if (!t) return { action: 'skip', reason: '无任务' };
   const prev = probeStateOf(t) || {};
   if (ok) return { action: 'verified', state: { phase: 'verified-waiting', attempts: Number(prev.attempts) || 0, verifiedAt: now, queuedAt: now, speedKbs: Math.round(Number(speedKbs)||0) } };
+  if (prev.phase === 'probe-exhausted') // 轮测没通：保持已放行，2分钟后再轮到它，先测下一条
+    return { action: 'exhausted', state: { ...prev, phase: 'probe-exhausted', reprobing: false, probingAt: 0, lastAt: now, nextAt: now + 120000, cycles: (Number(prev.cycles)||0) + 1 } };
   const firstAt = Number(prev.firstAt) && now - Number(prev.firstAt) <= PROBE_WINDOW_MS
     ? Number(prev.firstAt) : now;
   const attempts = (firstAt === Number(prev.firstAt) ? Number(prev.attempts) || 0 : 0) + 1;
@@ -93,6 +105,7 @@ function probeSkipCounts(tasks, now = Date.now()) {
   return c;
 }
 module.exports.ed2kProbeVerdict = ed2kProbeVerdict;
+module.exports.probeTier = probeTier; module.exports.REPROBE_MS = REPROBE_MS;
 module.exports.probeSkipCounts = probeSkipCounts;
 const isVerifiedWaiting=t=>{const sp=probeStateOf(t);return !!sp&&['verified','verified-waiting'].includes(sp.phase);};
 module.exports.PROBE_WORKER=PROBE_WORKER;module.exports.PROBE_DOWNLOAD_WORKER=PROBE_DOWNLOAD_WORKER;module.exports.isVerifiedWaiting=isVerifiedWaiting;
