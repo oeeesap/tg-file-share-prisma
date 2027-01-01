@@ -314,6 +314,41 @@ const PRESET_CHANNELS_V10 = [
   { name: 'CCTV-4K 超高清（1080p）', url: 'https://ldocctvwbcdali.v.myalicdn.com/ldocctvwbcd/cdrmldcctv4k_1/index.m3u8', group: '华语频道', logo: CCTV_LOGO },
 ];
 
+// 欧洲国家预置（2027-01-02 用户要求新增，逐个实测清单+子清单+分片200/206）：
+// 27台/15国，1080p为主、720p标注；只收公共台/国际台官方或授权CDN公开流，
+// geo-blocked/403/低清/来路不明IP源不放。DR1/LRT Lituanica清单标geo但实测通，
+// 手机网络若白屏按规则撤下。分组「欧洲国家」。
+const PRESET_CHANNELS_V11 = [
+  { name: "Das Erste 德国一台（1080p）", url: "https://daserste-live.ard-mcdn.de/daserste/live/hls/int/master.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/d/d1/ARD_Dachmarke_2014.svg/960px-ARD_Dachmarke_2014.svg.png" },
+  { name: "KiKA 德国儿童台（1080p）", url: "https://kikahls.akamaized.net/hls/live/2022690/livetvkika_ww/master.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/vZdNp5S.png" },
+  { name: "tagesschau24 德国新闻（720p）", url: "https://tagesschau.akamaized.net/hls/live/2020115/tagesschau/tagesschau_1/master.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/LH0Gctv.png" },
+  { name: "BFM TV 法国新闻（1080p）", url: "https://n-5-2.eu.cdn-redge.media/livehls/oeu/mt/live/bfm_tv/live.livx/playlist.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/YJCcczD.png" },
+  { name: "Euronews 欧洲新闻法语（720p）", url: "https://2f6c5bf4.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/UmxheHhUVi1ldV9FdXJvbmV3c0ZyYW5jYWlzX0hMUw/playlist.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/8t9mdg9.png" },
+  { name: "TV5Monde 法国国际（720p）", url: "https://n-5-2.eu.cdn-redge.media/livehls/oeu/mt/live/tv5_monde_fbs/live.livx/playlist.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/WmRbudc.png" },
+  { name: "24 Horas 西班牙新闻（720p）", url: "https://rtvelivestream.rtve.es/rtvesec/24h/24h_main_dvr.m3u8", group: '欧洲国家', logo: "https://i.ibb.co/21sXZ3GT/24h.png" },
+  { name: "Rai 1 意大利一台（1080p）", url: "https://r.eu.cdn-redge.media/livehls/oeu/mt/live/rai_uno/live.livx/playlist.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fa/Rai_1_-_Logo_2016.svg/960px-Rai_1_-_Logo_2016.svg.png" },
+  { name: "Rai News 24 意大利新闻（1080p）", url: "https://d3k8wzt41aflvx.cloudfront.net/RAINEWS24/Live.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/n2u57y3.png" },
+  { name: "RTS 1 瑞士法语台（720p）", url: "https://r.eu.cdn-redge.media/livehls/oeu/mt/live/rts_un/live.livx/playlist.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/OP5lHv9.png" },
+  { name: "SRF info 瑞士德语新闻（720p）", url: "https://r.eu.cdn-redge.media/livehls/oeu/mt/live/srf_info/live.livx/playlist.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/d/d9/Logo_SRF_info.svg/960px-Logo_SRF_info.svg.png" },
+  { name: "ORF 1 奥地利一台（720p）", url: "https://test02.mdn.ors.at/orf/orf1/qxa/manifest.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b2/ORF_1_2019.svg/960px-ORF_1_2019.svg.png" },
+  { name: "ORF Sport+ 奥地利体育（720p）", url: "https://test02.mdn.ors.at/orf/orfs/qxa/manifest.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/ORF_Sport%2B.svg/960px-ORF_Sport%2B.svg.png" },
+  { name: "TVR 1 罗马尼亚一台（1080p）", url: "https://tvr-1.lg.mncdn.com/tvr1/smil:tvr1.smil/playlist.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/CcUX1gB.png" },
+  { name: "TVR Info 罗马尼亚新闻（1080p）", url: "https://tvr-info.lg.mncdn.com/tvrinfo/smil:tvrinfo.smil/playlist.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/7oE7ThR.png" },
+  { name: "TVR International 罗马尼亚国际（1080p）", url: "https://tvr-international.lg.mncdn.com/tvrinternational/smil:tvrinternational.smil/playlist.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/w28wcHs.png" },
+  { name: "ERT News 希腊新闻（1080p）", url: "https://ert-ucdn.broadpeak-aas.com/bpk-tv/ERTNews/default/index.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/HXbsPfB.png" },
+  { name: "ERT Cosmos 希腊国际（1080p）", url: "https://ert-ucdn.broadpeak-aas.com/bpk-tv/ERTCosmos/default/index.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b7/ERT_Cosmos_Logo_2026.svg/960px-ERT_Cosmos_Logo_2026.svg.png" },
+  { name: "RTS Svet 塞尔维亚国际（720p）", url: "https://webtvstream.bhtelecom.ba/rts_svet.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/LjunOdy.png" },
+  { name: "ETV 爱沙尼亚一台（720p）", url: "https://sb.err.ee/live/etv.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/5URjPgG.png" },
+  { name: "LTV1 拉脱维亚一台（1080p）", url: "https://lsm.eu.cdns-redge.media/livehls/o2/lsm-live/live/ltv1_pasaule/live.livx/playlist.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/4/4a/LTV1_%282022%29.svg/960px-LTV1_%282022%29.svg.png" },
+  { name: "LTV7 拉脱维亚七台（1080p）", url: "https://lsm.eu.cdns-redge.media/livehls/o2/lsm-live/live/ltv7_pasaule/live.livx/playlist.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f2/LTV7_Logo_2021.svg/960px-LTV7_Logo_2021.svg.png" },
+  { name: "LRT Lituanica 立陶宛国际（1080p）", url: "https://stream-live.lrt.lt/lituanica/master.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/d/d2/LRT_Lituanica_Logo_2022.svg/960px-LRT_Lituanica_Logo_2022.svg.png" },
+  { name: "DR1 丹麦一台（1080p）", url: "https://drlivedr1hls.akamaized.net/hls/live/2113625/drlivedr1/master.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/OETzsOI.png" },
+  { name: "Yle TV1 芬兰一台（1080p）", url: "https://yletvworld.akamaized.net/hls/live/622540/yletv1w/index.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/6yXZwUL.png" },
+  { name: "Yle TV2 芬兰二台（1080p）", url: "https://yletvworld.akamaized.net/hls/live/622541/yletv2w/index.m3u8", group: '欧洲国家', logo: "https://i.imgur.com/4xkc6PL.png" },
+  { name: "RÚV 冰岛一台（720p）", url: "https://ruv-web-live.akamaized.net/streymi/ruverl/ruverl.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/1/11/R%C3%9AV_ohf_2019_logo.svg/960px-R%C3%9AV_ohf_2019_logo.svg.png" },
+];
+
+
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (net.isIPv4(ip)) {
@@ -497,7 +532,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -672,11 +707,23 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.name === 'CCTV-1 综合（1080p）')) {
           await addChannels(PRESET_CHANNELS_V10);
         }
+        // 欧洲国家预置只补一次（2027-01-02 实测27台，规则同上）
+        if (prisma) {
+          const doneEu = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v16_europe'");
+          if (!doneEu.length) {
+            await addChannels(PRESET_CHANNELS_V11);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v16_europe','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '欧洲国家')) {
+          await addChannels(PRESET_CHANNELS_V11);
+        }
         // 高清台标补填只补一次（2026-12-19 用户：台标要用高清）：只更新 logo
         // 为空的预置行（名称+地址完全一致），用户自己填的台标不覆盖。
         const allPresets = [...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3,
           ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6,
-          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10]
+          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11]
           .filter(c => c.logo);
         if (prisma) {
           const doneLogos = await prisma.$queryRawUnsafe(
