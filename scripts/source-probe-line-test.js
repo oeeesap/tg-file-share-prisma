@@ -110,7 +110,7 @@ assert.strictEqual(P.whiteP2pBlockedForWorker(whiteMag,'idx-tw',now+11*60000),fa
 assert.strictEqual(P.whiteP2pBlockedForWorker({...whiteMag,streamState:JSON.stringify({sourceProbeLine:{phase:'verified-waiting'}})},'idx-fr',now),true,'白色无时间香港先下');
 assert.strictEqual(P.whiteP2pBlockedForWorker({...whiteMag,kind:'http'},'idx',now),false,'白色直链IDX照常接');
 assert.ok(off.includes('whiteP2pBlockedForWorker(t, WORKER_ID)')&&off.includes('白色磁力也优先香港线'),'领取闸走白色P2P规则');
-assert.ok(off.includes('白色一扔出来 IDX 立刻优先接'),'测通白色分IDX线');
+assert.ok(off.includes('白色快源香港先下'),'测通白色分香港线');
 assert.ok(off.includes('白色P2P排队搬香港线'),'排队误分IDX搬香港');
 console.log('PROBE_WHITE_MAGNET_HK_FIRST_PASS');
 assert.ok(off.includes('有分片/进度或真速度的白色永不消失'),'白色有进度不消失');
