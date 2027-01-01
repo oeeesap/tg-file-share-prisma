@@ -6206,14 +6206,8 @@ module.exports = function createOffline(deps) {
     await transitionNotifyState(cur, st => { st.sourceProbeLine = r.state; }).catch(() => {});
     if (r.action === 'verified') {
       let assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
-      // 白色一扔出来 IDX 立刻优先接（用户2027-01-01），空闲时 IDX 下其他地址；
-      // 分到最闲的 IDX 线，IDX 全离线才回香港等 P2P 线
-      if (p2pEligible(cur.kind)) {
-        const [onlineW, loadsW] = await Promise.all([onlineWorkers(cur.kind, cur.link).catch(() => []), workerLoads().catch(() => ({}))]);
-        const idxLines = onlineW.filter(id => ['idx', 'idx-tw', 'idx-fr', 'idx-ts-download'].includes(id));
-        if (idxLines.length) assignedWorker = idxLines.sort((a, b) => (loadsW[a] || 0) / (WORKER_CAPS[a] || 3) - (loadsW[b] || 0) / (WORKER_CAPS[b] || 3))[0];
-        else if (await workerFresh('vela-hk').catch(() => null)) assignedWorker = 'vela-hk';
-      }
+      // 白色快源香港先下（用户2027-01-01改：IDX接白色0速），3分钟没接IDX再接
+      if (p2pEligible(cur.kind) && await workerFresh('vela-hk').catch(() => null)) assignedWorker = 'vela-hk';
       await setAutoRetry(cur, { failures: 0, phase: 'priority-queued',
         failedAt: null, retryAt: null, queuedAt: now, lastError: '' }).catch(() => {});
       await taskStore.update(cur.id, { status: 'queued', assignedWorker, workerId: null,

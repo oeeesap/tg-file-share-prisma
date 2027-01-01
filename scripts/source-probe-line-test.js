@@ -130,3 +130,6 @@ console.log('PROBE_NEW_FIRST_SLOT_PASS');
 
 assert.ok(off.includes('白色抢槽踢回找源任务'),'白色抢槽');
 console.log('WHITE_PREEMPT_PASS');
+
+assert.ok(off.includes('白色快源香港先下'),'白色香港先下');
+console.log('WHITE_HK_FIRST_PASS');
