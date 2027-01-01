@@ -119,13 +119,13 @@ module.exports.PROBE_WORKER=PROBE_WORKER;module.exports.PROBE_DOWNLOAD_WORKER=PR
 // IDX 出口挡 P2P，接了速度低、当前片凑不齐、分片不动；香港等 P2P 线先接，
 // IDX 在测通 10 分钟仍没 P2P 线接时正常接（用户2027-01-01：60分钟太久，10条线太闲），香港优先但不让线闲着。
 const WHITE_P2P_WORKERS = ['vela-hk', 'vps-film', 'uk-test', 'vps-us'];
-const WHITE_P2P_IDX_FALLBACK_MS = 10 * 60 * 1000;
+const WHITE_P2P_IDX_FALLBACK_MS = 0; // 用户2027-01-01：白色一扔出来IDX立刻优先接，空闲时下其他地址
 function whiteP2pBlockedForWorker(t, workerId, now = Date.now()) {
   if (!t || !['magnet-bt', 'ed2k', 'torrent'].includes(t.kind)) return false;
   if (!isVerifiedWaiting(t)) return false;
   if (WHITE_P2P_WORKERS.includes(String(workerId || ''))) return false;
   const verifiedAt = Number(probeStateOf(t)?.verifiedAt) || 0;
-  if (!verifiedAt) return true; // 没测通时间不放行 IDX，先等 P2P 线
+  if (!verifiedAt) return WHITE_P2P_IDX_FALLBACK_MS > 0;
   return now - verifiedAt < WHITE_P2P_IDX_FALLBACK_MS;
 }
 module.exports.WHITE_P2P_WORKERS = WHITE_P2P_WORKERS;
