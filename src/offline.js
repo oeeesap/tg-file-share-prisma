@@ -923,7 +923,9 @@ module.exports = function createOffline(deps) {
         const info = activeTaskInfo.get(id);
         if (info) Object.assign(info, { status: cur.status, progress: cur.progress,
           uploadedBytes: cur.uploadedBytes, speedKbs: cur.speedKbs, probeElapsedS: Math.round((now - w.startedAt) / 1000) });
-        if (Number(cur.progress || 0) >= 99 || /合并|转存中|边下边转存中/.test(cur.error || '') && bytes > 0) {
+        // 只豁免合并/99%：旧版「边下边转存中+有旧分片」永久豁免，白色电驴
+        // 卡2片0速永不轮换（2027-01-01）；真在转存字节会推进、上面已重置计时
+        if (Number(cur.progress || 0) >= 99 || /合并中/.test(cur.error || '')) {
           w.lastAdvanceAt = now; continue;
         }
         if (now - w.lastAdvanceAt >= SOURCE_PROBE_MS) {
@@ -4638,6 +4640,11 @@ module.exports = function createOffline(deps) {
         const hasNonEd2k = eligible.some(t => t.kind !== 'ed2k');
         // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
         const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
+          // 白色电驴只给 P2P 通的线接（香港/影视VPS/旧金山/美国VPS），IDX 挡 P2P
+          // 接了也卡2片0速（2027-01-01）；测通超10分钟没 P2P 线接才放行 IDX 兜底
+          && !(t.kind === 'ed2k' && sourceProbeLine.isVerifiedWaiting(t)
+            && !['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(WORKER_ID)
+            && Date.now() - (Number(sourceProbeLine.probeStateOf(t)?.verifiedAt) || 0) < 10 * 60 * 1000)
           && !(t.kind === 'ed2k' && ed2kActive >= ed2kCap && hasNonEd2k && !sourceProbeLine.isVerifiedWaiting(t))); // 白色电驴优先接，不被电驴上限卡2片
         if (!next) break;
         // 领取前跨线拦重复（重要指令）：同地址已有更早的排队/下载/上传/暂停，
@@ -4866,7 +4873,10 @@ module.exports = function createOffline(deps) {
       const tried = [...new Set([...(prev.tried || []), WORKER_ID])];
       const online = await onlineWorkers(task.kind, task.link).catch(() => [...AUTO_WORKERS]);
       const loads = await workerLoads().catch(() => ({}));
-      const nextLine = online.filter(id => !tried.includes(id))
+      const untried = online.filter(id => !tried.includes(id));
+      // 电驴换线只换 P2P 通的线，IDX 挡 P2P 换过去还是卡（2027-01-01）
+      const p2pLines = untried.filter(id => ['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(id));
+      const nextLine = (task.kind === 'ed2k' && p2pLines.length ? p2pLines : untried)
         .sort((a, b) => (loads[a] || 0) - (loads[b] || 0))[0];
       if (nextLine) {
         cooldownUntil.set(task.id, Date.now() + 3 * 60 * 1000); // 原线不马上重领
@@ -6003,12 +6013,16 @@ module.exports = function createOffline(deps) {
         }));
       }
       if(task.kind==='ed2k'){
+        if(!link) return done(false); // 空地址不测（列表投影带hash时link为空，须先取全行）
         if(!await ensureAmule().catch(()=>false)) return done(false);
         await njCmd(['--remote','add',link],20000).catch(()=>{});
         for(let i=0;i<12;i++){ await new Promise(r=>setTimeout(r,5000));
           const d=await njCmd(['--remote','downloads'],10000).catch(()=>({out:''}));
-          const sm=d.out.match(/speed\s*[:=]\s*([\d.]+)\s*(KB|MB|B)/i); if(sm) setSpeed(Number(sm[1])*(/MB/i.test(sm[2])?1024:/KB/i.test(sm[2])?1:1/1024));
-          if(/downloading|sources?\s*[:=]\s*[1-9]|speed\s*[:=]\s*[1-9]/i.test(d.out)) return done(true); }
+          // 只认本任务段落：有源正在发送或真实速度>0才测通（旧版全表任意
+          // downloading 就判通，测速0白色卡2片，2027-01-01 修）
+          const v=sourceProbeLine.ed2kProbeVerdict(d.out,task.hash,task.name);
+          if(v.speedKbs>0) setSpeed(v.speedKbs);
+          if(v.ok) return done(true); }
         return done(false);
       }
       // magnet/torrent/ftp：aria2 只探源，拿到字节/peers供数即停删残留
@@ -6057,7 +6071,12 @@ module.exports = function createOffline(deps) {
             st.sourceProbeLine={...sp,phase:'probing',probingBy:WORKER_ID,probingAt:Date.now()}; }).catch(()=>null);
           if(claim&&claim.ok){ cand=c; break; } }
         const prev=state.sourceProbeLine||{}; const counts={verified:prev.verified||0,failed:prev.failed||0,deleted:prev.deleted||0,probed:prev.probed||0};
-        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
+        if(!cand){ state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,queue:sourceProbeLine.probeSkipCounts(tasks),last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
+        // 列表投影带 hash 时 link 为空（TASK_LIST_COLS 防长串），测源必须取全行真地址，
+        // 否则磁力/电驴测的是空地址、假测通测速0（2027-01-01 白色卡2片根因）
+        { const full=await taskStore.get(cand.id).catch(()=>null);
+          if(full&&full.link) cand={...cand,...full};
+          else if(cand.kind==='magnet-bt'&&cand.hash) cand={...cand,link:'magnet:?xt=urn:btih:'+cand.hash}; }
         state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         await taskStore.update(cand.id,{error:'🛰️测源专线实时测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
@@ -6082,7 +6101,9 @@ module.exports = function createOffline(deps) {
     if (r.action === 'skip') return r;
     await transitionNotifyState(cur, st => { st.sourceProbeLine = r.state; }).catch(() => {});
     if (r.action === 'verified') {
-      const assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
+      let assignedWorker = await assignWorker(cur.kind, cur.link).catch(() => WORKER_ID);
+      // 白色电驴优先香港线（P2P通、刚测通就在它引擎里），不分 IDX 卡2片
+      if (cur.kind === 'ed2k' && await workerFresh('vela-hk').catch(() => null)) assignedWorker = 'vela-hk';
       await setAutoRetry(cur, { failures: 0, phase: 'priority-queued',
         failedAt: null, retryAt: null, queuedAt: now, lastError: '' }).catch(() => {});
       await taskStore.update(cur.id, { status: 'queued', assignedWorker, workerId: null,

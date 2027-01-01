@@ -2288,7 +2288,7 @@ async function panelHome(req, res) {
       const __probe=__probeLine&&__probeLine.probe;
       const __probeOnline=!!(__probeLine&&__probeLine.online);
       const __probeRow='<div class="probe-live-row'+(__probeOnline?'':' offline')+'" aria-label="测源专线实线"><span class="probe-dot"></span><div class="probe-live-main"><span class="workerbadge probe">🛰️测源专线 · 独一无二</span> <b id="probeLiveTitle">'+(__probeOnline?(__probe&&!__probe.idle?'实时测源中':'实时待命 · 等新地址'):'测源线离线 · 等心跳')+'</b><br><small id="probeLiveDetail">'
-        +(__probe&&!__probe.idle?'正在测：'+escH(__probe.name||'排队地址')+' · 第'+(__probe.attempts||1)+'/3次 · ':'只测源不下载 · 连续测下一条 · ')
+        +(__probe&&!__probe.idle?'正在测：'+escH(__probe.name||'排队地址')+' · 第'+(__probe.attempts||1)+'/3次 · ':'只测源不下载 · 连续测下一条 · '+(__probe&&__probe.queue?'排队'+__probe.queue.queued+'条（已测通'+__probe.queue.verified+' · 已放行'+__probe.queue.exhausted+' · 等重试'+__probe.queue.waiting+'）· ':''))
         +(__probe?'⚡ '+(__probe.speedKbs||0)+' KB/s · 已测'+(__probe.probed||0)+' · 测通'+(__probe.verified||0)+' · 没源'+(__probe.failed||0)+' · 删除'+(__probe.deleted||0):'等待测源状态上报')
         +(__probe&&__probe.last?' · 上条'+(__probe.last.ok?'🚀测通已扔下载线':'没找到源'):'')
         +'</small></div><div class="probe-live-arrow">🚀测通<br>➜ 下载线优先</div></div>';

@@ -52,3 +52,14 @@ console.log('PROBE_VERIFIED_ACTIVE_WHITE_PASS');
 assert.ok(srv.includes('whiteRank')&&srv.includes('白色测通排最上面'),'白色排上面');
 assert.ok(off.includes('白色不被旧队尾冷却卡住')&&off.includes('白色电驴优先接')&&off.includes('白色测通地址任何闲线立刻接'),'白色不卡2片');
 console.log('PROBE_WHITE_TOP_UNSTUCK_PASS');
+// 2027-01-01 修假测通/卡2片/待命没反应
+assert.strictEqual(P.ed2kProbeVerdict('other.mp4 5% 3/40 100KB/s','abc','mine.mp4').ok,false,'别的任务在下不算本条测通');
+assert.strictEqual(P.ed2kProbeVerdict('mine.mp4 0% 0/12','abc','mine.mp4').ok,false,'有源没发送不算通');
+assert.strictEqual(P.ed2kProbeVerdict('mine.mp4 1% 2/12 88KB/s','abc','mine.mp4').ok,true,'有发送真通');
+assert.strictEqual(P.ed2kProbeVerdict('mine.mp4 1% 2/12 88KB/s','abc','mine.mp4').speedKbs,88,'电驴测速真实');
+assert.deepStrictEqual(P.probeSkipCounts([{status:'queued',streamState:JSON.stringify({sourceProbeLine:{phase:'verified-waiting'}})},{status:'queued',streamState:JSON.stringify({sourceProbeLine:{phase:'probe-exhausted'}})},{status:'downloading'}],now),{queued:2,verified:1,exhausted:1,waiting:0},'待命构成');
+assert.ok(off.includes('taskStore.get(cand.id)')&&off.includes('ed2kProbeVerdict'),'测源取全行真地址+电驴真判定');
+assert.ok(!off.includes("边下边转存中/.test(cur.error"),'看门狗不再被边下边转存文案永久豁免');
+assert.ok(off.includes("['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(WORKER_ID)"),'白色电驴只给P2P线');
+assert.ok(srv.includes('__probe.queue'),'待命显示排队构成');
+console.log('PROBE_REAL_LINK_ED2K_WHITE_P2P_PASS');

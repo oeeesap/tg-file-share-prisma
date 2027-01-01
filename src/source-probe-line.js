@@ -63,5 +63,36 @@ const PROBE_WORKER='idx-ts-probe', PROBE_DOWNLOAD_WORKER='idx-ts-download';
 const PROBE_EXECUTORS=['vela-hk','idx-ts-probe'];
 const isProbeExecutor=id=>PROBE_EXECUTORS.includes(String(id||''));
 module.exports.PROBE_EXECUTORS=PROBE_EXECUTORS;module.exports.isProbeExecutor=isProbeExecutor;
+// 电驴测源判定（2027-01-01 修假测通）：只看本任务在 downloads 输出里的段落，
+// 必须有源正在发送或真实速度>0 才算测通；旧版看全表任意 downloading/sources
+// 就判通，测速0的白色地址扔给下载线卡2片不动。
+function ed2kProbeVerdict(out, hash, name) {
+  const lines = String(out || '').split('\n');
+  const idx = lines.findIndex(l => (hash && l.toLowerCase().includes(String(hash).toLowerCase()))
+    || (name && l.includes(name)));
+  if (idx < 0) return { ok: false, speedKbs: 0, sending: 0, sources: 0 };
+  const seg = lines.slice(idx, idx + 3).join(' ');
+  const src = seg.match(/(\d+)\s*\/\s*(\d+)(?!\s*%)/);
+  const sp = seg.match(/([\d.]+)\s*(KB|MB|KiB|MiB)\/s/i)
+    || seg.match(/speed\s*[:=]\s*([\d.]+)\s*(KB|MB|B)/i);
+  const speedKbs = sp ? Math.round(Number(sp[1]) * (/MB|MiB/i.test(sp[2]) ? 1024 : /^B$/i.test(sp[2]) ? 1 / 1024 : 1)) : 0;
+  const sending = src ? Number(src[1]) : 0;
+  return { ok: sending > 0 || speedKbs > 0, speedKbs, sending, sources: src ? Number(src[2]) : 0 };
+}
+// 待命构成：排队里多少已测通/已放行/等重试，面板显示免得看着像没反应
+function probeSkipCounts(tasks, now = Date.now()) {
+  const c = { queued: 0, verified: 0, exhausted: 0, waiting: 0 };
+  for (const t of tasks || []) {
+    if (!t || t.status !== 'queued') continue;
+    c.queued++;
+    const sp = probeStateOf(t);
+    if (sp && ['verified', 'verified-waiting'].includes(sp.phase)) c.verified++;
+    else if (sp && sp.phase === 'probe-exhausted') c.exhausted++;
+    else if (!isProbeCandidate(t, now)) c.waiting++;
+  }
+  return c;
+}
+module.exports.ed2kProbeVerdict = ed2kProbeVerdict;
+module.exports.probeSkipCounts = probeSkipCounts;
 const isVerifiedWaiting=t=>{const sp=probeStateOf(t);return !!sp&&['verified','verified-waiting'].includes(sp.phase);};
 module.exports.PROBE_WORKER=PROBE_WORKER;module.exports.PROBE_DOWNLOAD_WORKER=PROBE_DOWNLOAD_WORKER;module.exports.isVerifiedWaiting=isVerifiedWaiting;
