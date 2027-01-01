@@ -127,3 +127,6 @@ console.log('PROBE_PARALLEL_PASS');
 
 assert.ok(off.includes('0号槽专等新地址'),'新地址第一时间测源');
 console.log('PROBE_NEW_FIRST_SLOT_PASS');
+
+assert.ok(off.includes('白色抢槽踢回找源任务'),'白色抢槽');
+console.log('WHITE_PREEMPT_PASS');

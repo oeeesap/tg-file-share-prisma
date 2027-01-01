@@ -4617,6 +4617,25 @@ module.exports = function createOffline(deps) {
       await ukSfoCapWatchdog().catch(() => {}); // 到余量线先暂停在下的，再谈领活
       const trafficCappedHere = WORKER_ID === UK_SFO && ukSfoTrafficState().capped;
       if (trafficCappedHere) console.log('旧金山线今日流量已达停领线（4GB），不再领新任务，排队让给其他线');
+      // 白色抢槽（2027-01-01）：白色测速528KB/s排队等槽、槽被找源0速占着总速度395。
+      // 本线满槽且有白色排队时，踢一条0/低速找源任务回队（进度保留），白色立刻接。
+      if (activeTasks.size >= MAX_CONCURRENT && MAX_CONCURRENT > 0) {
+        const whiteQ = snapshot.some(t => t.status === 'queued' && sourceProbeLine.isVerifiedWaiting(t));
+        if (whiteQ) {
+          const victim = [...activeTaskInfo.values()]
+            .filter(t => t && !sourceProbeLine.isVerifiedWaiting(t) && Number(t.speedKbs || 0) < 16)
+            .sort((a, b) => Number(a.speedKbs || 0) - Number(b.speedKbs || 0))[0];
+          if (victim) {
+            await stopTask(victim).catch(() => {});
+            activeTasks.delete(victim.id); activeStreamTasks.delete(victim.id); activeTaskInfo.delete(victim.id);
+            await taskStore.update(victim.id, { status: 'queued', workerId: null, speedKbs: 0,
+              error: '白色快源优先，找源任务先回队等候（进度保留）' }).catch(() => {});
+            const row = snapshot.find(t => t.id === victim.id);
+            if (row) { row.status = 'queued'; row.workerId = null; }
+            console.log('白色抢槽踢回找源任务', victim.name);
+          }
+        }
+      }
       while (!trafficCappedHere && activeTasks.size < MAX_ACTIVE_WITH_PROBING) {
         const tasks = snapshot;
         // 空闲线尽快捡活（用户强调）：给分配线 10 秒先领，闲线随后立刻领，
