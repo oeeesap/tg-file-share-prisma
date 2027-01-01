@@ -547,7 +547,7 @@ module.exports = function createOffline(deps) {
     console.log('分享页已解析改写直链', task.name, hadShards ? '(旧HTML分片计数清零)' : '');
     return r;
   }
-  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'vela-hk': '香港线', 'cf-http': 'cf-http线', 'vps-film': '影视VPS线', 'uk-test': '旧金山线', 'idx-ts-probe': '测源专线', 'idx-ts-download': 'idx正常下载线' };
+  const WORKER_NAMES = { was: '华盛顿线', sin: '新加坡线', 'vps-us': '美国VPS线', idx: 'IDX线', 'idx-tw': 'idx路线-tw', 'idx-fr': 'idx路线-fr', 'vela-hk': '香港线', 'cf-http': 'cf-http线', 'vps-film': '影视VPS线', 'uk-test': '旧金山线', 'idx-ts-probe': '测源专线', 'idx-ts-download': '888新增下载线' };
   const LEASE_MS = 3 * 60 * 1000;
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
   const shardLock = createShardLock({ getPrisma, ownerId: WORKER_ID });
