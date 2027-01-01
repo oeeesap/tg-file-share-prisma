@@ -36,7 +36,12 @@ function createHeavyGate({ max = 2, waitMs = 20000 } = {}) {
     const took = await acquire(waitOverride);
     try { return await fn(); } finally { release(took); }
   }
-  return { run, state: () => ({ running, queued: queue.length, max }) };
+  async function runExclusive(fn, waitOverride) { // 等不到名额延后，不放行堵池
+    const took = await acquire(waitOverride);
+    if (!took) return null;
+    try { return await fn(); } finally { release(took); }
+  }
+  return { run, runExclusive, state: () => ({ running, queued: queue.length, max }) };
 }
 
 // 开机补备份延迟：启动后 15–30 分钟随机错峰，不再开机 2 分钟整表导出。

@@ -95,3 +95,7 @@ assert.strictEqual(rred.action,'exhausted');assert.ok(rred.state.nextAt>now+3000
 assert.strictEqual(P.recordProbeResult(red,true,now,789).action,'verified','红色测通变白色扔下载线');
 assert.ok(off.includes("listByStatuses(['failed'],400)")&&off.includes('红色重测没找到源'),'没地址拿红色重测且不复活');
 console.log('PROBE_RED_PURPLE_REPROBE_PASS');
+{const off=require('fs').readFileSync(__dirname+'/../src/offline.js','utf8');const srv=require('fs').readFileSync(__dirname+'/../src/server.js','utf8');
+ if(!off.includes('白色慢速换线继续下')||!off.includes('p2pEligible(t.kind) && sourceProbeLine.isVerifiedWaiting'))throw new Error('white stable missing');
+ if(!srv.includes('health永不等库')||!srv.includes('runExclusive'))throw new Error('freeze guard missing');
+ console.log('WHITE_STABLE_FREEZE_GUARD_PASS');}

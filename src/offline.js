@@ -862,7 +862,7 @@ module.exports = function createOffline(deps) {
           // 慢速涓流也算卡住（2026-12-22 实测：peers 7 速度 8KB/s 占名额 57 分钟，
           // 每 5 秒有几 KB 就重置无进度计时，永远不轮换、队列饿死）。
           // opts.minRateKBs：90 秒窗口平均低于它 -> 强重试，再 2 分钟仍慢 -> 换任务。
-          if (opts.minRateKBs && sourceFound) {
+          if (opts.minRateKBs && sourceFound && !sourceProbeLine.isVerifiedWaiting(task)) { // 白色慢速真下载不误杀
             if (!rateWinAt) { rateWinAt = now; rateWinBytes = bytes; }
             else if (now - rateWinAt >= 90 * 1000) {
               const rateKBs = (bytes - rateWinBytes) / 1024 / ((now - rateWinAt) / 1000);
@@ -927,9 +927,9 @@ module.exports = function createOffline(deps) {
         if (w.advanceBytes == null) w.advanceBytes = bytes;
         // ed2k 和 BT 同口径：涓流/几 KB 不算进展，60 秒至少推进 1MB 才重置，
         // 防 ed2k 0 速/涓流占名额不轮换（2026-12-22 用户：领了任务不下载）。
-        if (bytes - w.advanceBytes >= 1024 * 1024 || (!['magnet-bt','torrent','ed2k'].includes(cur.kind) && bytes > w.advanceBytes)) { w.advanceBytes = bytes; w.lastAdvanceAt = now; }
+        if (bytes - w.advanceBytes >= 1024 * 1024 || ((sourceProbeLine.isVerifiedWaiting(cur)||sourceProbeLine.isVerifiedWaiting(w.task)||!['magnet-bt','torrent','ed2k'].includes(cur.kind)) && bytes > w.advanceBytes)) { w.advanceBytes = bytes; w.lastAdvanceAt = now; }
         if (bytes > w.lastBytes) w.lastBytes = bytes;
-        if (Number(cur.speedKbs || 0) >= 16 || (!['magnet-bt','torrent','ed2k'].includes(cur.kind) && Number(cur.speedKbs || 0) > 0)) w.lastAdvanceAt = now; // BT/ed2k涓流<16KB/s不重置
+        if (Number(cur.speedKbs || 0) >= 16 || ((sourceProbeLine.isVerifiedWaiting(cur)||sourceProbeLine.isVerifiedWaiting(w.task)||!['magnet-bt','torrent','ed2k'].includes(cur.kind)) && Number(cur.speedKbs || 0) > 0)) w.lastAdvanceAt = now; // BT/ed2k涓流<16KB/s不重置
         // 已连上源给到3分钟拿片，防60秒轮换清peers（2026-12-22）；但 ed2k
         // 备注「已连接 X 个源（0 个正在发送）」是已知源不是在下，必须有
         // 正在发送>0 才算找到源，否则 0 速 ed2k 被误判有源占名额 3 分钟。
@@ -4659,7 +4659,7 @@ module.exports = function createOffline(deps) {
         const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
           // 白色电驴只给 P2P 通的线接（香港/影视VPS/旧金山/美国VPS），IDX 挡 P2P
           // 接了也卡2片0速（2027-01-01）；测通超10分钟没 P2P 线接才放行 IDX 兜底
-          && !(t.kind === 'ed2k' && sourceProbeLine.isVerifiedWaiting(t)
+          && !(p2pEligible(t.kind) && sourceProbeLine.isVerifiedWaiting(t)
             && !['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(WORKER_ID)
             && Date.now() - (Number(sourceProbeLine.probeStateOf(t)?.verifiedAt) || 0) < 10 * 60 * 1000)
           && !(t.kind === 'ed2k' && ed2kActive >= ed2kCap && hasNonEd2k && !sourceProbeLine.isVerifiedWaiting(t))); // 白色电驴优先接，不被电驴上限卡2片
@@ -4885,8 +4885,17 @@ module.exports = function createOffline(deps) {
     await setRestartPriority(task, null).catch(() => {});
     // 白色测通却卡住0速轮换：测通失效，降回测源重测（旧版白色永久保留，
     // 下载线反复接住卡2片不动、测源也不再测它，2027-01-01 深查）
-    if (sourceProbeLine.isVerifiedWaiting(task)) {
-      await transitionNotifyState(task, st => { st.sourceProbeLine =
+    const curW = await taskStore.get(task.id).catch(() => null) || task;
+    if (sourceProbeLine.isVerifiedWaiting(curW)) {
+      const spW = sourceProbeLine.probeStateOf(curW) || {};
+      const slow = Number(curW.speedKbs||0) > 0 || /速度太慢/.test(reason||'');
+      if (slow && (Number(spW.slowRotations)||0) < 3) { // 慢速真下载保留白色换线，不消失
+        await transitionNotifyState(curW, st => { st.sourceProbeLine = { ...spW, phase:'verified-waiting', slowRotations:(Number(spW.slowRotations)||0)+1, queuedAt:Date.now() }; }).catch(()=>{});
+        await taskStore.update(task.id,{status:'queued',workerId:null,speedKbs:0,error:'🚀白色慢速换线继续下（白色保留）'}).catch(()=>{});
+        const prW=getPrisma(); if(prW) await prW.$executeRawUnsafe('UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1',task.id).catch(()=>{});
+        releaseTask(task.id); pendingCtx.set(task.id,{req,chatId}); return;
+      }
+      await transitionNotifyState(curW, st => { st.sourceProbeLine =
         { phase: 'probing', attempts: 0, firstAt: Date.now(), nextAt: Date.now() }; }).catch(() => {});
       await setSourceProbe(task, null).catch(() => {});
       await taskStore.update(task.id, { status: 'queued', workerId: null, speedKbs: 0,

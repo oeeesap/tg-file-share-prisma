@@ -1208,7 +1208,7 @@ function mainTrafficGuard() {
 }
 // 重查询并发闸（2026-12-28 防堵）：面板预热/流量汇总/备份导出等重查询
 // 同时最多 2 条，给心跳/完成通知/claim 留连接；等待超时放行防死锁。
-const heavyDbGate = dbGuard.createHeavyGate({ max: 2, waitMs: 20000 });
+const heavyDbGate = dbGuard.createHeavyGate({ max: 1, waitMs: 20000 }); // 面板/备份互斥
 const PROCESS_BOOT_AT = Date.now();
 const BOOT_BACKUP_DELAY_MS = dbGuard.bootBackupDelayMs();
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
@@ -1329,7 +1329,7 @@ async function runLedgerBackup(reason = 'manual') {
   try {
     // 备份导出不走事务 statement_timeout：2026-12-28 实测整表导出在事务里被超时
     // 逐表吞成空、生成空备份。重查询闸仍限并发，导出本身只读。
-    const data = await heavyDbGate.run(() => ledgerBackup.exportLedger(prisma, { config: {
+    const data = await heavyDbGate.runExclusive(() => ledgerBackup.exportLedger(prisma, { config: {
       botToken: BOT_TOKEN, storageChatId: STORAGE_CHAT_ID, ownerChatId: OWNER_CHAT_ID,
       storageChatTitle: STORAGE_CHAT_TITLE, storageChatType: STORAGE_CHAT_TYPE,
       backupChatId: BACKUP_CHAT_ID, backupChatTitle: BACKUP_CHAT_TITLE, backupChatType: BACKUP_CHAT_TYPE,
@@ -1342,6 +1342,7 @@ async function runLedgerBackup(reason = 'manual') {
       shadowRotateLast: cfg.shadowRotateLast || null, shadowRotateAt: cfg.shadowRotateAt || null },
       traffic: traffic.snapshot(),
       onProgress: (t, n) => { backupState.stage = t + ':' + n; } }));
+    if (!data) { backupState.stage='gate-deferred'; return { ok:false, error:'账本忙，备份延后' }; }
     const name = ledgerBackup.backupFileName();
     const buf = ledgerBackup.encryptBackupWithHash(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD_HASH);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -2668,7 +2669,7 @@ let healthDbInFlight = null;
 let offlinePanelInFlight = null;
 async function refreshOfflinePanel() {
   if (offlinePanelInFlight) return offlinePanelInFlight;
-  offlinePanelInFlight = heavyDbGate.run(async () => { // 面板等闸最多5秒就放行,不让用户干等
+  offlinePanelInFlight = heavyDbGate.runExclusive(async () => { // 面板等闸最多5秒就放行,不让用户干等
   // 三查并行+各自超时兜底（2026-12-25 面板卡「任务加载中/统计中」）：
   // 旧版串行等账本，任一查询被连接池/影子同步拖住整口无回应、前端无超时干等。
   const withTimeout = (p, ms, fb) => Promise.race([
@@ -2747,7 +2748,7 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
     if (Date.now() - offlinePanelCache.at >= 15000) refreshOfflinePanel().catch(() => {});
     return res.json(offlinePanelCache.body);
   }
-  res.json(await refreshOfflinePanel());
+  res.json(await refreshOfflinePanel() || offlinePanelCache.body || { ok:true, tasks:[], tasksStale:true });
 });
 // 2026-12-26 提速+流量不清零:主控开机预热面板缓存(首次打开不用等账本),
 // 之后5分钟保温一次;本机流量快照进账本 app_config,无卷重启后按日取大恢复,
@@ -3955,7 +3956,7 @@ app.get('/health', async (req, res) => {
           trafficAll: tr || healthDbCache.body?.trafficAll || trafficAllCache.body,
           shareDup: dup ?? healthDbCache.body?.shareDup ?? null } };
       })().catch(() => {}).finally(() => { healthDbInFlight = null; });
-      if (!healthDbCache.body) await healthDbInFlight;
+      // health永不等库，先回缓存后台刷新
     }
   }
   const counts = healthDbCache.body?.counts || { byStatus: {}, last: null };
@@ -5123,7 +5124,7 @@ function mergeSavedConfigForBackup(current, saved) {
   out.shadowSlots = mergeShadowSlots(out.shadowSlots, saved?.shadowSlots);
   const s1 = out.shadowSlots.find(x => x.id === 'slot1');
   if (s1?.enc) out.shadowDatabaseUrlEnc = s1.enc;
-  for (const k of ['shadowRotateLast','shadowRotateAt','ledgerIntegrateLast'])
+  for (const k of ['shadowRotateLast','shadowRotateAt','ledgerIntegrateLast','ledgerBackupLastOkAt','ledgerBackupLastFile','ledgerBackupCounts','ledgerBackupChannelOk','ledgerBackupChannels'])
     if (!out[k] && saved?.[k]) out[k] = saved[k];
   return out;
 }
@@ -5156,7 +5157,7 @@ async function backupConfigToDb() {
     deletedSeedCustomLineHosts: cfg.deletedSeedCustomLineHosts || [], panelPasswordHash: PANEL_PASSWORD_HASH || '',
     shadowSlots: cfg.shadowSlots || [], shadowDatabaseUrlEnc: cfg.shadowDatabaseUrlEnc || '',
     shadowRotateLast: cfg.shadowRotateLast || null, shadowRotateAt: cfg.shadowRotateAt || null,
-    ledgerIntegrateLast: cfg.ledgerIntegrateLast || null,
+    ledgerIntegrateLast: cfg.ledgerIntegrateLast || null, ledgerBackupLastOkAt: cfg.ledgerBackupLastOkAt || backupState.lastOkAt || null, ledgerBackupLastFile: cfg.ledgerBackupLastFile || backupState.lastFile || null, ledgerBackupCounts: cfg.ledgerBackupCounts || backupState.lastCounts || null, ledgerBackupChannelOk: cfg.ledgerBackupChannelOk ?? backupState.channelOk ?? null, ledgerBackupChannels: cfg.ledgerBackupChannels || backupState.channels || null,
     movieSiteUrl: cfg.movieSiteUrl || '', movieRefreshKey: cfg.movieRefreshKey || '', cfHttpKey: cfg.cfHttpKey || '' };
   const backup = JSON.stringify(mergeSavedConfigForBackup(current, saved));
   await prisma.$executeRawUnsafe(
@@ -5193,6 +5194,8 @@ async function syncConfigWithDb() {
         try { shadowLedger.reloadFromCfg(); } catch {}
       }
       // 影视站即时触发/cf-http 密钥也从账本恢复（2026-12-23：以前没进配置备份，实例重建就丢，海报只剩定时扫描）
+      for (const k of ['ledgerBackupLastOkAt','ledgerBackupLastFile','ledgerBackupCounts','ledgerBackupChannelOk','ledgerBackupChannels']) if (saved?.[k]!=null && !cfg[k]) cfg[k]=saved[k];
+      if (cfg.ledgerBackupLastOkAt && (!backupState.lastOkAt || cfg.ledgerBackupLastOkAt>backupState.lastOkAt)) { backupState.lastOkAt=cfg.ledgerBackupLastOkAt; backupState.lastFile=cfg.ledgerBackupLastFile||backupState.lastFile; backupState.lastCounts=cfg.ledgerBackupCounts||backupState.lastCounts; }
       for (const k of ['movieSiteUrl', 'movieRefreshKey', 'cfHttpKey'])
         if (!cfg[k] && saved?.[k]) { cfg[k] = saved[k]; try { saveCfg(); } catch {} }
       if (!cfg.downloadLineId && saved?.downloadLineId) cfg.downloadLineId = saved.downloadLineId;
@@ -5335,7 +5338,7 @@ if (require.main === module) {
                 console.log('开机自动续跑一键整合 interrupted=' + integrateInterrupted + ' unverified=' + unverified);
                 setTimeout(() => consolidateLedgers()
                   .then(r => console.log('开机自动整合结果 ok=' + r.ok + ' ' + (r.msg || r.error || '')))
-                  .catch(e => console.error('开机自动整合失败:', e.message)), 3 * 60000).unref?.();
+                  .catch(e => console.error('开机自动整合失败:', e.message)), Math.max(BOOT_BACKUP_DELAY_MS, 20 * 60000)).unref?.(); // 整合错峰
               }
             }).catch(() => {});
           }),
