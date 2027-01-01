@@ -2132,7 +2132,7 @@ async function panelHome(req, res) {
         if(j&&j.ok&&$('totalSpeed'))$('totalSpeed').textContent=fmtTotalSpeed(j.totalKBs);
         const pr=j&&j.probe; // 测源实线3秒实时：当前地址+速度+下一条（不等30秒任务刷新）
         if(pr&&$('probeLiveTitle')){$('probeLiveTitle').textContent=pr.online?(pr.idle?'实时待命 · 等新地址':'实时测源中'):'测源线离线 · 等心跳';
-          if($('probeLiveDetail'))$('probeLiveDetail').textContent=(pr.online&&!pr.idle?'正在测：'+(pr.name||'排队地址')+' · 第'+(pr.attempts||1)+'/3次 · ':'只测源不下载 · 连续测下一条 · ')
+          if($('probeLiveDetail'))$('probeLiveDetail').textContent=(pr.online&&!pr.idle?'正在测：'+(pr.name||'排队地址')+' · 第'+(pr.attempts||1)+'/3次 · ':(pr.queue?'排队'+(pr.queue.queued||0)+'条（已测通'+(pr.queue.verified||0)+' · 已放行'+(pr.queue.exhausted||0)+' · 等重试'+(pr.queue.waiting||0)+'）· ':'只测源不下载 · 连续测下一条 · '))
             +'⚡ '+(pr.speedKbs||0)+' KB/s · 已测'+(pr.probed||0)+' · 测通'+(pr.verified||0)+' · 没源'+(pr.failed||0)+' · 删除'+(pr.deleted||0)
             +(pr.last?' · 上条'+(pr.last.ok?'🚀测通已扔下载线 · 测速 '+(pr.last.speedKbs||0)+' KB/s':'没找到源'):'');}
         }catch{}finally{window.__tsBusy=false;}}
@@ -2582,7 +2582,8 @@ async function trafficAll() {
     return trafficAllCache.body;
   if (trafficAllInFlight) return trafficAllCache.body || trafficAllInFlight;
   trafficAllInFlight = (async () => {
-    const rows = await Promise.race([heavyDbGate.run(() => offline.workerTrafficRows()).catch(() => null),
+    // app_workers 轻查询不走重查询闸：闸被面板/备份占时测源状态滞后数分钟没反应
+    const rows = await Promise.race([offline.workerTrafficRows().catch(() => null),
       new Promise(rs => setTimeout(() => rs(null), 6000))]);
     // 2026-12-26 流量清零根因:查询超时回[]还缓存20秒,面板只剩主控本机。
     // 超时/查空绝不覆盖上一份好汇总;没好缓存才用本机数兜底且不缓存降级版。
@@ -2614,9 +2615,12 @@ app.get('/api/offline/total-speed', requireAuthApi, async (req, res) => {
   totalSpeedInFlight = (async () => {
   const r = await Promise.race([offline.totalSpeed().catch(() => null),
     new Promise(rs => setTimeout(() => rs(null), 3000))]);
-  if (Date.now() - trafficAllCache.at > 5000) trafficAll().catch(() => {}); // 测源状态跟上，单飞护池
-  const __pl = ((trafficAllCache.body || {}).lines || []).find(l => l.id === 'idx-ts-probe');
-  const probe = __pl ? { online: !!__pl.online, ...(__pl.probe || { idle: true, speedKbs: 0 }) } : null;
+  if (Date.now() - trafficAllCache.at > 20000) trafficAll().catch(() => {});
+  // 测源状态直查执行线心跳两行（不依赖流量汇总缓存，旧版缓存滞后看着没反应）
+  let probe = await Promise.race([offline.probeStatus().catch(() => null),
+    new Promise(rs => setTimeout(() => rs(null), 2500))]);
+  if (!probe) { const __pl = ((trafficAllCache.body || {}).lines || []).find(l => l.id === 'idx-ts-probe');
+    probe = __pl ? { online: !!__pl.online, ...(__pl.probe || { idle: true, speedKbs: 0 }) } : null; }
   const body = r ? { ok: true, totalKBs: r.totalKBs, active: r.active, byWorker: r.byWorker || {}, probe }
     : { ok: false, totalKBs: 0, active: 0, probe };
   if (r) totalSpeedCache = { at: Date.now(), body };

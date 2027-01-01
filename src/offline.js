@@ -590,6 +590,23 @@ module.exports = function createOffline(deps) {
     return rows && rows.length ? { active: Number(rows[0].active||0), mode: String(rows[0].mode || '') } : null;
   }
   // 全线路流量汇总用：本月内有心跳的线 + 各自上报的流量（小表，面板低频读）
+  // 测源状态轻查询：只读执行线两行心跳，面板3秒实时不走全线路流量汇总
+  async function probeStatus() {
+    const prisma = getPrisma(); if (!prisma) return null;
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT worker_id, heartbeat_at, traffic_json FROM app_workers
+       WHERE worker_id IN ('vela-hk','idx-ts-probe')`).catch(() => []);
+    const probes = [];
+    for (const r of rows || []) {
+      try { const rep = JSON.parse(r.traffic_json || '{}');
+        if (rep.probe) probes.push({ ...rep.probe,
+          heartbeatAt: r.heartbeat_at ? new Date(r.heartbeat_at).getTime() : 0 }); } catch {}
+    }
+    probes.sort((x, y) => ((x.executor === 'vela-hk' ? 0 : 1) - (y.executor === 'vela-hk' ? 0 : 1))
+      || ((x.idle ? 1 : 0) - (y.idle ? 1 : 0)) || ((Number(y.at) || 0) - (Number(x.at) || 0)));
+    const p = probes[0]; if (!p) return null;
+    return { online: Date.now() - Math.max(Number(p.at) || 0, p.heartbeatAt || 0) < 5 * 60e3, ...p };
+  }
   async function workerTrafficRows() {
     const prisma = getPrisma(); if (!prisma) return [];
     const rows = await prisma.$queryRawUnsafe(
@@ -4866,6 +4883,21 @@ module.exports = function createOffline(deps) {
   async function requeueStalledInner(task, req, chatId, reason) {
     requeueReason.set(task.id, reason || '找源慢');
     await setRestartPriority(task, null).catch(() => {});
+    // 白色测通却卡住0速轮换：测通失效，降回测源重测（旧版白色永久保留，
+    // 下载线反复接住卡2片不动、测源也不再测它，2027-01-01 深查）
+    if (sourceProbeLine.isVerifiedWaiting(task)) {
+      await transitionNotifyState(task, st => { st.sourceProbeLine =
+        { phase: 'probing', attempts: 0, firstAt: Date.now(), nextAt: Date.now() }; }).catch(() => {});
+      await setSourceProbe(task, null).catch(() => {});
+      await taskStore.update(task.id, { status: 'queued', workerId: null, speedKbs: 0,
+        error: '🛰️白色地址卡住无速度 · 降回测源专线重测（测通再扔下载线）' }).catch(() => {});
+      const prisma0 = getPrisma();
+      if (prisma0) await prisma0.$executeRawUnsafe(
+        'UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1', task.id).catch(() => {});
+      releaseTask(task.id); pendingCtx.set(task.id, { req, chatId });
+      console.log('白色卡住降回测源重测', task.name);
+      return;
+    }
     const lineName = WORKER_NAMES;
     if (/找源1分钟/.test(reason || '')) {
       const cur = await taskStore.get(task.id).catch(() => null) || task;
@@ -5986,7 +6018,8 @@ module.exports = function createOffline(deps) {
 
   // 测源专线执行器（idx-ts-probe，8081）：永不停连续测排队零进度地址，
   // 只探源不下载不转存；测通立刻扔下载线待源优先，接着测下一条。
-  let probeLineRunning=false, probeLineTimer=null;
+  let probeLineRunning=false, probeLineTimer=null, probeLineStartedAt=0;
+  const probeWithTimeout=(p,ms,fb)=>Promise.race([Promise.resolve(p).catch(()=>fb),new Promise(r=>setTimeout(()=>r(fb),ms))]);
   async function probeOneSource(task,onSpeed){ let speedKbs=0; const setSpeed=v=>{speedKbs=Math.max(0,Math.round(Number(v)||0)); try{onSpeed&&onSpeed(speedKbs)}catch{}}; const done=(ok)=>({ok:!!ok,speedKbs});
     const link=String(task.link||'');
     try{
@@ -6029,11 +6062,20 @@ module.exports = function createOffline(deps) {
       if(!hasBin('aria2c')) return done(false);
       const dir=path.join(DATA_DIR,'source-probe',task.id); fs.mkdirSync(dir,{recursive:true});
       const input=task.kind==='torrent'&&link.startsWith('torrent-file:')
-        ? (()=>{const f=path.join(dir,'probe.torrent');fs.writeFileSync(f,Buffer.from(link.slice(13),'base64'));return f})() : link;
+        ? (()=>{const f=path.join(dir,'probe.torrent');fs.writeFileSync(f,Buffer.from(link.slice(13),'base64'));return f})() : sanitizeMagnetForWorker(link,WORKER_ID);
       return done(await new Promise(resolve=>{
+        // 测源磁力参数与正常下载线完全同口径（2027-01-01 深查：旧版缺 tracker
+        // 筛选/DHT入口/peer-id/加密设置，下载线能找到源、测源却0速测不通）
         const args=['--dir='+dir,'--seed-time=0','--file-allocation=none','--summary-interval=2',
-          '--console-log-level=notice','--bt-tracker='+BT_TRACKERS.join(','),'--bt-max-peers=200',
-          '--listen-port=6893','--dht-listen-port=6894','--enable-dht=true','--enable-peer-exchange=true',
+          '--console-log-level=notice','--bt-tracker='+btTrackersFor(WORKER_ID).join(','),
+          '--bt-exclude-tracker='+aria2ExcludeTrackersFor(WORKER_ID),'--bt-max-peers=200',
+          '--listen-port=6893','--dht-listen-port=6894','--enable-dht=true','--enable-dht6=true','--enable-peer-exchange=true',
+          '--dht-entry-point=router.bittorrent.com:6881','--dht-entry-point=dht.transmissionbt.com:6881',
+          '--dht-entry-point=router.utorrent.com:6881','--dht-entry-point=dht.aelitis.com:6881',
+          '--dht-entry-point=router.bitcomet.com:6881','--bt-request-peer-speed-limit=500K',
+          '--bt-tracker-interval=120','--bt-require-crypto=false','--bt-min-crypto-level=plain',
+          '--peer-id-prefix=-qB4550-','--peer-agent=qBittorrent/4.5.5',
+          '--bt-tracker-connect-timeout=10','--bt-tracker-timeout=10',
           '--max-download-limit=1M','--max-overall-upload-limit=2M',input];
         const c=spawn(binPath('aria2c'),args,{stdio:['ignore','pipe','pipe']});
         let done=false; const finish=v=>{if(done)return;done=true;clearTimeout(to);try{c.kill('SIGTERM')}catch{}
@@ -6054,35 +6096,42 @@ module.exports = function createOffline(deps) {
     }catch{ return done(false); }
   }
   async function probeLineTick(){
-    if(!sourceProbeLine.isProbeExecutor(WORKER_ID)||probeLineRunning) return;
+    if(!sourceProbeLine.isProbeExecutor(WORKER_ID)) return;
+    // 测源看门狗：单轮超100秒视为卡死（账本查询无超时曾让测源永久没反应），
+    // 强制放行下一轮，锁靠 probingAt 75秒过期防双测
+    if(probeLineRunning&&Date.now()-probeLineStartedAt<100000) return;
+    if(probeLineRunning) console.error('测源专线单轮超时强制放行',Math.round((Date.now()-probeLineStartedAt)/1000)+'s');
     // 香港线 P2P 正常主测；IDX 测源线只在香港线心跳过期时接替，防 IDX 误判没源删好地址
     if(WORKER_ID===sourceProbeLine.PROBE_WORKER && await workerFresh('vela-hk').catch(()=>null)) return;
-    probeLineRunning=true;
+    probeLineRunning=true; probeLineStartedAt=Date.now();
     try{
       while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
-        const tasks=await taskStore.listByStatuses(['queued'],400).catch(()=>[]);
+        const tasks=await probeWithTimeout(taskStore.listByStatuses(['queued'],400),8000,[]);
         const cands=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
           .sort((a,b)=>{const za=sourceProbeLine.zeroProgress(a)?0:1,zb=sourceProbeLine.zeroProgress(b)?0:1;
             return za-zb||(za?new Date(a.createdAt)-new Date(b.createdAt):new Date(b.createdAt)-new Date(a.createdAt));}); // 新地址优先，排队旧的随后
         let cand=null;
         for(const c of cands){ // 抢测源锁：同一条只许一条执行线测
-          const claim=await transitionNotifyState(c,st=>{ const sp=st.sourceProbeLine||{};
+          const claim=await probeWithTimeout(transitionNotifyState(c,st=>{ const sp=st.sourceProbeLine||{};
             if(sp.phase==='probing'&&Date.now()-(Number(sp.probingAt)||0)<75000&&sp.probingBy!==WORKER_ID) return 'skip';
-            st.sourceProbeLine={...sp,phase:'probing',probingBy:WORKER_ID,probingAt:Date.now()}; }).catch(()=>null);
+            st.sourceProbeLine={...sp,phase:'probing',probingBy:WORKER_ID,probingAt:Date.now()}; }),8000,null);
           if(claim&&claim.ok){ cand=c; break; } }
         const prev=state.sourceProbeLine||{}; const counts={verified:prev.verified||0,failed:prev.failed||0,deleted:prev.deleted||0,probed:prev.probed||0};
         if(!cand){ state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,queue:sourceProbeLine.probeSkipCounts(tasks),last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
         // 列表投影带 hash 时 link 为空（TASK_LIST_COLS 防长串），测源必须取全行真地址，
         // 否则磁力/电驴测的是空地址、假测通测速0（2027-01-01 白色卡2片根因）
-        { const full=await taskStore.get(cand.id).catch(()=>null);
+        { const full=await probeWithTimeout(taskStore.get(cand.id),8000,null);
           if(full&&full.link) cand={...cand,...full};
           else if(cand.kind==='magnet-bt'&&cand.hash) cand={...cand,link:'magnet:?xt=urn:btih:'+cand.hash}; }
         state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1,...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         await taskStore.update(cand.id,{error:'🛰️测源专线实时测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
         let lastBeat=0;
-        const pr=await probeOneSource(cand,kbs=>{ if(state.sourceProbeLine) state.sourceProbeLine.speedKbs=kbs;
-          if(Date.now()-lastBeat>2000){ lastBeat=Date.now(); workerHeartbeat().catch(()=>{}); } });
+        const beatTimer=setInterval(()=>{ if(state.sourceProbeLine) state.sourceProbeLine.at=Date.now();
+          workerHeartbeat().catch(()=>{}); },3000); beatTimer.unref?.();
+        const pr=await probeWithTimeout(probeOneSource(cand,kbs=>{ if(state.sourceProbeLine) state.sourceProbeLine.speedKbs=kbs;
+          if(Date.now()-lastBeat>2000){ lastBeat=Date.now(); workerHeartbeat().catch(()=>{}); } }),75000,{ok:false,speedKbs:0})
+          .finally(()=>clearInterval(beatTimer));
         const ok=pr&&pr.ok, speedKbs=(pr&&pr.speedKbs)||0;
         const r=await applyProbeResult(cand,ok,Date.now(),speedKbs);
         counts.probed++; if(r.action==='verified')counts.verified++; else if(r.action==='delete')counts.deleted++; else if(r.action==='retry'||r.action==='exhausted')counts.failed++;
@@ -6151,7 +6200,7 @@ module.exports = function createOffline(deps) {
     cleanupTrackerFragments, isTrackerFragment, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, classifyFailedCleanup,
     isNoSourceDead, isNoSourceAutoClean, autoCleanupNoSource, applyProbeResult, probeLineTick, probeOneSource,
     taskCounts: () => taskStore.counts(),
-    workerTrafficRows,
+    workerTrafficRows, probeStatus,
     dedupeLog: limit => listDedupeLog(limit),
     dedupeCount: () => dedupeCount(),
     totalSpeed: () => taskStore.totalSpeed(),

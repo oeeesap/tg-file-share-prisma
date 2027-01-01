@@ -63,3 +63,10 @@ assert.ok(!off.includes("边下边转存中/.test(cur.error"),'看门狗不再�
 assert.ok(off.includes("['vela-hk', 'vps-film', 'uk-test', 'vps-us'].includes(WORKER_ID)"),'白色电驴只给P2P线');
 assert.ok(srv.includes('__probe.queue'),'待命显示排队构成');
 console.log('PROBE_REAL_LINK_ED2K_WHITE_P2P_PASS');
+// 2027-01-01 深查：测源没反应/白色卡2片/无速度
+assert.ok(off.includes('btTrackersFor(WORKER_ID)')&&off.includes('sanitizeMagnetForWorker(link,WORKER_ID)'),'测源磁力同下载线口径');
+assert.ok(off.includes('测源专线单轮超时强制放行')&&off.includes('beatTimer'),'测源看门狗+实时心跳');
+assert.ok(off.includes('白色卡住降回测源重测'),'白色卡住降级重测');
+assert.ok(off.includes('probeStatus')&&srv.includes('offline.probeStatus()'),'测源状态直查不靠流量缓存');
+assert.ok(!srv.includes('heavyDbGate.run(() => offline.workerTrafficRows())'),'流量汇总不被重查询闸堵');
+console.log('PROBE_DEEP_FIX_PASS');
