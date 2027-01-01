@@ -124,3 +124,6 @@ console.log('PROBE_WHITE_QUALITY_PASS');
 
 assert.ok(off.includes('PROBE_PARALLEL=3'),'测源3条并行');
 console.log('PROBE_PARALLEL_PASS');
+
+assert.ok(off.includes('0号槽专等新地址'),'新地址第一时间测源');
+console.log('PROBE_NEW_FIRST_SLOT_PASS');

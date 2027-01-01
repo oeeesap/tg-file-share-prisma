@@ -6136,7 +6136,7 @@ module.exports = function createOffline(deps) {
         if(Date.now()-probeCandCache.at<15000&&probeCandCache.tasks.length) tasks=probeCandCache.tasks; // 并行3条共享候选缓存，少查账本
         else { tasks=[...(await probeWithTimeout(taskStore.listByStatuses(['queued'],400),8000,[])),...(await probeWithTimeout(taskStore.listByStatuses(['failed'],400),8000,[]))];
           probeCandCache={at:Date.now(),tasks}; } // 没新地址从紫色队尾/红色失败拿重测
-        const cands=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
+        const cands=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t)&&(probeSlot>0||sourceProbeLine.probeTier(t)===0)) // 0号槽专等新地址，电报一扔第一时间测源
           .sort((a,b)=>{const ta=sourceProbeLine.probeTier(a),tb=sourceProbeLine.probeTier(b);
             if(ta!==tb) return ta-tb; // 新地址先测，已放行轮测随后，永不停测下一条
             if(ta>=1) return (Number(sourceProbeLine.probeStateOf(a)?.lastAt)||0)-(Number(sourceProbeLine.probeStateOf(b)?.lastAt)||0); // 轮测/红色最久没测的先
