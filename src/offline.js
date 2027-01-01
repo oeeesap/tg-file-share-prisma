@@ -6061,7 +6061,24 @@ module.exports = function createOffline(deps) {
 
   // 测源专线执行器（idx-ts-probe，8081）：永不停连续测排队零进度地址，
   // 只探源不下载不转存；测通立刻扔下载线待源优先，接着测下一条。
-  let probeLineRunning=0, probeLineTimer=null, probeLineStartedAt=0; const PROBE_PARALLEL=3; let probeCandCache={at:0,tasks:[]};
+  let probeLineRunning=0, probeLineTimer=null, probeLineStartedAt=0;
+  // 测源计数不清零（用户2027-01-01）：已测/测通/没源/删除是累计数，
+  // 执行线重启后从账本心跳（app_workers.traffic_json.probe）恢复最大值，
+  // 不从0重数；两条执行线谁接替都取历史最大，只增不减。
+  let probeCounts=null;
+  async function loadProbeCounts(){
+    if(probeCounts) return probeCounts;
+    const base={verified:18,failed:226,deleted:0,probed:250}; // 2027-01-01 16:53用户截图实数作地板，清零前已测250/测通18/没源226，恢复只增不减
+    try{ const prisma=getPrisma();
+      if(prisma){ const rows=await prisma.$queryRawUnsafe(
+        `SELECT traffic_json FROM app_workers WHERE worker_id IN ('vela-hk','idx-ts-probe')`).catch(()=>[]);
+        for(const r of rows||[]){ try{ const pr=JSON.parse(r.traffic_json||'{}').probe||{};
+          for(const k of Object.keys(base)) base[k]=Math.max(base[k],Number(pr[k])||0); }catch{} } }
+    }catch{}
+    const prev=state.sourceProbeLine||{};
+    for(const k of Object.keys(base)) base[k]=Math.max(base[k],Number(prev[k])||0);
+    probeCounts=base; return probeCounts;
+  } const PROBE_PARALLEL=3; let probeCandCache={at:0,tasks:[]};
   const probeWithTimeout=(p,ms,fb)=>Promise.race([Promise.resolve(p).catch(()=>fb),new Promise(r=>setTimeout(()=>r(fb),ms))]);
   async function probeOneSource(task,onSpeed,slot=0){ let speedKbs=0; const setSpeed=v=>{speedKbs=Math.max(speedKbs,Math.round(Number(v)||0)); try{onSpeed&&onSpeed(speedKbs)}catch{}}; const done=(ok)=>({ok:!!ok,speedKbs});
     const link=String(task.link||'');
@@ -6170,7 +6187,7 @@ module.exports = function createOffline(deps) {
               ? {...sp,phase:'probe-exhausted',reprobing:true,probingBy:WORKER_ID,probingAt:Date.now()}
               : {...sp,phase:'probing',probingBy:WORKER_ID,probingAt:Date.now()}; }),8000,null);
           if(claim&&claim.ok){ cand=c; break; } }
-        const prev=state.sourceProbeLine||{}; const counts={verified:prev.verified||0,failed:prev.failed||0,deleted:prev.deleted||0,probed:prev.probed||0};
+        const prev=state.sourceProbeLine||{}; const counts=await loadProbeCounts(); // 共享累计对象，3槽并行一起加，重启从账本恢复
         if(!cand){ state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:true,speedKbs:0,...counts,queue:sourceProbeLine.probeSkipCounts(tasks),last:prev.last||null,at:Date.now()}; await workerHeartbeat().catch(()=>{}); break; }
         // 列表投影带 hash 时 link 为空（TASK_LIST_COLS 防长串），测源必须取全行真地址，
         // 否则磁力/电驴测的是空地址、假测通测速0（2027-01-01 白色卡2片根因）
