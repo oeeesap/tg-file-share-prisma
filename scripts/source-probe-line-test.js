@@ -113,3 +113,5 @@ assert.ok(off.includes('whiteP2pBlockedForWorker(t, WORKER_ID)')&&off.includes('
 assert.ok(off.includes("p2pEligible(cur.kind) && await workerFresh('vela-hk')"),'测通白色磁力分香港线');
 assert.ok(off.includes('白色P2P排队搬香港线'),'排队误分IDX搬香港');
 console.log('PROBE_WHITE_MAGNET_HK_FIRST_PASS');
+assert.ok(off.includes('有分片/进度或真速度的白色永不消失'),'白色有进度不消失');
+console.log('PROBE_WHITE_NEVER_VANISH_PASS');

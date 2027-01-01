@@ -4900,7 +4900,10 @@ module.exports = function createOffline(deps) {
     if (sourceProbeLine.isVerifiedWaiting(curW)) {
       const spW = sourceProbeLine.probeStateOf(curW) || {};
       const slow = Number(curW.speedKbs||0) > 0 || /速度太慢/.test(reason||'');
-      if (slow && (Number(spW.slowRotations)||0) < 3) { // 慢速真下载保留白色换线，不消失
+      const hasProgress = Number(curW.chunkCount||0) > 0 || Number(curW.uploadedBytes||0) > 0 || Number(curW.progress||0) > 0;
+      // 有分片/进度或真速度的白色永不消失（用户2027-01-01：下着下着一闪不见）：
+      // 慢速换线不限次数保留白色；只有零进度零速度卡住才降回重测防卡2片。
+      if (hasProgress || (slow && (Number(spW.slowRotations)||0) < 3)) {
         await transitionNotifyState(curW, st => { st.sourceProbeLine = { ...spW, phase:'verified-waiting', slowRotations:(Number(spW.slowRotations)||0)+1, queuedAt:Date.now(), verifiedAt:Date.now() }; }).catch(()=>{});
         await taskStore.update(task.id,{status:'queued',workerId:null,speedKbs:0,assignedWorker:(p2pEligible(curW.kind)?'vela-hk':curW.assignedWorker),error:'🚀白色慢速换线继续下（白色保留，优先香港线）'}).catch(()=>{});
         const prW=getPrisma(); if(prW) await prW.$executeRawUnsafe('UPDATE offline_tasks SET lease_until=NULL, heartbeat_at=NULL WHERE id=$1',task.id).catch(()=>{});
