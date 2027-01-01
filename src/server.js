@@ -3870,30 +3870,44 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
     if (action === 'backup-channel-fetch') {
       // 本地无备份文件时（无卷重启丢 /tmp）从主频道取最新一份：转发到 owner
       // 私聊拿 file_id → 下载 → 删转发消息。文件仍是加密 .tgfsbak。
-      const mid = backupState.channels?.messageIds?.primary;
-      if (!BOT_TOKEN || !mid || !OWNER_CHAT_ID)
+      // 分卷拼齐（2027-01-02 用户批准离线做）：>45MB 备份分 .partNofM 发频道，
+      // 回取必须按 partMessageIds 顺序逐卷转发下载拼齐，绝不返回半份。
+      const partIds = backupState.channels?.partMessageIds?.primary;
+      const mids = (Array.isArray(partIds) && partIds.length)
+        ? partIds : [backupState.channels?.messageIds?.primary].filter(Boolean);
+      if (!BOT_TOKEN || !mids.length || !OWNER_CHAT_ID)
         return res.status(404).json({ error: '频道备份消息记录缺失' });
-      const fwd = await tg('forwardMessage', { chat_id: OWNER_CHAT_ID, from_chat_id: STORAGE_CHAT_ID, message_id: mid });
-      const doc = fwd?.result?.document;
-      if (!doc?.file_id) return res.status(502).json({ error: '转发取文件失败' });
-      try {
-        const gf = await tg('getFile', { file_id: doc.file_id });
-        const fp = gf?.result?.file_path;
-        if (!fp) return res.status(502).json({ error: 'getFile 失败', size: doc.file_size || null, tgError: gf?.description || null });
-        const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${fp}`);
-        if (!r.ok) return res.status(502).json({ error: '下载备份失败 ' + r.status });
-        const buf = Buffer.from(await r.arrayBuffer());
-        const name = doc.file_name || backupState.lastFile || 'ledger-backup.tgfsbak';
-        res.setHeader('Content-Disposition', 'attachment; filename=' + name);
-        res.setHeader('Content-Type', 'application/octet-stream');
-        res.setHeader('X-Backup-File', name);
-        res.setHeader('X-Backup-Counts', JSON.stringify(backupState.lastCounts || {}));
-        res.setHeader('X-Backup-Last-Ok-At', backupState.lastOkAt || '');
-        return res.send(buf);
-      } finally {
-        if (fwd.result?.message_id)
-          tg('deleteMessage', { chat_id: OWNER_CHAT_ID, message_id: fwd.result.message_id }).catch(() => {});
+      const bufs = [];
+      let firstName = '';
+      for (const mid of mids) {
+        const fwd = await tg('forwardMessage', { chat_id: OWNER_CHAT_ID, from_chat_id: STORAGE_CHAT_ID, message_id: mid });
+        const doc = fwd?.result?.document;
+        if (!doc?.file_id) return res.status(502).json({ error: '转发取文件失败', part: bufs.length + 1, parts: mids.length });
+        try {
+          const gf = await tg('getFile', { file_id: doc.file_id });
+          const fp = gf?.result?.file_path;
+          if (!fp) return res.status(502).json({ error: 'getFile 失败', size: doc.file_size || null, tgError: gf?.description || null });
+          const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${fp}`);
+          if (!r.ok) return res.status(502).json({ error: '下载备份失败 ' + r.status, part: bufs.length + 1, parts: mids.length });
+          const part = Buffer.from(await r.arrayBuffer());
+          if (doc.file_size && part.length !== doc.file_size)
+            return res.status(502).json({ error: '分卷长度不符', part: bufs.length + 1, got: part.length, want: doc.file_size });
+          if (!firstName) firstName = doc.file_name || '';
+          bufs.push(part);
+        } finally {
+          if (fwd.result?.message_id)
+            tg('deleteMessage', { chat_id: OWNER_CHAT_ID, message_id: fwd.result.message_id }).catch(() => {});
+        }
       }
+      const buf = Buffer.concat(bufs);
+      const name = (backupState.lastFile || firstName.replace(/\.part\d+of\d+$/, '') || 'ledger-backup.tgfsbak');
+      res.setHeader('Content-Disposition', 'attachment; filename=' + name);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('X-Backup-File', name);
+      res.setHeader('X-Backup-Parts', String(mids.length));
+      res.setHeader('X-Backup-Counts', JSON.stringify(backupState.lastCounts || {}));
+      res.setHeader('X-Backup-Last-Ok-At', backupState.lastOkAt || '');
+      return res.send(buf);
     }
     if (action === 'backup-verify') { const v=await verifyLatestBackup('signed', req.body?.file||null, req.body?.sha256||null); return res.json({ok:!!(v&&v.ok),verify:v}); }
     if (action === 'backup-fetch' || action === 'backup-now') {
