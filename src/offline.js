@@ -6116,7 +6116,7 @@ module.exports = function createOffline(deps) {
           const dlKbs=dl?Number(dl[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[dl[2].toUpperCase()]||1):0;
           const gotKib=m?Number(m[1])*({B:1/1024,KB:1,MB:1024,GB:1048576,KIB:1,MIB:1024,GIB:1048576}[m[2].toUpperCase()]||1):0;
           if(gotKib>0){probeGotKib=gotKib; setSpeed(gotKib/Math.max(1,(Date.now()-probeT0)/1000));} // 已下字节/秒=真实速度
-          if(dlKbs>0||gotKib>=256) finish(true);}; // 刚拿到几KB就判通速度必为0，多测到有真实速度再扔
+          if(dlKbs>=64||gotKib>=1024) finish(true);}; // 白色门槛：测速≥64KB/s或已下1MB才扔，15KB/s弱源不算测通（用户2027-01-01下载太慢）
         c.stdout.on('data',on); c.stderr.on('data',on);
         c.on('error',()=>finish(false)); c.on('close',code=>finish(code===0));
       }));

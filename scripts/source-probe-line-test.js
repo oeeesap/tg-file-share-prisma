@@ -118,3 +118,6 @@ console.log('PROBE_WHITE_NEVER_VANISH_PASS');
 
 assert.ok(off.includes('25秒无peer无字节=死源'),'死源快速跳下一条');
 console.log('PROBE_FAST_FAIL_PASS');
+
+assert.ok(off.includes('dlKbs>=64||gotKib>=1024'),'白色速度门槛64KB/s');
+console.log('PROBE_WHITE_QUALITY_PASS');
