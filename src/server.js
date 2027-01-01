@@ -1251,18 +1251,37 @@ async function sendBackupToChannel(buf, name, caption, onlyKeys) {
   const result = { primary: null, backup: null, bot2: null, errors: {}, attempts: {}, messageIds: {} };
   for (const [i, { key, chatId, token: chatIdToken }] of targets.entries()) {
     if (i > 0) await new Promise(r => setTimeout(r, 3000)); // 错峰
-    const r = await ledgerBackup.sendWithRetry(async () => {
-      const fd = new FormData();
-      fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
-      fd.append('caption', caption);
-      fd.append('document', new Blob([buf], { type: 'application/octet-stream' }), name);
-      const resp = await fetch(`https://api.telegram.org/bot${chatIdToken}/sendDocument`,
-        { method: 'POST', body: fd, signal: AbortSignal.timeout(90000) });
-      const j = await resp.json().catch(() => null);
-      if (j?.ok) return { ok: true, messageId: j.result?.message_id || null };
-      const error = String(j?.description || ('HTTP ' + resp.status)).slice(0, 200);
-      return { ok: false, error, retryAfterSec: ledgerBackup.parseRetryAfter(j, error) };
-    });
+    // 备份超45MB分卷发（电报机器人单文件50MB上限，2027-01-01备份52MB三处
+    // 全报Request Entity Too Large）：40MB一卷，卷名 .partNofM，恢复时
+    // 按序合并成原 .tgfsbak 再上传。任一卷失败整目标算失败，补发重发全卷。
+    const PART = 40 * 1024 * 1024;
+    const parts = [];
+    if (buf.length <= 45 * 1024 * 1024) parts.push({ data: buf, name, caption });
+    else for (let i = 0, n = Math.ceil(buf.length / PART); i < n; i++)
+      parts.push({ data: buf.subarray(i * PART, (i + 1) * PART),
+        name: `${name}.part${i + 1}of${n}`,
+        caption: caption + `\n📦 分卷 ${i + 1}/${n}（备份超电报50MB上限，恢复时${n}卷按序合并）` });
+    let r = { ok: true, attempts: 0 };
+    const partIds = [];
+    for (const part of parts) {
+      const pr = await ledgerBackup.sendWithRetry(async () => {
+        const fd = new FormData();
+        fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
+        fd.append('caption', part.caption);
+        fd.append('document', new Blob([part.data], { type: 'application/octet-stream' }), part.name);
+        const resp = await fetch(`https://api.telegram.org/bot${chatIdToken}/sendDocument`,
+          { method: 'POST', body: fd, signal: AbortSignal.timeout(90000) });
+        const j = await resp.json().catch(() => null);
+        if (j?.ok) return { ok: true, messageId: j.result?.message_id || null };
+        const error = String(j?.description || ('HTTP ' + resp.status)).slice(0, 200);
+        return { ok: false, error, retryAfterSec: ledgerBackup.parseRetryAfter(j, error) };
+      });
+      r.attempts += pr.attempts || 0;
+      if (pr.messageId) partIds.push(pr.messageId);
+      if (!pr.ok) { r = { ...pr, attempts: r.attempts }; break; }
+    }
+    if (r.ok && partIds.length) r.messageId = partIds[0];
+    if (partIds.length > 1) (result.partMessageIds ||= {})[key] = partIds;
     result[key] = !!r.ok; result.attempts[key] = r.attempts;
     if (r.messageId) result.messageIds[key] = r.messageId;
     if (!r.ok) { result.errors[key] = r.error; console.error('账本备份发频道失败', key, r.error, 'attempts=' + r.attempts); }
@@ -3893,12 +3912,17 @@ app.post('/api/shadow-ledger-signed', async (req, res) => {
       const name = want ? files.find(f => f === want) : files[0];
       if (!name) return res.status(404).json({ error: '本地没有这份备份：' + want });
       const buf = fs.readFileSync(path.join(BACKUP_DIR, name));
+      // 分片拉取（2027-01-01整份52MB在47MB断流）：offset/length 切片，
+      // X-Backup-Total 带整份大小，调用方拼齐验 sha。
+      const off = Math.max(0, Math.min(buf.length, Number(req.body?.offset) || 0));
+      const len = Number(req.body?.length) > 0 ? Number(req.body.length) : buf.length - off;
       res.setHeader('Content-Disposition', 'attachment; filename=' + name);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('X-Backup-File', name);
+      res.setHeader('X-Backup-Total', String(buf.length));
       res.setHeader('X-Backup-Counts', JSON.stringify(backupState.lastCounts || {}));
       res.setHeader('X-Backup-Last-Ok-At', backupState.lastOkAt || '');
-      return res.send(buf);
+      return res.send(buf.subarray(off, off + len));
     }
     if (action === 'save') {
       const v = String(req.body?.shadowDatabaseUrl || '').trim();
