@@ -6042,7 +6042,7 @@ module.exports = function createOffline(deps) {
 
   // 测源专线执行器（idx-ts-probe，8081）：永不停连续测排队零进度地址，
   // 只探源不下载不转存；测通立刻扔下载线待源优先，接着测下一条。
-  let probeLineRunning=0, probeLineTimer=null, probeLineStartedAt=0; const PROBE_PARALLEL=3;
+  let probeLineRunning=0, probeLineTimer=null, probeLineStartedAt=0; const PROBE_PARALLEL=3; let probeCandCache={at:0,tasks:[]};
   const probeWithTimeout=(p,ms,fb)=>Promise.race([Promise.resolve(p).catch(()=>fb),new Promise(r=>setTimeout(()=>r(fb),ms))]);
   async function probeOneSource(task,onSpeed,slot=0){ let speedKbs=0; const setSpeed=v=>{speedKbs=Math.max(speedKbs,Math.round(Number(v)||0)); try{onSpeed&&onSpeed(speedKbs)}catch{}}; const done=(ok)=>({ok:!!ok,speedKbs});
     const link=String(task.link||'');
@@ -6132,7 +6132,10 @@ module.exports = function createOffline(deps) {
     const probeSlot=probeLineRunning; probeLineRunning++; probeLineStartedAt=Date.now();
     try{
       while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
-        const tasks=[...(await probeWithTimeout(taskStore.listByStatuses(['queued'],400),8000,[])),...(await probeWithTimeout(taskStore.listByStatuses(['failed'],400),8000,[]))]; // 没新地址从紫色队尾/红色失败拿重测
+        let tasks;
+        if(Date.now()-probeCandCache.at<15000&&probeCandCache.tasks.length) tasks=probeCandCache.tasks; // 并行3条共享候选缓存，少查账本
+        else { tasks=[...(await probeWithTimeout(taskStore.listByStatuses(['queued'],400),8000,[])),...(await probeWithTimeout(taskStore.listByStatuses(['failed'],400),8000,[]))];
+          probeCandCache={at:Date.now(),tasks}; } // 没新地址从紫色队尾/红色失败拿重测
         const cands=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
           .sort((a,b)=>{const ta=sourceProbeLine.probeTier(a),tb=sourceProbeLine.probeTier(b);
             if(ta!==tb) return ta-tb; // 新地址先测，已放行轮测随后，永不停测下一条
