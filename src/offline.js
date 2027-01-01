@@ -5593,8 +5593,8 @@ module.exports = function createOffline(deps) {
     }, 30000).unref?.();
     poll().catch(() => {});
     if(sourceProbeLine.isProbeExecutor(WORKER_ID)){ // 测源永不停（香港线主测，IDX线备用）
-      setTimeout(()=>probeLineTick().catch(()=>{}),3000).unref?.();
-      probeLineTimer=setInterval(()=>probeLineTick().catch(()=>{}),5000); probeLineTimer.unref?.();
+      setTimeout(()=>{for(let i=0;i<3;i++)probeLineTick().catch(()=>{});},3000).unref?.(); // 测源3条并行专挑快源
+      probeLineTimer=setInterval(()=>{for(let i=0;i<3;i++)probeLineTick().catch(()=>{});},5000); probeLineTimer.unref?.();
     }
     if (!WORKER_MODE) setTimeout(() => backfillStateSmall().catch(() => {}), 15000).unref?.();
     // 没源自动清：只主控（下载线 WORKER_MODE 不跑、备用影视不调 init），
@@ -6042,9 +6042,9 @@ module.exports = function createOffline(deps) {
 
   // 测源专线执行器（idx-ts-probe，8081）：永不停连续测排队零进度地址，
   // 只探源不下载不转存；测通立刻扔下载线待源优先，接着测下一条。
-  let probeLineRunning=false, probeLineTimer=null, probeLineStartedAt=0;
+  let probeLineRunning=0, probeLineTimer=null, probeLineStartedAt=0; const PROBE_PARALLEL=3;
   const probeWithTimeout=(p,ms,fb)=>Promise.race([Promise.resolve(p).catch(()=>fb),new Promise(r=>setTimeout(()=>r(fb),ms))]);
-  async function probeOneSource(task,onSpeed){ let speedKbs=0; const setSpeed=v=>{speedKbs=Math.max(speedKbs,Math.round(Number(v)||0)); try{onSpeed&&onSpeed(speedKbs)}catch{}}; const done=(ok)=>({ok:!!ok,speedKbs});
+  async function probeOneSource(task,onSpeed,slot=0){ let speedKbs=0; const setSpeed=v=>{speedKbs=Math.max(speedKbs,Math.round(Number(v)||0)); try{onSpeed&&onSpeed(speedKbs)}catch{}}; const done=(ok)=>({ok:!!ok,speedKbs});
     const link=String(task.link||'');
     try{
       if(task.kind==='http'||/^https?:/i.test(link)){
@@ -6093,7 +6093,7 @@ module.exports = function createOffline(deps) {
         const args=['--dir='+dir,'--seed-time=0','--file-allocation=none','--summary-interval=2',
           '--console-log-level=notice','--bt-tracker='+btTrackersFor(WORKER_ID).join(','),
           '--bt-exclude-tracker='+aria2ExcludeTrackersFor(WORKER_ID),'--bt-max-peers=200',
-          '--listen-port=6893','--dht-listen-port=6894','--enable-dht=true','--enable-dht6=true','--enable-peer-exchange=true',
+          '--listen-port='+(6893+slot*2),'--dht-listen-port='+(6894+slot*2),'--enable-dht=true','--enable-dht6=true','--enable-peer-exchange=true',
           '--dht-entry-point=router.bittorrent.com:6881','--dht-entry-point=dht.transmissionbt.com:6881',
           '--dht-entry-point=router.utorrent.com:6881','--dht-entry-point=dht.aelitis.com:6881',
           '--dht-entry-point=router.bitcomet.com:6881','--bt-request-peer-speed-limit=500K',
@@ -6126,11 +6126,10 @@ module.exports = function createOffline(deps) {
     if(!sourceProbeLine.isProbeExecutor(WORKER_ID)) return;
     // 测源看门狗：单轮超100秒视为卡死（账本查询无超时曾让测源永久没反应），
     // 强制放行下一轮，锁靠 probingAt 75秒过期防双测
-    if(probeLineRunning&&Date.now()-probeLineStartedAt<100000) return;
-    if(probeLineRunning) console.error('测源专线单轮超时强制放行',Math.round((Date.now()-probeLineStartedAt)/1000)+'s');
+    if(probeLineRunning>=PROBE_PARALLEL) return; // 3条并行测源，快的先扔白色
     // 香港线 P2P 正常主测；IDX 测源线只在香港线心跳过期时接替，防 IDX 误判没源删好地址
     if(WORKER_ID===sourceProbeLine.PROBE_WORKER && await workerFresh('vela-hk').catch(()=>null)) return;
-    probeLineRunning=true; probeLineStartedAt=Date.now();
+    const probeSlot=probeLineRunning; probeLineRunning++; probeLineStartedAt=Date.now();
     try{
       while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
         const tasks=[...(await probeWithTimeout(taskStore.listByStatuses(['queued'],400),8000,[])),...(await probeWithTimeout(taskStore.listByStatuses(['failed'],400),8000,[]))]; // 没新地址从紫色队尾/红色失败拿重测
@@ -6163,7 +6162,7 @@ module.exports = function createOffline(deps) {
         const beatTimer=setInterval(()=>{ if(state.sourceProbeLine) state.sourceProbeLine.at=Date.now();
           workerHeartbeat().catch(()=>{}); },3000); beatTimer.unref?.();
         const pr=await probeWithTimeout(probeOneSource(cand,kbs=>{ if(state.sourceProbeLine) state.sourceProbeLine.speedKbs=kbs;
-          if(Date.now()-lastBeat>2000){ lastBeat=Date.now(); workerHeartbeat().catch(()=>{}); } }),75000,{ok:false,speedKbs:0})
+          if(Date.now()-lastBeat>2000){ lastBeat=Date.now(); workerHeartbeat().catch(()=>{}); } },probeSlot),75000,{ok:false,speedKbs:0})
           .finally(()=>clearInterval(beatTimer));
         const ok=pr&&pr.ok, speedKbs=(pr&&pr.speedKbs)||0;
         const r=await applyProbeResult(cand,ok,Date.now(),speedKbs);
@@ -6174,7 +6173,7 @@ module.exports = function createOffline(deps) {
         await new Promise(res=>setTimeout(res,300));
       }
     }catch(e){ console.error('测源专线 tick:',e.message); }
-    finally{ probeLineRunning=false; }
+    finally{ probeLineRunning=Math.max(0,probeLineRunning-1); }
   }
 
   async function applyProbeResult(task, ok, now = Date.now(), speedKbs = 0) {
