@@ -460,6 +460,19 @@ const PRESET_CHANNELS_V14 = [
   { name: "MBC Persia 阿联酋波斯语台（1080p）", url: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-persia/818ee8e4b592dc497608f066d825bfb4/index.m3u8", group: "阿联酋", logo: "https://i.imgur.com/4FXiyjn.png" },
 ];
 
+// 加拿大补齐8台（2027-01-02 用户说加拿大少了，实测清单+分片通）
+const PRESET_CHANNELS_V15 = [
+  { name: "CityNews Toronto 加拿大多伦多新闻（720p）", url: "https://citynewsregional.akamaized.net/hls/live/1024052/Regional_Live_7/master.m3u8", group: "加拿大", logo: "https://m.media-amazon.com/images/I/51Icdznow+L.png" },
+  { name: "CityNews Vancouver 加拿大温哥华新闻（720p）", url: "https://citynewsregional.akamaized.net/hls/live/1024054/Regional_Live_9/master.m3u8", group: "加拿大", logo: "https://m.media-amazon.com/images/I/51Icdznow+L.png" },
+  { name: "CityNews Calgary 加拿大卡尔加里新闻（720p）", url: "https://citynewsregional.akamaized.net/hls/live/1024053/Regional_Live_8/master.m3u8", group: "加拿大", logo: "https://m.media-amazon.com/images/I/51Icdznow+L.png" },
+  { name: "Knowledge Network 加拿大知识台（720p）", url: "https://d1wal6k3d7ssin.cloudfront.net/out/v1/ea91db0906c847a4931b46a9ec36e77b/index.m3u8", group: "加拿大", logo: "https://i.imgur.com/VfofmZZ.png" },
+  { name: "INWILD 加拿大野生动物（1080p）", url: "https://amg00861-terninternation-inwild-samsunguk-w5wic.amagi.tv/playlist/amg00861-terninternation-inwild-samsunguk/playlist.m3u8", group: "加拿大", logo: "https://cdn.uc.assets.prezly.com/92770c71-9d6f-400f-8311-38e9cfec52c2/InWild_landscape-green.png" },
+  { name: "Autentic History 加拿大历史纪录（1080p）", url: "https://9e754fa707344ccca6d84955c8fcaf36.mediatailor.us-east-1.amazonaws.com/v1/master/44f73ba4d03e9607dcd9bebdcb8494d86964f1d8/RlaxxTV-eu_AutenticHistory/playlist.m3u8", group: "加拿大", logo: "https://d3b6luslimvglo.cloudfront.net/images/79/rlaxximages/channels-rescaled/icon-white/autentichistory_white.png" },
+  { name: "Autentic Travel 加拿大旅游纪录（1080p）", url: "https://cb0c87cc605942ff9766a4e6744bbadc.mediatailor.us-east-1.amazonaws.com/v1/master/44f73ba4d03e9607dcd9bebdcb8494d86964f1d8/RlaxxTV-eu_AutenticTravel/playlist.m3u8", group: "加拿大", logo: "https://d3b6luslimvglo.cloudfront.net/images/79/rlaxximages/channels-rescaled/icon-white/autentictravel_white.png" },
+  { name: "Game+ 加拿大电竞游戏（720p）", url: "https://a-cdn.klowdtv.com/live2/fntsy_720p/playlist.m3u8", group: "加拿大", logo: "https://i.imgur.com/Lj69WbR.png" },
+];
+
+
 
 
 
@@ -647,7 +660,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14, ...PRESET_CHANNELS_V15].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -869,11 +882,22 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.name.startsWith('Sharjah TV'))) {
           await addChannels(PRESET_CHANNELS_V14);
         }
+        if (prisma) {
+          const doneCa = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v20_canada_extra'");
+          if (!doneCa.length) {
+            await addChannels(PRESET_CHANNELS_V15);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v20_canada_extra','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.name.startsWith('CityNews Toronto'))) {
+          await addChannels(PRESET_CHANNELS_V15);
+        }
         // 高清台标补填只补一次（2026-12-19 用户：台标要用高清）：只更新 logo
         // 为空的预置行（名称+地址完全一致），用户自己填的台标不覆盖。
         const allPresets = [...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3,
           ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6,
-          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14]
+          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12, ...PRESET_CHANNELS_V13, ...PRESET_CHANNELS_V14, ...PRESET_CHANNELS_V15]
           .filter(c => c.logo);
         if (prisma) {
           const doneLogos = await prisma.$queryRawUnsafe(
