@@ -402,7 +402,11 @@ function aggregateTraffic(local, rows, opts = {}) {
     lineStatus: local ? local.lineStatus : [],
     today: sum('today'), week: sum('week'), month: sum('month'),
     year: (() => { const y = sum('year'); return { rx: y.rx + orphanYear.rx, tx: y.tx + orphanYear.tx, total: y.total + orphanYear.rx + orphanYear.tx }; })(),
-    cumulative: (() => { const c = sum('cumulative'); return { rx: c.rx + orphanCum.rx, tx: c.tx + orphanCum.tx, total: c.total + orphanCum.rx + orphanCum.tx }; })(),
+    // 累计兜底不小于任一周期（跨年时本周含去年尾巴、各线历史未补齐前累计不能比本周还小）
+    cumulative: (() => { const c = sum('cumulative');
+      let rx = c.rx + orphanCum.rx, tx = c.tx + orphanCum.tx;
+      for (const p of ['today', 'week', 'month', 'year']) { const x = sum(p); rx = Math.max(rx, x.rx); tx = Math.max(tx, x.tx); }
+      return { rx, tx, total: rx + tx }; })(),
     lines,
     local: local ? { today: periodOf(local.today), week: periodOf(local.week), month: periodOf(local.month), year: periodOf(local.year), cumulative: periodOf(local.cumulative || local.year) } : null,
   };
