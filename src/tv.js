@@ -348,6 +348,67 @@ const PRESET_CHANNELS_V11 = [
   { name: "RÚV 冰岛一台（720p）", url: "https://ruv-web-live.akamaized.net/streymi/ruverl/ruverl.m3u8", group: '欧洲国家', logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/1/11/R%C3%9AV_ohf_2019_logo.svg/960px-R%C3%9AV_ohf_2019_logo.svg.png" },
 ];
 
+// 美国/加拿大/墨西哥预置（2027-01-02 用户要求三国家都增加，逐个实测清单+分片）：
+// 美国36台+加拿大9台+墨西哥9台，1080p为主720p标注；官方/授权FAST公开流，
+// 来路不明IP源、付费台盗源不放。分组按国家。
+const PRESET_CHANNELS_V12 = [
+  { name: "ABC News Live 美国新闻（1080p）", url: "https://abcnews-livestreams.akamaized.net/out/v1/42a9b78d0a1f4b6599bbdfb1ae512bc4/abcn-live-01-cmaf-manifest/abcn-live-01-index.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/6/63/ABC_News_Live_logo_2021.svg/960px-ABC_News_Live_logo_2021.svg.png" },
+  { name: "NBC News NOW 美国新闻（1080p）", url: "https://d1si3n1st4nkgb.cloudfront.net/10502/88896001/hls/master.m3u8?ads.xumo_channelId=88896001", group: "美国", logo: "https://i.imgur.com/JZt2qh5.png" },
+  { name: "Newsmax TV 美国新闻（1080p）", url: "https://nmx1ota.akamaized.net/hls/live/2107010/Live_1/index.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/85/Newsmax_logo.svg/960px-Newsmax_logo.svg.png" },
+  { name: "Cheddar News 美国财经新闻（1080p）", url: "https://hls.livecdn.io/cheddar.com/cheddar/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/tuP9GW8.png" },
+  { name: "Scripps News 美国新闻（720p）", url: "https://aka-live1050.delivery.roku.com/a48b72c9-5755-4ede-9dac-9e51e4ca5cc8/t2-origin/out/v1/live.m3u8", group: "美国", logo: "https://i.imgur.com/W0Jvi5o.png" },
+  { name: "Fox Weather 美国天气（1080p）", url: "https://aka-live1050.delivery.roku.com/2ff50939-341e-4fa8-becf-718769322f14/t2-origin/out/v1/live.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b9/Fox_Weather_logo.svg/960px-Fox_Weather_logo.svg.png" },
+  { name: "AccuWeather NOW 美国天气（1080p）", url: "https://cdn-ue1-prod.tsv2.amagi.tv/linear/amg00684-accuweather-accuweather-plex/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/M8wbVYK.png" },
+  { name: "WeatherNation 美国天气（1080p）", url: "https://aka-live1050.delivery.roku.com/90ba101a-eef0-4c48-b464-b5ef935b5dcb/t2-origin/out/v1/live.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/WeatherNation_Logo.svg/960px-WeatherNation_Logo.svg.png" },
+  { name: "Court TV 美国法庭台（1080p）", url: "https://cdn-uw2-prod.tsv2.amagi.tv/linear/amg01438-ewscrippscompan-courttv-tablo/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/jOKA735.png" },
+  { name: "ION TV 美国综合（1080p）", url: "https://wurlewscripps.global.transmit.live/hls/68b9b0338cacd6fc468c222c/v1/scripps_ion_1/vizio_us/latest/main/hls/playlist.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/2/28/Ion_logo.svg/960px-Ion_logo.svg.png" },
+  { name: "ION Plus 美国综合（1080p）", url: "https://cdn-uw2-prod.tsv2.amagi.tv/linear/amg01438-ewscrippscompan-ionplus-tablo/playlist.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/3/31/ION_Plus_logo.svg/960px-ION_Plus_logo.svg.png" },
+  { name: "ION Mystery 美国悬疑（1080p）", url: "https://bdd9b4ef.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/Vml6aW9fSU9OTXlzdGVyeV9ITFM/playlist.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fb/ION_Mystery_logo.svg/960px-ION_Mystery_logo.svg.png" },
+  { name: "Comet 美国科幻（1080p）", url: "https://fast-channels.sinclairstoryline.com/COMET/index.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/9/97/Comet_logo.svg/960px-Comet_logo.svg.png" },
+  { name: "Charge! 美国动作（1080p）", url: "https://fast-channels.sinclairstoryline.com/CHARGE/index.m3u8", group: "美国", logo: "https://static.wikia.nocookie.net/logopedia/images/0/09/Charge!_network_logo.png/revision/latest/scale-to-width-down/512/" },
+  { name: "Bounce XL 美国综合（1080p）", url: "https://cdn-uw2-prod.tsv2.amagi.tv/linear/amg01438-ewscrippscompan-bouncexl-tablo/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/GzxgSkc.png" },
+  { name: "Grit Xtra 美国西部（1080p）", url: "https://cdn-uw2-prod.tsv2.amagi.tv/linear/amg01438-ewscrippscompan-gritxtra-tablo/playlist.m3u8", group: "美国", logo: "https://provider-static.plex.tv/epg/cms/production/dbbb9bca-0b08-43b5-a0e7-715df9a6dbfd/_ChannelLogo_1500x1000.png" },
+  { name: "Laff More 美国喜剧（1080p）", url: "https://amg01438-amg01438c45-vizio-us-9921.playouts.now.amagi.tv/playlist.m3u8", group: "美国", logo: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRXPeIq2FZZ0c0_tnS3yGsucfl43JFJS2VQ9w&s.png" },
+  { name: "Estrella TV 美国西语（1080p）", url: "https://estrellatv-oando.amagi.tv/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/IZxjnyp.png" },
+  { name: "Estrella News 美国西语新闻（1080p）", url: "https://estrella-news-oando.amagi.tv/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/HRrkhLq.png" },
+  { name: "Univision 美国西语综合（1080p）", url: "https://streaming-live-fcdn.api.prd.univisionnow.com/unieast/unieast.isml/hls/unieast.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/af/Logo_Univision_2019.svg/960px-Logo_Univision_2019.svg.png" },
+  { name: "TUDN 美国体育西语（1080p）", url: "https://streaming-live-fcdn.api.prd.univisionnow.com/tudn/tudn.isml/hls/tudn.m3u8", group: "美国", logo: "https://i.imgur.com/oT5CAvd.png" },
+  { name: "beIN SPORTS XTRA 美国体育（1080p）", url: "https://bein-xtra-bein.amagi.tv/playlist.m3u8", group: "美国", logo: "https://i.ibb.co/HT49GPmB/XTRA-2.png" },
+  { name: "Fubo Sports 美国体育（1080p）", url: "https://dnf08l6u6uxnz.cloudfront.net/master.m3u8", group: "美国", logo: "https://i.imgur.com/qFNRJLb.png" },
+  { name: "Stadium 美国体育（1080p）", url: "https://wurl120sports.global.transmit.live/hls/6865b0ce3b41686108809e5a/v1/stadium_gracenote/vizio_us/latest/main/hls/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/SnZOiER.png" },
+  { name: "QVC 美国购物（1080p）", url: "https://653db23c.wurl.com/v1/qvc_samsung/vizio_us/latest/main/hls/playlist.m3u8", group: "美国", logo: "https://play-lh.googleusercontent.com/58IEgCECrId5YdLMZWL9ohHzyZCY1lNduLVxK9QF1P5EZuSIJScTWEMaw2efd88zMkc" },
+  { name: "HSN 美国购物（1080p）", url: "https://986a99ca.wurl.com/v1/hsn_samsung/vizio_us/latest/main/hls/playlist.m3u8", group: "美国", logo: "https://m.media-amazon.com/images/I/419RyCp4+WL.png" },
+  { name: "PBS Nature 美国自然（1080p）", url: "https://d3mr43kyql7wgk.cloudfront.net/PBS_Nature.m3u8", group: "美国", logo: "https://i.imgur.com/Brry7cZ.png" },
+  { name: "PBS Travel 美国旅游（1080p）", url: "https://d3hqevbyoxtkoi.cloudfront.net/PBS_Travel.m3u8", group: "美国", logo: "https://i.imgur.com/A6GXhta.png" },
+  { name: "PBS Kids 美国儿童（720p）", url: "https://livestream.pbskids.org/out/v1/14507d931bbe48a69287e4850e53443c/est.m3u8", group: "美国", logo: "https://i.imgur.com/fg8c9WK.png" },
+  { name: "Entertainment Tonight 美国娱乐（1080p）", url: "https://enterbcef94b.airspace-cdn.cbsivideo.com/master.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3f/Entertainment_Tonight_2021.svg/960px-Entertainment_Tonight_2021.svg.png" },
+  { name: "Circle Country 美国乡村音乐（1080p）", url: "https://circle-roku.amagi.tv/playlist.m3u8", group: "美国", logo: "https://upload.wikimedia.org/wikipedia/commons/thumb/7/78/Circle_Country_logo.webp/1280px-Circle_Country_logo.webp.png" },
+  { name: "bon appétit 美国美食（1080p）", url: "https://bonappetit-samsung.amagi.tv/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/YhFFxlE.png" },
+  { name: "Tastemade 美国美食旅游（1080p）", url: "https://rakutenaa-tm-intl-aus-rakuten-eu-n1gtg.amagi.tv/playlist/rakutenAA-tm-intl-aus-rakuten-eu/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/xP7Ehn8.png" },
+  { name: "Curiosity NOW 美国纪录（1080p）", url: "https://eafbca58.wurl.com/master/319dc4325e352117ff2ba16d22f2fb8968990c39/U2VsZWN0VFZfQ3VyaW9zaXR5Tk9XVVNfSExT/playlist.m3u8", group: "美国", logo: "https://i.imgur.com/gJ9eMaG.png" },
+  { name: "Outside TV 美国户外（1080p）", url: "https://outsidetv-firetv.amagi.tv/playlist.m3u8", group: "美国", logo: "https://www.cynopsis.com/wp-content/uploads/2018/02/outside-tv.png" },
+  { name: "Red Bull TV 美国极限运动（1080p）", url: "https://0b73ace69ebb45eaa249bb87837cb958.mediatailor.us-west-2.amazonaws.com/v1/master/ba62fe743df0fe93366eba3a257d792884136c7f/LINEAR-644-WORBUSENFAST-LG_US/644/lgtv/hls/master/playlist.m3u8", group: "美国", logo: "https://images.pluto.tv/channels/5e7cb84a172a0f0007da69e4/colorLogoPNG.png" },
+  { name: "CBC News Network 加拿大新闻（1080p）", url: "https://aka-live1050.delivery.roku.com/0c24a9ef-e9c3-485c-bf68-3f1ae5ef3e85/t2-origin/out/v1/live.m3u8", group: "加拿大", logo: "https://i.imgur.com/SjTdhvJ.png" },
+  { name: "Radio-Canada 加拿大法语台（1080p）", url: "https://rcavlive-dai.akamaized.net/hls/live/696614/cancbftprem/master.m3u8", group: "加拿大", logo: "https://i.imgur.com/pFCJGj4.png" },
+  { name: "Love Nature 加拿大自然（4K）", url: "https://pb-ehs1glsha1juy.akamaized.net/Love_Nature_4K.m3u8", group: "加拿大", logo: "https://tv.lovenature.com/wp-content/uploads/2024/10/LoveNature2024_Logo_full_colour-copy.png" },
+  { name: "TSN The Ocho 加拿大体育（1080p）", url: "https://d3pnbvng3bx2nj.cloudfront.net/v1/master/3722c60a815c199d9c0ef36c5b73da68a62b09d1/cc-rds8g35qfqrnv/TSN_The_Ocho.m3u8", group: "加拿大", logo: "https://tvpnlogopus.samsungcloud.tv/platform/image/sourcelogo/vc/00/02/34/CA1400003R3_20240709T002034SQUARE.png" },
+  { name: "Stingray Naturescape 加拿大风景（1080p）", url: "https://lotus.stingray.com/manifest/naturescape-a003-montreal/samsungtvplus/master.m3u8", group: "加拿大", logo: "https://i.imgur.com/882kd90.png" },
+  { name: "Stingray Cityscapes 加拿大城市风景（1080p）", url: "https://aka-live1050.delivery.roku.com/7572d640-7373-4137-8b14-a3afff395349/t2-origin/out/v1/live.m3u8", group: "加拿大", logo: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRZlXPCl4ze9lr2DnadYazKxuyyEEWmgO1O1Q&s" },
+  { name: "Stingray Cozy Cafe 加拿大咖啡馆（1080p）", url: "https://aka-live1050.delivery.roku.com/372c813e-1fb9-41d4-a4d0-5fbd803659c5/t2-origin/out/v1/live.m3u8", group: "加拿大", logo: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcT-PtqqxxfI0SgHcNO5YJqxdufqnVtPFwpDvQ&s" },
+  { name: "Stingray Stargaze 加拿大星空（1080p）", url: "https://aka-live1050.delivery.roku.com/e315a33c-9101-4e32-b6ee-34fdc2988e17/t2-origin/out/v1/live.m3u8", group: "加拿大", logo: "https://www.stingray.com/wp-content/uploads/2026/01/stargaze_logo_200x98.png" },
+  { name: "ZenLIFE 加拿大禅意（1080p）", url: "https://lotus.stingray.com/manifest/zenlife-zen001-montreal/samsungtvplus/master.m3u8", group: "加拿大", logo: "https://www.stingray.com/wp-content/uploads/2023/12/stingray_zenlifebystingray_white.svg" },
+  { name: "Azteca Internacional 墨西哥国际（1080p）", url: "https://azt-mun.otteravision.com/azt/mun/mun.m3u8", group: "墨西哥", logo: "https://upload.wikimedia.org/wikipedia/commons/e/eb/Azteca_Internacional_logo_2023.png" },
+  { name: "Azteca Uno 墨西哥综合（720p）", url: "https://azt-oo.otteravision.com/out/v1/da53d7d388be437e92bf8f464018eb48/index.m3u8", group: "墨西哥", logo: "https://i.imgur.com/rRxgBtI.png" },
+  { name: "Canal Once 墨西哥公共台（1080p）", url: "https://vivo.canaloncelive.tv/securepkgr3/oncemexico/playlist.m3u8", group: "墨西哥", logo: "https://upload.wikimedia.org/wikipedia/commons/2/2b/Canal_Once_logo_2025.png" },
+  { name: "Canal 22 墨西哥文化台（720p）", url: "https://5fc584f3f19c9.streamlock.net/canal22/smil:canal22.smil/playlist.m3u8", group: "墨西哥", logo: "https://i.imgur.com/6qiYvhe.png" },
+  { name: "Imagen TV 墨西哥综合（720p）", url: "https://igd-it-runtime.otteravision.com/igd/it/it.m3u8", group: "墨西哥", logo: "https://i.imgur.com/lKrRvtS.png" },
+  { name: "Mexiquense TV 墨西哥州台（1080p）", url: "https://5e50264bd6766.streamlock.net/mexiquense/videomexiquense/playlist.m3u8", group: "墨西哥", logo: "https://i.imgur.com/iVfzakA.png" },
+  { name: "Nueve TV 墨西哥九台（1080p）", url: "https://5ca9af4645e15.streamlock.net/nuevetv/videonuevetv/.m3u8", group: "墨西哥", logo: "https://i.imgur.com/3fzB7zY.png" },
+  { name: "AMX Noticias 墨西哥新闻（720p）", url: "https://5e50264bd6766.streamlock.net/mexiquense2/videomexiquense2/playlist.m3u8", group: "墨西哥", logo: "https://i.imgur.com/snIU1UA.jpg" },
+  { name: "Justicia TV 墨西哥司法台（720p）", url: "https://live-scjn.ovp-vivaro.digital/ovp-origin/638a22b47746d/playlist.m3u8", group: "墨西哥", logo: "https://i.imgur.com/zyAS1hk.png" },
+];
+
+
 
 function isPrivateIp(ip) {
   if (!ip) return true;
@@ -532,7 +593,7 @@ module.exports = function createTv(deps) {
     // 清理已重复的预置频道：只处理名称+地址与预置完全一致的行，每组留一份
     // （优先留已收藏的，其次最早建的）；用户自定义频道一概不动
     const prisma = getPrisma();
-    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11].map(c => c.name + '\n' + c.url));
+    const presetKeys = new Set([...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3, ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6, ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12].map(c => c.name + '\n' + c.url));
     if (!prisma) {
       const seen = new Set();
       for (let i = mem.length - 1; i >= 0; i--) {
@@ -719,11 +780,23 @@ module.exports = function createTv(deps) {
         } else if (!mem.some(c => c.group === '欧洲国家')) {
           await addChannels(PRESET_CHANNELS_V11);
         }
+        // 美国/加拿大/墨西哥预置只补一次（2027-01-02 实测54台，规则同上）
+        if (prisma) {
+          const doneNa = await prisma.$queryRawUnsafe(
+            "SELECT value FROM tv_meta WHERE key='preset_v17_north_america'");
+          if (!doneNa.length) {
+            await addChannels(PRESET_CHANNELS_V12);
+            await prisma.$executeRawUnsafe(
+              "INSERT INTO tv_meta(key,value) VALUES('preset_v17_north_america','1') ON CONFLICT(key) DO NOTHING");
+          }
+        } else if (!mem.some(c => c.group === '墨西哥')) {
+          await addChannels(PRESET_CHANNELS_V12);
+        }
         // 高清台标补填只补一次（2026-12-19 用户：台标要用高清）：只更新 logo
         // 为空的预置行（名称+地址完全一致），用户自己填的台标不覆盖。
         const allPresets = [...PRESET_CHANNELS, ...PRESET_CHANNELS_V2, ...PRESET_CHANNELS_V3,
           ...PRESET_CHANNELS_V4, ...PRESET_CHANNELS_V5, ...PRESET_CHANNELS_V6,
-          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11]
+          ...PRESET_CHANNELS_V7, ...PRESET_CHANNELS_V8, ...PRESET_CHANNELS_V9, ...PRESET_CHANNELS_V10, ...PRESET_CHANNELS_V11, ...PRESET_CHANNELS_V12]
           .filter(c => c.logo);
         if (prisma) {
           const doneLogos = await prisma.$queryRawUnsafe(
