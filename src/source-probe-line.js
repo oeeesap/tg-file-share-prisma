@@ -40,23 +40,22 @@ function needsProbeFirst(t, now = Date.now()) {
 }
 // 记录一次探源结果，返回下一步动作：
 // verified=扔下载线优先 / retry=再测 / delete=删清历史 / skip=不碰
-function recordProbeResult(t, ok, now = Date.now()) {
+function recordProbeResult(t, ok, now = Date.now(), speedKbs = 0) {
   if (!t) return { action: 'skip', reason: '无任务' };
   const prev = probeStateOf(t) || {};
-  if (ok) return { action: 'verified', state: { phase: 'verified-waiting', attempts: Number(prev.attempts) || 0, verifiedAt: now, queuedAt: now } };
+  if (ok) return { action: 'verified', state: { phase: 'verified-waiting', attempts: Number(prev.attempts) || 0, verifiedAt: now, queuedAt: now, speedKbs: Math.round(Number(speedKbs)||0) } };
   const firstAt = Number(prev.firstAt) && now - Number(prev.firstAt) <= PROBE_WINDOW_MS
     ? Number(prev.firstAt) : now;
   const attempts = (firstAt === Number(prev.firstAt) ? Number(prev.attempts) || 0 : 0) + 1;
   const state = { phase: 'probing', attempts, firstAt, lastAt: now };
   if (attempts >= PROBE_MAX_ATTEMPTS)
-    return zeroProgress(t)
-      ? { action: 'delete', state: { ...state, phase: 'probe-dead' } } // 5分钟3次无效删清历史
-      : { action: 'exhausted', state: { ...state, phase: 'probe-exhausted' } }; // 有进度绝不删，放行
+    // 自动删先搁置（用户2027-01-01：现在都是误删，稳定后再开）：3次没源只放行，绝不删
+    return { action: 'exhausted', state: { ...state, phase: 'probe-exhausted' } };
   const nextAt = now + 20000; // 间隔拉开，先测别的
   return { action: 'retry', state: { ...state, nextAt }, nextAt };
 }
 module.exports = { PROBE_WINDOW_MS, PROBE_MAX_ATTEMPTS, PROBE_ATTEMPT_MS,
-  zeroProgress, probeStateOf, isProbeCandidate, needsProbeFirst, recordProbeResult, AUTO_DELETE: true };
+  zeroProgress, probeStateOf, isProbeCandidate, needsProbeFirst, recordProbeResult, AUTO_DELETE: false };
 
 const PROBE_WORKER='idx-ts-probe', PROBE_DOWNLOAD_WORKER='idx-ts-download';
 // 测源执行线（2027-01-01）：IDX 出口挡 P2P 且无 aria2，磁力测不出速度（已测85测通0）；

@@ -6064,9 +6064,9 @@ module.exports = function createOffline(deps) {
         const pr=await probeOneSource(cand,kbs=>{ if(state.sourceProbeLine) state.sourceProbeLine.speedKbs=kbs;
           if(Date.now()-lastBeat>2000){ lastBeat=Date.now(); workerHeartbeat().catch(()=>{}); } });
         const ok=pr&&pr.ok, speedKbs=(pr&&pr.speedKbs)||0;
-        const r=await applyProbeResult(cand,ok);
+        const r=await applyProbeResult(cand,ok,Date.now(),speedKbs);
         counts.probed++; if(r.action==='verified')counts.verified++; else if(r.action==='delete')counts.deleted++; else if(r.action==='retry'||r.action==='exhausted')counts.failed++;
-        state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs,...counts,last:{name:String(cand.name||'').slice(0,80),ok,action:r.action,at:Date.now()},at:Date.now()};
+        state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs,...counts,last:{name:String(cand.name||'').slice(0,80),ok,action:r.action,speedKbs,at:Date.now()},at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         console.log('测源专线',cand.name,ok?'测通→待源优先等候':'没找到源',r.action);
         await new Promise(res=>setTimeout(res,300));
@@ -6075,9 +6075,9 @@ module.exports = function createOffline(deps) {
     finally{ probeLineRunning=false; }
   }
 
-  async function applyProbeResult(task, ok, now = Date.now()) {
+  async function applyProbeResult(task, ok, now = Date.now(), speedKbs = 0) {
     const cur = await taskStore.getLight(task.id).catch(() => null) || task;
-    const r = sourceProbeLine.recordProbeResult(cur, ok, now);
+    const r = sourceProbeLine.recordProbeResult(cur, ok, now, speedKbs);
     if (r.action === 'skip') return r;
     await transitionNotifyState(cur, st => { st.sourceProbeLine = r.state; }).catch(() => {});
     if (r.action === 'verified') {
@@ -6085,7 +6085,7 @@ module.exports = function createOffline(deps) {
       await setAutoRetry(cur, { failures: 0, phase: 'priority-queued',
         failedAt: null, retryAt: null, queuedAt: now, lastError: '' }).catch(() => {});
       await taskStore.update(cur.id, { status: 'queued', assignedWorker, workerId: null,
-        speedKbs: 0, error: '🚀测源通过 · 待源优先等候中（下载线满时排最前，空出名额优先下载）' }).catch(() => {});
+        speedKbs: 0, error: '🚀测源通过 · 待源优先等候中（测速 '+(Math.round(speedKbs)||0)+' KB/s，下载线满排最前，空槽优先下）' }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
       setTimeout(() => scheduleQueue().catch(() => {}), 300);
     } else if (r.action === 'delete') { // 5分钟3次无效零进度：删清历史不死循环（用户定死）
@@ -6093,7 +6093,7 @@ module.exports = function createOffline(deps) {
       await clearDedupeHistoryFor(cur).catch(() => {});
     } else if (r.action === 'exhausted') { // 有进度绝不删：3次没源放行下载线自己找源
       await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
-        error: '🛰️测源3次没找到源 · 放行下载线自己找源' }).catch(() => {});
+        error: '🛰️测源3次没找到源 · 放行下载线自己找源（自动删已搁置，不删）' }).catch(() => {});
       await clearLease(cur.id).catch(() => {});
       setTimeout(() => scheduleQueue().catch(() => {}), 300);
     } else {

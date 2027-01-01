@@ -12,8 +12,8 @@ for (let i = 0; i < 2; i++) {
   now += 60000;
 }
 r = P.recordProbeResult(t, false, now);
-assert.strictEqual(r.action, 'delete', '5分钟3次无效零进度删清历史');
-assert.strictEqual(P.AUTO_DELETE,true);
+assert.strictEqual(r.action, 'exhausted', '自动删搁置：3次没源只放行不删');
+assert.strictEqual(P.AUTO_DELETE,false);
 assert.strictEqual(P.needsProbeFirst(base,now),true,'未测新地址下载线不许抢');
 assert.strictEqual(P.needsProbeFirst({...base,streamState:JSON.stringify({sourceProbeLine:{phase:'probe-exhausted'}})},now),false,'有进度3次没源放行');
 assert.strictEqual(P.needsProbeFirst({...base,progress:50,createdAt:new Date(now-3600000).toISOString()},now),true,'没测通不准抢，无超时放行');
@@ -46,3 +46,6 @@ assert.ok(off.includes('isProbeExecutor')&&off.includes("workerFresh('vela-hk')"
 const tr=require('fs').readFileSync(__dirname+'/../src/traffic.js','utf8');
 assert.ok(tr.includes("executor==='vela-hk'"),'面板合并香港测源状态');
 console.log('SOURCE_PROBE_LINE_TEST_PASS');
+assert.strictEqual(P.recordProbeResult(base,true,now,321).state.speedKbs,321,'测通存速度');
+assert.ok(srv.includes('probeVerifiedActive')&&srv.includes('下载线已接住')&&srv.includes('probeLineSpeedKbs'),'接住白色+速度');
+console.log('PROBE_VERIFIED_ACTIVE_WHITE_PASS');
