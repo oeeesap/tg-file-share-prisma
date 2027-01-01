@@ -96,4 +96,9 @@ assert.strictEqual(trNew.summary().month.total, 4500);
 const trNew2 = createTraffic({ dataDir: dir3, readNetDev: () => ({ rx: 0, tx: 0 }), nowFn: () => Date.UTC(2026, 11, 21, 4, 0) });
 assert.strictEqual(trNew2.mergeSnapshot(oldSnap2, 'x').addedRx, 0);
 assert.strictEqual(trNew2.summary().month.total, 4500);
+// 累计总计永不清零（2027-01-01）：跨月/年都在、恢复旧备份不减小、重启还在
+assert.strictEqual(trNew2.summary().cumulative.total, 4500, '累计=全部每日桶');
+assert.strictEqual(trNew2.summary().year.total, 4500);
+trNew2.mergeSnapshot({ since: 1, days: { '2026-01-01': { rx: 1, tx: 1 } }, cumulative: { rx: 1, tx: 1 } }, 'old');
+assert.ok(trNew2.summary().cumulative.total >= 4500, '旧备份不许把累计弄小');
 console.log('TRAFFIC_TEST_PASS');

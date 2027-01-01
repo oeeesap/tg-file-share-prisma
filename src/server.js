@@ -1113,7 +1113,7 @@ const offline = require('./offline')({
   // 心跳上报本机网卡流量，主控面板全线路汇总（2026-12-23）
   getTrafficReport: () => { const s = traffic.sample(); const p = x => ({ rx: x.rx, tx: x.tx });
     return { at: Date.now(), day: trafficDayKey(), since: s.since,
-      today: p(s.today), week: p(s.week), month: p(s.month) }; },
+      today: p(s.today), week: p(s.week), month: p(s.month), year: p(s.year || s.month), cumulative: p(s.cumulative || s.year || s.month) }; },
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -1799,7 +1799,7 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 .traffic{margin:10px 0 2px}.traffic-head{display:flex;align-items:center;gap:8px;font-weight:750;margin-bottom:8px}
 .traffic-head .ticon{width:30px;height:30px;display:grid;place-items:center;border-radius:10px;font-size:16px;background:linear-gradient(145deg,#0ea5e9,#6366f1 55%,#a855f7);box-shadow:0 0 14px rgba(56,189,248,.75),0 0 26px rgba(168,85,247,.45);animation:tshine 1.8s ease-in-out infinite}
 .traffic-head small{margin-left:auto;font-weight:500;opacity:.75;text-align:right}
-.traffic-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.traffic-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
 .tcard{position:relative;overflow:hidden;border-radius:14px;padding:10px;border:1px solid rgba(125,211,252,.45);background:linear-gradient(150deg,rgba(2,32,71,.85),rgba(8,74,140,.55) 55%,rgba(76,29,149,.55));box-shadow:inset 0 1px 0 rgba(186,230,253,.4),0 6px 18px rgba(2,132,199,.28)}
 .tcard::after{content:"";position:absolute;inset:0;background:linear-gradient(115deg,transparent 30%,rgba(255,255,255,.22) 48%,transparent 62%);background-size:220% 100%;animation:tsweep 3.2s linear infinite;pointer-events:none}
 .tcard .tico{font-size:20px;filter:drop-shadow(0 0 6px rgba(125,211,252,.95)) drop-shadow(0 0 14px rgba(168,85,247,.7));animation:tshine 1.8s ease-in-out infinite}
@@ -1813,7 +1813,7 @@ body.cinema .sharecard .vwrap,body.cinema .sharecard .vwrap::after,body.cinema .
 .troute .rrow b{white-space:nowrap}.troute .vps{color:#fbbf24;text-shadow:0 0 8px rgba(251,191,36,.65)}
 .troute .local{color:#38bdf8;text-shadow:0 0 8px rgba(56,189,248,.65)}.troute .builtin{color:#c084fc;text-shadow:0 0 8px rgba(192,132,252,.65)}
 .troute small{display:block;margin-top:6px;line-height:1.55}
-@media(max-width:560px){.traffic-grid{gap:6px}.tcard{padding:8px}.tcard b{font-size:13px}.tcard small{font-size:11px}.troute .rrow{font-size:12px}}
+@media(max-width:560px){.traffic-grid{grid-template-columns:repeat(6,1fr);gap:6px}.traffic-grid .tcard{grid-column:span 2}.traffic-grid .tcard:nth-child(4){grid-column:2/span 2}.tcard{padding:8px}.tcard b{font-size:13px}.tcard small{font-size:11px}.troute .rrow{font-size:12px}}
 @media(max-width:560px){.wrap{padding:10px 8px calc(72px + env(safe-area-inset-bottom,0px))}.card{padding:15px 12px;border-radius:16px}.brand{font-size:17px}.brand .logo{width:26px;height:26px;flex-basis:26px}.nav a{padding:6px 10px}.row{align-items:flex-start}button,.btn{width:auto}form>button{width:100%}}</style></head>
 <body><div class="wrap">${body}</div></body></html>`;
 
@@ -2164,11 +2164,11 @@ async function panelHome(req, res) {
           const wait=l.reported===false?' · 流量待上报（拉新代码后自动有）':'';
           const probe=l.id==='idx-ts-probe';
           return '<div class="rrow"'+(probe?' style="background:linear-gradient(145deg,rgba(45,212,191,.22),rgba(20,184,166,.10));border:1px solid #2dd4bf;border-radius:10px;padding:6px 8px;box-shadow:0 0 12px rgba(45,212,191,.45)"':'')+'><span>'+hb+' '+(probe?'<span class="workerbadge probe">🛰️测源专线 · 独一无二</span> '+(l.probe?(l.probe.idle?'实时待命 · 等新地址':'实时测源中：'+escH(l.probe.name||'')+' 第'+(l.probe.attempts||1)+'/3次')+' · ⚡'+(l.probe.speedKbs||0)+' KB/s · 已测'+(l.probe.probed||0)+' 测通'+(l.probe.verified||0)+' 没源'+(l.probe.failed||0)+' 删除'+(l.probe.deleted||0)+(l.probe.last?' · 上条'+(l.probe.last.ok?'🚀测通扔下载线':'没找到源'):''):'只测源不下载 · 测通扔下载线优先')+'':escH(l.name))+cap+wait+'</span><b>'+fm(l.today.total)+' · '+pct(l.today.total)+'</b></div>'
-            +'<div class="rrow"><span><small>⬇ 下载 '+fm(l.today.rx)+'　⬆ 上传 '+fm(l.today.tx)+'　本周 '+fm(l.week.total)+'　本月 '+fm(l.month.total)+'</small></span></div>';
+            +'<div class="rrow"><span><small>⬇ 下载 '+fm(l.today.rx)+'　⬆ 上传 '+fm(l.today.tx)+'　本周 '+fm(l.week.total)+'　本月 '+fm(l.month.total)+'　本年 '+fm((l.year||l.month).total)+'　累计 '+fm((l.cumulative||l.year||l.month).total)+'</small></span></div>';
         }).join('');
         const tOpen=(()=>{try{return localStorage.getItem('fold-traffic-lines')==='1';}catch{return false;}})();
         const __thtml='<div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<span class="eq"><i></i><i></i><i></i><i></i></span><small>各线网卡实测 · 心跳上报汇总</small></div><div class="traffic-grid">'
-          +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+'</div>'
+          +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+card('🗓️','本年',j.traffic.year||j.traffic.month)+card('♾️','累计总计',j.traffic.cumulative||j.traffic.year||j.traffic.month)+'</div>'
           +'<div class="troute"><div class="rhead fold-head'+(tOpen?' open':'')+'" id="trafficLinesHead" role="button" tabindex="0" aria-expanded="'+tOpen+'">🔎 今日各线路流量<span class="cnt">'+(j.traffic.lines||[]).length+' 条线</span><span class="arrow">▾</span></div>'
           +'<div class="fold-body'+(tOpen?' open':'')+'" id="trafficLinesBody">'
           +(tlines||'<div class="rrow"><span>各线流量待上报，拉新代码后自动汇总</span></div>')
@@ -2578,6 +2578,32 @@ app.post('/api/offline/torrent', requireAuthApi, uploadTorrent.single('torrent')
 // 全线路流量汇总（2026-12-23）：本机网卡 + 各线心跳上报，20 秒缓存护主控/账本。
 let trafficAllCache = { at: 0, body: null };
 let trafficAllInFlight = null;
+// 累计总计永不清零（用户2027-01-01定死）：最大值存账本 app_config，线掉线/重装/主控重启都不许变小
+let cumFloor = null, cumFloorLoaded = false, cumFloorSavedAt = 0;
+async function applyCumFloor(body) {
+  if (!body || WORKER_MODE || STANDBY || !prisma) return body;
+  try {
+    if (!cumFloorLoaded) {
+      await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
+      const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='traffic-cumulative-max'");
+      const v = rows?.[0]?.value ? JSON.parse(rows[0].value) : null;
+      if (v && Number(v.rx) >= 0 && Number(v.tx) >= 0) cumFloor = { rx: Number(v.rx) || 0, tx: Number(v.tx) || 0 };
+      cumFloorLoaded = true;
+    }
+    const c = body.cumulative || { rx: 0, tx: 0, total: 0 };
+    if (!cumFloor || c.rx > cumFloor.rx || c.tx > cumFloor.tx) {
+      cumFloor = { rx: Math.max(c.rx, cumFloor?.rx || 0), tx: Math.max(c.tx, cumFloor?.tx || 0) };
+      if (Date.now() - cumFloorSavedAt > 5 * 60000) {
+        cumFloorSavedAt = Date.now();
+        await prisma.$executeRawUnsafe(
+          'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2',
+          'traffic-cumulative-max', JSON.stringify(cumFloor));
+      }
+    }
+    body.cumulative = { rx: cumFloor.rx, tx: cumFloor.tx, total: cumFloor.rx + cumFloor.tx };
+  } catch (e) { if (cumFloor) body.cumulative = { ...cumFloor, total: cumFloor.rx + cumFloor.tx }; }
+  return body;
+}
 async function trafficAll() {
   if (trafficAllCache.body && Date.now() - trafficAllCache.at < 20000)
     return trafficAllCache.body;
@@ -2592,7 +2618,7 @@ async function trafficAll() {
       if (trafficAllCache.body) return trafficAllCache.body;
       return aggregateTraffic(traffic.sample(), [], { localId: WORKER_ID });
     }
-    const body = aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID });
+    const body = await applyCumFloor(aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID }));
     // 好汇总只进不退:新汇总今日总量明显小于缓存(某线心跳暂时读不到)时保留旧的
     if (trafficAllCache.body && body.today.total < trafficAllCache.body.today.total * 0.5
         && body.lines.length < trafficAllCache.body.lines.length)

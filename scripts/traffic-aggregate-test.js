@@ -69,4 +69,14 @@ assert(srv.includes("closest('#trafficLinesHead')"), '折叠点击未用事件�
 // rep.day 非今日不计今日
 const agg2=aggregateTraffic(local,[{worker_id:'idx',mode:'download-worker',heartbeat_at:new Date(now-60e3),traffic:{at:now-60e3,day:'2026-12-22',today:{rx:99*GB,tx:99*GB},week:{rx:1,tx:1},month:{rx:1,tx:1}}}],{localId:'panel',now});
 assert.strictEqual(agg2.lines.find(l=>l.id==='idx').today.total,0,'错日不计今日');
+// 年度总流量（2027-01-01 用户要求）：老线没上报year用本月兜底；本月没心跳的旧线不列行但年度不丢
+{const ynow=Date.parse('2027-06-15T12:00:00+08:00');
+ const ylocal={since:ynow,caps:{},lineStatus:[],today:{rx:GB,tx:0,lines:[]},week:{rx:GB,tx:0,lines:[]},month:{rx:2*GB,tx:0,lines:[]},year:{rx:10*GB,tx:0,lines:[]},cumulative:{rx:10*GB,tx:0,lines:[]}};
+ const yagg=aggregateTraffic(ylocal,[
+  {worker_id:'idx',mode:'download-worker',heartbeat_at:new Date(ynow-60e3),traffic:{at:ynow-60e3,day:'2027-06-15',today:{rx:GB,tx:0},week:{rx:GB,tx:0},month:{rx:3*GB,tx:0}}},
+  {worker_id:'sin',mode:'download-worker',heartbeat_at:new Date(Date.parse('2027-03-01T12:00:00+08:00')),traffic:{at:Date.parse('2027-03-01T12:00:00+08:00'),day:'2027-03-01',today:{rx:0,tx:0},week:{rx:0,tx:0},month:{rx:5*GB,tx:0},year:{rx:7*GB,tx:0}}},
+ ],{localId:'panel',now:ynow});
+ assert.strictEqual(yagg.year.total,20*GB,'年度=本机10+老线本月兜底3+旧线7');
+ assert.ok(!yagg.lines.find(l=>l.id==='sin'),'旧线不列行');
+ assert.strictEqual(yagg.cumulative.total,20*GB,'累计=本机10+老线兜底3+旧线7，永不清零');}
 console.log('TRAFFIC_AGGREGATE_TEST_PASS');
