@@ -49,3 +49,6 @@ console.log('SOURCE_PROBE_LINE_TEST_PASS');
 assert.strictEqual(P.recordProbeResult(base,true,now,321).state.speedKbs,321,'测通存速度');
 assert.ok(srv.includes('probeVerifiedActive')&&srv.includes('下载线已接住')&&srv.includes('probeLineSpeedKbs'),'接住白色+速度');
 console.log('PROBE_VERIFIED_ACTIVE_WHITE_PASS');
+assert.ok(srv.includes('whiteRank')&&srv.includes('白色测通排最上面'),'白色排上面');
+assert.ok(off.includes('白色不被旧队尾冷却卡住')&&off.includes('白色电驴优先接')&&off.includes('白色测通地址任何闲线立刻接'),'白色不卡2片');
+console.log('PROBE_WHITE_TOP_UNSTUCK_PASS');

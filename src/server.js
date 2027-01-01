@@ -2185,8 +2185,10 @@ async function panelHome(req, res) {
       // 下载/转存内分区（用户2026-12-29定）：真下载全部在最前面，灰色找源中全部接下面；
       // 组内保持原线路+创建时间稳定排序，其他状态顺序不变。
       const seekRank=t=>(['downloading','uploading'].includes(t.status)&&t.displayState==='seeking')?1:0;
+      const whiteRank=t=>['verified-waiting','verified'].includes(t.probeLinePhase)&&['queued','downloading','uploading'].includes(t.status)?0:1; // 白色测通排最上面（用户2027-01-01）
       const sortedTasks=[...j.tasks].sort((a,b)=>
-        ((taskStatusRank[a.status]??6)-(taskStatusRank[b.status]??6))
+        (whiteRank(a)-whiteRank(b))
+        ||((taskStatusRank[a.status]??6)-(taskStatusRank[b.status]??6))
         ||(seekRank(a)-seekRank(b))
         ||(a.status==='queued'&&b.status==='queued'?qRank(a)-qRank(b):0)
         ||((taskLineRank[a.worker||a.assignedWorker]??0)-(taskLineRank[b.worker||b.assignedWorker]??0))
@@ -2256,7 +2258,7 @@ async function panelHome(req, res) {
       +(t.mode==='stream'&&t.status!=='done'?' · 边下边转存':'')
       +(t.uploadedBytes>0&&t.status!=='done'?' · 已转存 '+(Number(t.uploadedBytes)/1048576).toFixed(1)+'MB（'+(t.chunkCount||0)+' 片）':'')
       +(t.size?' · 共 '+(Number(t.size)/1048576).toFixed(1)+'MB':'')
-      +(t.error?' · '+escH(t.error):'')+'</small>'+bar+'</div>'
+      +(t.error&&!probeVerified?' · '+escH(t.error):'')+'</small>'+bar+'</div>'
       +'<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center">'
       +(t.shareCode?'<a class="btn" href="/s/'+t.shareCode+'">▶️ 播放</a><a class="btn" href="/d/'+t.shareCode+'">下载</a>':'')
       +'<select class="ops" data-ops="'+escH(t.id)+'" data-name="'+escH(t.name)+'" data-link="'+escH(t.link||'')+'" aria-label="任务操作">'

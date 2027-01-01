@@ -4612,7 +4612,8 @@ module.exports = function createOffline(deps) {
           if (sp?.phase === 'rotate-queued')
             return !(sp.tried || []).includes(WORKER_ID)
               && Date.now() - (Number(sp.queuedAt) || 0) > stealAfter; // 分配线先领，闲的没找过线才捡
-          return restartPriorityOf(t)?.phase === 'restart-queued'
+          return sourceProbeLine.isVerifiedWaiting(t) // 白色测通地址任何闲线立刻接，不等分配线
+            || restartPriorityOf(t)?.phase === 'restart-queued'
             || autoRetryOf(t)?.phase === 'priority-queued'
             || Date.now() - new Date(t.createdAt).getTime() > stealAfter;
         };
@@ -4626,7 +4627,7 @@ module.exports = function createOffline(deps) {
             || String(a.id).localeCompare(String(b.id)));
         const readyQueued = queued.filter(t => !attemptedClaim.has(t.id)
           && (cooldownUntil.get(t.id) || 0) <= Date.now()
-          && !(Number(queueDemotionOf(t)?.cooldownUntil) > Date.now()));
+          && (sourceProbeLine.isVerifiedWaiting(t) || !(Number(queueDemotionOf(t)?.cooldownUntil) > Date.now()))); // 白色不被旧队尾冷却卡住
         // 队尾冷却任务不挡正常任务；若只剩队尾任务，仍领最早队尾补满5条不空名额
         const eligible = readyQueued.length ? readyQueued
           : queued.filter(t => !attemptedClaim.has(t.id));
@@ -4637,7 +4638,7 @@ module.exports = function createOffline(deps) {
         const hasNonEd2k = eligible.some(t => t.kind !== 'ed2k');
         // 流式名额满时跳过流式任务，让后面的电驴/小文件先下，不堵队列
         const next = eligible.find(t => !(isHeavyStreamTask(t) && activeStreamTasks.size >= MAX_STREAM_CONCURRENT)
-          && !(t.kind === 'ed2k' && ed2kActive >= ed2kCap && hasNonEd2k));
+          && !(t.kind === 'ed2k' && ed2kActive >= ed2kCap && hasNonEd2k && !sourceProbeLine.isVerifiedWaiting(t))); // 白色电驴优先接，不被电驴上限卡2片
         if (!next) break;
         // 领取前跨线拦重复（重要指令）：同地址已有更早的排队/下载/上传/暂停，
         // 或已有完成版，这个后到排队行立马剔除、不启动引擎，同一轮紧接着领下一个。
