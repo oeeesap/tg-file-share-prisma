@@ -569,7 +569,7 @@ module.exports = function createOffline(deps) {
     let trafficJson = '';
     try {
       const rep = deps.getTrafficReport && deps.getTrafficReport();
-      if (rep) { if (sourceProbeLine.isProbeExecutor(WORKER_ID) && state.sourceProbeLine) rep.probe=state.sourceProbeLine; trafficJson = JSON.stringify(rep).slice(0, 4000); }
+      if (rep) { const out=(sourceProbeLine.isProbeExecutor(WORKER_ID)&&state.sourceProbeLine)?{probe:state.sourceProbeLine,...rep}:rep; trafficJson = JSON.stringify(out).slice(0, 8000); } // probe放最前防截断丢测源状态
     } catch {}
     await prisma.$executeRawUnsafe(
       `INSERT INTO app_workers(worker_id,mode,active,heartbeat_at,traffic_json) VALUES($1,$2,$3,NOW(),$4)
