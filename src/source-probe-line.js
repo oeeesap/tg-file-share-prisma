@@ -18,19 +18,24 @@ function probeStateOf(t) {
   } catch { return null; }
 }
 const REPROBE_MS = 60 * 1000; // 已放行地址隔1分钟轮测下一轮，测源永不停
-function probeTier(t, now = Date.now()) { // 0=新地址先测 1=已放行轮测 9=不测
+function probeTier(t, now = Date.now()) { // 0=新地址 1=紫色队尾/已放行轮测 2=红色失败重测
+  if (t && t.status === 'failed') return 2;
   const sp = probeStateOf(t);
   if (sp && sp.phase === 'probe-exhausted') return 1;
+  try { const st = typeof t.streamState === 'string' ? JSON.parse(t.streamState || '{}') : (t.streamState || {});
+    if (st.queueDemotion) return 1; } catch {}
   return 0;
 }
 function isProbeCandidate(t, now = Date.now()) {
   // 排队地址全先过测源；测完放行的也不停：隔1分钟继续轮测下一条，
   // 轮测中仍是已放行状态，下载线照常能接，不堵队（2027-01-01 用户：继续下一个测源中）
-  if (!t || t.status !== 'queued') return false;
+  if (!t || !['queued','failed'].includes(t.status)) return false; // 没新地址从红色紫色拿重测
+  if (t.shareCode || t.share_code) return false; // 已有分享不重测
   const sp = probeStateOf(t);
-  if (sp && ['verified','verified-waiting'].includes(sp.phase)) return false;
+  if (sp && ['verified','verified-waiting'].includes(sp.phase) && t.status === 'queued') return false;
   if (sp && Number(sp.probingAt) && now - Number(sp.probingAt) < 75000 && sp.reprobing) return false;
   if (sp && sp.phase === 'probing' && now - (Number(sp.probingAt)||0) < 75000) return false;
+  if (t.status === 'failed') return !(sp && Number(sp.nextAt) > now);
   if (sp && sp.phase === 'probe-exhausted')
     return now >= Math.max(Number(sp.nextAt)||0, (Number(sp.lastAt)||0) + REPROBE_MS);
   if (sp && Number(sp.nextAt) > now) return false;
@@ -54,8 +59,8 @@ function recordProbeResult(t, ok, now = Date.now(), speedKbs = 0) {
   if (!t) return { action: 'skip', reason: '无任务' };
   const prev = probeStateOf(t) || {};
   if (ok) return { action: 'verified', state: { phase: 'verified-waiting', attempts: Number(prev.attempts) || 0, verifiedAt: now, queuedAt: now, speedKbs: Math.round(Number(speedKbs)||0) } };
-  if (prev.phase === 'probe-exhausted') // 轮测没通：保持已放行，2分钟后再轮到它，先测下一条
-    return { action: 'exhausted', state: { ...prev, phase: 'probe-exhausted', reprobing: false, probingAt: 0, lastAt: now, nextAt: now + 120000, cycles: (Number(prev.cycles)||0) + 1 } };
+  if (prev.phase === 'probe-exhausted' || t.status === 'failed') // 轮测/红色重测没通：不删不复活，隔段时间再轮，先测下一条
+    return { action: 'exhausted', state: { ...prev, phase: 'probe-exhausted', reprobing: false, probingAt: 0, lastAt: now, nextAt: now + (t.status === 'failed' ? 600000 : 120000), cycles: (Number(prev.cycles)||0) + 1 } };
   const firstAt = Number(prev.firstAt) && now - Number(prev.firstAt) <= PROBE_WINDOW_MS
     ? Number(prev.firstAt) : now;
   const attempts = (firstAt === Number(prev.firstAt) ? Number(prev.attempts) || 0 : 0) + 1;

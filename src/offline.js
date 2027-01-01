@@ -6107,11 +6107,11 @@ module.exports = function createOffline(deps) {
     probeLineRunning=true; probeLineStartedAt=Date.now();
     try{
       while(true){ // 永不停：测完一条立刻下一条，无候选等5秒再扫
-        const tasks=await probeWithTimeout(taskStore.listByStatuses(['queued'],400),8000,[]);
+        const tasks=[...(await probeWithTimeout(taskStore.listByStatuses(['queued'],400),8000,[])),...(await probeWithTimeout(taskStore.listByStatuses(['failed'],400),8000,[]))]; // 没新地址从紫色队尾/红色失败拿重测
         const cands=tasks.filter(t=>sourceProbeLine.isProbeCandidate(t))
           .sort((a,b)=>{const ta=sourceProbeLine.probeTier(a),tb=sourceProbeLine.probeTier(b);
             if(ta!==tb) return ta-tb; // 新地址先测，已放行轮测随后，永不停测下一条
-            if(ta===1) return (Number(sourceProbeLine.probeStateOf(a)?.lastAt)||0)-(Number(sourceProbeLine.probeStateOf(b)?.lastAt)||0); // 轮测最久没测的先
+            if(ta>=1) return (Number(sourceProbeLine.probeStateOf(a)?.lastAt)||0)-(Number(sourceProbeLine.probeStateOf(b)?.lastAt)||0); // 轮测/红色最久没测的先
             const za=sourceProbeLine.zeroProgress(a)?0:1,zb=sourceProbeLine.zeroProgress(b)?0:1;
             return za-zb||(za?new Date(a.createdAt)-new Date(b.createdAt):new Date(b.createdAt)-new Date(a.createdAt));});
         let cand=null;
@@ -6130,7 +6130,7 @@ module.exports = function createOffline(deps) {
         { const full=await probeWithTimeout(taskStore.get(cand.id),8000,null);
           if(full&&full.link) cand={...cand,...full};
           else if(cand.kind==='magnet-bt'&&cand.hash) cand={...cand,link:'magnet:?xt=urn:btih:'+cand.hash}; }
-        state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:Math.min(3,(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1),cycle:(sourceProbeLine.probeStateOf(cand)?.cycles||0)+(sourceProbeLine.probeTier(cand)===1?1:0),...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
+        state.sourceProbeLine={worker:WORKER_ID,executor:WORKER_ID,label:'🛰️测源专线',idle:false,speedKbs:0,taskId:cand.id,name:String(cand.name||'').slice(0,80),kind:cand.kind,attempts:Math.min(3,(sourceProbeLine.probeStateOf(cand)?.attempts||0)+1),cycle:(sourceProbeLine.probeStateOf(cand)?.cycles||0)+(sourceProbeLine.probeTier(cand)>=1?1:0),from:cand.status==='failed'?'红色重测':sourceProbeLine.probeTier(cand)===1?'紫色轮测':'新地址',...counts,last:prev.last||null,startedAt:Date.now(),at:Date.now()};
         await workerHeartbeat().catch(()=>{});
         await taskStore.update(cand.id,{error:'🛰️测源专线实时测源中…（只测源不下载，测通扔下载线优先）'}).catch(()=>{});
         let lastBeat=0;
@@ -6153,7 +6153,7 @@ module.exports = function createOffline(deps) {
 
   async function applyProbeResult(task, ok, now = Date.now(), speedKbs = 0) {
     const cur = await taskStore.getLight(task.id).catch(() => null) || task;
-    if (cur.status && cur.status !== 'queued') return { action: 'skip', reason: '已被下载线接走，轮测不打扰' };
+    if (cur.status && !['queued','failed'].includes(cur.status)) return { action: 'skip', reason: '已被下载线接走，轮测不打扰' };
     const r = sourceProbeLine.recordProbeResult(cur, ok, now, speedKbs);
     if (r.action === 'skip') return r;
     await transitionNotifyState(cur, st => { st.sourceProbeLine = r.state; }).catch(() => {});
@@ -6170,11 +6170,16 @@ module.exports = function createOffline(deps) {
     } else if (r.action === 'delete') { // 5分钟3次无效零进度：删清历史不死循环（用户定死）
       await deleteTask(cur.id).catch(() => {});
       await clearDedupeHistoryFor(cur).catch(() => {});
-    } else if (r.action === 'exhausted') { // 有进度绝不删：3次没源放行下载线自己找源
-      await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
-        error: '🛰️测源3次没找到源 · 放行下载线自己找源（自动删已搁置，不删）' }).catch(() => {});
+    } else if (r.action === 'exhausted') { // 有进度绝不删：3次没源放行；红色重测没通保持红色不复活
+      if (cur.status === 'failed') {
+        await taskStore.update(cur.id, { status: 'failed', workerId: null, speedKbs: 0,
+          error: '🛰️测源红色重测没找到源 · 保持红色，稍后再轮测（不删）' }).catch(() => {});
+      } else {
+        await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
+          error: '🛰️测源3次没找到源 · 放行下载线自己找源（自动删已搁置，不删）' }).catch(() => {});
+        setTimeout(() => scheduleQueue().catch(() => {}), 300);
+      }
       await clearLease(cur.id).catch(() => {});
-      setTimeout(() => scheduleQueue().catch(() => {}), 300);
     } else {
       await taskStore.update(cur.id, { status: 'queued', workerId: null, speedKbs: 0,
         error: `🛰️测源专线测源中：第 ${r.state.attempts}/3 次没找到源，先测下一条` }).catch(() => {});

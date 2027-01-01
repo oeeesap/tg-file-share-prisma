@@ -83,3 +83,15 @@ assert.ok(off.includes('gotKib>=256'),'磁力有真实速度才判通');
 assert.ok(off.includes('已被下载线接走，轮测不打扰'),'轮测不抢下载中任务');
 assert.ok(srv.includes('连续轮测'),'面板显示连续轮测');
 console.log('PROBE_CONTINUOUS_REPROBE_SPEED_PASS');
+// 没地址从红色紫色拿重测
+const purple={...base,streamState:JSON.stringify({queueDemotion:{queuedAt:now},sourceProbeLine:{phase:'probe-exhausted',lastAt:now-120000}})};
+const red={...base,status:'failed',streamState:'{}'};
+assert.strictEqual(P.probeTier(base),0);assert.strictEqual(P.probeTier(purple),1,'紫色队尾轮测');
+assert.strictEqual(P.probeTier(red),2,'红色失败重测');
+assert.strictEqual(P.isProbeCandidate(red,now),true,'红色可重测');
+assert.strictEqual(P.isProbeCandidate({...red,shareCode:'x'},now),false,'已有分享不重测');
+const rred=P.recordProbeResult(red,false,now);
+assert.strictEqual(rred.action,'exhausted');assert.ok(rred.state.nextAt>now+300000,'红色没通隔久再轮不删');
+assert.strictEqual(P.recordProbeResult(red,true,now,789).action,'verified','红色测通变白色扔下载线');
+assert.ok(off.includes("listByStatuses(['failed'],400)")&&off.includes('红色重测没找到源'),'没地址拿红色重测且不复活');
+console.log('PROBE_RED_PURPLE_REPROBE_PASS');
