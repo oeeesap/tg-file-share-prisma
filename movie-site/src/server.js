@@ -1514,6 +1514,7 @@ footer a{color:#e8dcc0;text-decoration:underline;text-underline-offset:3px}
 .unemblem svg{width:132px;height:96px}
 .uncard .uic{width:34px;height:34px;margin-bottom:12px;color:#e6c56a}
 .uncard .uic svg{width:100%;height:100%}
+.soundbtn{position:fixed;left:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:50;background:rgba(8,26,56,.72);color:#eaf2ff;border:1px solid rgba(125,211,252,.6);font-weight:700;padding:11px 18px;border-radius:999px;cursor:pointer}
 .members-entry{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:50;
 display:inline-flex;align-items:center;gap:6px;padding:12px 20px;border-radius:999px;
 background:#d9b45c;color:#231a05;
@@ -1555,7 +1556,28 @@ border:1px solid #f7e7b8}
 </main>
 <svg class="wave" viewBox="0 0 1440 90" preserveAspectRatio="none"><path d="M0,55 C240,95 480,15 720,50 C960,85 1200,20 1440,55 L1440,90 L0,90 Z" fill="#04180f"/></svg>
 <footer><span data-i="foot"></span> · <a href="/login?next=/">Members</a></footer>
-<a class="members-entry" href="/login?next=/" rel="nofollow">Members →</a>
+<button class="soundbtn" id="soundBtn" type="button">🔇 Sound</button><script>// Ambient sound: synthesized in-browser (soft water pad + gentle chimes), no audio file, no copyright.
+// Autoplay policy: video stays muted-autoplay; sound starts only on user tap.
+(function(){var ctx=null,on=false,nodes=[];
+function start(){ctx=new (window.AudioContext||window.webkitAudioContext)();
+var master=ctx.createGain();master.gain.value=0.0;master.connect(ctx.destination);
+master.gain.linearRampToValueAtTime(0.35,ctx.currentTime+1.2);
+// soft pad chord (C major add9) very low
+[130.81,196.0,261.63,329.63,493.88].forEach(function(f,i){var o=ctx.createOscillator(),g=ctx.createGain();o.type='sine';o.frequency.value=f;g.gain.value=0.028/(i+1);var lfo=ctx.createOscillator(),lg=ctx.createGain();lfo.frequency.value=0.07+i*0.03;lg.gain.value=0.012;lfo.connect(lg);lg.connect(g.gain);o.connect(g);g.connect(master);o.start();lfo.start();nodes.push(o,lfo)});
+// filtered noise = flowing water
+var len=ctx.sampleRate*2,buf=ctx.createBuffer(1,len,ctx.sampleRate),d=buf.getChannelData(0),last=0;
+for(var i=0;i<len;i++){var w=Math.random()*2-1;last=(last+0.02*w)/1.02;d[i]=last*3.2}
+var src=ctx.createBufferSource();src.buffer=buf;src.loop=true;
+var filt=ctx.createBiquadFilter();filt.type='lowpass';filt.frequency.value=520;
+var ng=ctx.createGain();ng.gain.value=0.16;
+var nlfo=ctx.createOscillator(),nlg=ctx.createGain();nlfo.frequency.value=0.13;nlg.gain.value=0.05;nlfo.connect(nlg);nlg.connect(ng.gain);
+src.connect(filt);filt.connect(ng);ng.connect(master);src.start();nlfo.start();nodes.push(src,nlfo);
+nodes.push(master);on=true}
+function stop(){if(ctx){ctx.close();ctx=null}nodes=[];on=false}
+var btn=document.getElementById('soundBtn');
+btn.onclick=function(){if(on){stop();btn.textContent='🔇 Sound'}else{start();btn.textContent='🔊 Sound on'}};
+})();
+</script><a class="members-entry" href="/login?next=/" rel="nofollow">Members →</a>
 <script>
 var LANGS=${JSON.stringify(LANGS)};
 function setLang(k){var d=LANGS[k]||LANGS.en;document.documentElement.lang=k;

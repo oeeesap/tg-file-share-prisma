@@ -44,6 +44,7 @@ h2{font-size:32px;font-weight:500;margin:0 0 8px;color:#f0d48a;text-align:center
 .card div{padding:20px}.card h3{margin:0 0 8px;font-size:20px;color:#fff8e6}.card p{margin:0;color:#cfe8d4;font-size:15.5px}
 .orgs{margin-top:44px;text-align:center}.orgs h3{color:#f0d48a;font-weight:500;letter-spacing:.18em;text-transform:uppercase;font-size:14px;font-family:system-ui,sans-serif}.badges{display:flex;gap:16px;flex-wrap:wrap;justify-content:center;margin-top:20px}.badge{width:150px;padding:20px 12px;border:1px solid rgba(240,212,138,.4);border-radius:18px;background:rgba(255,248,230,.05);color:#eaf6ec;font-family:system-ui,sans-serif;font-size:13px}.badge svg{width:72px;height:72px}.badge b{display:block;color:#fff8e6;margin-top:10px;font-size:14px}.orgnote{color:#8fb8a2;font-size:12px;font-family:system-ui,sans-serif;margin-top:14px}.quote{font-size:clamp(20px,3vw,27px);font-style:italic;text-align:center;color:#f0d48a;padding:38px 16px}
 footer{padding:26px 8vw 90px;text-align:center;color:#8fb8a2;font-size:13.5px;font-family:system-ui,sans-serif}
+.soundbtn{position:fixed;left:18px;bottom:18px;z-index:20;background:rgba(4,35,29,.72);color:#eafff1;border:1px solid rgba(240,212,138,.6);font-family:system-ui,sans-serif;font-weight:700;padding:11px 18px;border-radius:999px;cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0,.45)}
 .members{position:fixed;right:18px;bottom:18px;z-index:20;background:#d9b45b;color:#17352b;text-decoration:none;font-family:system-ui,sans-serif;font-weight:700;padding:11px 20px;border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
 /* Portrait phones: widescreen stage — 16:9 video frame centred at top,
    blurred deep-green extension below, copy gathered under the frame
@@ -87,6 +88,7 @@ h1{font-size:clamp(36px,10.5vw,54px);margin:14px 0 10px;padding:0 18px}
 <p class="quote" data-i="quote"></p>
 </main>
 <footer>© Aqua Verde — for clean water and living landscapes.</footer>
+<button class="soundbtn" id="soundBtn" type="button">🔇 Sound</button>
 <a class="members" href="/panel" rel="nofollow">Members →</a>
 <script>
 var T={
@@ -105,6 +107,28 @@ zh:{orgt:"秉承全球目标精神",orgn:"独立社区倡议——图标为原�
 };
 function setL(l){var d=T[l]||T.en;document.querySelectorAll('[data-i]').forEach(function(e){e.innerHTML=d[e.getAttribute('data-i')]||''});document.querySelectorAll('.langs button').forEach(function(b){b.className=b.getAttribute('data-l')==l?'on':''});try{localStorage.setItem('av-lang',l)}catch(e){}document.documentElement.lang=l;document.documentElement.dir=(l=='ar'?'rtl':'ltr')}
 document.querySelectorAll('.langs button').forEach(function(b){b.onclick=function(){setL(b.getAttribute('data-l'))}});
+
+// Ambient sound: synthesized in-browser (soft water pad + gentle chimes), no audio file, no copyright.
+// Autoplay policy: video stays muted-autoplay; sound starts only on user tap.
+(function(){var ctx=null,on=false,nodes=[];
+function start(){ctx=new (window.AudioContext||window.webkitAudioContext)();
+var master=ctx.createGain();master.gain.value=0.0;master.connect(ctx.destination);
+master.gain.linearRampToValueAtTime(0.35,ctx.currentTime+1.2);
+// soft pad chord (C major add9) very low
+[130.81,196.0,261.63,329.63,493.88].forEach(function(f,i){var o=ctx.createOscillator(),g=ctx.createGain();o.type='sine';o.frequency.value=f;g.gain.value=0.028/(i+1);var lfo=ctx.createOscillator(),lg=ctx.createGain();lfo.frequency.value=0.07+i*0.03;lg.gain.value=0.012;lfo.connect(lg);lg.connect(g.gain);o.connect(g);g.connect(master);o.start();lfo.start();nodes.push(o,lfo)});
+// filtered noise = flowing water
+var len=ctx.sampleRate*2,buf=ctx.createBuffer(1,len,ctx.sampleRate),d=buf.getChannelData(0),last=0;
+for(var i=0;i<len;i++){var w=Math.random()*2-1;last=(last+0.02*w)/1.02;d[i]=last*3.2}
+var src=ctx.createBufferSource();src.buffer=buf;src.loop=true;
+var filt=ctx.createBiquadFilter();filt.type='lowpass';filt.frequency.value=520;
+var ng=ctx.createGain();ng.gain.value=0.16;
+var nlfo=ctx.createOscillator(),nlg=ctx.createGain();nlfo.frequency.value=0.13;nlg.gain.value=0.05;nlfo.connect(nlg);nlg.connect(ng.gain);
+src.connect(filt);filt.connect(ng);ng.connect(master);src.start();nlfo.start();nodes.push(src,nlfo);
+nodes.push(master);on=true}
+function stop(){if(ctx){ctx.close();ctx=null}nodes=[];on=false}
+var btn=document.getElementById('soundBtn');
+btn.onclick=function(){if(on){stop();btn.textContent='🔇 Sound'}else{start();btn.textContent='🔊 Sound on'}};
+})();
 setL((function(){try{return localStorage.getItem('av-lang')||'en'}catch(e){return 'en'}})());
 </script>
 </body></html>`;
