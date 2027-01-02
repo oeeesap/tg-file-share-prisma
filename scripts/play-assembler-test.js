@@ -125,3 +125,20 @@ console.log('play-assembler-test OK');
     '/p/ 跨域头必须在 302 跳转与组装线 403 之前设置');
 }
 console.log('play-assembler-test OK');
+
+// ---- 面板组装线显示：四线名称对版/健康/今日播放 ----
+{
+  const d = a.assemblerDisplay([
+    { url: 'https://small-sound-dlhxy1n0.was.unikraft.app', healthy: true },
+    { url: 'https://divine-water-lyqwtr9r.sin.unikraft.app', healthy: true },
+    { url: 'https://8081-firebase-mg-1.cluster-x.cloudworkstations.dev', healthy: false },
+    { url: 'https://tg-file-share-prisma-production.up.railway.app', healthy: true },
+  ], { 'uk-test-was': { today: 74, cumulative: 74 }, 'uk-test-sin': { today: 56, cumulative: 56 },
+       idx: { today: 3, cumulative: 3 }, 'railway-nl': { today: 0, cumulative: 0 } });
+  assert.deepStrictEqual(d.map(x => x.id), ['uk-test-was', 'uk-test-sin', 'idx', 'railway-nl']);
+  assert(d[3].name.includes('Railway') && d[3].name.includes('荷兰') && !d.some(x => x.name.includes('@')), '名称对版不带邮箱头');
+  assert.strictEqual(d[0].todayPlay, 74); assert.strictEqual(d[2].healthy, false);
+  const serverSrc = require('fs').readFileSync(require('path').join(__dirname, '../src/server.js'), 'utf8');
+  assert(serverSrc.includes('playAssemblers') && serverSrc.includes('外部播放组装线'), '面板接口+渲染带组装线');
+}
+console.log('play-assembler-display-test OK');

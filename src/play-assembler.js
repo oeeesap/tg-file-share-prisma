@@ -89,5 +89,25 @@ function applyPlayCors(res) {
   for (const [k, v] of Object.entries(PLAY_CORS_HEADERS)) res.setHeader(k, v);
   return res;
 }
+/** 面板组装线显示（2027-01-02）：名称与部署方对版、不带邮箱头；
+ *  playByLine 键 uk-test-was/uk-test-sin/idx/railway-nl 对应四线。 */
+function assemblerDisplay(lines, playByLine) {
+  const meta = url => {
+    const u = String(url || '');
+    if (/railway\.app/i.test(u)) return { id: 'railway-nl', name: 'Railway 荷兰组装线' };
+    if (/\.was\.unikraft\.app/i.test(u)) return { id: 'uk-test-was', name: 'Unikraft 华盛顿组装线 was' };
+    if (/\.sin\.unikraft\.app/i.test(u)) return { id: 'uk-test-sin', name: 'Unikraft 新加坡组装线 sin' };
+    if (/cloudworkstations\.dev/i.test(u)) return { id: 'idx', name: 'IDX 组装线 idx' };
+    let host = u; try { host = new URL(u).hostname; } catch {}
+    return { id: host, name: '组装线 ' + host };
+  };
+  return (Array.isArray(lines) ? lines : []).map(l => {
+    const m = meta(l && l.url);
+    const play = (playByLine || {})[m.id] || {};
+    return { id: m.id, name: m.name, healthy: !!(l && l.healthy),
+      todayPlay: Number(play.today) || 0, cumulativePlay: Number(play.cumulative) || 0 };
+  });
+}
 module.exports = { ASM_TTL_MS, asmSig, verifyAsmSig, shouldRedirect, assemblerRedirectUrl,
-  parseAssemblerUrls, pickAssembler, isAssemblerWorker, PLAY_CORS_HEADERS, applyPlayCors };
+  parseAssemblerUrls, pickAssembler, isAssemblerWorker, PLAY_CORS_HEADERS, applyPlayCors,
+  assemblerDisplay };

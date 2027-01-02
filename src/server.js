@@ -2215,7 +2215,9 @@ async function panelHome(req, res) {
         const tOpen=(()=>{try{return localStorage.getItem('fold-traffic-lines')==='1';}catch{return false;}})();
         const __thtml='<div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<span class="eq"><i></i><i></i><i></i><i></i></span><small>各线网卡实测 · 心跳上报汇总</small></div><div class="traffic-grid">'
           +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+card('🗓️','本年',j.traffic.year||j.traffic.month)+card('♾️','累计总计',j.traffic.cumulative||j.traffic.year||j.traffic.month)+'</div>'
-          +(j.traffic.play?'<div class="troute" style="margin-top:8px"><div class="rhead">🎬 外部播放流量（已含在总流量里，不重复计）</div><div class="rrow"><span><small>今日 '+fm(j.traffic.play.today)+'　本周 '+fm(j.traffic.play.week)+'　本月 '+fm(j.traffic.play.month)+'　本年 '+fm(j.traffic.play.year)+'　累计 '+fm(j.traffic.play.cumulative)+'</small></span></div></div>':'')
+          +(j.traffic.play?'<div class="troute" style="margin-top:8px"><div class="rhead">🎬 外部播放流量（已含在总流量里，不重复计）</div><div class="rrow"><span><small>今日 '+fm(j.traffic.play.today)+'　本周 '+fm(j.traffic.play.week)+'　本月 '+fm(j.traffic.play.month)+'　本年 '+fm(j.traffic.play.year)+'　累计 '+fm(j.traffic.play.cumulative)+'</small></span></div>'
+          +((j.traffic.playAssemblers||[]).length?'<div class="rhead" style="margin-top:6px">🎞️ 外部播放组装线（'+j.traffic.playAssemblers.length+' 条）</div>'+j.traffic.playAssemblers.map(a=>'<div class="rrow"><span>'+(a.healthy?'🟢':'🔴')+' '+escH(a.name)+(a.healthy?'':' · 不健康')+'</span><b>今日播放 '+fm(a.todayPlay)+'</b></div>').join(''):'')
+          +'</div>':'')
           +(j.traffic.tvEstimate?'<div class="troute" style="margin-top:8px"><div class="rhead">📺 电视估算流量（直连官方源，按时长×码率估算，不计入总流量）</div><div class="rrow"><span><small>今日 '+fm(j.traffic.tvEstimate.today)+'　本周 '+fm(j.traffic.tvEstimate.week)+'　本月 '+fm(j.traffic.tvEstimate.month)+'　本年 '+fm(j.traffic.tvEstimate.year)+'　累计 '+fm(j.traffic.tvEstimate.cumulative)+'<br>口径：1080p档 5Mbps · 720p档 2.5Mbps · 其他 1.2Mbps，播放时长估算</small></span></div></div>':'')
           +'<div class="troute"><div class="rhead fold-head'+(tOpen?' open':'')+'" id="trafficLinesHead" role="button" tabindex="0" aria-expanded="'+tOpen+'">🔎 今日各线路流量<span class="cnt">'+(j.traffic.lines||[]).length+' 条线</span><span class="arrow">▾</span></div>'
           +'<div class="fold-body'+(tOpen?' open':'')+'" id="trafficLinesBody">'
@@ -2676,6 +2678,13 @@ async function attachTvEstimate(body) {
   try { body.tvEstimate = await tvEstimate.summary(); } catch {}
   return body;
 }
+// 面板组装线显示：health 的 playAssembler 健康 + playByLine 今日播放，
+// 面板接口 traffic.playAssemblers 带上，用户看得见四线（含 Railway 荷兰）。
+function attachPlayAssemblers(body) {
+  if (!body || WORKER_MODE) return body;
+  try { body.playAssemblers = playAsm.assemblerDisplay(playAssemblerHealth().lines, body.playByLine); } catch {}
+  return body;
+}
 const tvEstimateHandler = async (req, res) => {
   if (WORKER_MODE) return res.status(409).json({ ok: false, error: '下载线不收电视心跳' });
   try {
@@ -2707,9 +2716,9 @@ async function trafficAll() {
     // 超时/查空绝不覆盖上一份好汇总;没好缓存才用本机数兜底且不缓存降级版。
     if (!rows || !rows.length) {
       if (trafficAllCache.body) return trafficAllCache.body;
-      return attachTvEstimate(aggregateTraffic(traffic.sample(), [], { localId: WORKER_ID }));
+      return attachPlayAssemblers(await attachTvEstimate(aggregateTraffic(traffic.sample(), [], { localId: WORKER_ID })));
     }
-    const body = await attachTvEstimate(await applyCumFloor(aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID })));
+    const body = attachPlayAssemblers(await attachTvEstimate(await applyCumFloor(aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID }))));
     // 好汇总只进不退:新汇总今日总量明显小于缓存(某线心跳暂时读不到)时保留旧的
     if (trafficAllCache.body && body.today.total < trafficAllCache.body.today.total * 0.5
         && body.lines.length < trafficAllCache.body.lines.length)
