@@ -155,9 +155,12 @@ return recent.find(w => w.hasBackdrop) || recent[0];
 /** 画质自动选：容器/编码浏览器大概率播不了 → 兼容档；否则原画。不擅自降 720 */
 function pickQuality(item) {
 if (!item) return '';
-if (['mkv', 'avi', 'ts', 'mov'].includes(item.ext)) return '1080';
-if (['hevc', 'av1', 'vp9'].includes(item.codec)) return '1080';
 if (/10bit|DTS|AC3|EAC3|TrueHD|Atmos/i.test(item.fileName || '')) return '1080';
+if (['mkv', 'avi', 'ts', 'mov'].includes(item.ext)) return '1080';
+// HEVC MP4 原画开播（2027-01-02 hevc.js 软解）：原生能播最好，解码错
+// (code3/全线code4)播放页自动懒加载软解 MSE 原画，兼容档只作兜底。
+if (item.codec === 'hevc' && (item.ext === 'mp4' || item.ext === 'm4v')) return '';
+if (['hevc', 'av1', 'vp9'].includes(item.codec)) return '1080';
 return '';
 }
 

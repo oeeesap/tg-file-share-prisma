@@ -655,6 +655,17 @@ player.on('timeupdate',function(){var t=player.currentTime()||0;if(t>0)lastPlayT
 player.on('playing',function(){intendPlaying=true;});
 player.on('pause',function(){if(Date.now()>switchingUntil&&!player.ended())intendPlaying=false;});
 function applySrc(keepTime){
+  if(typeof softState!=='undefined'&&(softState==='on'||softState==='loading')){
+    if(quality!==''){stopHevcSoft();} // 切兼容/720/480：停软解走正常源
+    else{ // 切线：软解在新线重启保进度，不回原生 src（原生解不了 HEVC）
+      var _st=lastPlayTime,_u=srcUrl();
+      stopHevcSoft();
+      document.getElementById('kmBtn').href='intent://'+_u.replace(/^https?:\\/\\//,'')+'#Intent;scheme=https;package=com.kmplayer;type=video/*;end';
+      document.getElementById('vlcBtn').href='vlc://'+_u;
+      if(!tryHevcSoft('line-switch',function(){applySrc(true);},_st))applySrc(true);
+      pingLine(); return;
+    }
+  }
   var cur=player.currentTime()||0;
   var t=keepTime?(cur>1?cur:lastPlayTime):0;
   var wasPlaying=!player.paused()||intendPlaying;
@@ -892,6 +903,7 @@ try{ ${fxScript} }catch(e){ if(window.console)console.error('effects extras fail
 // 卡顿自救：先自动切到测速最快的未试线路保进度，再重连，最后才降画质（不擅自降到720以下）
 var stallCount=0,lastStallAt=0;
 player.on('waiting',function(){
+  if(typeof softState!=='undefined'&&(softState==='on'||softState==='loading'))return; // 软解转码缓冲不算线路卡顿
   var now=Date.now();
   if(now<switchingUntil||now-lastStallAt<8000)return;
   var vv=player.el().querySelector('video');
@@ -933,6 +945,7 @@ function variantLabel(q){
 }
 function refreshQualityChips(){
   qBar.querySelectorAll('.chip').forEach(function(c){
+    if(c.id==='hevcSoftBtn')return;
     var q=c.dataset.q||'';
     c.textContent=q?variantLabel(q):'原画';
     var bad=q&&variantKnown&&!variantDone(q);
@@ -967,6 +980,17 @@ function loadVariants(cb){
     applySrc(true); };
   qBar.appendChild(b);
 });
+var softBtn=document.createElement('button');
+softBtn.className='chip'; softBtn.id='hevcSoftBtn'; softBtn.dataset.q='soft';
+softBtn.textContent='HEVC软解原画';
+softBtn.title='HEVC 原画浏览器解不了时懒加载 hevc.js 软解（原画画质，正常 H.264 不加载）';
+softBtn.onclick=function(){
+  if(softState==='on'||softState==='loading'){showLineToast('HEVC 软解已启用');return;}
+  softState='off'; quality=''; markQualityChips(); setPlayStatus('');
+  if(!tryHevcSoft('manual',function(){showLineToast('软解不可用（非 HEVC MP4 或线路不支持 Range），继续原画');applySrc(true);}))
+    showLineToast('此浏览器不支持软解（需 MediaSource + WebCodecs）');
+};
+qBar.appendChild(softBtn);
 loadVariants(function(){
   // 开播档若是未生成的720/480（不该发生）自动回原画；兼容档未生成走原有等待逻辑
   if((quality==='720'||quality==='480')&&!variantDone(quality)){
@@ -1114,6 +1138,79 @@ player.on('playing',function(){
   }
   setTimeout(probe,6000);
 });
+
+// HEVC 软解（2027-01-02，手机 60.8fps 已验证）：解码错 code3 或全线
+// code4 后才懒加载 hevc.js（正常 H.264 零加载）。渐进 MP4 由
+// /vendor/hevc/hevc-soft.js 客户端 transmux 成 fMP4 分段流式喂 MSE
+// （Range 拉样本、不整片下载），视频走 Worker 软解转 H.264、AAC 原生
+// 双 SourceBuffer。软解失败只回退原有分流一次（兼容档/换线/KMPlayer），
+// softState='failed' 后不再重试，防循环。主机禁播不变：只拉外部线路 /p/。
+var softState='off', softCtl=null;
+function loadScriptOnce(src,globalName){
+  if(globalName&&window[globalName])return Promise.resolve();
+  return new Promise(function(res,rej){
+    var el=document.createElement('script'); el.src=src;
+    el.onload=function(){res();};
+    el.onerror=function(){rej(new Error('加载失败 '+src));};
+    document.head.appendChild(el);
+  });
+}
+function stopHevcSoft(){
+  if(softCtl){try{softCtl.stop();}catch(e){} softCtl=null;}
+  if(softState!=='failed')softState='off';
+  var b=document.getElementById('hevcSoftBtn'); if(b)b.classList.remove('on');
+}
+function softFail(e,fallback){
+  if(softState!=='loading'&&softState!=='on')return; // 用户已切走，不干扰
+  stopHevcSoft(); softState='failed';
+  if(window.console)console.warn('hevc soft failed:',e&&e.message);
+  setPlayStatus('');
+  if(fallback)fallback();
+}
+function tryHevcSoft(reason,fallback,startAt){
+  if(softState==='on'||softState==='loading')return true;
+  if(softState==='failed'||quality!=='')return false;
+  if(typeof MediaSource==='undefined'||typeof VideoEncoder==='undefined')return false;
+  if(!LINES[lineIdx]||isHostLine(LINES[lineIdx]))return false;
+  softState='loading';
+  var url=LINES[lineIdx].base+'/p/'+CODE;
+  var startTime=(startAt!=null?startAt:lastPlayTime)||0;
+  setPlayStatus('原画编码浏览器解不了，正在启用 HEVC 软解（原画）…');
+  loadScriptOnce('/vendor/hevc/hevc-soft.js?v=1','HevcSoft')
+    .then(function(){return window.HevcSoft.probe(url);})
+    .then(function(info){
+      if(!info.video||(info.video.codecType!=='hvc1'&&info.video.codecType!=='hev1'))
+        throw new Error('非 HEVC 视频轨，不走软解');
+      return loadScriptOnce('/vendor/hevc/hevc-core.iife.js?v=1','HevcJS')
+        .then(function(){return loadScriptOnce('/vendor/hevc/hevc-decode.js?v=1');})
+        .then(function(){return info;});
+    })
+    .then(function(info){
+      if(softState!=='loading')return null; // 加载期用户切了画质
+      window.HevcJS.installMSEIntercept({
+        workerUrl:location.origin+'/vendor/hevc/transcode-worker.js?v=1',
+        wasmUrl:location.origin+'/vendor/hevc/hevc-decode.js?v=1',
+        wasmBinaryUrl:location.origin+'/vendor/hevc/hevc-decode.wasm?v=1',
+        logLevel:'warn'});
+      var v=player.el().querySelector('video');
+      try{player.error(null);}catch(e){}
+      return window.HevcSoft.start({video:v,info:info,startTime:startTime,
+        onStatus:function(m){setPlayStatus(m);},
+        onFail:function(e){softFail(e,fallback);}});
+    })
+    .then(function(ctl){
+      if(!ctl)return;
+      if(softState!=='loading'){try{ctl.stop();}catch(e){} return;}
+      softCtl=ctl; softState='on'; playErrCount=0; lineErrorCount=0;
+      var b=document.getElementById('hevcSoftBtn'); if(b)b.classList.add('on');
+      setPlayStatus('');
+      showLineToast('已启用 HEVC 软解，原画播放'+(ctl.hasAudio?'':'（音频编码不支持可能无声，可切兼容档）'));
+      var p=player.play(); if(p&&p.catch)p.catch(function(){});
+      pingLine();
+    })
+    .catch(function(e){softFail(e,fallback);});
+  return true;
+}
 player.on('error',function(){
   lineErrorCount++; playErrCount++;
   var me=player.error&&player.error(); lastErrCode=me?me.code:0;
@@ -1122,22 +1219,35 @@ player.on('error',function(){
   // 是线路问题：落到下面 handleLineError 同线重试→换线，全部线路都
   // code 4 后才按编码问题提示（2026-12-31 误判修复，勿把 code 4 加回来）。
   var decodeErr=me&&me.code===3;
+  if(softState==='on'||softState==='loading'){
+    // 软解管线自身报错：停软解、标记 failed，下面原有分流兜底一次不循环
+    stopHevcSoft(); softState='failed';
+    setPlayStatus('HEVC 软解失败，改走兼容档/换线…');
+  }
   if(decodeErr&&quality==='1080'){setPlayStatus('兼容档仍无法解码，请用 KMPlayer 打开（换线路也一样）');return;}
   if(decodeErr&&quality===''){
     // 编码分流（2026-12-30）：mp4 内实际 HEVC/EAC3 等解码错，换线没用。
-    // 有兼容档切兼容档（锁定线不变），无兼容档提示 KMPlayer，不切线。
-    fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
-      var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
-      if(v&&v.status==='done'){quality='1080';markQualityChips();showLineToast('原画编码浏览器解不了，已切兼容档（线路不变）');applySrc(true);}
-      else if(v&&v.status==='skipped'){handleLineError();}
-      else { setPlayStatus('分片异常或编码不支持，正在自动换线重试…'); handleLineError(); }
-    }).catch(function(){setPlayStatus('分片异常，正在自动换线重试…');handleLineError();});
+    // 2027-01-02 起先 HEVC 软解原画，软解不可用/失败才回原分流：
+    // 有兼容档切兼容档（锁定线不变），无兼容档换线/KMPlayer。
+    var codecFallback=function(){
+      fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+        var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
+        if(v&&v.status==='done'){quality='1080';markQualityChips();showLineToast('原画编码浏览器解不了，已切兼容档（线路不变）');applySrc(true);}
+        else if(v&&v.status==='skipped'){handleLineError();}
+        else { setPlayStatus('分片异常或编码不支持，正在自动换线重试…'); handleLineError(); }
+      }).catch(function(){setPlayStatus('分片异常，正在自动换线重试…');handleLineError();});
+    };
+    if(!tryHevcSoft('decode',codecFallback))codecFallback();
     return;
   }
-  if(quality===''&&INCOMPATIBLE){ // 不兼容原画解不了：自动切兼容档，不切线乱闪
-    quality='1080'; markQualityChips();
-    showLineToast('原画浏览器不支持，自动切兼容档');
-    applySrc(true); return;
+  if(quality===''&&INCOMPATIBLE){ // 不兼容原画解不了：先软解原画，失败自动切兼容档，不切线乱闪
+    var incompatFallback=function(){
+      quality='1080'; markQualityChips();
+      showLineToast('原画浏览器不支持，自动切兼容档');
+      applySrc(true);
+    };
+    if(!tryHevcSoft('incompatible',incompatFallback))incompatFallback();
+    return;
   }
   if(quality===''){handleLineError();return;} // 非解码错是线路问题，换线/重连，不跳兼容版
   if(quality==='1080'){
@@ -1188,17 +1298,23 @@ function promptCodecAfterAllLines(){
   // code 4 已同线重试+换遍线路仍失败，才按编码问题收尾（真 HEVC 等）：
   // 有兼容档切兼容档，无兼容档提示 KMPlayer；手动锁定不走这里（不抢锁定）。
   if(lastErrCode!==4||quality!=='')return false;
+  var allLinesFallback=function(){
   fetch('/api/variants/'+encodeURIComponent(CODE),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
     var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
     if(v&&v.status==='done'){quality='1080';markQualityChips();showLineToast('原画编码浏览器解不了，已切兼容档（线路不变）');applySrc(true);}
     else if(v&&v.status==='skipped')setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');
     else { setPlayStatus('分片异常或编码不支持，正在自动换线重试…'); handleLineError(); }
   }).catch(function(){setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');});
+  };
+  if(!tryHevcSoft('all-lines-code4',allLinesFallback))allLinesFallback();
   return true;
 }
 function handleLineError(){
-  if(manualLine){ // 手动绝对锁定：只原线重连一次，仍出错就停下给一键切线
-    if(lineErrorCount>=2){ showManualLineError(); return; }
+  if(manualLine){ // 手动绝对锁定：只原线重连一次，仍出错先在锁定线试软解，失败停下给一键切线
+    if(lineErrorCount>=2){
+      if(!tryHevcSoft('manual-locked',showManualLineError))showManualLineError();
+      return;
+    }
     setLatBadgeStatus('当前线路出错，自动重连（已锁定不切换）…');
     setTimeout(function(){applySrc(true);},3000);return;}
   if(playErrCount>4){ // 有上限：不再无限闪烁重试
@@ -1646,6 +1762,15 @@ const safeNext = n => (typeof n === 'string' && n.startsWith('/') && !n.startsWi
 const VENDOR = {
   '/vendor/video.min.js': ['node_modules/video.js/dist/video.min.js', 'text/javascript; charset=utf-8'],
   '/vendor/video-js.min.css': ['node_modules/video.js/dist/video-js.min.css', 'text/css; charset=utf-8'],
+  // hevc.js 软解（MIT，见 hevcjs-LICENSE.txt）：解码错才懒加载，正常播放零加载。
+  // 资产放 src/vendor 随热更新/ docker cp src 一起走；wasm 二进制以 .b64 文本
+  // 存仓（GitHub snapshot 只收 UTF-8），出站时解码为 application/wasm。
+  '/vendor/hevc/hevc-soft.js': ['src/vendor/hevc/hevc-soft.js', 'text/javascript; charset=utf-8'],
+  '/vendor/hevc/hevc-core.iife.js': ['src/vendor/hevc/hevc-core.iife.js', 'text/javascript; charset=utf-8'],
+  '/vendor/hevc/hevc-decode.js': ['src/vendor/hevc/hevc-decode.js', 'text/javascript; charset=utf-8'],
+  '/vendor/hevc/transcode-worker.js': ['src/vendor/hevc/transcode-worker.js', 'text/javascript; charset=utf-8'],
+  '/vendor/hevc/hevc-decode.wasm': ['src/vendor/hevc/hevc-decode.wasm.b64', 'application/wasm', 'base64'],
+  '/vendor/hevc/hevcjs-LICENSE.txt': ['src/vendor/hevc/hevcjs-LICENSE.txt', 'text/plain; charset=utf-8'],
 };
 
 const server = http.createServer(async (req, res) => {
@@ -1698,7 +1823,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (VENDOR[p]) {
       const f = path.join(__dirname, '..', VENDOR[p][0]);
-      if (!vendorCache[p]) { if (!fs.existsSync(f)) return send(req, res, 404, 'text/plain', 'vendor missing'); vendorCache[p] = fs.readFileSync(f); }
+      if (!vendorCache[p]) {
+        if (!fs.existsSync(f)) return send(req, res, 404, 'text/plain', 'vendor missing');
+        vendorCache[p] = VENDOR[p][2] === 'base64'
+          ? Buffer.from(fs.readFileSync(f, 'utf8'), 'base64') : fs.readFileSync(f);
+      }
       return send(req, res, 200, VENDOR[p][1], vendorCache[p], { 'Cache-Control': 'public, max-age=604800, immutable' });
     }
     if (p === '/setup' && req.method === 'GET') {
