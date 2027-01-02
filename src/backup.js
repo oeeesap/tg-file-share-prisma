@@ -10,6 +10,9 @@
  */
 const crypto = require('crypto');
 const zlib = require('zlib');
+const fs = require('fs');
+const { pipeline } = require('stream/promises');
+const { Readable, Transform } = require('stream');
 const { withStatementTimeout } = require('./db-guard');
 
 const MAGIC = 'TGFSBK1';
@@ -89,6 +92,7 @@ async function exportLedger(prisma, extra = {}) {
     // 分页导出（2026-12-28 实测整表 SELECT * 在 Aiven 慢查询下卡死/超时吞空）：
     // 每批 100 行按 ctid 稳定排序，单查询小而快，不占池太久。
     const rows = [];
+    const PAGE = (t === 'FileShare' || t === 'offline_tasks') ? 50 : 200;
     let consecutiveTimeouts = 0;
     try {
       let offset = 0;
@@ -97,7 +101,7 @@ async function exportLedger(prisma, extra = {}) {
         try {
           // 防堵定稿：每批30秒 statement_timeout 真取消，连接回池
           batch = await withStatementTimeout(prisma, extra.batchTimeoutMs || 30000, 60000,
-            tx => tx.$queryRawUnsafe(`SELECT * FROM ${q(t)} ORDER BY ctid LIMIT 500 OFFSET ${offset}`));
+            tx => tx.$queryRawUnsafe(`SELECT * FROM ${q(t)} ORDER BY ctid LIMIT ${PAGE} OFFSET ${offset}`));
           consecutiveTimeouts = 0;
         } catch (e) {
           const msg = String((e && e.message) || e);
@@ -109,16 +113,17 @@ async function exportLedger(prisma, extra = {}) {
           }
           throw e;
         }
-        rows.push(...batch);
+        for (const r of batch) rows.push(Object.fromEntries(Object.entries(r).map(([k, v]) => [k, encodeValue(v)])));
         if (extra.onProgress) extra.onProgress(t, rows.length);
-        if (batch.length < 500) break;
-        offset += 500;
+        await new Promise(r => setImmediate(r)); // 每页让出，health/panel 优先
+        if (batch.length < PAGE) break;
+        offset += PAGE;
       }
     } catch (e) {
       console.error('账本备份导出表失败', t, String((e && e.message) || e).slice(0, 300));
       if (t === 'FileShare' || t === 'offline_tasks') throw e;
     }
-    tables[t] = encodeRows(rows);
+    tables[t] = rows;
   }
   // 核心表全空 = 导出失败（2026-12-28 实测事务超时把每张表吞成空还照发频道），
   // 宁可报错重试也不能生成一份空备份冒充成功。
@@ -397,9 +402,12 @@ async function decryptBackupAsync(buf, password) {
 }
 // 发送前轻校验：刚生成的数据 counts 已知，只验 header/sha/GCM 解密+gunzip
 // 能通，不全量 JSON.parse（那是假死同步段之一）；完整校验走 verifyBackupAsync。
+async function sha256Chunked(buf) { const h = crypto.createHash('sha256');
+  for (let i = 0; i < buf.length; i += 4 * 1024 * 1024) { h.update(buf.subarray(i, i + 4 * 1024 * 1024)); await yieldLoop(); }
+  return h.digest('hex'); }
 async function verifyBackupLightAsync(buf, hashMaterial, expectedCounts) {
   const out = { ok: false, size: buf ? buf.length : 0,
-    sha256: buf ? crypto.createHash('sha256').update(buf).digest('hex') : null,
+    sha256: buf ? await sha256Chunked(buf) : null,
     counts: expectedCounts || null, checks: {}, error: '' };
   try {
     if (!buf || !buf.length) throw new Error('备份文件为空');
@@ -418,7 +426,7 @@ async function verifyBackupLightAsync(buf, hashMaterial, expectedCounts) {
 }
 async function verifyBackupAsync(buf, hashMaterial, opts = {}) {
   const out = { ok: false, v: null, size: buf ? buf.length : 0,
-    sha256: buf ? crypto.createHash('sha256').update(buf).digest('hex') : null,
+    sha256: buf ? await sha256Chunked(buf) : null,
     createdAt: null, counts: null, checks: {}, error: '' };
   try {
     if (!buf || !buf.length) throw new Error('备份文件为空');
@@ -456,4 +464,87 @@ async function verifyBackupAsync(buf, hashMaterial, opts = {}) {
   return out;
 }
 
-module.exports = { verifyBackup, verifyBackupAsync, verifyBackupLightAsync, encryptBackupWithHashAsync, decryptBackupAsync, stringifyBackupData, encryptBackupWithHash, parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };
+// ---- 流式版（2027-01-02 到期备份仍假死修复）：旧路径 data对象+parts.join
+// 大字符串+plain+gz+enc+buf+verify plain 多份 54-172MB 拷贝同驻内存，
+// GC/CPU 饱和 health 0字节。流式：逐行 stringify→gzip→cipher→临时文件，
+// header(tag) 后拼，全程只驻一行/一块；格式与旧版完全一致。
+async function* backupJsonChunks(data) {
+  yield '{';
+  const keys = Object.keys(data);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (i) yield ',';
+    if (k === 'tables' && data.tables) {
+      yield '"tables":{';
+      const ts = Object.keys(data.tables);
+      for (let j = 0; j < ts.length; j++) {
+        if (j) yield ',';
+        const rows = data.tables[ts[j]];
+        if (!Array.isArray(rows)) { yield JSON.stringify(ts[j]) + ':' + JSON.stringify(rows); continue; }
+        yield JSON.stringify(ts[j]) + ':[';
+        for (let r = 0; r < rows.length; r++) {
+          if (r) yield ',';
+          yield JSON.stringify(rows[r]);
+          if (r % 20 === 19) await yieldLoop();
+        }
+        yield ']';
+      }
+      yield '}';
+    } else yield JSON.stringify(k) + ':' + JSON.stringify(data[k]);
+    await yieldLoop();
+  }
+  yield '}';
+}
+async function encryptBackupDataToFileAsync(data, storedHash, filePath) {
+  const m = /^scrypt:([0-9a-f]{32}):([0-9a-f]{64})$/.exec(String(storedHash || ''));
+  if (!m) throw new Error('还没设管理密码，备份没法加密：先在 /setup 设管理密码');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', backupKeyV2(Buffer.from(m[2], 'hex')), iv);
+  const bodyPath = filePath + '.body.tmp';
+  await pipeline(Readable.from(backupJsonChunks(data)), zlib.createGzip(), cipher,
+    fs.createWriteStream(bodyPath, { mode: 0o600 }));
+  const header = Buffer.from(JSON.stringify({ magic: MAGIC, v: 2, kdf: 'scrypt-hash', salt: m[1],
+    iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') }) + '\n');
+  const hash = crypto.createHash('sha256'); hash.update(header);
+  let size = header.length;
+  const tap = new Transform({ transform(chunk, enc, cb) { hash.update(chunk); size += chunk.length; cb(null, chunk); } });
+  const out = fs.createWriteStream(filePath, { mode: 0o600 });
+  out.write(header);
+  await pipeline(fs.createReadStream(bodyPath), tap, out);
+  await fs.promises.unlink(bodyPath).catch(() => {});
+  return { size, sha256: hash.digest('hex') };
+}
+// 流式轻校验：decipher→gunzip→计数丢弃，不驻 plain；sha 流式算。
+async function verifyBackupFileLightAsync(filePath, hashMaterial, expectedCounts) {
+  const out = { ok: false, size: 0, sha256: null, counts: expectedCounts || null, checks: {}, error: '' };
+  try {
+    const fd = await fs.promises.open(filePath, 'r');
+    const head = Buffer.alloc(4096);
+    const { bytesRead } = await fd.read(head, 0, 4096, 0);
+    await fd.close();
+    const nl = head.indexOf(0x0a);
+    if (nl < 0 || nl >= bytesRead) throw new Error('文件头不对');
+    const h = JSON.parse(head.subarray(0, nl).toString());
+    out.checks.header = h.magic === MAGIC && h.v === 2 && !!h.iv && !!h.tag;
+    if (!out.checks.header) throw new Error('文件头不对（magic/v/iv/tag）');
+    const mm = /^scrypt:([0-9a-f]{32}):([0-9a-f]{64})$/.exec(String(hashMaterial || ''));
+    const hashBytes = mm ? Buffer.from(mm[2], 'hex')
+      : await new Promise((res, rej) => crypto.scrypt(String(hashMaterial || ''), String(h.salt || ''), 32, (e, k) => e ? rej(e) : res(k)));
+    const decipher = crypto.createDecipheriv('aes-256-gcm', backupKeyV2(hashBytes), Buffer.from(h.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(h.tag, 'base64'));
+    const hash = crypto.createHash('sha256'); hash.update(head.subarray(0, nl + 1));
+    let plainBytes = 0;
+    const tapHash = new Transform({ transform(c, e, cb) { hash.update(c); out.size += c.length; cb(null, c); } });
+    const sink = new Transform({ transform(c, e, cb) { plainBytes += c.length; cb(); } });
+    out.size = nl + 1;
+    await pipeline(fs.createReadStream(filePath, { start: nl + 1 }), tapHash, decipher, zlib.createGunzip(), sink);
+    out.sha256 = hash.digest('hex');
+    out.checks.decrypt = plainBytes > 0;
+    out.checks.coreNonEmpty = !expectedCounts || expectedCounts.FileShare > 0 || expectedCounts.offline_tasks > 0;
+    out.ok = Object.values(out.checks).every(Boolean);
+    if (!out.ok) out.error = '轻校验未过: ' + Object.entries(out.checks).filter(([, v]) => !v).map(([k]) => k).join(',');
+  } catch (e) { out.error = String((e && e.message) || e).slice(0, 200); }
+  return out;
+}
+
+module.exports = { encryptBackupDataToFileAsync, verifyBackupFileLightAsync, sha256Chunked, verifyBackup, verifyBackupAsync, verifyBackupLightAsync, encryptBackupWithHashAsync, decryptBackupAsync, stringifyBackupData, encryptBackupWithHash, parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };

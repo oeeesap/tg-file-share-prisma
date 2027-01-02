@@ -1220,7 +1220,7 @@ const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
   getAdminKeyMaterial: () => ADMIN_KEY(), cfg, saveCfg, backupDir: BACKUP_DIR, passive: PASSIVE,
   getTrafficSnapshot: () => traffic.snapshot(), onPersist: scheduleConfigBackup,
-  shouldPauseAuto: () => mainTrafficGuard().level >= 1 });
+  shouldPauseAuto: () => mainTrafficGuard().level >= 1, shouldDeferHeavy: () => backupState.running || integrateState.running });
 // 一键整合（2026-12-25 用户定）：账本再多也只点一次——先整套备份，再逐个影子同步同一份
 // 完整快照并校验，最后报哪一槽是最新完整版。迁移时拿最新完整版整套切，不逐个账本凑。
 const integrateState = { running: false, stage: '', startedAt: null, finishedAt: null,
@@ -1241,7 +1241,10 @@ function persistIntegrate() {
     newestComplete: integrateState.newestComplete, lastError: integrateState.lastError || '' };
   try { saveCfg(); } catch {}
 }
-async function sendBackupToChannel(buf, name, caption, onlyKeys) {
+async function sendBackupToChannel(bufOrFile, name, caption, onlyKeys) {
+  // 流式发送（2027-01-02）：传 {filePath,size} 时逐卷异步读，不驻整份 buf
+  const isFile = bufOrFile && typeof bufOrFile === 'object' && bufOrFile.filePath;
+  const totalSize = isFile ? bufOrFile.size : bufOrFile.length;
   // 主频道+备份频道各发一份，防任一频道被冻结。逐目标顺序错峰发送（间隔3秒，
   // 降低同时撞 Telegram 限流）；单目标遇 429 按 retry_after+1 秒重试、其他错误
   // 指数退避，最多6次总等待封顶5分钟（2026-12-23 主频道两次 retry after 失败实证）。
@@ -1261,19 +1264,24 @@ async function sendBackupToChannel(buf, name, caption, onlyKeys) {
     // 按序合并成原 .tgfsbak 再上传。任一卷失败整目标算失败，补发重发全卷。
     const PART = 40 * 1024 * 1024;
     const parts = [];
-    if (buf.length <= 45 * 1024 * 1024) parts.push({ data: buf, name, caption });
-    else for (let i = 0, n = Math.ceil(buf.length / PART); i < n; i++)
-      parts.push({ data: buf.subarray(i * PART, (i + 1) * PART),
+    if (totalSize <= 45 * 1024 * 1024) parts.push({ start: 0, len: totalSize, name, caption });
+    else for (let i = 0, n = Math.ceil(totalSize / PART); i < n; i++)
+      parts.push({ start: i * PART, len: Math.min(PART, totalSize - i * PART),
         name: `${name}.part${i + 1}of${n}`,
         caption: caption + `\n📦 分卷 ${i + 1}/${n}（备份超电报50MB上限，恢复时${n}卷按序合并）` });
     let r = { ok: true, attempts: 0 };
     const partIds = [];
     for (const part of parts) {
       const pr = await ledgerBackup.sendWithRetry(async () => {
+        let data;
+        if (isFile) { const fh = await fs.promises.open(bufOrFile.filePath, 'r');
+          try { data = Buffer.alloc(part.len); await fh.read(data, 0, part.len, part.start); }
+          finally { await fh.close(); } }
+        else data = bufOrFile.subarray(part.start, part.start + part.len);
         const fd = new FormData();
         fd.append('chat_id', chatId); fd.append('disable_notification', 'true');
         fd.append('caption', part.caption);
-        fd.append('document', new Blob([part.data], { type: 'application/octet-stream' }), part.name);
+        fd.append('document', new Blob([data], { type: 'application/octet-stream' }), part.name);
         const resp = await fetch(`https://api.telegram.org/bot${chatIdToken}/sendDocument`,
           { method: 'POST', body: fd, signal: AbortSignal.timeout(90000) });
         const j = await resp.json().catch(() => null);
@@ -1305,8 +1313,7 @@ async function resendPendingBackup() {
   if (!fs.existsSync(file)) { cfg.ledgerBackupPending = null; try { saveCfg(); } catch {} return; }
   backupResendRunning = true;
   try {
-    const buf = fs.readFileSync(file);
-    const channels = await sendBackupToChannel(buf, pending.file,
+    const channels = await sendBackupToChannel({ filePath: file, size: fs.statSync(file).size }, pending.file,
       `🗄️ 账本备份 ${pending.file}（补发）\n这是账本的加密备份（管理密码加密），之前限流没发成，现补发。别删、别开自动删除。`, pending.keys);
     const still = pending.keys.filter(k => !channels[k]);
     cfg.ledgerBackupPending = still.length ? { ...pending, keys: still, lastTryAt: new Date().toISOString() } : null;
@@ -1333,7 +1340,7 @@ async function verifyLatestBackup(reason='manual', fileName=null, expectedSha256
     let name=fileName?path.basename(String(fileName)):null;
     if(!name){ try{name=fs.readdirSync(BACKUP_DIR).filter(f=>f.endsWith('.tgfsbak')).sort().reverse()[0]||null;}catch{} }
     if(!name){ cfg.ledgerBackupVerify={at:new Date().toISOString(),file:null,ok:false,error:'no-local-file',reason}; try{saveCfg();}catch{} return cfg.ledgerBackupVerify; }
-    const buf=fs.readFileSync(path.join(BACKUP_DIR,name));
+    const buf=await fs.promises.readFile(path.join(BACKUP_DIR,name));
     const r=await ledgerBackup.verifyBackupAsync(buf, ADMIN_KEY(), {expectedSha256: expectedSha256||undefined});
     cfg.ledgerBackupVerify={at:new Date().toISOString(),file:name,sha256:r.sha256,ok:r.ok,counts:r.counts,createdAt:r.createdAt,error:r.error||'',reason};
     try{saveCfg();}catch{}
@@ -1347,6 +1354,10 @@ async function verifyLatestBackup(reason='manual', fileName=null, expectedSha256
 
 async function runLedgerBackup(reason = 'manual') {
   if (backupState.running) return { ok: false, error: '账本备份正在跑，等它跑完' };
+  // 重活严格互斥（2027-01-02 到期备份叠影子/整合假死）：自动备份遇影子
+  // 同步或整合在跑就延后下个 tick；整合内部调用 reason=integrate 不拦。
+  if (reason === 'auto' && (integrateState.running || shadowLedger.health().rotation?.busySlotId))
+    return { ok: false, error: '影子/整合正在跑，自动备份延后' };
   if (!prisma) return { ok: false, error: 'Prisma 还没连上，没法备份账本' };
   if (!adminSet()) return { ok: false, error: '还没设管理密码，备份没法加密' };
   backupState.running = true; setBackupStage('gate-wait');
@@ -1368,12 +1379,11 @@ async function runLedgerBackup(reason = 'manual') {
       onProgress: (t, n) => { if (backupState.stage !== t + ':' + n) setBackupStage(t + ':' + n); } }));
     if (!data) { setBackupStage('gate-deferred'); return { ok:false, error:'账本忙，备份延后' }; }
     const name = ledgerBackup.backupFileName();
-    setBackupStage('encrypt');
-    const buf = await ledgerBackup.encryptBackupWithHashAsync(
-      await ledgerBackup.stringifyBackupData(data), ADMIN_PASSWORD_HASH);
+    setBackupStage('encrypt-stream');
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
-    fs.writeFileSync(path.join(BACKUP_DIR, name), buf, { mode: 0o600 });
-    setBackupStage('verify-light'); const _vr=await ledgerBackup.verifyBackupLightAsync(buf, ADMIN_KEY(), data.counts); cfg.ledgerBackupVerify={at:new Date().toISOString(),file:name,sha256:_vr.sha256,ok:_vr.ok,counts:_vr.counts,createdAt:_vr.createdAt,error:_vr.error||'',reason:'pre-send'}; try{saveCfg();}catch{} if(!_vr.ok) throw new Error('备份解密校验未过，不发送: '+(_vr.error||''));
+    const filePath = path.join(BACKUP_DIR, name);
+    const enc = await ledgerBackup.encryptBackupDataToFileAsync(data, ADMIN_PASSWORD_HASH, filePath);
+    setBackupStage('verify-light'); const _vr=await ledgerBackup.verifyBackupFileLightAsync(filePath, ADMIN_KEY(), data.counts); cfg.ledgerBackupVerify={at:new Date().toISOString(),file:name,sha256:_vr.sha256,ok:_vr.ok,counts:_vr.counts,createdAt:_vr.createdAt,error:_vr.error||'',reason:'pre-send'}; try{saveCfg();}catch{} if(!_vr.ok) throw new Error('备份解密校验未过，不发送: '+(_vr.error||''));
     for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 14))
       fs.unlinkSync(path.join(BACKUP_DIR, old));
     const countsText = `文件记录 ${data.counts.FileShare} · 离线任务 ${data.counts.offline_tasks} · 转码档 ${data.counts.file_variants} · 电视台 ${data.counts.tv_channels}`;
@@ -1384,7 +1394,7 @@ async function runLedgerBackup(reason = 'manual') {
     cfg.ledgerBackupCounts = data.counts; try { saveCfg(); } catch {}
     let channels = null;
     if (BOT_TOKEN && (BACKUP_CHAT_ID || STORAGE_CHAT_ID))
-      channels = await sendBackupToChannel(buf, name,
+      channels = await sendBackupToChannel({ filePath, size: enc.size }, name,
         `🗄️ 账本备份 ${name}\n${countsText}\n这是账本的加密备份（管理密码加密），主/备份频道各一份，xlooop 私聊也一份。账本出事时在 /setup 上传这个文件恢复。别删、别开自动删除。管理密码忘了这份备份解不开。`);
     const channelOk = !!(channels && (channels.primary || channels.backup));
     backupState.lastOkAt = new Date().toISOString(); backupState.lastFile = name;
@@ -1404,7 +1414,7 @@ async function runLedgerBackup(reason = 'manual') {
     console.log(`账本备份(${reason}) ${name} ${countsText} primary=${channels?.primary} backup=${channels?.backup} bot2=${channels?.bot2}`);
     if (reason !== 'manual' && notifyChatId())
       tgSend(notifyChatId(), `🗄️ 账本备份完成：${name}\n${countsText}\n已存持久卷，主频道${channels?.primary ? '✅' : '❌'} 备份频道${channels?.backup ? '✅' : '❌'}。账本出事时在 /setup 上传备份文件恢复。`).catch(() => {});
-    return { ok: true, file: name, counts: data.counts, size: buf.length, channelOk, channels };
+    return { ok: true, file: name, counts: data.counts, size: enc.size, channelOk, channels };
   } catch (e) {
     backupState.lastError = e.message;
     console.error('账本备份失败:', e.message);

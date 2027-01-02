@@ -316,7 +316,7 @@ function createShadowLedger(deps) {
     try {
       const files = fs.readdirSync(backupDir).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
       if (!files.length) return null;
-      const plain = await ledgerBackup.decryptBackupAsync(fs.readFileSync(path.join(backupDir, files[0])), getAdminKeyMaterial()); await new Promise(r => setImmediate(r));
+      const plain = await ledgerBackup.decryptBackupAsync(await fs.promises.readFile(path.join(backupDir, files[0])), getAdminKeyMaterial()); await new Promise(r => setImmediate(r));
       return { data: JSON.parse(plain.toString()), source: 'local-backup:' + files[0] };
     } catch (e) {
       // 无卷主控重启后 /tmp/data/backups 不存在是常态，不是备份损坏：
@@ -407,6 +407,7 @@ function createShadowLedger(deps) {
   // 只用本地备份快照，不拉生产；失败记该槽、下一轮换下一个，不卡死。
   async function rotateOnce() {
     if (passive || busySlotId) return health();
+    if (deps.shouldDeferHeavy && deps.shouldDeferHeavy()) return health(); // 与备份/整合互斥
     if (shouldPauseAuto && shouldPauseAuto()) return health();
     const slot = pickNextSlot(slots, rotation.lastSlotId);
     if (!slot) return health();
@@ -422,6 +423,7 @@ function createShadowLedger(deps) {
   const autoFailover = { lastAt: {}, lastGroup: null, lastReason: '' };
   async function autoFailoverCheck() {
     if (passive || busySlotId) return health();
+    if (deps.shouldDeferHeavy && deps.shouldDeferHeavy()) return health();
     if (shouldPauseAuto && shouldPauseAuto()) return health();
     for (const g of ['A', 'B']) {
       const mine = slots.filter(s => s.group === g && s.configured && !s.sameAsProduction);
