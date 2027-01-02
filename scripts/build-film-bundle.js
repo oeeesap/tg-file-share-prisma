@@ -42,6 +42,14 @@ function main() {
   const panelVerify = path.join(os.homedir(), 'workspace/projects/panel-lite-bundle/panel/verify.js');
   fs.copyFileSync(panelVerify, path.join(FILM, 'verify.js'));
   fs.writeFileSync(path.join(FILM, 'start.sh'), startSh(pubB64));
+  // hevc vendor assets (fs-read at runtime, not bundled): ship under film/src/vendor/hevc
+  const vendorSrc = path.join(ROOT, 'movie-site/src/vendor/hevc');
+  const vendorDst = path.join(FILM, 'src/vendor/hevc');
+  fs.mkdirSync(vendorDst, { recursive: true });
+  for (const name of fs.readdirSync(vendorSrc)) {
+    fs.copyFileSync(path.join(vendorSrc, name), path.join(vendorDst, name));
+    files[`src/vendor/hevc/${name}`] = crypto.createHash('sha256').update(fs.readFileSync(path.join(vendorDst, name))).digest('hex');
+  }
   for (const name of ['package.json', 'verify.js', 'start.sh'])
     files[name] = crypto.createHash('sha256').update(fs.readFileSync(path.join(FILM, name))).digest('hex');
   const version = new Date().toISOString().slice(0, 10).replace(/-/g, '')
@@ -74,6 +82,7 @@ if curl -fsSL "$REPO_TARBALL" -o "$STAGE/b.tgz" && tar -xzf "$STAGE/b.tgz" -C "$
     rm -rf "$DATA_DIR/film/app"
     cp -r "$SRC/app" "$DATA_DIR/film/"
     cp "$SRC/package.json" "$SRC/manifest.json" "$SRC/manifest.sig" "$SRC/verify.js" "$DATA_DIR/film/"
+    rm -rf "$DATA_DIR/film/src" && cp -r "$SRC/src" "$DATA_DIR/film/"
     echo "film bundle $BUNDLE_VERSION signature ok"
   else echo "film bundle verification failed, keeping previous" >&2; fi
 else echo "film bundle download failed, keeping previous" >&2; fi
