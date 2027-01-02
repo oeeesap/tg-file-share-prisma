@@ -3726,18 +3726,22 @@ app.all('/p/:code', async (req, res) => {
     // ③后面 3 片并行预取整片缓冲（电报单连接约 4.3Mbps，多连接叠加带宽），
     // 当前片播完下一片已就绪。内存上限约预取 3 片 12MB。
     const partRange = part => ({ start: part.offset, end: part.offset + part.length - 1 });
-    const fetchPart = (part, opts) => {
+    const fetchPart = (part, opts, signal) => {
       const c = chunks[part.index];
       return fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId,
-        c.messageId ?? row.messageId, c.backup, partRange(part), ac.signal, opts).catch(() => null);
+        c.messageId ?? row.messageId, c.backup, partRange(part), signal || ac.signal, opts).catch(() => null);
     };
     // 分片兜底（2027-01-02）：短读/超时/校验不过自动换备份位置、再 copyMessage
     // 恢复重试；整片时用入库 sha256 校验（记录已有），坏片不交给播放器。
     const fetchPartBuf = async part => {
       let lastErr = null;
       for (const opts of [{}, { backupFirst: true }, { copyOnly: true }]) {
+        const tac = new AbortController();
+        const timer = setTimeout(() => tac.abort(), 25000); // 坏片stall超时换镜像，不无限等
+        const onAbort = () => tac.abort();
+        ac.signal.addEventListener('abort', onAbort, { once: true });
         try {
-          const up = await fetchPart(part, opts);
+          const up = await fetchPart(part, opts, tac.signal);
           if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
           const buf = Buffer.from(await up.arrayBuffer());
           const out = up._rangeHonored ? buf.subarray(0, part.length)
@@ -3750,6 +3754,7 @@ app.all('/p/:code', async (req, res) => {
           }
           return out;
         } catch (e) { lastErr = e; if (ac.signal.aborted) throw e; }
+        finally { clearTimeout(timer); ac.signal.removeEventListener('abort', onAbort); }
       }
       throw lastErr || new Error('chunk ' + (part.index + 1) + ' fetch failed');
     };
