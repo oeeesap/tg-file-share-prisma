@@ -1183,7 +1183,7 @@ onShareSaved = row => (TRANSCODE_HERE ? transcode.enqueueShare(row) : null);
 // 在 /setup 账本备份卡上传频道里的备份文件+管理密码恢复，只补缺失不覆盖。
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const BACKUP_INTERVAL_MS = Math.max(1, Number(process.env.LEDGER_BACKUP_HOURS || 12)) * 3600000;
-const backupState = { running: false, lastOkAt: cfg.ledgerBackupLastOkAt || null,
+const backupState = { running: false, stage: null, stageStartedAt: null, lastOkAt: cfg.ledgerBackupLastOkAt || null,
   lastFile: cfg.ledgerBackupLastFile || null, lastCounts: cfg.ledgerBackupCounts || null,
   // 双频道发送实证落 cfg 持久化，重启不清零（2026-12-22 补：以前重启后 health 证明不了发没发）
   lastError: '', channelOk: cfg.ledgerBackupChannelOk ?? null, channels: cfg.ledgerBackupChannels || null };
@@ -1210,6 +1210,11 @@ function mainTrafficGuard() {
 // 同时最多 2 条，给心跳/完成通知/claim 留连接；等待超时放行防死锁。
 const heavyDbGate = dbGuard.createHeavyGate({ max: 1, waitMs: 20000 }); // 面板/备份互斥
 const PROCESS_BOOT_AT = Date.now();
+// 事件循环延迟观测（2027-01-02 假死修复可观测）：health 直接看堵没堵
+let eventLoopDelayHist = null;
+try { const { monitorEventLoopDelay } = require('perf_hooks');
+  eventLoopDelayHist = monitorEventLoopDelay({ resolution: 20 }); eventLoopDelayHist.enable(); } catch {}
+function setBackupStage(stage) { backupState.stage = stage; backupState.stageStartedAt = new Date().toISOString(); }
 const BOOT_BACKUP_DELAY_MS = dbGuard.bootBackupDelayMs();
 const shadowLedger = createShadowLedger({ getProductionPrisma: () => prisma,
   getProductionUrl: () => process.env.DATABASE_URL || cfg.databaseUrl || '',
@@ -1329,7 +1334,7 @@ async function verifyLatestBackup(reason='manual', fileName=null, expectedSha256
     if(!name){ try{name=fs.readdirSync(BACKUP_DIR).filter(f=>f.endsWith('.tgfsbak')).sort().reverse()[0]||null;}catch{} }
     if(!name){ cfg.ledgerBackupVerify={at:new Date().toISOString(),file:null,ok:false,error:'no-local-file',reason}; try{saveCfg();}catch{} return cfg.ledgerBackupVerify; }
     const buf=fs.readFileSync(path.join(BACKUP_DIR,name));
-    const r=ledgerBackup.verifyBackup(buf, ADMIN_KEY(), {expectedSha256: expectedSha256||undefined});
+    const r=await ledgerBackup.verifyBackupAsync(buf, ADMIN_KEY(), {expectedSha256: expectedSha256||undefined});
     cfg.ledgerBackupVerify={at:new Date().toISOString(),file:name,sha256:r.sha256,ok:r.ok,counts:r.counts,createdAt:r.createdAt,error:r.error||'',reason};
     try{saveCfg();}catch{}
     if(!r.ok){ const key=name+':'+(r.error||''); const last=cfg.ledgerBackupVerifyAlert||{};
@@ -1344,7 +1349,7 @@ async function runLedgerBackup(reason = 'manual') {
   if (backupState.running) return { ok: false, error: '账本备份正在跑，等它跑完' };
   if (!prisma) return { ok: false, error: 'Prisma 还没连上，没法备份账本' };
   if (!adminSet()) return { ok: false, error: '还没设管理密码，备份没法加密' };
-  backupState.running = true; backupState.stage = 'gate-wait';
+  backupState.running = true; setBackupStage('gate-wait');
   try {
     // 备份导出不走事务 statement_timeout：2026-12-28 实测整表导出在事务里被超时
     // 逐表吞成空、生成空备份。重查询闸仍限并发，导出本身只读。
@@ -1360,13 +1365,15 @@ async function runLedgerBackup(reason = 'manual') {
       shadowSlots: cfg.shadowSlots || [], shadowDatabaseUrlEnc: cfg.shadowDatabaseUrlEnc || '',
       shadowRotateLast: cfg.shadowRotateLast || null, shadowRotateAt: cfg.shadowRotateAt || null },
       traffic: traffic.snapshot(),
-      onProgress: (t, n) => { backupState.stage = t + ':' + n; } }));
-    if (!data) { backupState.stage='gate-deferred'; return { ok:false, error:'账本忙，备份延后' }; }
+      onProgress: (t, n) => { if (backupState.stage !== t + ':' + n) setBackupStage(t + ':' + n); } }));
+    if (!data) { setBackupStage('gate-deferred'); return { ok:false, error:'账本忙，备份延后' }; }
     const name = ledgerBackup.backupFileName();
-    const buf = ledgerBackup.encryptBackupWithHash(Buffer.from(JSON.stringify(data)), ADMIN_PASSWORD_HASH);
+    setBackupStage('encrypt');
+    const buf = await ledgerBackup.encryptBackupWithHashAsync(
+      await ledgerBackup.stringifyBackupData(data), ADMIN_PASSWORD_HASH);
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
     fs.writeFileSync(path.join(BACKUP_DIR, name), buf, { mode: 0o600 });
-    const _vr=ledgerBackup.verifyBackup(buf, ADMIN_KEY()); cfg.ledgerBackupVerify={at:new Date().toISOString(),file:name,sha256:_vr.sha256,ok:_vr.ok,counts:_vr.counts,createdAt:_vr.createdAt,error:_vr.error||'',reason:'pre-send'}; try{saveCfg();}catch{} if(!_vr.ok) throw new Error('备份解密校验未过，不发送: '+(_vr.error||''));
+    setBackupStage('verify-light'); const _vr=await ledgerBackup.verifyBackupLightAsync(buf, ADMIN_KEY(), data.counts); cfg.ledgerBackupVerify={at:new Date().toISOString(),file:name,sha256:_vr.sha256,ok:_vr.ok,counts:_vr.counts,createdAt:_vr.createdAt,error:_vr.error||'',reason:'pre-send'}; try{saveCfg();}catch{} if(!_vr.ok) throw new Error('备份解密校验未过，不发送: '+(_vr.error||''));
     for (const old of ledgerBackup.pruneList(fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tgfsbak')), 14))
       fs.unlinkSync(path.join(BACKUP_DIR, old));
     const countsText = `文件记录 ${data.counts.FileShare} · 离线任务 ${data.counts.offline_tasks} · 转码档 ${data.counts.file_variants} · 电视台 ${data.counts.tv_channels}`;
@@ -1388,6 +1395,11 @@ async function runLedgerBackup(reason = 'manual') {
     cfg.ledgerBackupChannels = channels;
     const failedKeys = channels ? ['primary', 'backup', 'bot2'].filter(k => channels[k] === false) : [];
     cfg.ledgerBackupPending = failedKeys.length ? { file: name, keys: failedKeys, at: new Date().toISOString() } : null;
+    setBackupStage('done');
+    // 影子事件触发（2027-01-02）：备份刚生成本地文件，错开60秒同步下一槽，
+    // 不等6小时定时器凑窗口；与备份重活互斥（backupState.running 已在 finally 前，
+    // 延迟后复查），守卫暂停规则在 rotateOnce 内照旧。
+    setTimeout(() => { if (!backupState.running) shadowLedger.rotateOnce().catch(() => {}); }, 60000).unref?.();
     try { saveCfg(); } catch {}
     console.log(`账本备份(${reason}) ${name} ${countsText} primary=${channels?.primary} backup=${channels?.backup} bot2=${channels?.bot2}`);
     if (reason !== 'manual' && notifyChatId())
@@ -1410,7 +1422,11 @@ function scheduleLedgerBackup() {
     try { hasLocal = fs.readdirSync(BACKUP_DIR).some(f => f.endsWith('.tgfsbak')); } catch {}
     // 2026-12-28 防堵：开机补备份延迟15–30分钟错峰+流量守卫level≥1延后，
     // 不再开机2分钟整表导出抢池（堵35分钟实证）；到期24小时没成功仍跑。
-    const d = dbGuard.autoBackupDecision({ hasLocal, lastOkAt: backupState.lastOkAt,
+    if (cfg.ledgerBackupLastOkAt && (!backupState.lastOkAt || cfg.ledgerBackupLastOkAt > backupState.lastOkAt)) {
+      backupState.lastOkAt = cfg.ledgerBackupLastOkAt;
+      if (backupState.channelOk == null) backupState.channelOk = cfg.ledgerBackupChannelOk ?? null;
+    }
+    const d = dbGuard.autoBackupDecision({ hasLocal, lastOkAt: backupState.lastOkAt, channelOk: backupState.channelOk === true,
       now: Date.now(), intervalMs: BACKUP_INTERVAL_MS,
       bootAgeMs: Date.now() - PROCESS_BOOT_AT, bootDelayMs: BOOT_BACKUP_DELAY_MS,
       guardLevel: mainTrafficGuard().level });
@@ -4054,7 +4070,7 @@ app.get('/health', async (req, res) => {
       newestComplete: integrateState.newestComplete, lastError: integrateState.lastError || null },
     ledgerBackup: { lastOkAt: backupState.lastOkAt, lastFile: backupState.lastFile,
       counts: backupState.lastCounts, channelOk: backupState.channelOk, channels: backupState.channels,
-      running: backupState.running, verify: cfg.ledgerBackupVerify || null, stage: backupState.stage || null, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
+      running: backupState.running, verify: cfg.ledgerBackupVerify || null, stage: backupState.stage || null, stageStartedAt: backupState.stageStartedAt || null, bootBackupDelayMs: BOOT_BACKUP_DELAY_MS, pending: cfg.ledgerBackupPending || null, ...(backupState.lastError ? { lastError: backupState.lastError } : {}) },
     transcode: transcode.health(), shareDup: healthDbCache.body?.shareDup ?? null,
     webhookHost: webhookBoundHost || cfg.publicHost || null, linkHost: LINK_HOST,
     webhookInfo: webhookDiag.info, webhookInfoAt: webhookDiag.infoAt,
@@ -4067,6 +4083,7 @@ app.get('/health', async (req, res) => {
     memMB: Math.round(process.memoryUsage().rss / 1048576),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1048576),
     uptimeS: Math.round(process.uptime()),
+    eventLoopDelayMs: eventLoopDelayHist ? { mean: Math.round(eventLoopDelayHist.mean / 1e6), p99: Math.round(eventLoopDelayHist.percentile(99) / 1e6), max: Math.round(eventLoopDelayHist.max / 1e6) } : null,
     ...(prismaError ? { prismaError } : {}),
   });
 });

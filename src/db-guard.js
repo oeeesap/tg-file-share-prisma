@@ -59,11 +59,16 @@ function bootBackupDelayMs(rand = Math.random) {
  *   下个 tick；≥24 小时没成功过 → 守卫再高也跑（备份永不砍）
  * 手动备份/一键整合不走这里，照旧立即跑。
  */
-function autoBackupDecision({ hasLocal, lastOkAt, now, intervalMs, bootAgeMs, bootDelayMs, guardLevel }) {
+function autoBackupDecision({ hasLocal, lastOkAt, now, intervalMs, bootAgeMs, bootDelayMs, guardLevel, channelOk }) {
   const last = lastOkAt ? Date.parse(lastOkAt) : NaN;
   const sinceLast = Number.isFinite(last) ? now - last : Infinity;
   const due = sinceLast >= intervalMs;
   if (hasLocal && !due) return { run: false, reason: 'not-due' };
+  // 断假死循环（2027-01-02）：无卷主控重启丢本地文件，但频道分卷备份已
+  // 确认送达且未到期时绝不 boot-fill 整表导出（导出同步段曾堵死事件循环
+  // 半小时一假死自循环）；频道可分卷拼齐回取，本地文件非唯一来源。
+  // 到期或频道未确认才补，备份永不砍。
+  if (!due && channelOk) return { run: false, reason: 'not-due-channel-ok' };
   if (!due && bootAgeMs < bootDelayMs) return { run: false, reason: 'boot-delay' };
   if (guardLevel >= 1 && sinceLast < 24 * 3600000) return { run: false, reason: 'traffic-guard' };
   return { run: true, reason: due ? 'due' : 'boot-fill' };

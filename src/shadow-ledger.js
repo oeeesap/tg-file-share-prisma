@@ -316,7 +316,7 @@ function createShadowLedger(deps) {
     try {
       const files = fs.readdirSync(backupDir).filter(f => f.endsWith('.tgfsbak')).sort().reverse();
       if (!files.length) return null;
-      const plain = ledgerBackup.decryptBackup(fs.readFileSync(path.join(backupDir, files[0])), getAdminKeyMaterial());
+      const plain = await ledgerBackup.decryptBackupAsync(fs.readFileSync(path.join(backupDir, files[0])), getAdminKeyMaterial()); await new Promise(r => setImmediate(r));
       return { data: JSON.parse(plain.toString()), source: 'local-backup:' + files[0] };
     } catch (e) {
       // 无卷主控重启后 /tmp/data/backups 不存在是常态，不是备份损坏：
@@ -410,8 +410,11 @@ function createShadowLedger(deps) {
     if (shouldPauseAuto && shouldPauseAuto()) return health();
     const slot = pickNextSlot(slots, rotation.lastSlotId);
     if (!slot) return health();
-    rotation.lastSlotId = slot.id; rotation.lastRotateAt = new Date().toISOString(); persist();
-    try { await importSnapshot(slot.id, { auto: true }); } catch {}
+    // 失败不跳槽（2027-01-02）：成功后才推进 lastSlotId，失败下轮重试同槽，
+    // 不再先推进导致滞后66-105小时。A/B 规则不变。
+    try { await importSnapshot(slot.id, { auto: true });
+      rotation.lastSlotId = slot.id; rotation.lastRotateAt = new Date().toISOString(); persist();
+    } catch { rotation.lastRotateAt = new Date().toISOString(); persist(); }
     return health();
   }
   // A/B 自动故障轮换（用户 2026-12-27 定）：一组半数以上异常/校验不过，另一组有校验通过

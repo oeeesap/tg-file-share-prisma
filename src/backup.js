@@ -321,4 +321,139 @@ function verifyBackup(buf, hashMaterial, opts = {}) {
   return out;
 }
 
-module.exports = { verifyBackup, encryptBackupWithHash, parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };
+
+// ---- 异步版（2027-01-02 假死修复）：gzip/gunzip 走 zlib 线程池，不堵
+// 事件循环；格式与同步版字节兼容（同 header/iv/tag 结构），旧 verify/
+// 恢复/分卷拼齐路径照常解。JSON 大对象分表 stringify 并让出事件循环。
+const gzipAsync = buf => new Promise((res, rej) => zlib.gzip(buf, (e, b) => e ? rej(e) : res(b)));
+const gunzipAsync = buf => new Promise((res, rej) => zlib.gunzip(buf, (e, b) => e ? rej(e) : res(b)));
+const yieldLoop = () => new Promise(r => setImmediate(r));
+async function stringifyBackupData(data) {
+  const parts = ['{'];
+  const keys = Object.keys(data);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (i) parts.push(',');
+    if (k === 'tables' && data.tables) {
+      parts.push('"tables":{');
+      const ts = Object.keys(data.tables);
+      for (let j = 0; j < ts.length; j++) {
+        if (j) parts.push(',');
+        const rows = data.tables[ts[j]];
+        if (!Array.isArray(rows)) { parts.push(JSON.stringify(ts[j]) + ':' + JSON.stringify(rows)); continue; }
+        parts.push(JSON.stringify(ts[j]) + ':[');
+        for (let r = 0; r < rows.length; r += 100) {
+          if (r) parts.push(',');
+          parts.push(rows.slice(r, r + 100).map(x => JSON.stringify(x)).join(','));
+          await yieldLoop();
+        }
+        parts.push(']');
+      }
+      parts.push('}');
+    } else parts.push(JSON.stringify(k) + ':' + JSON.stringify(data[k]));
+    await yieldLoop();
+  }
+  parts.push('}');
+  return Buffer.from(parts.join(''));
+}
+async function encryptBackupWithHashAsync(plainBuf, storedHash) {
+  const m = /^scrypt:([0-9a-f]{32}):([0-9a-f]{64})$/.exec(String(storedHash || ''));
+  if (!m) throw new Error('还没设管理密码，备份没法加密：先在 /setup 设管理密码');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', backupKeyV2(Buffer.from(m[2], 'hex')), iv);
+  const gz = await gzipAsync(plainBuf);
+  const encParts = [];
+  for (let i = 0; i < gz.length; i += 4 * 1024 * 1024) { encParts.push(cipher.update(gz.subarray(i, i + 4 * 1024 * 1024))); await yieldLoop(); }
+  encParts.push(cipher.final());
+  const body = Buffer.concat(encParts);
+  const header = Buffer.from(JSON.stringify({ magic: MAGIC, v: 2, kdf: 'scrypt-hash', salt: m[1],
+    iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') }) + '\n');
+  return Buffer.concat([header, body]);
+}
+async function decryptBackupAsync(buf, password) {
+  const nl = buf.indexOf(0x0a);
+  if (nl < 0) throw new Error('不是账本备份文件');
+  let h; try { h = JSON.parse(buf.subarray(0, nl).toString()); } catch { throw new Error('不是账本备份文件'); }
+  if (h.magic !== MAGIC) throw new Error('不是账本备份文件');
+  let key;
+  if (h.v === 2) {
+    const m = /^scrypt:([0-9a-f]{32}):([0-9a-f]{64})$/.exec(String(password || ''));
+    const hashBytes = m ? Buffer.from(m[2], 'hex')
+      : await new Promise((res, rej) => crypto.scrypt(String(password || ''), String(h.salt || ''), 32, (e, k) => e ? rej(e) : res(k)));
+    key = backupKeyV2(hashBytes);
+  } else {
+    if (/^scrypt:[0-9a-f]{32}:[0-9a-f]{64}$/.test(String(password || '')))
+      throw new Error('这是旧格式备份，要在恢复时填管理密码才能解（哈希解不开旧备份）');
+    key = await new Promise((res, rej) => crypto.scrypt(String(password || ''), Buffer.from(h.salt, 'base64'), 32, (e, k) => e ? rej(e) : res(k)));
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(h.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(h.tag, 'base64'));
+  let gz;
+  try { const decParts = []; const bodyBuf = buf.subarray(nl + 1);
+    for (let i = 0; i < bodyBuf.length; i += 4 * 1024 * 1024) { decParts.push(decipher.update(bodyBuf.subarray(i, i + 4 * 1024 * 1024))); await yieldLoop(); }
+    decParts.push(decipher.final()); gz = Buffer.concat(decParts); }
+  catch { throw new Error('管理密码不对，备份解不开（备份是用备份时的管理密码加密的）'); }
+  return gunzipAsync(gz);
+}
+// 发送前轻校验：刚生成的数据 counts 已知，只验 header/sha/GCM 解密+gunzip
+// 能通，不全量 JSON.parse（那是假死同步段之一）；完整校验走 verifyBackupAsync。
+async function verifyBackupLightAsync(buf, hashMaterial, expectedCounts) {
+  const out = { ok: false, size: buf ? buf.length : 0,
+    sha256: buf ? crypto.createHash('sha256').update(buf).digest('hex') : null,
+    counts: expectedCounts || null, checks: {}, error: '' };
+  try {
+    if (!buf || !buf.length) throw new Error('备份文件为空');
+    const nl = buf.indexOf(0x0a);
+    const h = JSON.parse(buf.subarray(0, nl).toString());
+    out.checks.header = h.magic === MAGIC && h.v === 2 && !!h.iv && !!h.tag;
+    if (!out.checks.header) throw new Error('文件头不对（magic/v/iv/tag）');
+    const plain = await decryptBackupAsync(buf, hashMaterial);
+    out.checks.decrypt = plain.length > 0;
+    out.checks.coreNonEmpty = !expectedCounts || expectedCounts.FileShare > 0 || expectedCounts.offline_tasks > 0;
+    plain.fill(0);
+    out.ok = Object.values(out.checks).every(Boolean);
+    if (!out.ok) out.error = '轻校验未过: ' + Object.entries(out.checks).filter(([, v]) => !v).map(([k]) => k).join(',');
+  } catch (e) { out.error = String((e && e.message) || e).slice(0, 200); }
+  return out;
+}
+async function verifyBackupAsync(buf, hashMaterial, opts = {}) {
+  const out = { ok: false, v: null, size: buf ? buf.length : 0,
+    sha256: buf ? crypto.createHash('sha256').update(buf).digest('hex') : null,
+    createdAt: null, counts: null, checks: {}, error: '' };
+  try {
+    if (!buf || !buf.length) throw new Error('备份文件为空');
+    if (buf.length > (opts.maxBytes || 64 * 1024 * 1024)) throw new Error('备份文件异常过大，拒绝校验');
+    const nl = buf.indexOf(0x0a);
+    const h = JSON.parse(buf.subarray(0, nl).toString());
+    out.v = h.v ?? null;
+    out.checks.header = h.magic === MAGIC && !!h.iv && !!h.tag;
+    if (!out.checks.header) throw new Error('文件头不对（magic/iv/tag）');
+    if (h.v !== 2) { out.error = '旧格式 v1 备份，主控哈希解不开，需恢复时填管理密码';
+      out.checks.needsPassword = true; return out; }
+    const plain = await decryptBackupAsync(buf, hashMaterial);
+    await yieldLoop();
+    let data;
+    try { data = JSON.parse(plain.toString()); } finally { plain.fill(0); }
+    out.checks.decrypt = true;
+    out.createdAt = data.createdAt || null;
+    out.checks.kind = data.app === 'tg-file-share-prisma' && data.kind === 'ledger-backup';
+    out.checks.createdAt = Number.isFinite(Date.parse(data.createdAt || ''));
+    const counts = {}; let tablesOk = !!data.tables;
+    for (const t of TABLES) {
+      const rows = data.tables && data.tables[t];
+      if (!Array.isArray(rows)) { tablesOk = false; counts[t] = null; } else counts[t] = rows.length;
+    }
+    out.counts = counts; out.checks.tables = tablesOk;
+    out.checks.countsMatch = tablesOk && TABLES.every(t => data.counts && data.counts[t] === counts[t]);
+    out.checks.coreNonEmpty = counts.FileShare > 0 || counts.offline_tasks > 0;
+    out.checks.hasConfig = !!(data.config && data.config.botToken && data.config.adminPasswordHash);
+    out.checks.hasTraffic = !!data.traffic;
+    if (opts.expectedCounts) out.checks.expectedCounts = TABLES.every(t => opts.expectedCounts[t] === counts[t]);
+    if (opts.expectedSha256) out.checks.shaMatch = opts.expectedSha256 === out.sha256;
+    out.ok = Object.values(out.checks).every(Boolean);
+    if (!out.ok) out.error = '校验未过: ' + Object.entries(out.checks).filter(([, v]) => !v).map(([k]) => k).join(',');
+  } catch (e) { out.error = String((e && e.message) || e).slice(0, 200); }
+  return out;
+}
+
+module.exports = { verifyBackup, verifyBackupAsync, verifyBackupLightAsync, encryptBackupWithHashAsync, decryptBackupAsync, stringifyBackupData, encryptBackupWithHash, parseRetryAfter, sendWithRetry, MAGIC, TABLES, encryptBackup, decryptBackup, exportLedger, importLedger, backupDue, pruneList, backupFileName, encodeRows, coerceValue };
