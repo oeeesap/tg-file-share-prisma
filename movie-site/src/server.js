@@ -103,7 +103,10 @@ function normalizeLines(arr) {
       const name = String(x.name).slice(0, 24);
       const d = lineGeoDefaults(name);
       const cc = /^[a-z]{2}$/i.test(String(x.cc || '')) ? String(x.cc).toLowerCase() : (d.cc || '');
-      return { name, base: String(x.base).replace(/\/+$/, ''), cc,
+      return { name, base: String(x.base).replace(/\/+$/, ''),
+        // Railway 组装线只认主控签名跳转，播放器直连 /p/ 必 403：
+        // 标 asm 后 srcUrl 走主控 ?asmLine= 签名跳该线（字节仍走荷兰）
+        asm: /railway\.app/i.test(String(x.base || '')) ? 'railway-nl' : (x.asm || ''), cc,
         country: String(x.country || d.country || '').slice(0, 30),
         city: String(x.city || d.city || '').slice(0, 30),
         note: String(x.note || d.note || '').slice(0, 60) };
@@ -636,7 +639,7 @@ ${item.meta && item.meta.cast && item.meta.cast.length ? `<p class="meta">主演
 </main>
 <script src="/vendor/video.min.js"></script>
 <script>
-var CODE=${JSON.stringify(item.code)}, LINES=${linesJson}, AUTO_QUALITY=${JSON.stringify(item.autoQuality || '')};
+var CODE=${JSON.stringify(item.code)}, LINES=${linesJson}, AUTO_QUALITY=${JSON.stringify(item.autoQuality || '')}, SOURCE_BASE=${JSON.stringify(SOURCE_BASE)};
 var MEDIA_INFO=${JSON.stringify({sizeBytes:item.sizeBytes||0,ext:item.ext||'',codec:item.codec||'',fileName:item.fileName||''}).replace(/</g,'\\u003c')};
 var lineIdx=0; try{var saved=localStorage.getItem('movie-line'); LINES.forEach(function(l,i){if(l.name===saved)lineIdx=i;});}catch(e){}
 // 画质按本片自动选开播，不跨片继承保存值（2026-12-20 回归：MKV 手动选过兼容档后，
@@ -661,7 +664,9 @@ document.getElementById('vwrap').addEventListener('pointerdown',function(e){
 player.on('pause',function(){document.body.classList.remove('is-playing');});
 function isHostLine(l){return !l||/本机|华盛顿源站/.test(l.name||'');}
 function showHostBan(){var ln=document.getElementById('linenow');if(ln)ln.innerHTML='<span class="hostban-msg">⛔ 禁止主机播放，只接外部线路</span>';showLineToast('⛔ 禁止主机播放，只接外部线路');try{player.pause();}catch(e){}}
-function srcUrl(){if(isHostLine(LINES[lineIdx]))return '';var b=LINES[lineIdx].base;return b+'/p/'+CODE+(quality?'?q='+quality:'');}
+function srcUrl(){if(isHostLine(LINES[lineIdx]))return '';var l=LINES[lineIdx];
+  if(l.asm&&SOURCE_BASE)return SOURCE_BASE+'/p/'+CODE+'?asmLine='+encodeURIComponent(l.asm)+(quality?'&q='+quality:'');
+  return l.base+'/p/'+CODE+(quality?'?q='+quality:'');}
 var switchingUntil=0;
 // 切线/切画质保进度（2026-12-20 用户报切外部线路重新播放）：
 // 出错后 currentTime 可能被浏览器清零，切前现取会拿到0从头播。
@@ -1003,7 +1008,8 @@ softBtn.title='HEVC 原画浏览器解不了时懒加载 hevc.js 软解（原画
 softBtn.onclick=function(){
   if(softState==='on'||softState==='loading'){showLineToast('HEVC 软解已启用');return;}
   softState='off'; quality=''; markQualityChips(); setPlayStatus('');
-  if(!tryHevcSoft('manual',function(){showLineToast('软解不可用（非 HEVC MP4 或线路不支持 Range），继续原画');applySrc(true);}))
+  if(/h264|avc/i.test(MEDIA_INFO.codec||'')){showLineToast('这集是 H.264 原画，不用软解');return;}
+  if(!tryHevcSoft('manual',function(e){showLineToast(e&&/非 HEVC/.test(e.message||'')?'这集不是 HEVC，原画继续播':'软解不可用（线路不支持 Range），继续原画');applySrc(true);}))
     showLineToast('此浏览器不支持软解（需 MediaSource + WebCodecs）');
 };
 qBar.appendChild(softBtn);
@@ -1181,7 +1187,7 @@ function softFail(e,fallback){
   stopHevcSoft(); softState='failed';
   if(window.console)console.warn('hevc soft failed:',e&&e.message);
   setPlayStatus('');
-  if(fallback)fallback();
+  if(fallback)fallback(e);
 }
 function tryHevcSoft(reason,fallback,startAt){
   if(softState==='on'||softState==='loading')return true;
@@ -1189,10 +1195,10 @@ function tryHevcSoft(reason,fallback,startAt){
   if(typeof MediaSource==='undefined'||typeof VideoEncoder==='undefined')return false;
   if(!LINES[lineIdx]||isHostLine(LINES[lineIdx]))return false;
   softState='loading';
-  var url=LINES[lineIdx].base+'/p/'+CODE;
+  var url=srcUrl();
   var startTime=(startAt!=null?startAt:lastPlayTime)||0;
   setPlayStatus('原画编码浏览器解不了，正在启用 HEVC 软解（原画）…');
-  loadScriptOnce('/vendor/hevc/hevc-soft.js?v=1','HevcSoft')
+  loadScriptOnce('/vendor/hevc/hevc-soft.js?v=2','HevcSoft')
     .then(function(){return window.HevcSoft.probe(url);})
     .then(function(info){
       if(!info.video||(info.video.codecType!=='hvc1'&&info.video.codecType!=='hev1'))

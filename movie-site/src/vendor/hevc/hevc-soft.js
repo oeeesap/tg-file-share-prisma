@@ -341,7 +341,8 @@
   function fetchRange(url, start, end, signal) {
     return fetch(url, {
       headers: { Range: 'bytes=' + start + '-' + end },
-      cache: 'no-store', credentials: 'omit', signal: signal,
+      cache: 'no-store', credentials: 'omit',
+      signal: signal || (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(25000) : undefined),
     }).then(function (r) {
       if (r.status === 200) { try { r.body && r.body.cancel(); } catch (e) {} throw new Error('线路不支持 Range'); }
       if (r.status !== 206) throw new Error('Range 请求 HTTP ' + r.status);
@@ -356,7 +357,7 @@
   function probe(url) {
     if (probeCache[url]) return probeCache[url];
     var p = (async function () {
-      var head = await fetchRange(url, 0, 262143);
+      var head = await fetchRange(url, 0, 65535);
       var total = head.total;
       var hb = head.bytes;
       var first = boxes(hb, 0, hb.length)[0];
@@ -376,16 +377,25 @@
           break;
         }
         if (size === 0) {
-          // mdat 到文件尾、moov 在尾部：扫最后 16MB 找 moov
+          // mdat 到文件尾、moov 在尾部：增量扫尾（2MB→8MB→16MB），
+          // 找到 moov 头但不完整就按其 size 精确拉一次。旧版一上来拉
+          // 16MB 经组装线逐片取电报，H.264 片也要等半天才报非 HEVC。
           if (!total) break;
-          var tailStart = Math.max(0, total - 16777216);
-          var tail = (await fetchRange(url, tailStart, total - 1)).bytes;
-          for (var o = 0; o + 8 <= tail.length; o++) {
-            if (typeAt(tail, o + 4) !== 'moov') continue;
-            var ms = u32(tail, o);
-            if (ms >= 8 && o + ms <= tail.length) {
-              try { parseMoov(tail.slice(o, o + ms)); moovBytes = tail.slice(o, o + ms); break; } catch (e) {}
+          for (var tsz of [2097152, 8388608, 16777216]) {
+            var tailStart = Math.max(0, total - tsz);
+            var tail = (await fetchRange(url, tailStart, total - 1)).bytes;
+            for (var o = 0; o + 8 <= tail.length; o++) {
+              if (typeAt(tail, o + 4) !== 'moov') continue;
+              var ms = u32(tail, o);
+              if (ms < 8 || ms > 67108864) continue;
+              if (o + ms <= tail.length) {
+                try { parseMoov(tail.slice(o, o + ms)); moovBytes = tail.slice(o, o + ms); break; } catch (e) {}
+              } else if (tailStart + o + ms <= total) {
+                var exact = (await fetchRange(url, tailStart + o, tailStart + o + ms - 1)).bytes;
+                try { parseMoov(exact); moovBytes = exact; break; } catch (e) {}
+              }
             }
+            if (moovBytes || tailStart === 0) break;
           }
           break;
         }

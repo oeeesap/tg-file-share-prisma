@@ -3670,10 +3670,19 @@ app.all('/p/:code', async (req, res) => {
     ensurePlayAssemblerProbe();
     const asmUrls = playAssemblerUrls();
     if (playAsm.shouldRedirect({
-      mode: playAssemblerMode(), asmParam: req.query.asm,
+      mode: playAssemblerMode(), asmParam: req.query.asmLine ? '1' : req.query.asm,
       hasSig: !!req.query.asig, assemblerUrls: asmUrls,
     })) {
       const healthy = playAsmLines(asmUrls).filter(l => l.healthy).map(l => l.url);
+      // ?asmLine=railway-nl：播放器手动锁定指定组装线（直连无签名 403，
+      // 必须经主控签名跳）；指定线不健康回 503 让播放器换线，不偷换线
+      const wantAsm = String(req.query.asmLine || '');
+      if (wantAsm) {
+        const hit = healthy.find(u => playAsm.assemblerDisplay([{ url: u, healthy: true }], {})[0].id === wantAsm);
+        if (!hit) return res.status(503).send('assembler line unavailable');
+        return res.redirect(302, playAsm.assemblerRedirectUrl({
+          assemblerUrl: hit, code: req.params.code, q: req.query.q, secret: asmSecret }));
+      }
       const picked = playAsm.pickAssembler(healthy, req.params.code, req.query.q);
       if (picked) return res.redirect(302, playAsm.assemblerRedirectUrl({
         assemblerUrl: picked, code: req.params.code, q: req.query.q, secret: asmSecret }));
