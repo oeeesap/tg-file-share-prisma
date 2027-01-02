@@ -3769,8 +3769,8 @@ module.exports = function createOffline(deps) {
         await taskStore.update(task.id, { error: `多文件种子共 ${files.length} 个文件，逐个边下边转存${skipped ? `（跳过 ${skipped} 个空文件）` : ''}` });
       const repairBt = repairOf(task);
       if (repairBt) {
-        const file = files.find(f => Number(f.length) === Number(repairBt.size || task.size))
-          || files.slice().sort((a,b)=>b.length-a.length)[0];
+        const file = chunkRepair.pickRepairFile(files, repairBt);
+        if (!file) throw new Error('补片源里找不到坏片对应文件（按文件名/大小匹配失败），已中止防补错片');
         const fileName = cleanShareName(path.basename(file.path || file.name));
         const doneIdx = await applyRepairChunks(task, repairBt, async i => {
           const start = i * CHUNK_BYTES;
@@ -5146,8 +5146,24 @@ module.exports = function createOffline(deps) {
         ? await findHistoricalDuplicate({ ...parsed, url: parsed.originalUrl, link: parsed.originalUrl }).catch(() => null)
         : null);
     const doneDup = tasks.filter(t => t.status === 'done' && sameAny(t)).sort(byAgeThenId)[0];
-    // 补片模式：已入库但有坏片登记时，同源重扔不被去重挡，只补坏片
-    const repairCode = hist?.shareCode || doneDup?.shareCode || '';
+    // 补片模式：已入库但有坏片登记时，同源重扔不被去重挡，只补坏片。
+    // 全季打包磁力去重命中的是整季任务，坏片登记在单集 FileShare 上：
+    // 按标题/集号匹配坏片登记文件（OAWiy2X9），不只认去重命中的 shareCode。
+    let repairCode = hist?.shareCode || doneDup?.shareCode || '';
+    let repairShare = null;
+    {
+      const reg0 = await chunkRepair.readRegistry(getPrisma()).catch(() => ({}));
+      const badCodes = Object.keys(chunkRepair.withSeed(reg0))
+        .filter(c => c !== '__fixed' && chunkRepair.effectiveBad(reg0, c).length);
+      if (badCodes.length && getPrisma()) {
+        const rows = await getPrisma().$queryRawUnsafe(
+          'SELECT "shortCode","fileName","sizeBytes" FROM "FileShare" WHERE "shortCode" = ANY($1)',
+          badCodes).catch(() => []);
+        repairShare = rows.find(r => r.shortCode === repairCode)
+          || chunkRepair.matchBadShare(parsed.name, rows);
+        if (repairShare) repairCode = repairShare.shortCode;
+      }
+    }
     if (repairCode) {
       const reg = await chunkRepair.readRegistry(getPrisma()).catch(() => ({}));
       const bad = chunkRepair.effectiveBad(reg, repairCode);
@@ -5156,12 +5172,14 @@ module.exports = function createOffline(deps) {
           && repairOf(t)?.shareCode === repairCode
           && ['queued','downloading','uploading','paused'].includes(t.status));
         if (existingRepair) return { task: existingRepair, duplicate: true, repair: true };
-        const size = hist?.size || doneDup?.size || parsed.size || null;
+        // size/fileName 必须是坏片单集的（全季包总大小会选错文件）
+        const size = Number(repairShare?.sizeBytes) || hist?.size || doneDup?.size || parsed.size || null;
+        const repairFileName = repairShare?.fileName || hist?.name || doneDup?.name || parsed.name;
         const task = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
-          name: cleanShareName(hist?.name || doneDup?.name || parsed.name),
+          name: cleanShareName(repairFileName),
           size, hash: parsed.hash || doneDup?.hash || '', status: 'downloading',
           mode: 'repair',
-          streamState: JSON.stringify({ repair: { shareCode: repairCode, indices: bad, size },
+          streamState: JSON.stringify({ repair: { shareCode: repairCode, indices: bad, size, fileName: repairFileName },
             ...(chatId != null ? { notifyChatId: chatId } : {}) }),
           assignedWorker: await assignWorker(parsed.kind, parsed.url) };
         await taskStore.create(task);

@@ -62,5 +62,31 @@ async function writeRegistry(prisma, reg) {
     BAD_KEY, JSON.stringify(reg));
   return true;
 }
+// 全季打包磁力匹配坏片单集：标题相同、集号不冲突（打包名无集号可匹配单集）
+const normName = s => String(s || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+const episodeOf = s => { const m = String(s || '').match(/s(\d{1,2})e(\d{1,3})/i); return m ? `s${+m[1]}e${+m[2]}` : ''; };
+function titleOf(s) {
+  const base = String(s || '').split(/[\\/]/).pop();
+  return normName(base.split(/\.s\d{1,2}e\d{1,3}/i)[0].split('.')[0]);
+}
+function matchBadShare(parsedName, shares) {
+  const pTitle = titleOf(parsedName), pEp = episodeOf(parsedName);
+  if (!pTitle) return null;
+  const hits = (shares || []).filter(sh => {
+    const t = titleOf(sh.fileName || sh.name);
+    if (!t || !(pTitle.includes(t) || t.includes(pTitle))) return false;
+    const ep = episodeOf(sh.fileName || sh.name);
+    return !pEp || !ep || pEp === ep;
+  });
+  return hits.length === 1 ? hits[0] : (hits.find(sh => episodeOf(sh.fileName || sh.name) === pEp) || null);
+}
+function pickRepairFile(files, repair) {
+  const wantSize = Number(repair?.size || 0), wantName = normName(String(repair?.fileName || '').split(/[\\/]/).pop());
+  const bySize = (files || []).filter(f => wantSize && Number(f.length) === wantSize);
+  if (bySize.length === 1) return bySize[0];
+  const pool = bySize.length ? bySize : (files || []);
+  return pool.find(f => normName(String(f.path || f.name || '').split(/[\\/]/).pop()) === wantName) || null;
+}
 module.exports = { BAD_KEY, SEED, normIdx, normalizeRegistry, withSeed,
-  badFor, effectiveBad, markBad, clearBad, readRegistry, writeRegistry };
+  badFor, effectiveBad, markBad, clearBad, readRegistry, writeRegistry,
+  matchBadShare, pickRepairFile };
