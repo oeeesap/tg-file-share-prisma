@@ -108,6 +108,16 @@ function assemblerDisplay(lines, playByLine) {
       todayPlay: Number(play.today) || 0, cumulativePlay: Number(play.cumulative) || 0 };
   });
 }
+/** 组装线探活裁定（2027-01-02 荷兰线实证）：/ping 只证明进程活着，
+ *  账本连接槽满时 ping 200 但 /p/ 查库失败回 404，整线播不了。
+ *  探活必须打 /asm-health 真查 DB：200 且 db===true 才健康；
+ *  503/db:false = DB 不通，立即剔除不选（不等连续 2 次）。 */
+function assemblerProbeVerdict(status, body) {
+  if (status === 200 && body && body.ok === true && body.db === true)
+    return { healthy: true, dbDown: false };
+  const dbDown = !!(status === 503 || (body && body.db === false));
+  return { healthy: false, dbDown };
+}
 module.exports = { ASM_TTL_MS, asmSig, verifyAsmSig, shouldRedirect, assemblerRedirectUrl,
   parseAssemblerUrls, pickAssembler, isAssemblerWorker, PLAY_CORS_HEADERS, applyPlayCors,
-  assemblerDisplay };
+  assemblerDisplay, assemblerProbeVerdict };

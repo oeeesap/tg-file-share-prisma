@@ -212,14 +212,17 @@ async function probePlayAssemblers() {
   try {
     await Promise.all(lines.map(async line => {
       try {
-        const r = await fetch(line.url + '/ping', { signal: AbortSignal.timeout(5000), redirect: 'follow' });
-        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const r = await fetch(line.url + '/asm-health', { signal: AbortSignal.timeout(6000), redirect: 'follow' });
+        const body = await r.json().catch(() => null);
+        const v = playAsm.assemblerProbeVerdict(r.status, body);
+        if (!v.healthy) { const e = new Error(v.dbDown ? 'DB不通 HTTP ' + r.status : 'HTTP ' + r.status); e.dbDown = v.dbDown; throw e; }
         line.fails = 0; line.healthy = true;
         line.lastOkAt = new Date().toISOString(); line.lastError = null;
       } catch (e) {
         line.fails += 1;
         line.lastError = String(e && e.message || e).slice(0, 200);
-        if (line.fails >= 2) line.healthy = false; // 连续 2 次失败才剔除，抖一下不误杀
+        // DB 不通立即剔除不选（槽满时 ping 假活、/p/ 必 404）；网络抖动连续 2 次才剔
+        if (e.dbDown || line.fails >= 2) line.healthy = false;
       }
     }));
   } finally { playAsmProbing = false; }
@@ -490,10 +493,10 @@ function normalizeDatabaseUrl(raw, limitOverride) {
     const asked = Number(url.searchParams.get('connection_limit'));
     url.searchParams.set('connection_limit', String(asked > 0 ? Math.min(limit, asked) : limit));
     if (!url.searchParams.has('pool_timeout'))
-      url.searchParams.set('pool_timeout', WORKER_ID === 'panel' || !WORKER_MODE ? '10' : '15'); // 2026-12-25:30秒排队越堆越堵，10秒快失败靠缓存/重试
+      url.searchParams.set('pool_timeout', WORKER_ID === 'panel' || !WORKER_MODE ? '10' : '5'); // 2027-01-02 组装/下载线快失败释放槽，不排队占满 Aiven 20 槽 // 2026-12-25:30秒排队越堆越堵，10秒快失败靠缓存/重试
     // 2026-12-26 池堵死:慢查询占着连接不放,心跳/领任务全排队停摆。
     // socket_timeout 让卡死查询25秒自动断开释放池,connect_timeout防建连挂死。
-    if (!url.searchParams.has('socket_timeout')) url.searchParams.set('socket_timeout', '25');
+    if (!url.searchParams.has('socket_timeout')) url.searchParams.set('socket_timeout', WORKER_MODE ? '15' : '25');
     if (!url.searchParams.has('connect_timeout')) url.searchParams.set('connect_timeout', '10');
     u = url.toString();
   } catch {}
@@ -1527,7 +1530,7 @@ async function consolidateLedgers() {
 const app = express();
 if (WORKER_MODE) app.use((req, res, next) => {
   // 下载线不开公开面板：根路径与主控同款伪装页；只留健康检查；还没配置时允许 /setup 填 DATABASE_URL 一次
-  if (req.path === '/health' || req.path === '/ping') return next();
+  if (req.path === '/health' || req.path === '/ping' || req.path === '/asm-health') return next();
   // 组装线试点（方案A）：ASSEMBLER=1 或 idx 线（代码认 WORKER_ID，见
   // play-assembler.js）只放行带主控签名的 /p/ 播放组装，签名在 /p/
   // 路由里验；没签名/过期一律 403，不开面板、不当开放代理。
@@ -3551,10 +3554,12 @@ app.get('/api/variants/:code', async (req, res) => {
 // 播放热路径缓存：播放器一次播放发很多 Range 请求，每次都查 Prisma（新加坡）
 // 会给每次拖动/续播加一趟跨区往返。分享记录和已生成档位 60 秒内复用。
 const playRowCache = new Map(); // code -> {row, exp}
+let playRowDbError = null;
 async function playRow(code) {
   const c = playRowCache.get(code);
   if (c && c.exp > Date.now()) return c.row;
-  const row = await store.byCode(code).catch(() => null);
+  playRowDbError = null;
+  const row = await store.byCode(code).catch(e => { playRowDbError = e; return null; });
   if (row) {
     playRowCache.set(code, { row, exp: Date.now() + 60000 });
     if (playRowCache.size > 500) playRowCache.clear();
@@ -3680,6 +3685,9 @@ app.all('/p/:code', async (req, res) => {
     }
   }
   const row = await playRow(req.params.code);
+  // DB 查失败（连接槽满等）回 503 不是 404：播放器/选线能分辨线路问题自动换线，
+  // 不再误报 media could not be loaded 当片不存在（2027-01-02 荷兰线）
+  if (!row && playRowDbError) return res.status(503).send('ledger unavailable');
   if (!row || (row.expiresAt && new Date(row.expiresAt) < new Date())) return res.status(404).send('not found');
   if (!BOT_TOKEN) return res.status(500).send('BOT_TOKEN not configured');
   const vs = await variantSource(row, req);
@@ -3871,6 +3879,26 @@ app.all('/ping', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method === 'OPTIONS') return res.status(204).end();
   res.json({ ok: true, t: Date.now() });
+});
+
+// 组装线真探活：真查 DB（SELECT 1，4 秒超时，20 秒缓存防探活本身占池）。
+// DB 不通回 503，主控探活立即剔除该线不选；/ping 仍轻量测延迟不变。
+let asmHealthCache = { at: 0, ok: false };
+app.all('/asm-health', async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'no-store');
+  if (Date.now() - asmHealthCache.at < 20000)
+    return res.status(asmHealthCache.ok ? 200 : 503).json({ ok: asmHealthCache.ok, db: asmHealthCache.ok, cached: true });
+  let ok = false;
+  if (prisma) {
+    try {
+      await Promise.race([prisma.$queryRaw`SELECT 1`,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('db timeout')), 4000))]);
+      ok = true;
+    } catch {}
+  }
+  asmHealthCache = { at: Date.now(), ok };
+  res.status(ok ? 200 : 503).json({ ok, db: ok });
 });
 
 // 下载线路选择保存（面板下拉，登录后可改）

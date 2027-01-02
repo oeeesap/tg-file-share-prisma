@@ -142,3 +142,19 @@ console.log('play-assembler-test OK');
   assert(serverSrc.includes('playAssemblers') && serverSrc.includes('外部播放组装线'), '面板接口+渲染带组装线');
 }
 console.log('play-assembler-display-test OK');
+
+// ---- asm-health 真查 DB 探活裁定（2027-01-02 荷兰线槽满假活）----
+assert.deepStrictEqual(a.assemblerProbeVerdict(200, { ok: true, db: true }), { healthy: true, dbDown: false });
+assert.deepStrictEqual(a.assemblerProbeVerdict(503, { ok: false, db: false }), { healthy: false, dbDown: true }, 'DB不通剔除');
+assert.deepStrictEqual(a.assemblerProbeVerdict(200, { ok: true }), { healthy: false, dbDown: false }, '旧ping无db字段不算健康');
+assert.deepStrictEqual(a.assemblerProbeVerdict(404, null), { healthy: false, dbDown: false });
+{
+  const fs = require('fs'), path = require('path');
+  const srv = fs.readFileSync(path.join(__dirname, '../src/server.js'), 'utf8');
+  assert(srv.includes("'/asm-health'") && srv.includes('SELECT 1'), 'asm-health 真查 DB');
+  assert(srv.includes("line.url + '/asm-health'"), '主控探活打 asm-health 不打 ping');
+  assert(srv.includes("res.status(503).send('ledger unavailable')"), 'DB失败回503不回404');
+  const film = fs.readFileSync(path.join(__dirname, '../movie-site/src/server.js'), 'utf8');
+  assert(film.includes('lastErrCode!==4'), '播放器code4立即换线');
+}
+console.log('asm-health-test OK');

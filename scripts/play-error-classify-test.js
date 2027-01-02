@@ -13,7 +13,7 @@ const ok = (cond, name) => { console.log((cond ? 'PASS ' : 'FAIL ') + name); if 
 // 影视站：判定收窄到 code 3，code 4 落线路逻辑
 ok(movie.includes('var decodeErr=me&&me.code===3;'), 'movie decodeErr only code3');
 ok(!movie.includes('me.code===3||me.code===4'), 'movie code4 not decode');
-ok(movie.includes("if(lineErrorCount===1){setLatBadgeStatus('线路抖动，同线重试…')"), 'movie code4 same-line retry first');
+ok(movie.includes("lineErrorCount===1&&lastErrCode!==4"), 'movie code4 immediate line switch');
 ok(movie.includes('promptCodecAfterAllLines'), 'movie codec prompt only after all lines');
 ok(movie.includes("if(lastErrCode!==4||quality!=='')return false;"), 'movie codec-after-lines guard');
 // 锁定线：手动锁定只原线重连+一键切，不自动切走

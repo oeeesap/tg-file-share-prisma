@@ -213,7 +213,7 @@ function getPool() {
   if (!DATABASE_URL) return null;
   if (!pool) {
     const { Pool } = require('pg');
-    pool = new Pool({ ...dbPoolConfig(DATABASE_URL), max: 2, connectionTimeoutMillis: 15000 });
+    pool = new Pool({ ...dbPoolConfig(DATABASE_URL), max: 1, connectionTimeoutMillis: 10000 }); // 2027-01-02 收紧连接池让槽给组装线（Aiven 20 槽）
     pool.on('error', () => {});
   }
   return pool;
@@ -1322,7 +1322,7 @@ function handleLineError(){
     setPlayStatus('播放多次出错，已停止自动重试。可以换一条线路，或稍后再点播放。');
     return;
   }
-  if(lineErrorCount===1){setLatBadgeStatus('线路抖动，同线重试…');setTimeout(function(){applySrc(true);},800);return;}
+  if(lineErrorCount===1&&lastErrCode!==4){setLatBadgeStatus('线路抖动，同线重试…');setTimeout(function(){applySrc(true);},800);return;} // code4=源404/503线路问题，立即换线不重试坏线
   if(!switchLine(bestUntriedLine(),'线路掉线，自动切到',true)){
     if(promptCodecAfterAllLines())return;
     setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');
