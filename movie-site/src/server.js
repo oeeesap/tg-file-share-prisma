@@ -213,7 +213,7 @@ function getPool() {
   if (!DATABASE_URL) return null;
   if (!pool) {
     const { Pool } = require('pg');
-    pool = new Pool({ ...dbPoolConfig(DATABASE_URL), max: 1, connectionTimeoutMillis: 10000 }); // 2027-01-02 收紧连接池让槽给组装线（Aiven 20 槽）
+    pool = new Pool({ ...dbPoolConfig(DATABASE_URL), max: 1, connectionTimeoutMillis: 10000, idleTimeoutMillis: 5000 }); // 2027-01-02 收紧连接池让槽给组装线（Aiven 20 槽）
     pool.on('error', () => {});
   }
   return pool;
@@ -240,7 +240,22 @@ function dbErrKind(e) {
 async function listRows() {
   if (DEMO_DATA) return { rows: DEMO_ITEMS, err: '演示数据（DEMO_DATA=1，仅本地验证）' };
   if (!DATABASE_URL) return { rows: [], err: '还没配置 DATABASE_URL，片库读不到账本。在 /setup 里填账本连接串（Aiven 的 postgres://…aivencloud.com…）。' };
-  if (cache.rows && Date.now() - cache.at < 300000) return cache; // 5分钟缓存，即时触发会失效；防页面刷新反复拉全量行
+  if (cache.rows && cache.rows.length && Date.now() - cache.at < 300000) return cache; // 5分钟缓存；空/失败只缓存15秒防片库假空5分钟
+  if (!cache.rows?.length && Date.now() - cache.at < 15000 && cache.at) return cache;
+  // 优先主控共享接口读片库，不直连账本占 Aiven 槽（2027-01-02 两站抢槽失败）
+  if (SOURCE_BASE && cfg('REFRESH_KEY')) {
+    try {
+      const r = await fetch(SOURCE_BASE + '/api/film-rows-shared', { headers: { 'x-refresh-key': cfg('REFRESH_KEY') }, signal: AbortSignal.timeout(20000) });
+      const j = r.ok ? await r.json().catch(() => null) : null;
+      if (j?.ok && Array.isArray(j.rows)) {
+        for (const ps of (j.posterShards || [])) posterShards.set(ps.key, { fileId: ps.fileId, chatId: ps.chatId, messageId: ps.messageId, backup: ps.backup || null, size: Number(ps.sizeBytes || 0) });
+        posterShardTableReady = true; posterShardErr = '';
+        cache = { at: Date.now(), rows: j.rows, err: '' };
+        dbDiag = { rows: j.rows.length, errKind: '', at: Date.now() };
+        return cache;
+      }
+    } catch {}
+  }
   try {
     // 用户定：无限制，不设 LIMIT，全部 FileShare 行都取（字段轻量+5分钟缓存）
     const { rows } = await getPool().query(
@@ -406,6 +421,7 @@ async function releasePosterLock(key) {
 }
 async function ensurePosterShardTable() {
   if (posterShardTableReady || !getPool()) return posterShardTableReady;
+  if (SOURCE_BASE && cfg('REFRESH_KEY')) { await listRows().catch(() => null); return posterShardTableReady; } // 共享接口已带海报分片，不直连占槽
   try {
     await getPool().query(`CREATE TABLE IF NOT EXISTS "MoviePosterShard" (
       "key" TEXT PRIMARY KEY, "fileId" TEXT NOT NULL, "chatId" TEXT, "messageId" BIGINT,
@@ -2151,7 +2167,7 @@ if (require.main === module) {
     setInterval(async () => {
       // 增量检查：先查 count+max(createdAt) 指纹，没变不拉全表（流量优化）
       try {
-        if (DATABASE_URL && cache.rows) {
+        if (DATABASE_URL && cache.rows && !(SOURCE_BASE && cfg('REFRESH_KEY'))) {
           const { rows: fp } = await getPool().query('SELECT COUNT(*)::int AS n, MAX("createdAt") AS mx FROM "FileShare"');
           const cur = cache.rows.length + ':' + (cache.rows[0] ? new Date(cache.rows[0].createdAt).getTime() : 0);
           const next = fp[0].n + ':' + (fp[0].mx ? new Date(fp[0].mx).getTime() : 0);

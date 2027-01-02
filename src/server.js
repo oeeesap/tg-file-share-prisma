@@ -4311,6 +4311,18 @@ app.get('/api/poster-file', async (req, res) => {
 // ---------- 自定义外部线路：/setup 填名称+反代域名，分享页/电视台可切换 ----------
 // 备用影视站线路共享：x-refresh-key 鉴权（与海报/TV 同密钥），只返回外部自定义线路，
 // 备用站自动拉取不用重复填 PLAY_LINES；只给外部线路（主机不播放）；域名不公开裸奔。
+// 影视站片库共享：主控代查账本，影视站不再直连占 Aiven 20 槽（2027-01-02 两站抢不到槽片库空）
+app.get('/api/film-rows-shared', async (req, res) => {
+  if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
+  try {
+    const rows = await prisma.fileShare.findMany({ orderBy: { createdAt: 'desc' },
+      select: { shortCode: true, fileName: true, mimeType: true, sizeBytes: true, createdAt: true, expiresAt: true, telegramFileUniqueId: true, downloadWorker: true } });
+    let posterShards = [];
+    try { posterShards = await prisma.$queryRawUnsafe('SELECT "key","fileId","chatId","messageId","backup","sizeBytes" FROM "MoviePosterShard"'); } catch {}
+    res.json({ ok: true, rows: rows.map(r => ({ ...r, sizeBytes: r.sizeBytes == null ? null : Number(r.sizeBytes) })),
+      posterShards: posterShards.map(r => ({ ...r, messageId: r.messageId == null ? null : Number(r.messageId), sizeBytes: r.sizeBytes == null ? null : Number(r.sizeBytes) })) });
+  } catch (e) { res.status(503).json({ ok: false, error: String(e.message || e).slice(0, 160) }); }
+});
 app.get('/api/play-lines-shared', (req, res) => {
   if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
   const lines = customLines().map(l => ({ name: l.name, base: `https://${l.host}`, cc: l.cc, country: l.country, city: l.city, note: l.note }));
