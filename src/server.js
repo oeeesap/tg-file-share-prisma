@@ -15,6 +15,7 @@ const express = require('express');
 const multer = require('multer');
 const { MAX_RANGE_BYTES, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
 const { createTraffic, classifyRoute, aggregateTraffic, applyPlayFloor, dayKey: trafficDayKey } = require('./traffic');
+const { createTvEstimateStore } = require('./tv-estimate');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, mergeMirrorChunks, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel } = require('./dual');
 const { createShardLock, singleFlight } = require('./shard-lock');
 const { extractDownloadLinksDetailed } = require('./links');
@@ -2215,6 +2216,7 @@ async function panelHome(req, res) {
         const __thtml='<div class="traffic-head"><span class="ticon">📊</span>服务器流量（全线路汇总）<span class="eq"><i></i><i></i><i></i><i></i></span><small>各线网卡实测 · 心跳上报汇总</small></div><div class="traffic-grid">'
           +card('☀️','今日',j.traffic.today)+card('📆','本周',j.traffic.week)+card('🌙','本月',j.traffic.month)+card('🗓️','本年',j.traffic.year||j.traffic.month)+card('♾️','累计总计',j.traffic.cumulative||j.traffic.year||j.traffic.month)+'</div>'
           +(j.traffic.play?'<div class="troute" style="margin-top:8px"><div class="rhead">🎬 外部播放流量（已含在总流量里，不重复计）</div><div class="rrow"><span><small>今日 '+fm(j.traffic.play.today)+'　本周 '+fm(j.traffic.play.week)+'　本月 '+fm(j.traffic.play.month)+'　本年 '+fm(j.traffic.play.year)+'　累计 '+fm(j.traffic.play.cumulative)+'</small></span></div></div>':'')
+          +(j.traffic.tvEstimate?'<div class="troute" style="margin-top:8px"><div class="rhead">📺 电视估算流量（直连官方源，按时长×码率估算，不计入总流量）</div><div class="rrow"><span><small>今日 '+fm(j.traffic.tvEstimate.today)+'　本周 '+fm(j.traffic.tvEstimate.week)+'　本月 '+fm(j.traffic.tvEstimate.month)+'　本年 '+fm(j.traffic.tvEstimate.year)+'　累计 '+fm(j.traffic.tvEstimate.cumulative)+'<br>口径：1080p档 5Mbps · 720p档 2.5Mbps · 其他 1.2Mbps，播放时长估算</small></span></div></div>':'')
           +'<div class="troute"><div class="rhead fold-head'+(tOpen?' open':'')+'" id="trafficLinesHead" role="button" tabindex="0" aria-expanded="'+tOpen+'">🔎 今日各线路流量<span class="cnt">'+(j.traffic.lines||[]).length+' 条线</span><span class="arrow">▾</span></div>'
           +'<div class="fold-body'+(tOpen?' open':'')+'" id="trafficLinesBody">'
           +(tlines||'<div class="rrow"><span>各线流量待上报，拉新代码后自动汇总</span></div>')
@@ -2665,6 +2667,34 @@ async function applyCumFloor(body) {
     if (playFloor) try { applyPlayFloor(body, playFloor); } catch {} }
   return body;
 }
+// 电视估算（2027-01-02 用户批准）：TV 流直连官方源数不到真字节，播放器
+// 30 秒一跳小数字心跳（会话/频道/画质/时长增量），按码率估算单独显示，
+// 不混真流量；状态进账本 app_config，主控只收小数字。下载线不收心跳。
+const tvEstimate = createTvEstimateStore({ getPrisma: () => prisma });
+async function attachTvEstimate(body) {
+  if (!body || WORKER_MODE) return body;
+  try { body.tvEstimate = await tvEstimate.summary(); } catch {}
+  return body;
+}
+const tvEstimateHandler = async (req, res) => {
+  if (WORKER_MODE) return res.status(409).json({ ok: false, error: '下载线不收电视心跳' });
+  try {
+    const b = req.body || {};
+    const r = await tvEstimate.record({
+      sessionId: b.sessionId, seq: b.seq, deltaSec: b.deltaSec,
+      height: b.height, quality: b.quality,
+      channelId: String(b.channelId || '').slice(0, 64),
+    });
+    if (trafficAllCache.body) trafficAllCache.body.tvEstimate = r.tvEstimate;
+    res.json({ ok: true, accepted: r.accepted });
+  } catch (e) { res.status(500).json({ ok: false, error: '电视估算记录失败' }); }
+};
+app.post('/api/tv/estimate', requireAuthApi, tvEstimateHandler);
+// 影视站 ysdd /tv 经本站服务端转发（x-refresh-key 同收藏写回一把钥匙）
+app.post('/api/tv/estimate-shared', async (req, res) => {
+  if (!movieKeyOk(req)) return res.status(401).json({ error: '密钥不对' });
+  return tvEstimateHandler(req, res);
+});
 async function trafficAll() {
   if (trafficAllCache.body && Date.now() - trafficAllCache.at < 20000)
     return trafficAllCache.body;
@@ -2677,9 +2707,9 @@ async function trafficAll() {
     // 超时/查空绝不覆盖上一份好汇总;没好缓存才用本机数兜底且不缓存降级版。
     if (!rows || !rows.length) {
       if (trafficAllCache.body) return trafficAllCache.body;
-      return aggregateTraffic(traffic.sample(), [], { localId: WORKER_ID });
+      return attachTvEstimate(aggregateTraffic(traffic.sample(), [], { localId: WORKER_ID }));
     }
-    const body = await applyCumFloor(aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID }));
+    const body = await attachTvEstimate(await applyCumFloor(aggregateTraffic(traffic.sample(), rows, { localId: WORKER_ID })));
     // 好汇总只进不退:新汇总今日总量明显小于缓存(某线心跳暂时读不到)时保留旧的
     if (trafficAllCache.body && body.today.total < trafficAllCache.body.today.total * 0.5
         && body.lines.length < trafficAllCache.body.lines.length)

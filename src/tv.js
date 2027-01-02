@@ -1004,6 +1004,22 @@ module.exports = function createTv(deps) {
       const proxyTok=${JSON.stringify(proxyToken())};
       let lineBase='',lineName='',lineId=''; // 主机不播放：只走外部线路，无线时直连
       const proxySrc=u=>lineBase+'/tv/proxy?u='+encodeURIComponent(u)+(proxyTok?'&t='+encodeURIComponent(proxyTok):'')+'&via='+encodeURIComponent(lineId);
+      // 电视估算心跳（2027-01-02）：直连官方源数不到真字节，30秒报一次
+      // 播放时长增量+画质，主控按码率估算；只报小数字不走流。
+      (function(){var sid='tv'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+        var seq=0,acc=0,lastTick=Date.now(),lastSend=Date.now();
+        function vid(){return document.getElementById('player');}
+        function playing(){var v=vid();return !!(v&&current&&!v.paused&&!v.ended&&v.readyState>=2);}
+        function send(force){if(acc<1)return;if(!force&&Date.now()-lastSend<30000)return;
+          var v=vid();var h=(v&&v.videoHeight)||0;
+          if(!h&&hls&&hls.levels&&hls.currentLevel>=0&&hls.levels[hls.currentLevel])h=hls.levels[hls.currentLevel].height||0;
+          var body=JSON.stringify({sessionId:sid,seq:++seq,deltaSec:Math.round(acc*10)/10,height:h,quality:current?current.name:'',channelId:current?current.id:''});
+          acc=0;lastSend=Date.now();
+          try{fetch('/api/tv/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:body,keepalive:true}).catch(function(){});}catch(e){}}
+        setInterval(function(){var now=Date.now();var dt=(now-lastTick)/1000;lastTick=now;
+          if(playing())acc+=Math.min(dt,10);send(false);},5000);
+        document.addEventListener('visibilitychange',function(){if(document.hidden)send(true);});
+        window.addEventListener('pagehide',function(){send(true);});})();
       async function load(){
         const r=await fetch('/api/tv/channels');const j=await r.json().catch(()=>({}));
         channels=j.channels||[];

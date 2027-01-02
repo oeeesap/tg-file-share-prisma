@@ -508,6 +508,22 @@ player.on('playing',function(){if(stallResetTimer)return;
 
 // ---- 频道列表：分组/搜索/收藏 ----
 var curGroup='',current=null,curMode='proxy',hls=null,playSeq=0;
+// 电视估算心跳（2027-01-02）：直连官方源数不到真字节，30秒报一次播放
+// 时长增量+画质，本站服务端转发主控按码率估算；只报小数字不走流。
+(function(){var sid='tv'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+  var seq=0,acc=0,lastTick=Date.now(),lastSend=Date.now();
+  function vid(){return document.getElementById('player');}
+  function playing(){var v=vid();return !!(v&&current&&!v.paused&&!v.ended&&v.readyState>=2);}
+  function send(force){if(acc<1)return;if(!force&&Date.now()-lastSend<30000)return;
+    var v=vid();var h=(v&&v.videoHeight)||0;
+    if(!h&&hls&&hls.levels&&hls.currentLevel>=0&&hls.levels[hls.currentLevel])h=hls.levels[hls.currentLevel].height||0;
+    var body=JSON.stringify({sessionId:sid,seq:++seq,deltaSec:Math.round(acc*10)/10,height:h,quality:current?current.name:'',channelId:current?current.id:''});
+    acc=0;lastSend=Date.now();
+    try{fetch('/api/tv/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:body,keepalive:true}).catch(function(){});}catch(e){}}
+  setInterval(function(){var now=Date.now();var dt=(now-lastTick)/1000;lastTick=now;
+    if(playing())acc+=Math.min(dt,10);send(false);},5000);
+  document.addEventListener('visibilitychange',function(){if(document.hidden)send(true);});
+  window.addEventListener('pagehide',function(){send(true);});})();
 // 排序（用户 2026-12-19）：华语优先，其次电影频道、音乐频道，再全球其他；
 // 同台多版本只留 HD（1080/4K/高清优先，绝不擅自降 720）。
 function catOf(c){
