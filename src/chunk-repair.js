@@ -87,6 +87,21 @@ function pickRepairFile(files, repair) {
   const pool = bySize.length ? bySize : (files || []);
   return pool.find(f => normName(String(f.path || f.name || '').split(/[\\/]/).pop()) === wantName) || null;
 }
+// 下载完成自动校正（2027-01-02 用户批准）：逐片记录校验
+// 片数/每片size/尾片size/fileId/sha256，任一不对即坏片自动补。
+function verifyChunkRecords(chunks, total, chunkBytes) {
+  const bad = [];
+  const n = total > 0 ? Math.ceil(total / chunkBytes) : 0;
+  if (!Array.isArray(chunks) || !n) return { bad: [0], count: 0, expect: n };
+  for (let i = 0; i < n; i++) {
+    const c = chunks[i];
+    const expect = Math.min(chunkBytes, total - i * chunkBytes);
+    if (!c || !c.fileId || Number(c.size) !== expect || !/^[0-9a-f]{64}$/i.test(String(c.sha256 || '')))
+      bad.push(i);
+  }
+  if (chunks.length > n) for (let i = n; i < chunks.length; i++) bad.push(i);
+  return { bad: normIdx(bad), count: chunks.length, expect: n };
+}
 module.exports = { BAD_KEY, SEED, normIdx, normalizeRegistry, withSeed,
   badFor, effectiveBad, markBad, clearBad, readRegistry, writeRegistry,
-  matchBadShare, pickRepairFile };
+  matchBadShare, pickRepairFile, verifyChunkRecords };

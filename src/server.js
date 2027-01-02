@@ -1125,6 +1125,20 @@ const offline = require('./offline')({
     return { play: s.play || null, at: Date.now(), day: trafficDayKey(), since: s.since,
       today: p(s.today), week: p(s.week), month: p(s.month), year: p(s.year || s.month), cumulative: p(s.cumulative || s.year || s.month) }; },
   getPrisma: () => prisma,
+  // 自动校正探活：每片只取首字节，下载线执行；主控只在完成通知时查坏片登记
+  probeChunk: async (c, row) => {
+    const ac = new AbortController(); const t = setTimeout(() => ac.abort(), 15000);
+    try {
+      const r = await fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId,
+        c.messageId ?? row.messageId, c.backup, { start: 0, end: 0 }, ac.signal);
+      if (!r) return false;
+      const reader = r.body?.getReader?.();
+      if (!reader) return false;
+      const first = await reader.read().catch(() => null);
+      try { await reader.cancel(); } catch {}
+      return !!(first && first.value && first.value.length);
+    } catch { return false; } finally { clearTimeout(t); }
+  },
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
     : !STORAGE_CHAT_ID ? { ok: false, error: '先给电报机器人发一次 /start 记下存档会话，再来离线下载' }
@@ -3827,9 +3841,8 @@ app.all('/p/:code', async (req, res) => {
       const m = String(e.message || '').match(/chunk (\d+)/);
       if (m && !vs && prisma) {
         const idx = Number(m[1]) - 1;
-        chunkRepair.readRegistry(prisma)
-          .then(reg => chunkRepair.writeRegistry(prisma, chunkRepair.markBad(reg, row.shortCode, idx)))
-          .catch(() => {});
+        // 播放发现坏片自动补片：用原任务地址建 repair，用户不用回去找地址
+        offline.ensureAutoRepair(row.shortCode, [idx]).catch(() => {});
       }
     }
     try { res.end(); } catch {}

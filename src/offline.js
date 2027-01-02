@@ -3083,6 +3083,18 @@ module.exports = function createOffline(deps) {
   });
   async function notifyDoneOnce(task, text, chatId, attempt = 0) {
     if (WORKER_MODE) return false; // 第二线只下载转存写账本，完成通知华盛顿统一发（防双发）
+    // 自动校正扣通知：分享仍有坏片登记时不发完成地址，补齐清登记后由补片通知告知
+    if (String(text || '').includes('离线下载完成') && getPrisma()) {
+      const code = task?.shareCode || (String(text).match(/\/p\/([A-Za-z0-9_-]+)/) || [])[1];
+      if (code) {
+        const reg = await chunkRepair.readRegistry(getPrisma()).catch(() => ({}));
+        if (chunkRepair.effectiveBad(reg, code).length) {
+          console.log('完成通知扣住（坏片自动补片中）', code);
+          ensureAutoRepair(code, chunkRepair.effectiveBad(reg, code), task).catch(() => {});
+          return false;
+        }
+      }
+    }
     const source = chatId || persistedNotify(task) || null;
     const targets = requiredNotifyTargets(source);
     if (!targets.length || !task || !task.id) return false; // 没必需私聊就不抢占，留待补发
@@ -3306,9 +3318,20 @@ module.exports = function createOffline(deps) {
       return;
     }
     await setAutoRetry(task, null).catch(() => {});
+    // 自动校正：逐片校验不过不发完成通知，坏片自动补，补齐由补片完成通知告知
+    const badRows = [];
+    for (const r of rows) {
+      const bad = await verifyShareChunks(task, r).catch(() => []);
+      if (bad.length) badRows.push({ r, bad });
+    }
     await taskStore.update(task.id, { status: 'done', progress: 100,
-      shareCode: rows[0].shortCode, error: '' });
+      shareCode: rows[0].shortCode,
+      error: badRows.length ? `自动校正发现坏片 ${badRows.map(x => x.bad.map(i => i + 1).join('、')).join('；')}，已自动补片，补齐再通知` : '' });
     releaseTask(task.id);
+    if (badRows.length) {
+      fs.rmSync(path.join(INCOMING, task.id), { recursive: true, force: true });
+      return;
+    }
     if (chatId || persistedNotify(task) || notifyId(null)) {
       const lines = rows.map(r =>
         `✅ 离线下载完成：${r.fileName}（${fmtSize(r.sizeBytes)}）\n▶️ 播放地址：${playUrl(r.shortCode, req)}\n⬇️ 下载地址：${downloadUrl(r.shortCode, req)}\n🔗 分享页：${shareUrl(r.shortCode, req)}`);
@@ -3345,6 +3368,70 @@ module.exports = function createOffline(deps) {
   }
 
 
+  // ---------- 自动校正补片（2027-01-02 用户批准）----------
+  // 下载完成逐片校验（记录+电报探活，探活在下载线跑不经主控大流量），
+  // 坏片自动用原任务地址建 repair 补片，补齐前扣住完成通知；
+  // 播放时发现坏片也走这里，用户不用回去找地址。
+  async function ensureAutoRepair(shareCode, indices, originTask) {
+    const prisma = getPrisma();
+    const bad = chunkRepair.normIdx(indices);
+    if (!prisma || !shareCode || !bad.length) return null;
+    let reg = await chunkRepair.readRegistry(prisma).catch(() => ({}));
+    for (const i of bad) reg = chunkRepair.markBad(reg, shareCode, i);
+    await chunkRepair.writeRegistry(prisma, reg).catch(() => {});
+    const act = await prisma.$queryRawUnsafe(
+      `SELECT id FROM offline_tasks WHERE mode='repair' AND status IN ('queued','downloading','uploading','paused')
+       AND stream_state LIKE $1 LIMIT 1`, '%"shareCode":"' + shareCode + '"%').catch(() => []);
+    if (act?.length) return { existing: true, id: act[0].id };
+    let origin = originTask?.link ? originTask : null;
+    if (!origin) {
+      const rows = await prisma.$queryRawUnsafe(
+        `SELECT link,kind,hash,name FROM offline_tasks WHERE share_code=$1 AND link<>''
+         ORDER BY created_at DESC LIMIT 1`, shareCode).catch(() => []);
+      origin = rows?.[0] || null;
+    }
+    if (!origin?.link) { console.error('自动补片找不到原地址', shareCode); return null; }
+    const shares = await prisma.$queryRawUnsafe(
+      'SELECT "fileName","sizeBytes" FROM "FileShare" WHERE "shortCode"=$1', shareCode).catch(() => []);
+    const size = Number(shares?.[0]?.sizeBytes) || origin.size || null;
+    const fileName = shares?.[0]?.fileName || origin.name;
+    const kind = origin.kind || parseLink(origin.link).kind;
+    const task = { id: crypto.randomUUID(), link: origin.link, kind,
+      name: cleanShareName(fileName), size, hash: origin.hash || '',
+      status: 'downloading', mode: 'repair',
+      streamState: JSON.stringify({ repair: { shareCode, indices: bad, size, fileName }, autoRepair: true,
+        ...(persistedNotify(originTask || {}) != null ? { notifyChatId: persistedNotify(originTask) } : {}) }),
+      assignedWorker: await assignWorker(kind, origin.link) };
+    await taskStore.create(task);
+    console.log('自动补片任务已建', shareCode, '坏片', bad.map(i => i + 1).join(','));
+    await enqueueTask(task, null, persistedNotify(originTask || {})).catch(() => {});
+    return { task };
+  }
+  async function verifyShareChunks(task, row) {
+    const chunks = parseJsonSafe(row?.chunks, []);
+    const total = Number(row?.sizeBytes || task?.size || 0);
+    const rec = chunkRepair.verifyChunkRecords(chunks, total, CHUNK_BYTES);
+    const bad = new Set(rec.bad);
+    // 逐片探活：只取每片首字节（Range），4 并行；取不到/0字节即坏片。
+    // 在下载线执行（doneStreamTask 调用方），主控不跑播放/下载大流量。
+    if (deps.probeChunk && chunks.length) {
+      let next = 0;
+      const worker = async () => { while (next < chunks.length) {
+        const i = next++;
+        if (bad.has(i)) continue;
+        const ok = await deps.probeChunk(chunks[i], row).catch(() => false);
+        if (!ok) bad.add(i);
+      } };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+    }
+    const badIdx = chunkRepair.normIdx([...bad]);
+    if (badIdx.length) {
+      console.error('自动校正发现坏片', row.shortCode, badIdx.map(i => i + 1).join(','));
+      await ensureAutoRepair(row.shortCode, badIdx, task).catch(e =>
+        console.error('自动补片建任务失败', row.shortCode, e.message));
+    } else console.log('自动校正通过', row.shortCode, chunks.length, '片');
+    return badIdx;
+  }
   // ---------- 补片模式执行（2027-01-02）----------
   async function applyRepairChunks(task, repair, readSegment, fileName, fileSize) {
     const prisma = getPrisma();
@@ -6491,7 +6578,7 @@ module.exports = function createOffline(deps) {
     _test: { btTrackersFor, sanitizeMagnetForWorker, sanitizeTorrentBuffer, aria2ExcludeTrackersFor, isDeadTracker, DEAD_TRACKER_HOSTS, makeStallTracker, spaceError, dirDiskBytes, parseAria2Summary, isFilePhase, aria2ErrorZh,
       shouldStream, aria2KeepDownloadOf, BT_PORT, ARIA2_PORT, ChunkUploader, repairGap, reloadPersistedChunks, shardLock, EvictStore, taskStore, runHttpStream, runBtStream, startStream,
       enqueueTask, scheduleQueue, releaseTask, activeTasks, activeTaskInfo, reconcileActiveTasks, running, MAX_CONCURRENT, MAX_STREAM_CONCURRENT, startStream,
-      notifyDoneOnce, resendLostDoneNotifications, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
+      notifyDoneOnce, resendLostDoneNotifications, ensureAutoRepair, verifyShareChunks, saveStreamState, taskCounts: () => taskStore.counts(), parsePartMet, ed2kTransferPrefix, isEd2kStream,
       smallStateOf, backfillStateSmall, taskKey, sameTaskKey, normalizeBtih, btihBase32, findDuplicateKeeper, dedupeDoneDuplicates, noteDedupe, listDedupeLog, dedupeCount, findHistoricalDuplicate, auditHistoricalDuplicates, normalizeHistoryName, historyFileKey, overMax, MAX_LABEL, isBigTask, BIG_BYTES, runVideo, ensureYtDlp, ytdlpCmd,
       cleanupStale, assignWorker, onlineWorkers, ukSfoTrafficState, ukSfoCapWatchdog, UK_SFO_DAILY_CAP_BYTES, UK_SFO_CLAIM_BYTES, UK_SFO_STOP_BYTES, cfClaim, cfChunk, cfFinish, cfFail, cfEligible, CF_WORKER, p2pEligible, VPS_FILM, UK_SFO, workerLoads, rebalanceQueuedAssignments, AUTO_WORKERS, WORKER_CAPS, WORKER_NAMES, recoverAria2Exit13, mine, WORKER_ID, WORKER_MODE, makeStallTracker, STALL_DETECT_MS, FORCE_RETRY_MS, requeueStalled, cooldownUntil,
       classifyFailedCleanup, isNoSourceDead, isNoSourceAutoClean, autoCleanupNoSource, NO_SOURCE_GRACE_MS, NO_SOURCE_AUTO_CLEAN_MODE, isRescueTask, isRescuableError, isSharePageBadError, listFailedCleanup, cleanupFailedTasks, requeueFailedTasks, requeueRescueTasks, failTask, isEngineDestroyedError, isTelegramRateLimit, destroyBtClient, uploadLocalFile, resolveTaskSharePage, resolveShareCached, sharePageOf, probeWatch, probeWatchdogTick, registerProbeWatch, poll, promoteDueAutoRetries, promotePausedTasks, pausedAutoQueueOf, recoverRestartTasks, restartPriorityOf, queueRankOf, queueTimeOf, queueDemotionOf, setQueueDemotion, sourceProbeOf, setSourceProbe, autoRetryOf, isHardFailure, isLegacySpaceOrExit1, setAutoRetry, AUTO_RETRY_DELAY_MS, SOURCE_PROBE_MS, parseSpeedKBs, calibratedSpeedKbs, BT_TRACKERS, btAnnounceOpts, ensureBtClient, getBtClient } };

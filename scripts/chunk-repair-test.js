@@ -29,3 +29,17 @@ assert.strictEqual(r.matchBadShare('蜜谍.Honey.S01E02.1080p.mp4', [share]), nu
 assert.strictEqual(r.pickRepairFile([{name:'E02.mp4',length:9},{name:'蜜谍.Honey.S01E01.1080p.CHS&ENG.mp4',length:1755488707}], {size:1755488707,fileName:share.fileName}).length, 1755488707);
 assert.strictEqual(r.pickRepairFile([{name:'E02.mp4',length:9}], {size:1755488707,fileName:share.fileName}), null);
 console.log('SEASON_PACK_REPAIR_MATCH_PASS');
+// 自动校正逐片记录校验
+const CB = 4 * 1024 * 1024, sha = 'a'.repeat(64);
+const good = [{fileId:'f1',size:CB,sha256:sha},{fileId:'f2',size:10,sha256:sha}];
+assert.deepStrictEqual(r.verifyChunkRecords(good, CB + 10, CB).bad, []);
+assert.deepStrictEqual(r.verifyChunkRecords([good[0],{fileId:'',size:10,sha256:sha}], CB + 10, CB).bad, [1]);
+assert.deepStrictEqual(r.verifyChunkRecords([{fileId:'f1',size:CB-1,sha256:sha},good[1]], CB + 10, CB).bad, [0]);
+assert.deepStrictEqual(r.verifyChunkRecords([good[0]], CB + 10, CB).bad, [1]);
+const off2 = fs.readFileSync(path.join(__dirname, '../src/offline.js'), 'utf8');
+assert.ok(off2.includes('ensureAutoRepair') && off2.includes('verifyShareChunks'), '自动校正补片');
+assert.ok(off2.includes('完成通知扣住（坏片自动补片中）'), '补齐前扣通知');
+const srv2 = fs.readFileSync(path.join(__dirname, '../src/server.js'), 'utf8');
+assert.ok(srv2.includes('播放发现坏片自动补片'), '播放坏片自动补');
+assert.ok(srv2.includes('probeChunk'), '逐片探活');
+console.log('AUTO_VERIFY_REPAIR_PASS');
