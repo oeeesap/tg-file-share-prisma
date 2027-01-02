@@ -1,0 +1,11 @@
+'use strict';
+const assert=require('assert'),fs=require('fs'),path=require('path');
+const s=fs.readFileSync(path.join(__dirname,'../src/server.js'),'utf8');
+assert.ok(s.includes('backupFirst'),'短读换备份位置');
+assert.ok(s.includes('copyOnly'),'copyMessage恢复重试');
+assert.ok(s.includes('sha256 mismatch'),'整片sha校验');
+assert.ok(s.includes('cl < need'),'声明长度不足拒绝');
+assert.ok(s.includes('剩余字节换备份位置续取'),'流式续取');
+const m=fs.readFileSync(path.join(__dirname,'../movie-site/src/server.js'),'utf8');
+assert.ok(m.includes('分片异常'),'提示分片异常不误报解码');
+console.log('CHUNK_FALLBACK_TEST_PASS');

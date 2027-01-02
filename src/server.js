@@ -876,7 +876,7 @@ const filePathCache = new Map(); // fileId -> {path, exp}
 // range={start,end} 时只向电报取需要的字节（播放探头/拖动不用整片 4MB 拉下来）；
 // 电报不支持 Range 回 200 时 r._rangeHonored=false，调用方流式跳过 offset。
 // signal 用于播放器断开时取消预取，别白占带宽和连接。
-async function fetchTelegramChunk(fileId, chatIdRaw, messageId, backup, range, signal) {
+async function fetchTelegramChunk(fileId, chatIdRaw, messageId, backup, range, signal, opts = {}) {
   const tryGet = async id => {
     const headers = {};
     if (range) headers.Range = `bytes=${range.start}-${range.end}`;
@@ -884,6 +884,13 @@ async function fetchTelegramChunk(fileId, chatIdRaw, messageId, backup, range, s
     const accept = r => {
       if (!r || !(r.status === 200 || r.status === 206)) return null;
       r._rangeHonored = !!range && r.status === 206;
+      // 分片兜底：声明长度不足（坏片/截断）不算成功，换备份位置重试，
+      // 别把短读交给播放器误报解码错误（2027-01-02 秘蜜 chunk33）。
+      const cl = Number(r.headers?.get?.('content-length') || 0);
+      if (range && cl > 0) {
+        const need = r._rangeHonored ? range.end - range.start + 1 : range.end + 1;
+        if (cl < need) { try { r.body?.cancel?.(); } catch {} return null; }
+      }
       return r;
     };
     const cached = filePathCache.get(id);
@@ -909,8 +916,9 @@ async function fetchTelegramChunk(fileId, chatIdRaw, messageId, backup, range, s
   // 双频道：主位置和备份位置都试。先用现成 file_id（便宜），
   // 都不行再逐个用原消息 copyMessage 恢复（换 bot 后 file_id 全失效、
   // 或主频道被封时靠备份频道原消息恢复）。
-  const locs = locationsFor({ fileId, chatId: chatIdRaw, messageId, backup });
-  for (const loc of locs) {
+  let locs = locationsFor({ fileId, chatId: chatIdRaw, messageId, backup });
+  if (opts.backupFirst && locs.length > 1) locs = [...locs.slice(1), locs[0]];
+  if (!opts.copyOnly) for (const loc of locs) {
     if (!loc.fileId) continue;
     const r = await tryGet(loc.fileId).catch(() => null);
     if (r) return r;
@@ -3718,19 +3726,32 @@ app.all('/p/:code', async (req, res) => {
     // ③后面 3 片并行预取整片缓冲（电报单连接约 4.3Mbps，多连接叠加带宽），
     // 当前片播完下一片已就绪。内存上限约预取 3 片 12MB。
     const partRange = part => ({ start: part.offset, end: part.offset + part.length - 1 });
-    const fetchPart = part => {
+    const fetchPart = (part, opts) => {
       const c = chunks[part.index];
       return fetchTelegramChunk(c.fileId, c.chatId ?? row.chatId,
-        c.messageId ?? row.messageId, c.backup, partRange(part), ac.signal).catch(() => null);
+        c.messageId ?? row.messageId, c.backup, partRange(part), ac.signal, opts).catch(() => null);
     };
+    // 分片兜底（2027-01-02）：短读/超时/校验不过自动换备份位置、再 copyMessage
+    // 恢复重试；整片时用入库 sha256 校验（记录已有），坏片不交给播放器。
     const fetchPartBuf = async part => {
-      const up = await fetchPart(part);
-      if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
-      const buf = Buffer.from(await up.arrayBuffer());
-      const out = up._rangeHonored ? buf.subarray(0, part.length)
-        : buf.subarray(part.offset, part.offset + part.length);
-      if (out.length < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
-      return out;
+      let lastErr = null;
+      for (const opts of [{}, { backupFirst: true }, { copyOnly: true }]) {
+        try {
+          const up = await fetchPart(part, opts);
+          if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
+          const buf = Buffer.from(await up.arrayBuffer());
+          const out = up._rangeHonored ? buf.subarray(0, part.length)
+            : buf.subarray(part.offset, part.offset + part.length);
+          if (out.length < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
+          const c = chunks[part.index];
+          if (part.offset === 0 && c?.sha256 && Number(c.size) === part.length) {
+            const sha = crypto.createHash('sha256').update(out).digest('hex');
+            if (sha !== c.sha256) throw new Error('chunk ' + (part.index + 1) + ' sha256 mismatch');
+          }
+          return out;
+        } catch (e) { lastErr = e; if (ac.signal.aborted) throw e; }
+      }
+      throw lastErr || new Error('chunk ' + (part.index + 1) + ' fetch failed');
     };
     const writeBuf = async buf => {
       if (res.destroyed) throw new Error('client gone');
@@ -3769,15 +3790,21 @@ app.all('/p/:code', async (req, res) => {
         await writeBuf(buf);
       } else { // 第一片（或预取没覆盖到的）流式边读边写
         const part = plan[pi];
-        const up = await fetchPart(part);
-        if (!up) throw new Error('chunk ' + (part.index + 1) + ' fetch failed');
-        let firstWrite = true;
-        const written = await pipeSlice(up.body.getReader(),
-          up._rangeHonored ? 0 : part.offset, part.length, async buf => {
-            await writeBuf(buf);
-            if (firstWrite) { firstWrite = false; startPrefetch(pi); }
-          });
-        if (written < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
+        let firstWrite = true, writtenTotal = 0;
+        // 流式片短读：已写部分不回退，剩余字节换备份位置续取（分片兜底）。
+        for (const opts of [{}, { backupFirst: true }, { copyOnly: true }]) {
+          if (writtenTotal >= part.length) break;
+          const sub = { ...part, offset: part.offset + writtenTotal, length: part.length - writtenTotal };
+          const up = await fetchPart(sub, opts);
+          if (!up) continue;
+          const written = await pipeSlice(up.body.getReader(),
+            up._rangeHonored ? 0 : sub.offset, sub.length, async buf => {
+              await writeBuf(buf);
+              if (firstWrite) { firstWrite = false; startPrefetch(pi); }
+            }).catch(() => 0);
+          writtenTotal += written;
+        }
+        if (writtenTotal < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
       }
     }
     res.end();

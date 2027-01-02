@@ -1130,8 +1130,8 @@ player.on('error',function(){
       var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
       if(v&&v.status==='done'){quality='1080';markQualityChips();showLineToast('原画编码浏览器解不了，已切兼容档（线路不变）');applySrc(true);}
       else if(v&&v.status==='skipped'){handleLineError();}
-      else setPlayStatus('本集编码浏览器无法解码，且无兼容档，请用 KMPlayer 打开（换线路也一样）');
-    }).catch(function(){setPlayStatus('本集编码浏览器无法解码，请用 KMPlayer 打开（换线路也一样）');});
+      else { setPlayStatus('分片异常或编码不支持，正在自动换线重试…'); handleLineError(); }
+    }).catch(function(){setPlayStatus('分片异常，正在自动换线重试…');handleLineError();});
     return;
   }
   if(quality===''&&INCOMPATIBLE){ // 不兼容原画解不了：自动切兼容档，不切线乱闪
@@ -1192,7 +1192,7 @@ function promptCodecAfterAllLines(){
     var v=j&&j.variants&&j.variants.filter(function(x){return x.quality===1080;})[0];
     if(v&&v.status==='done'){quality='1080';markQualityChips();showLineToast('原画编码浏览器解不了，已切兼容档（线路不变）');applySrc(true);}
     else if(v&&v.status==='skipped')setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');
-    else setPlayStatus('本集编码浏览器无法解码，且无兼容档，请用 KMPlayer 打开（换线路也一样）');
+    else { setPlayStatus('分片异常或编码不支持，正在自动换线重试…'); handleLineError(); }
   }).catch(function(){setPlayStatus('全部线路都出错，已停止自动重试。可以手动换线，或稍后再点播放。');});
   return true;
 }
