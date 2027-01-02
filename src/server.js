@@ -26,6 +26,7 @@ const { createShadowLedger, encryptUrl: encryptLedgerUrl, decryptUrl: decryptLed
 const panelLock = require('./panel-lock');
 const { disguisePage } = require('./disguise');
 const playAsm = require('./play-assembler');
+const chunkRepair = require('./chunk-repair');
 const videoSite = require('./video-site');
 const lineProxyMod = require('./line-proxy');
 const movieSite = require('./movie-site');
@@ -3820,7 +3821,17 @@ app.all('/p/:code', async (req, res) => {
     }
     res.end();
   } catch (e) {
-    if (!ac.signal.aborted) console.error('play error:', e.message);
+    if (!ac.signal.aborted) {
+      console.error('play error:', e.message);
+      // 坏片登记（补片模式）：三位置都取不到/校验不过才到这里，登记后同源重扔只补这一片
+      const m = String(e.message || '').match(/chunk (\d+)/);
+      if (m && !vs && prisma) {
+        const idx = Number(m[1]) - 1;
+        chunkRepair.readRegistry(prisma)
+          .then(reg => chunkRepair.writeRegistry(prisma, chunkRepair.markBad(reg, row.shortCode, idx)))
+          .catch(() => {});
+      }
+    }
     try { res.end(); } catch {}
   }
 });

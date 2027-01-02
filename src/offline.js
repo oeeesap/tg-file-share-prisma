@@ -17,6 +17,7 @@ const { extractDownloadLinks, extractDownloadLinksDetailed } = require('./links'
 const { createShardLock } = require('./shard-lock');
 const sharePage = require('./share-page');
 const sourceProbeLine = require('./source-probe-line');
+const chunkRepair = require('./chunk-repair');
 
 const MIME_BY_EXT = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mov: 'video/quicktime',
@@ -551,6 +552,8 @@ module.exports = function createOffline(deps) {
   const LEASE_MS = 3 * 60 * 1000;
   // 补分片单 owner 锁（用户重要指令）：同一分片只能一条线补，另一线等待/跳过
   const shardLock = createShardLock({ getPrisma, ownerId: WORKER_ID });
+  const isRepairTask = t => t?.mode === 'repair' || !!repairOf(t);
+  const repairOf = t => { try { return JSON.parse(t?.streamState || '{}').repair || null; } catch { return null; } };
   const routeOf = () => String((deps.getDownloadWorkerRoute && deps.getDownloadWorkerRoute()) || cfg.downloadWorkerRoute || 'auto');
   let workerTableReady = false;
   async function workerHeartbeat() {
@@ -1200,7 +1203,7 @@ module.exports = function createOffline(deps) {
   // ---------- 任务存储：Prisma offline_tasks 表，没有库时内存 ----------
   const TASK_STATE_KEYS = ['notifyChatId','notifyState','notifiedDone','notifyTargets',
     'notifyResend20261220StartedAt','notifyResend20261220At','autoRetry','queueDemotion',
-    'sourceProbe','sourceProbeLine','restartPriority','pausedAutoQueue','sharePage'];
+    'sourceProbe','sourceProbeLine','restartPriority','pausedAutoQueue','sharePage','repair'];
   // 小键单独存 state_small 列（2026-12-25 任务列表仍超时深查）：stream_state
   // 含 torrentB64 等大值被 TOAST 压缩，列表每刷对 658 行 detoast+::jsonb 解析
   // 整段，在 Aiven 免费小 CPU 上超 10 秒；超时放弃后前端重试又堆一条同查
@@ -1649,7 +1652,7 @@ module.exports = function createOffline(deps) {
     return ta < tb || (ta === tb && String(a.id) < String(b.id));
   };
   async function findDuplicateKeeper(task) {
-    if (!task || !taskKey(task)) return null;
+    if (!task || isRepairTask(task) || !taskKey(task)) return null;
     let candidates;
     const prisma = getPrisma();
     if (prisma) {
@@ -1833,6 +1836,7 @@ module.exports = function createOffline(deps) {
       const tasks = await taskStore.listDuplicateCandidates(500).catch(() => []);
       const byKey = new Map();
       for (const t of tasks) {
+        if (isRepairTask(t)) continue; // 补片任务同地址合法，不剔
         if (!['done', 'queued', 'downloading', 'uploading', 'paused', 'failed', 'cancelled'].includes(t.status)) continue;
         const k = taskKey(t); if (!k) continue;
         if (!byKey.has(k)) byKey.set(k, []);
@@ -1878,6 +1882,7 @@ module.exports = function createOffline(deps) {
   async function dedupeQueuedDuplicates(tasks) {
     const byKey = new Map();
     for (const t of tasks || []) {
+      if (isRepairTask(t)) continue;
       if (!['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)) continue;
       const k = taskKey(t); if (!k) continue;
       if (!byKey.has(k)) byKey.set(k, []);
@@ -1993,6 +1998,7 @@ module.exports = function createOffline(deps) {
         ['queued','downloading','uploading','paused'].includes(t.status));
       let removed = 0; const removedNames = [];
       for (const t of candidates) {
+        if (isRepairTask(t)) continue;
         const hit = await findHistoricalDuplicate(t);
         if (!hit) continue;
         if (mine(t) || activeTasks.has(t.id)) await stopTask(t).catch(() => {});
@@ -3338,6 +3344,50 @@ module.exports = function createOffline(deps) {
     return false;
   }
 
+
+  // ---------- 补片模式执行（2027-01-02）----------
+  async function applyRepairChunks(task, repair, readSegment, fileName, fileSize) {
+    const prisma = getPrisma();
+    if (!prisma) throw new Error('补片需要账本连接');
+    const rows = await prisma.$queryRawUnsafe(
+      'SELECT chunks,"sizeBytes" FROM "FileShare" WHERE "shortCode"=$1', repair.shareCode);
+    if (!rows?.length) throw new Error('补片目标分享不存在：' + repair.shareCode);
+    const chunks = parseJsonSafe(rows[0].chunks, []);
+    const total = Number(rows[0].sizeBytes || fileSize || 0);
+    if (fileSize && total && fileSize !== total)
+      throw new Error(`补片源文件大小对不上（源 ${fileSize} / 已入库 ${total}），已中止防补错片`);
+    const doneIdx = [];
+    for (const index of chunkRepair.normIdx(repair.indices)) {
+      const expect = Math.min(CHUNK_BYTES, total - index * CHUNK_BYTES);
+      if (expect <= 0) continue;
+      await taskStore.update(task.id, { error: `补片中：第 ${index + 1} 片（只下这一片，其余不重下）…` }).catch(() => {});
+      const buf = await readSegment(index);
+      if (!buf || buf.length !== expect) throw new Error(`补片第 ${index + 1} 片大小不对（${buf?.length || 0}/${expect}），已中止`);
+      const sha = crypto.createHash('sha256').update(buf).digest('hex');
+      const old = chunks[index];
+      if (old?.sha256 && old.sha256 !== sha)
+        throw new Error(`补片第 ${index + 1} 片校验与入库记录对不上，源可能不是同一文件，已中止`);
+      const rec = await uploadChunkRetry(buf, fileName || task.name);
+      rec.size = buf.length; rec.sha256 = sha;
+      chunks[index] = rec; doneIdx.push(index);
+      await prisma.$executeRawUnsafe(
+        'UPDATE "FileShare" SET chunks=$1,"updatedAt"=NOW() WHERE "shortCode"=$2',
+        JSON.stringify(chunks), repair.shareCode);
+    }
+    const reg = await chunkRepair.readRegistry(prisma);
+    await chunkRepair.writeRegistry(prisma, chunkRepair.clearBad(reg, repair.shareCode, doneIdx));
+    return doneIdx;
+  }
+  async function finishRepairTask(task, repair, doneIdx, req, chatId) {
+    await taskStore.update(task.id, { status: 'done', progress: 100, shareCode: repair.shareCode,
+      error: `补片完成：第 ${doneIdx.map(i => i + 1).join('、')} 片已回填，其余分片未重下` });
+    releaseTask(task.id);
+    await notifyDoneOnce(task,
+      `✅ 补片完成：${task.name} 第 ${doneIdx.map(i => i + 1).join('、')} 片已补好\n▶️ 播放地址：${playUrl(repair.shareCode, req)}`,
+      chatId).catch(() => {});
+    setTimeout(() => scheduleQueue().catch(() => {}), 300);
+  }
+
   // HTTP/FTP 直链流式：满 4MB 转存，断线按已转存偏移 Range 续传
   async function runHttpStream(task, req, chatId) {
     const handle = { stream: true, cancelled: false, destroy() { this.cancelled = true; if (this.abort) this.abort.abort(); if (this.child) this.child.kill(); } };
@@ -3367,9 +3417,23 @@ module.exports = function createOffline(deps) {
         return runAria2(task, req, chatId);
       }
       task.name = fileName; if (total) task.size = total;
-      await taskStore.update(task.id, { mode: 'stream', name: fileName, size: total,
+      await taskStore.update(task.id, { mode: repairOf(task) ? 'repair' : 'stream', name: fileName, size: total,
         error: `边下边转存中：直链流式下载（线路：${dlLineName()}），满 4MB 转存电报${uploaded ? '，从已转存 ' + fmtMB(uploaded) + ' 续传' : ''}` });
       let uploader = new ChunkUploader(task, fileName, total, { chunks, uploaded });
+      const repairHttp = repairOf(task);
+      if (repairHttp) {
+        const doneIdx = await applyRepairChunks(task, repairHttp, async i => {
+          const start = i * CHUNK_BYTES;
+          const expect = Math.min(CHUNK_BYTES, (total || 0) - start);
+          const r = await fetch(fetchUrl(task.link), { redirect: 'follow',
+            headers: { Range: `bytes=${start}-${start + expect - 1}` },
+            signal: AbortSignal.timeout(180000) });
+          if (r.status !== 206) throw new Error('源服务器不支持 Range，补不了片，已中止（不整文件重下）');
+          return Buffer.from(await r.arrayBuffer());
+        }, fileName, total);
+        await finishRepairTask(task, repairHttp, doneIdx, req, chatId);
+        return;
+      }
       if (uploader.gapUnknown) {
         await taskStore.update(task.id, { error: '发现一整片分片记录丢失，正在定位缺口只补那一片（已转存分片不重传）…' });
         await repairGap(uploader, async i => {
@@ -3540,7 +3604,7 @@ module.exports = function createOffline(deps) {
       };
       torrent.on('wire', () => { if (handle.btDiag) handle.btDiag.wires++; rememberPeers(); });
       const getStore = () => EvictStore.byTask.get(task.id) || null;
-      await taskStore.update(task.id, { mode: 'stream',
+      await taskStore.update(task.id, { mode: repairOf(task) ? 'repair' : 'stream',
         error: '找源/获取文件信息中：大文件走边下边转存，拿到文件大小后顺序下载、满 4MB 转存电报（无入站端口，冷门文件找源可能很久）' });
       // 找源/下载状态常显：源数、已下、已转存每 15 秒写备注，别让用户只看到“链接中”。
       // 之前只在没拿到元数据时写备注，带 .torrent 元数据重启的任务永远不更新源数（2026-12-16 实测）。
@@ -3689,7 +3753,7 @@ module.exports = function createOffline(deps) {
       task.size = total;
       if (task.name === 'magnet-download' && torrent.name) task.name = cleanShareName(torrent.name);
       await taskStore.update(task.id, { size: total, name: task.name });
-      if (st.fileIndex === 0 && !resume.uploaded && hasBin('aria2c')
+      if (!repairOf(task) && st.fileIndex === 0 && !resume.uploaded && hasBin('aria2c')
         && (!shouldStream(total) || aria2KeepDownloadOf(task, total))) {
         // 探明大小且磁盘装得下：切 aria2 下完（WT 窗口选片被 choke 不供数）
         task.mode = '';
@@ -3703,6 +3767,41 @@ module.exports = function createOffline(deps) {
       const skipped = torrent.files.length - files.length;
       if (files.length > 1)
         await taskStore.update(task.id, { error: `多文件种子共 ${files.length} 个文件，逐个边下边转存${skipped ? `（跳过 ${skipped} 个空文件）` : ''}` });
+      const repairBt = repairOf(task);
+      if (repairBt) {
+        const file = files.find(f => Number(f.length) === Number(repairBt.size || task.size))
+          || files.slice().sort((a,b)=>b.length-a.length)[0];
+        const fileName = cleanShareName(path.basename(file.path || file.name));
+        const doneIdx = await applyRepairChunks(task, repairBt, async i => {
+          const start = i * CHUNK_BYTES;
+          const end = Math.min(start + CHUNK_BYTES, file.length);
+          const fromP = Math.floor((file.offset + start) / torrent.pieceLength);
+          const toP = Math.floor((file.offset + end - 1) / torrent.pieceLength);
+          handle.readPiece = fromP; handle.endPiece = toP; handle.windowPieces = toP - fromP + 1;
+          try { torrent.select(fromP, toP, true); torrent.critical(fromP, Math.min(toP, fromP + 2)); } catch {}
+          const parts = []; let waitStart = Date.now();
+          for (let piece = fromP; piece <= toP; piece++) {
+            while (!torrent.bitfield || !torrent.bitfield.get(piece)) {
+              if (handle.cancelled) throw new Error('已取消');
+              if (Date.now() - waitStart > 30 * 60 * 1000)
+                throw new Error('补片找源超时：坏片段 30 分钟没下到，可重试');
+              await new Promise(r => setTimeout(r, 1000));
+            }
+            waitStart = Date.now();
+            const buf = await new Promise((resolve, reject) =>
+              torrent.store.get(piece, {}, (err, b) => err ? reject(err) : resolve(b)));
+            const pieceStartInFile = piece * torrent.pieceLength - file.offset;
+            parts.push(buf.subarray(Math.max(0, start - pieceStartInFile),
+              Math.min(buf.length, end - pieceStartInFile)));
+          }
+          try { torrent.deselect(fromP, toP, true); } catch {}
+          return Buffer.concat(parts);
+        }, fileName, file.length);
+        clearInterval(noteTimer);
+        await finishRepairTask(task, repairBt, doneIdx, req, chatId);
+        destroyClient();
+        return;
+      }
       const rows = [];
       state.streamStage='files-'+files.length+'-fi'+st.fileIndex;
       for (let fi = st.fileIndex; fi < files.length; fi++) {
@@ -4671,7 +4770,7 @@ module.exports = function createOffline(deps) {
         const qRank = queueRankOf;
         const qTime = queueTimeOf;
         const queued = tasks.filter(t => t.status === 'queued' && !activeTasks.has(t.id) && (mine(t) || stealable(t))
-          && !(restartPriorityOf(t)?.phase !== 'restart-queued' && sourceProbeLine.needsProbeFirst(t)) // 测源先挑，下载线不抢未测新地址
+          && !(!isRepairTask(t) && restartPriorityOf(t)?.phase !== 'restart-queued' && sourceProbeLine.needsProbeFirst(t)) // 测源先挑，下载线不抢未测新地址
           && !(WORKER_ID === UK_SFO && !p2pEligible(t.kind))) // 旧金山 cap1 只领 P2P，不偷 http/视频
           .sort((a, b) => qRank(a) - qRank(b) || qTime(a) - qTime(b)
             || String(a.id).localeCompare(String(b.id)));
@@ -4698,7 +4797,7 @@ module.exports = function createOffline(deps) {
         // 领取前跨线拦重复（重要指令）：同地址已有更早的排队/下载/上传/暂停，
         // 或已有完成版，这个后到排队行立马剔除、不启动引擎，同一轮紧接着领下一个。
         // 只看 downloading 会漏竞态：两线同时领两个重复 queued 行时都看不到对方在下。
-        const histKeeper = await findHistoricalDuplicate(next).catch(() => null);
+        const histKeeper = isRepairTask(next) ? null : await findHistoricalDuplicate(next).catch(() => null);
         if (histKeeper) {
           cooldownUntil.delete(next.id);
           try { fs.rmSync(path.join(INCOMING, next.id), { recursive: true, force: true }); } catch {}
@@ -4707,7 +4806,7 @@ module.exports = function createOffline(deps) {
           console.log('历史库领取剔除：已入库不再下载', next.name, '历史:', histKeeper.name, histKeeper.source);
           continue;
         }
-        const dupKeeper = tasks.filter(t => t.id !== next.id && sameTaskKey(t, next)
+        const dupKeeper = isRepairTask(next) ? null : tasks.filter(t => t.id !== next.id && !isRepairTask(t) && sameTaskKey(t, next)
           && ['done', 'queued', 'downloading', 'uploading', 'paused'].includes(t.status)
           && (t.status === 'done' || isEarlierTask(t, next)))
           .sort((a, b) => (a.status === 'done' ? 0 : 1) - (b.status === 'done' ? 0 : 1)
@@ -4758,14 +4857,14 @@ module.exports = function createOffline(deps) {
                updated_at=NOW()
              WHERE o.id=$1 AND o.status='queued'
                AND (o.lease_until IS NULL OR o.lease_until < NOW() OR o.worker_id=$2)
-               AND NOT EXISTS (
+               AND (COALESCE(o.mode,'')='repair' OR NOT EXISTS (
                  SELECT 1 FROM offline_tasks d
                  WHERE d.id<>o.id
                    AND d.status IN ('done','queued','downloading','uploading','paused')
                    AND ((COALESCE(o.hash,'')<>'' AND lower(COALESCE(d.hash,''))=lower(o.hash))
                         OR d.link=o.link)
                    AND (d.status='done' OR d.created_at<o.created_at
-                        OR (d.created_at=o.created_at AND d.id<o.id)))`,
+                        OR (d.created_at=o.created_at AND d.id<o.id))))`,
             next.id, WORKER_ID, LEASE_MS).catch(() => 0);
           if (!Number(claimed)) {
             attemptedClaim.add(next.id);
@@ -5046,11 +5145,35 @@ module.exports = function createOffline(deps) {
       || (parsed.originalUrl
         ? await findHistoricalDuplicate({ ...parsed, url: parsed.originalUrl, link: parsed.originalUrl }).catch(() => null)
         : null);
+    const doneDup = tasks.filter(t => t.status === 'done' && sameAny(t)).sort(byAgeThenId)[0];
+    // 补片模式：已入库但有坏片登记时，同源重扔不被去重挡，只补坏片
+    const repairCode = hist?.shareCode || doneDup?.shareCode || '';
+    if (repairCode) {
+      const reg = await chunkRepair.readRegistry(getPrisma()).catch(() => ({}));
+      const bad = chunkRepair.effectiveBad(reg, repairCode);
+      if (bad.length) {
+        const existingRepair = tasks.find(t => isRepairTask(t)
+          && repairOf(t)?.shareCode === repairCode
+          && ['queued','downloading','uploading','paused'].includes(t.status));
+        if (existingRepair) return { task: existingRepair, duplicate: true, repair: true };
+        const size = hist?.size || doneDup?.size || parsed.size || null;
+        const task = { id: crypto.randomUUID(), link: parsed.url, kind: parsed.kind,
+          name: cleanShareName(hist?.name || doneDup?.name || parsed.name),
+          size, hash: parsed.hash || doneDup?.hash || '', status: 'downloading',
+          mode: 'repair',
+          streamState: JSON.stringify({ repair: { shareCode: repairCode, indices: bad, size },
+            ...(chatId != null ? { notifyChatId: chatId } : {}) }),
+          assignedWorker: await assignWorker(parsed.kind, parsed.url) };
+        await taskStore.create(task);
+        console.log('补片任务已建', repairCode, '坏片', bad.map(i => i + 1).join(','));
+        await enqueueTask(task, req, chatId);
+        return { task, repair: true, badChunks: bad };
+      }
+    }
     if (hist) { noteDedupe(parsed, { name: hist.name, status: 'done' }, 'submit-history');
       await auditHistoricalDuplicates().catch(() => {});
       return { task: { id: hist.taskId || ('history:' + hist.shareCode), name: hist.name,
         shareCode: hist.shareCode, status: 'done' }, duplicate: true, alreadyDone: true, history: hist }; }
-    const doneDup = tasks.filter(t => t.status === 'done' && sameAny(t)).sort(byAgeThenId)[0];
     if (doneDup) { noteDedupe(parsed, doneDup, 'submit-done');
       await dedupeDoneDuplicates(); return { task: doneDup, duplicate: true, alreadyDone: true }; }
     const existing = tasks.filter(t =>
@@ -5158,9 +5281,49 @@ module.exports = function createOffline(deps) {
     }
     return { total: results.length, links, results, summary };
   }
+
+  async function runRepairEd2k(task, req, chatId) {
+    const repair = repairOf(task);
+    if (!(await ensureAmule())) throw new Error(state.error || '电驴引擎没起来');
+    const res = await njCmd(['--remote', 'add', task.link]);
+    if (!res.ok) throw new Error('njMule 添加失败：' + res.out.slice(0, 200));
+    await taskStore.update(task.id, { status: 'downloading', mode: 'repair',
+      error: '补片中：电驴只等坏片段下到，其余不转存…' });
+    const deadline = Date.now() + 6 * 3600 * 1000;
+    for (;;) {
+      if (!activeTasks.has(task.id)) return;
+      const found = findPartFiles(task.hash);
+      if (found) {
+        const gaps = found.meta.gaps || [];
+        const ready = chunkRepair.normIdx(repair.indices).every(i => {
+          const a = i * CHUNK_BYTES, b = a + CHUNK_BYTES;
+          return !gaps.some(g => g.start < b && (g.end ?? g.start) > a);
+        });
+        if (ready) {
+          const doneIdx = await applyRepairChunks(task, repair, async i => {
+            const start = i * CHUNK_BYTES;
+            const expect = Math.min(CHUNK_BYTES, Number(task.size || repair.size) - start);
+            const buf = Buffer.alloc(expect);
+            const fd = fs.openSync(found.partPath, 'r');
+            try { fs.readSync(fd, buf, 0, expect, start); } finally { fs.closeSync(fd); }
+            return buf;
+          }, task.name, Number(task.size || repair.size));
+          await finishRepairTask(task, repair, doneIdx, req, chatId);
+          return;
+        }
+      }
+      if (Date.now() > deadline) throw new Error('补片电驴找源超时，可重试');
+      await sleepMs(15000);
+    }
+  }
+
   async function startTask(task, req, chatId) {
     if (task._light) { const full = await taskStore.get(task.id).catch(() => null); if (full) Object.assign(task, full); }
-    if (task.kind === 'video') {
+    if (repairOf(task)) {
+      if (task.kind === 'http') runHttpStream(task, req, chatId);
+      else if (task.kind === 'ed2k') runRepairEd2k(task, req, chatId).catch(e => failTask(task, e.message, chatId));
+      else runBtStream(task, req, chatId);
+    } else if (task.kind === 'video') {
       runVideo(task, req, chatId).catch(e => failTask(task, e.message, chatId));
     } else if (task.kind === 'ed2k') {
       if (!(await ensureAmule())) throw new Error(state.error || '电驴引擎没起来');
