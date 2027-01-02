@@ -3800,14 +3800,20 @@ app.all('/p/:code', async (req, res) => {
         for (const opts of [{}, { backupFirst: true }, { copyOnly: true }]) {
           if (writtenTotal >= part.length) break;
           const sub = { ...part, offset: part.offset + writtenTotal, length: part.length - writtenTotal };
-          const up = await fetchPart(sub, opts);
-          if (!up) continue;
-          const written = await pipeSlice(up.body.getReader(),
-            up._rangeHonored ? 0 : sub.offset, sub.length, async buf => {
-              await writeBuf(buf);
-              if (firstWrite) { firstWrite = false; startPrefetch(pi); }
-            }).catch(() => 0);
-          writtenTotal += written;
+          const tac = new AbortController();
+          const timer = setTimeout(() => tac.abort(), 25000);
+          const onAbort = () => tac.abort();
+          ac.signal.addEventListener('abort', onAbort, { once: true });
+          try {
+            const up = await fetchPart(sub, opts, tac.signal);
+            if (!up) continue;
+            const written = await pipeSlice(up.body.getReader(),
+              up._rangeHonored ? 0 : sub.offset, sub.length, async buf => {
+                await writeBuf(buf);
+                if (firstWrite) { firstWrite = false; startPrefetch(pi); }
+              }).catch(() => 0);
+            writtenTotal += written;
+          } finally { clearTimeout(timer); ac.signal.removeEventListener('abort', onAbort); }
         }
         if (writtenTotal < part.length) throw new Error('chunk ' + (part.index + 1) + ' short read');
       }
