@@ -368,10 +368,12 @@ function aggregateTraffic(local, rows, opts = {}) {
   let orphanYear = { rx: 0, tx: 0 }; // 本年有流量但本月没心跳的旧线：不列行，年度总数不丢（用户2027-01-01）
   let orphanCum = { rx: 0, tx: 0 }; // 累计同理：旧线消失累计也不能清零/变小
   const play = { today: 0, week: 0, month: 0, year: 0, cumulative: 0 }; // 外部播放分项（已含在网卡总量，不重复加）
+  const playByLine = {}; // 每线播放五周期，主控地板按线取大防重启清零（2027-01-02）
   const addPlay = (src, onlyCum) => { if (!src || typeof src !== 'object') return;
     for (const p of ['today', 'week', 'month', 'year', 'cumulative'])
       if (!onlyCum || p === 'cumulative') play[p] += Math.max(0, Number(src[p]) || 0); };
   addPlay(local && local.play);
+  if (local && local.play) playByLine[localId] = { ...local.play };
   const pushLine = (id, src, extra = {}) => {
     if (!id || seen.has(id)) return;
     seen.add(id);
@@ -391,7 +393,7 @@ function aggregateTraffic(local, rows, opts = {}) {
     // 本月内没心跳的旧线不列（已删/长期离线），免得面板堆死线；但本年流量并入年度总数，不随月度消失
     if (!hb || hb < monthStart) {
       if (rep && at >= yearStart) { const y = periodOf(rep.year || rep.month); orphanYear.rx += y.rx; orphanYear.tx += y.tx; }
-      if (rep) { const c = periodOf(rep.cumulative || rep.year || rep.month); orphanCum.rx += c.rx; orphanCum.tx += c.tx; addPlay(rep.play, true); }
+      if (rep) { const c = periodOf(rep.cumulative || rep.year || rep.month); orphanCum.rx += c.rx; orphanCum.tx += c.tx; addPlay(rep.play, true); if (rep.play) playByLine[id] = { cumulative: Math.max(0, Number(rep.play.cumulative) || 0) }; }
       continue;
     }
     const src = {};
@@ -402,7 +404,7 @@ function aggregateTraffic(local, rows, opts = {}) {
     if (rep && rep.play) { const pp = {};
       for (const p of ['today', 'week', 'month', 'year'])
         pp[p] = (at >= starts[p] && (p !== 'today' || rep.day === todayKey)) ? rep.play[p] : 0;
-      pp.cumulative = rep.play.cumulative; addPlay(pp); }
+      pp.cumulative = rep.play.cumulative; addPlay(pp); playByLine[id] = { ...pp }; }
     pushLine(id, src, {
       online: now - hb < 5 * 60e3, heartbeatAt: hb,
       mode: String(r.mode || ''), reported: !!rep,
@@ -447,9 +449,40 @@ function aggregateTraffic(local, rows, opts = {}) {
       let rx = c.rx + orphanCum.rx, tx = c.tx + orphanCum.tx;
       for (const p of ['today', 'week', 'month', 'year']) { const x = sum(p); rx = Math.max(rx, x.rx); tx = Math.max(tx, x.tx); }
       return { rx, tx, total: rx + tx }; })(),
-    lines, play,
+    lines, play, playByLine,
     local: local ? { today: periodOf(local.today), week: periodOf(local.week), month: periodOf(local.month), year: periodOf(local.year), cumulative: periodOf(local.cumulative || local.year) } : null,
   };
 }
 
-module.exports = { createTraffic, parseNetDev, dayKey, weekStartKey, addDays, classifyRoute, aggregateTraffic, LINE_NAMES };
+
+/** 外部播放地板（2027-01-02 用户:今天用了很多外部播放面板仅2048字节）：
+ * 组装线无卷重启/旧代码未报 play 时今日数会掉回近0。主控按线存五周期最大值
+ * （周期键变化自动换新周期），汇总取 max(上报,地板)，只增不减不清零。
+ * stored={lines:{id:{today:{k,v},week:{k,v},month:{k,v},year:{k,v},cumulative:v}}} */
+function applyPlayFloor(body, stored, now = Date.now()) {
+  const keys = { today: dayKey(now), week: weekStartKey(now),
+    month: dayKey(now).slice(0, 8), year: dayKey(now).slice(0, 4) };
+  const out = { lines: {} };
+  const prev = (stored && stored.lines) || {};
+  const ids = new Set([...Object.keys(prev), ...Object.keys(body.playByLine || {})]);
+  const play = { today: 0, week: 0, month: 0, year: 0, cumulative: 0 };
+  for (const id of ids) {
+    const rep = (body.playByLine || {})[id] || {};
+    const old = prev[id] || {};
+    const line = {};
+    for (const p of ['today', 'week', 'month', 'year']) {
+      const oldV = old[p] && old[p].k === keys[p] ? Math.max(0, Number(old[p].v) || 0) : 0;
+      const v = Math.max(oldV, Math.max(0, Number(rep[p]) || 0));
+      line[p] = { k: keys[p], v }; play[p] += v;
+    }
+    line.cumulative = Math.max(Math.max(0, Number(old.cumulative) || 0),
+      Math.max(0, Number(rep.cumulative) || 0), line.year.v);
+    play.cumulative += line.cumulative;
+    out.lines[id] = line;
+  }
+  play.cumulative = Math.max(play.cumulative, play.year, play.today);
+  body.play = play;
+  return out;
+}
+
+module.exports = { applyPlayFloor, createTraffic, parseNetDev, dayKey, weekStartKey, addDays, classifyRoute, aggregateTraffic, LINE_NAMES };

@@ -14,7 +14,7 @@ const path = require('path');
 const express = require('express');
 const multer = require('multer');
 const { MAX_RANGE_BYTES, contentTypeFor, mediaKind, parseRange, chunkSizes, planChunks, pipeSlice } = require('./media');
-const { createTraffic, classifyRoute, aggregateTraffic, dayKey: trafficDayKey } = require('./traffic');
+const { createTraffic, classifyRoute, aggregateTraffic, applyPlayFloor, dayKey: trafficDayKey } = require('./traffic');
 const { decideChannelRole, removalAction, locationsFor, needsMirror, mirrorRecord, mergeMirrorChunks, isAddressTitle, queueLinkFromText, queueLinksFromText, shouldAdoptAddressChannel } = require('./dual');
 const { createShardLock, singleFlight } = require('./shard-lock');
 const { extractDownloadLinksDetailed } = require('./links');
@@ -1112,8 +1112,8 @@ const offline = require('./offline')({
   getTrafficTodayTotal: () => traffic.sample().today.total,
   // 心跳上报本机网卡流量，主控面板全线路汇总（2026-12-23）
   getTrafficReport: () => { const s = traffic.sample(); const p = x => ({ rx: x.rx, tx: x.tx });
-    return { at: Date.now(), day: trafficDayKey(), since: s.since,
-      today: p(s.today), week: p(s.week), month: p(s.month), year: p(s.year || s.month), cumulative: p(s.cumulative || s.year || s.month), play: s.play || null }; },
+    return { play: s.play || null, at: Date.now(), day: trafficDayKey(), since: s.since,
+      today: p(s.today), week: p(s.week), month: p(s.month), year: p(s.year || s.month), cumulative: p(s.cumulative || s.year || s.month) }; },
   getPrisma: () => prisma,
   ready: () => !prisma ? { ok: false, error: 'Prisma 数据库还没连上：打开 /setup 填直连串保存后再试' }
     : !BOT_TOKEN ? { ok: false, error: '机器人还没配置：打开 /setup 填 BOT_TOKEN' }
@@ -2626,6 +2626,7 @@ let trafficAllCache = { at: 0, body: null };
 let trafficAllInFlight = null;
 // 累计总计永不清零（用户2027-01-01定死）：最大值存账本 app_config，线掉线/重装/主控重启都不许变小
 let cumFloor = null, cumFloorLoaded = false, cumFloorSavedAt = 0;
+let playFloor = null, playFloorLoaded = false, playFloorSavedAt = 0;
 async function applyCumFloor(body) {
   if (!body || WORKER_MODE || STANDBY || !prisma) return body;
   try {
@@ -2647,7 +2648,21 @@ async function applyCumFloor(body) {
       }
     }
     body.cumulative = { rx: cumFloor.rx, tx: cumFloor.tx, total: cumFloor.rx + cumFloor.tx };
-  } catch (e) { if (cumFloor) body.cumulative = { ...cumFloor, total: cumFloor.rx + cumFloor.tx }; }
+    // 外部播放地板（2027-01-02）：组装线重启清零/未报时按线最大值兜底，只增不减
+    if (!playFloorLoaded) {
+      const pr = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='traffic-play-max'");
+      playFloor = pr?.[0]?.value ? JSON.parse(pr[0].value) : null;
+      playFloorLoaded = true;
+    }
+    playFloor = applyPlayFloor(body, playFloor);
+    if (Date.now() - playFloorSavedAt > 5 * 60000) {
+      playFloorSavedAt = Date.now();
+      await prisma.$executeRawUnsafe(
+        'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2',
+        'traffic-play-max', JSON.stringify(playFloor));
+    }
+  } catch (e) { if (cumFloor) body.cumulative = { ...cumFloor, total: cumFloor.rx + cumFloor.tx };
+    if (playFloor) try { applyPlayFloor(body, playFloor); } catch {} }
   return body;
 }
 async function trafficAll() {
@@ -2827,31 +2842,33 @@ app.get('/api/offline', requireAuthApi, async (req, res) => {
 // 绝不清零(用户铁律:所有数据不能随便清除,哪怕流量)。
 let trafficLedgerRestored = false;
 async function trafficLedgerSync() {
-  if (WORKER_MODE || STANDBY || PASSIVE || !prisma || WORKER_ID !== 'panel') return;
+  if (STANDBY || PASSIVE || !prisma || !WORKER_ID) return; // 主控+各线都同步自己快照，组装线无卷重启播放计数不丢（2027-01-02）
   try {
     await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)');
     if (!trafficLedgerRestored) {
-      const rows = await prisma.$queryRawUnsafe("SELECT value FROM app_config WHERE key='traffic-panel'");
+      const rows = await prisma.$queryRawUnsafe('SELECT value FROM app_config WHERE key=$1', 'traffic-' + WORKER_ID);
       const snap = rows?.[0]?.value ? JSON.parse(rows[0].value) : null;
       if (snap && snap.days) {
         const local = traffic.snapshot();
         // 强制同源按日取大:本地文件还在(IDX卷)不双计,无卷丢失则补回旧值
-        traffic.mergeSnapshot({ since: local.since || snap.since, days: snap.days }, 'panel-main');
+        traffic.mergeSnapshot({ ...snap, since: local.since || snap.since }, WORKER_ID);
       }
       trafficLedgerRestored = true;
     }
     const snap = traffic.snapshot();
     await prisma.$executeRawUnsafe(
       'INSERT INTO app_config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2',
-      'traffic-panel', JSON.stringify(snap));
+      'traffic-' + WORKER_ID, JSON.stringify(snap));
   } catch (e) { console.error('流量账本同步失败', String(e.message || e).slice(0, 160)); }
 }
-if (!WORKER_MODE && !STANDBY) {
+if (!STANDBY) {
   // 启动错峰（2026-12-28 防堵）：预热三件错开45/90/150秒，不开机全挤抢池
-  setTimeout(() => refreshOfflinePanel().catch(() => {}), dbGuard.BOOT_STAGGER_MS.panelWarm).unref?.();
-  setTimeout(() => trafficAll().catch(() => {}), dbGuard.BOOT_STAGGER_MS.trafficAll).unref?.();
+  if (!WORKER_MODE) {
+    setTimeout(() => refreshOfflinePanel().catch(() => {}), dbGuard.BOOT_STAGGER_MS.panelWarm).unref?.();
+    setTimeout(() => trafficAll().catch(() => {}), dbGuard.BOOT_STAGGER_MS.trafficAll).unref?.();
+    setInterval(() => { refreshOfflinePanel().catch(() => {}); }, 5 * 60000).unref?.();
+  }
   setTimeout(() => trafficLedgerSync().catch(() => {}), dbGuard.BOOT_STAGGER_MS.trafficLedger).unref?.();
-  setInterval(() => { refreshOfflinePanel().catch(() => {}); }, 5 * 60000).unref?.();
   setInterval(() => { trafficLedgerSync().catch(() => {}); }, 5 * 60000).unref?.();
 }
 // tracker 碎片清理维护口（2026-12-20 用户批准清理 announce 碎片）：
